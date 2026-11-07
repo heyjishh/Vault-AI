@@ -454,6 +454,10 @@ export interface AgentChatThread {
   messages: AgentChatMessage[]
   /** Piece 92: the thread's agent profile (full | research | drafting). */
   profile?: string
+  /** Piece 93: the session event log (the panel reads the
+   *  approval_grant / approval_grant_revoked events from it to
+   *  show the thread's active approval grants). */
+  events?: Array<{ type: string; class?: string }>
   created_at: string
   updated_at: string
 }
@@ -492,6 +496,9 @@ export interface AgentApproval {
   kind: string
   chunk_count: number
   content_preview: string
+  /** Piece 93: set when the proposal was auto-approved under a
+   *  per-thread approval grant — the write's receipt. */
+  auto_applied?: string | null
 }
 
 export interface AgentStepTrace {

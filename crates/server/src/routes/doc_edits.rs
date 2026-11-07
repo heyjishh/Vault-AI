@@ -45,6 +45,13 @@ use crate::state::AppState;
 /// truncation the approver cannot see.
 const EDIT_TEXT_LIMIT: usize = 120_000;
 
+/// Whitespace-insensitive text comparison for the Piece 93
+/// moot checks (an RTF round-trip may re-space a document
+/// without changing its words).
+fn normalize_text(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn bad_request(msg: String) -> ApiError {
     legal_rag_common::Error::BadRequest(msg).into()
 }
@@ -180,6 +187,17 @@ pub(crate) async fn create_edit_proposal(
     })
     .await?;
     let diff = legal_rag_rag::compute_diff(&text, &edited);
+    // Piece 93 (P0) — a moot proposal is refused here, not
+    // parked: when the edit pass produces the document's current
+    // text unchanged, there is nothing to approve. (In the
+    // production incident, already-applied changes were
+    // re-proposed and re-approved as phantom versions.)
+    if diff.is_empty() {
+        return Err(bad_request(
+            "this change is already in the document — the edit pass produced no change, so there is nothing to propose"
+                .to_string(),
+        ));
+    }
     let root = state.edits.root_of(doc_id);
     let record = state.edits.propose(
         &user.email,
@@ -385,6 +403,10 @@ async fn approve_create(
         .join("-");
     let slug = if slug.is_empty() { "document".to_string() } else { slug };
     let file_name = format!("{slug}.{ext}");
+    // Piece 93 (P0) — snapshot the registry so the write-back
+    // can tell "created" from "these exact bytes already exist".
+    let pre_ids: std::collections::HashSet<String> =
+        state.rag.list_documents().into_iter().map(|d| d.id).collect();
     let scope = legal_rag_rag::usage::new_scope();
     let report = legal_rag_rag::usage::scope_usage(scope.clone(), async {
         state
@@ -393,6 +415,38 @@ async fn approve_create(
             .await
     })
     .await?;
+    if pre_ids.contains(&report.doc_id) {
+        // Identical bytes deduplicated onto an existing
+        // document: the create is already satisfied — record it
+        // honestly instead of claiming a new document.
+        let receipt = format!(
+            "This exact content already exists in the vault as document {} (identical bytes); nothing new was ingested.",
+            report.doc_id
+        );
+        let done = state
+            .edits
+            .decide_with_receipt(
+                &user.email,
+                &rec.id,
+                &user.email,
+                true,
+                Some(report.doc_id.clone()),
+                None,
+                Some(receipt),
+            )
+            .ok_or_else(|| not_found("proposal not found"))?;
+        return Ok(Json(done));
+    }
+    if report.chunks == 0 {
+        // Piece 93 (P0) — a 0-chunk write-back must FAIL, never
+        // report success: the proposal stays pending and nothing
+        // was registered.
+        return Err(legal_rag_common::Error::Upstream(format!(
+            "the create write-back produced 0 chunks for “{}” — nothing was ingested and the proposal stays pending; check the embeddings sidecar and retry the approval",
+            rec.doc_title
+        ))
+        .into());
+    }
     if let Err(e) = crate::originals::save_original(&report.doc_id, &file_name, None, content.as_bytes()) {
         tracing::warn!(
             doc_id = %report.doc_id,
@@ -522,6 +576,116 @@ pub async fn get_edit(
         .ok_or_else(|| not_found("edit not found"))
 }
 
+#[derive(Deserialize)]
+pub struct DownloadQuery {
+    pub format: Option<String>,
+}
+
+/// GET /api/v1/knowledge/agents/edits/{id}/download?format=…
+/// (Piece 93, Part B) — download the PROPOSED document from the
+/// approval card, before deciding: `original` (the format the
+/// document lives in, Piece 85's rules: txt/md native, RTF
+/// regenerated, PDF/DOCX sources yield the text version),
+/// `docx` (a real OOXML document), `rtf`, or `pdf`. Owner-scoped
+/// like every edit endpoint. The proposal's text is held only
+/// while it is pending (it drops on any decision), so downloads
+/// are a pending-state feature — a decided proposal answers
+/// with that explanation, never stale bytes.
+pub async fn download_edit(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<DownloadQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let rec = state
+        .edits
+        .get(&user.email, &id)
+        .ok_or_else(|| not_found("edit not found"))?;
+    if rec.kind == "delete" {
+        return Err(bad_request(
+            "a delete proposal has no document to download".to_string(),
+        ));
+    }
+    let text = rec.edited_text.clone();
+    if text.trim().is_empty() {
+        return Err(bad_request(
+            "downloads are available while the proposal is pending — its text is dropped once it is decided"
+                .to_string(),
+        ));
+    }
+    let format = q.format.as_deref().unwrap_or("original");
+    let slug: String = rec
+        .doc_title
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug = if slug.is_empty() { "document".to_string() } else { slug };
+    let (bytes, ext, content_type): (Vec<u8>, &str, &str) = match format {
+        "docx" => (
+            legal_rag_rag::text_to_docx(&text),
+            "docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        "rtf" => (legal_rag_rag::text_to_rtf(&text).into_bytes(), "rtf", "application/rtf"),
+        "pdf" => (legal_rag_rag::text_to_pdf(&text), "pdf", "application/pdf"),
+        "original" => {
+            if rec.kind == "create" {
+                // A create's original format is the format it was
+                // proposed in (md by default, txt when plain).
+                if rec.format.as_deref() == Some("txt") {
+                    (text.into_bytes(), "txt", "text/plain; charset=utf-8")
+                } else {
+                    (text.into_bytes(), "md", "text/markdown; charset=utf-8")
+                }
+            } else {
+                // The source's own format, resolved exactly the
+                // way the write-back resolves it (retained
+                // original's name, else the pipeline source URI).
+                let src_ext = match crate::originals::resolve_original(&rec.doc_id) {
+                    Some((_, name, _)) => crate::originals::sanitize_extension(&name),
+                    None => state
+                        .rag
+                        .doc_info(&rec.doc_id)
+                        .map(|i| crate::originals::sanitize_extension(&i.source_uri))
+                        .unwrap_or_default(),
+                };
+                match src_ext.as_str() {
+                    "md" => (text.into_bytes(), "md", "text/markdown; charset=utf-8"),
+                    // RTF sources: regenerated from the text
+                    // (styling is not preserved — the Piece 85
+                    // limit, stated on the receipt too).
+                    "rtf" => (legal_rag_rag::text_to_rtf(&text).into_bytes(), "rtf", "application/rtf"),
+                    // txt, unknown, PDF/DOCX and anything else:
+                    // the text version, exactly as the write-back
+                    // stores it.
+                    _ => (text.into_bytes(), "txt", "text/plain; charset=utf-8"),
+                }
+            }
+        }
+        other => {
+            return Err(bad_request(format!(
+                "unknown download format “{other}” (use original, docx, rtf or pdf)"
+            )))
+        }
+    };
+    let file_name = format!("{slug}-proposed.{ext}");
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, content_type.to_string()),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{file_name}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 /// Build the write-back file for a shared document: (file name,
 /// bytes, format note for the receipt).
 fn version_file(state: &AppState, rec: &EditRecord, edited: &str, version: usize) -> (String, Vec<u8>, String) {
@@ -568,14 +732,59 @@ fn version_file(state: &AppState, rec: &EditRecord, edited: &str, version: usize
 /// POST /api/v1/knowledge/agents/edits/{id}/approve — write the
 /// edited text back as a NEW VERSION and record the receipt. The
 /// original version is never modified.
+/// Piece 93 — the panel's decide body: an approval may carry a
+/// "don't ask again in this thread" grant for the proposal's
+/// class, plus the thread it was decided from.
+#[derive(serde::Deserialize, Default)]
+pub struct DecideBody {
+    #[serde(default)]
+    pub grant: bool,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+}
+
 pub async fn approve_edit(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
+    body: Option<Json<DecideBody>>,
 ) -> Result<Json<EditRecord>, ApiError> {
+    let done = approve_proposal(&state, &user, &id).await?;
+    // Piece 93 — record the approval grant as a session event in
+    // the deciding thread's log (auditable, thread-scoped; the
+    // propose path enforces it from the log). Owner-checked via
+    // the thread store; a grant is only ever created by this
+    // explicit tap on an approval.
+    if let Some(Json(body)) = body {
+        if body.grant {
+            if let Some(tid) = body.thread_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                if state.agent_chats.get(&user.email, tid).is_some() {
+                    state.agent_chats.append_events(
+                        &user.email,
+                        tid,
+                        vec![legal_rag_rag::SessionEvent::ApprovalGrant {
+                            class: done.kind.clone(),
+                        }],
+                    );
+                }
+            }
+        }
+    }
+    Ok(Json(done))
+}
+
+/// The approval core (Piece 85/90 decide path, extracted in
+/// Piece 93 so the chat seams can apply a proposal immediately
+/// under a thread grant — the SAME write path, guards included,
+/// never a second one).
+pub(crate) async fn approve_proposal(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    id: &str,
+) -> Result<EditRecord, ApiError> {
     let rec = state
         .edits
-        .get(&user.email, &id)
+        .get(&user.email, id)
         .ok_or_else(|| not_found("edit not found"))?;
     if rec.status != "pending" {
         return Err(bad_request(format!("edit is no longer pending (status: {})", rec.status)));
@@ -584,10 +793,10 @@ pub async fn approve_edit(
     // the store — dispatch before the edit-specific flow (a delete
     // proposal legitimately holds no text).
     if rec.kind == "create" {
-        return approve_create(&state, &user, &rec).await;
+        return approve_create(state, user, &rec).await.map(|j| j.0);
     }
     if rec.kind == "delete" {
-        return approve_delete(&state, &user, &rec).await;
+        return approve_delete(state, user, &rec).await.map(|j| j.0);
     }
     let edited = rec.edited_text.clone();
     if edited.trim().is_empty() {
@@ -599,9 +808,52 @@ pub async fn approve_edit(
     if rec.diff.is_empty() {
         let done = state
             .edits
-            .decide(&user.email, &id, &user.email, true, None)
+            .decide(&user.email, id, &user.email, true, None)
             .ok_or_else(|| not_found("edit not found"))?;
-        return Ok(Json(done));
+        return Ok(done);
+    }
+
+    // Piece 93 (P0) — moot at approve time: if the proposal's
+    // edited text already equals the CURRENT version's text (an
+    // earlier approval applied this very change), the proposal
+    // is SUPERSEDED — ingest nothing, claim no version, and say
+    // exactly that on the receipt. This is what approvals 3–10
+    // of the production incident should have been.
+    if rec.source != "private" {
+        let latest_id = state
+            .edits
+            .lineage(&rec.root_doc_id)
+            .last()
+            .and_then(|e| e.result_doc_id.clone())
+            .unwrap_or_else(|| rec.root_doc_id.clone());
+        if let Ok(current) = shared_source_text(state, &latest_id).await {
+            if normalize_text(&current) == normalize_text(&edited) {
+                let done = state
+                    .edits
+                    .supersede(
+                        &user.email,
+                        id,
+                        &user.email,
+                        format!(
+                            "Superseded — this change is already in the document: the current version ({latest_id}) already has exactly this text, so an earlier approval applied it. Nothing was ingested and no new version was created."
+                        ),
+                        Some(latest_id.clone()),
+                    )
+                    .ok_or_else(|| not_found("edit not found"))?;
+                state.runs.record(
+                    &user.email,
+                    "document_edit",
+                    "Document edit (superseded)",
+                    &format!("{} — {}", rec.doc_title, rec.instruction),
+                    "completed",
+                    1,
+                    0,
+                    done.receipt.as_deref().unwrap_or(""),
+                    None,
+                );
+                return Ok(done);
+            }
+        }
     }
 
     let outcome: (String, usize, String) = if rec.source == "private" {
@@ -636,7 +888,7 @@ pub async fn approve_edit(
         (meta.id, version, receipt)
     } else {
         let new_title = format!("{} (v{version})", rec.doc_title);
-        let (file_name, bytes, format_note) = version_file(&state, &rec, &edited, version);
+        let (file_name, bytes, format_note) = version_file(state, &rec, &edited, version);
         let scope = legal_rag_rag::usage::new_scope();
         let report = legal_rag_rag::usage::scope_usage(scope.clone(), async {
             state
@@ -650,9 +902,40 @@ pub async fn approve_edit(
             // the edit changed nothing the pipeline can see.
             let done = state
                 .edits
-                .decide(&user.email, &id, &user.email, true, None)
+                .decide(&user.email, id, &user.email, true, None)
                 .ok_or_else(|| not_found("edit not found"))?;
-            return Ok(Json(done));
+            return Ok(done);
+        }
+        // Piece 93 (P0) — 0-chunk write-backs must never pass as
+        // success. Root cause of the production incident: the
+        // pipeline content-dedupes by document id, so re-ingesting
+        // identical bytes returns chunks: 0 as Ok — when that
+        // dedupe lands on a SIBLING version of the same lineage,
+        // the change is already in the document → supersede. Any
+        // other 0-chunk result fails loudly and the proposal
+        // stays pending.
+        if report.chunks == 0 {
+            if state.edits.root_of(&report.doc_id) == rec.root_doc_id {
+                let done = state
+                    .edits
+                    .supersede(
+                        &user.email,
+                        id,
+                        &user.email,
+                        format!(
+                            "Superseded — this change is already in the document: the write-back deduplicated onto version {} of the same document, which already carries exactly this text. Nothing new was ingested and no new version was created.",
+                            report.doc_id
+                        ),
+                        Some(report.doc_id.clone()),
+                    )
+                    .ok_or_else(|| not_found("edit not found"))?;
+                return Ok(done);
+            }
+            return Err(legal_rag_common::Error::Upstream(format!(
+                "the write-back produced 0 chunks for “{}” — nothing was ingested and the proposal stays pending; check the embeddings sidecar and retry the approval",
+                rec.doc_title
+            ))
+            .into());
         }
         // Retain the new version's file as its original (Piece 29).
         if let Err(e) = crate::originals::save_original(&report.doc_id, &file_name, None, &bytes) {
@@ -678,8 +961,8 @@ pub async fn approve_edit(
         }
         state.rag.set_document_owner(&report.doc_id, &user.id);
         crate::routes::billing::settle_with_payload(
-            &state,
-            &user,
+            state,
+            user,
             &scope,
             "upload",
             &new_title,
@@ -700,7 +983,7 @@ pub async fn approve_edit(
         .edits
         .decide(
             &user.email,
-            &id,
+            id,
             &user.email,
             true,
             Some((outcome.0.clone(), outcome.1, outcome.2.clone())),
@@ -717,7 +1000,7 @@ pub async fn approve_edit(
         &outcome.2,
         None,
     );
-    Ok(Json(done))
+    Ok(done)
 }
 
 /// POST /api/v1/knowledge/agents/edits/{id}/reject — discard the

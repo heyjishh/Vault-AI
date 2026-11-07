@@ -15,6 +15,43 @@ live**, what is **built but unverified**, and what is **roadmap**.
 ## [Unreleased]
 
 ### Added
+- **Approval as policy, the edit-loop fix, and proposal
+  downloads (7 Nov 2026, Piece 93).** Approval is no longer
+  per-action nagging: an approval card gains **“Approve & don't
+  ask again in this thread”**, which records a per-class grant
+  (edit / create / delete are separate) as a session event in
+  the thread's log. Enforcement is server-side: a later proposal
+  of a granted class in that thread is applied immediately
+  through the normal write path, its receipt recorded, the card
+  rendered as already applied, and a `ProposalAutoApplied` event
+  logged; the thread header lists active grants with a Revoke
+  control (revocation is itself a log event; applied writes stay
+  applied). Grants are thread-scoped, never inferred, and a
+  fresh thread always asks. A message carrying several pending
+  proposals offers **Approve all / Reject all**. The production
+  edit loop (one run proposing the same edit 11 times; approvals
+  claiming Versions 2–11 while one document was created) is
+  fixed at four levels: a per-run proposal guard in the tool
+  loop (one pending proposal per run+document, at most 3 per
+  run, refusals fed back — the run finishes its answer instead
+  of dying on budget); store-level dedupe on the resulting-text
+  hash (owner + lineage + hash against pending/approved records,
+  so the same change is never proposed twice); moot detection
+  at propose time (an edit pass that changes nothing is refused)
+  and at approve time (a proposal whose text the current version
+  already has is marked **superseded** — nothing ingested, no
+  version claimed, the receipt says so); and honest write-backs:
+  a 0-chunk ingest fails loudly with the proposal left pending
+  (root cause: the pipeline content-dedupes by document id and
+  returned `chunks: 0` as success, while the version counter
+  counted approvals — receipts and versions now derive only
+  from documents actually created). A pending proposal's card
+  also downloads the proposed document before deciding —
+  **Original** (the document's own format, Piece 85's rules),
+  **Word** (a real OOXML .docx), **RTF**, and **PDF** (minimal
+  hand-rolled writer, standard font) — from an owner-scoped
+  endpoint; downloads live only while a proposal is pending,
+  since decided proposals drop their held text.
 - **DeepSeek Harness parity: fork, cancellation, profiles,
   attempt records (7 Nov 2026, Piece 92).** Inventory first:
   thread fork did not exist; the chat's Stop only aborted the

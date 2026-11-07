@@ -680,6 +680,28 @@ pub enum SessionEvent {
         tool: String,
         message: String,
     },
+    /// Piece 93 — the user granted auto-approval for one
+    /// proposal class in this thread ("Approve & don't ask again
+    /// in this thread"). Grants are thread-scoped, live only in
+    /// this log, and are only ever created by that explicit tap.
+    ApprovalGrant {
+        /// edit | create | delete
+        class: String,
+    },
+    /// Piece 93 — a thread grant was revoked from the panel;
+    /// later proposals of that class ask again.
+    ApprovalGrantRevoked {
+        class: String,
+    },
+    /// Piece 93 — a proposal was auto-applied under a thread
+    /// grant (its decided event follows through the normal
+    /// decision sync, like any approval).
+    ProposalAutoApplied {
+        edit_id: String,
+        /// edit | create | delete
+        kind: String,
+        doc_title: String,
+    },
     TurnEnd {
         /// finished | budget | budget_tokens | turn_cap | failed
         stopped: String,
@@ -763,6 +785,21 @@ pub fn derive_context(events: &[SessionEvent]) -> String {
                     "[Earlier conversation compacted — {covered} earlier events folded into this summary]\n{summary}"
                 ));
             }
+            SessionEvent::ApprovalGrant { class } => {
+                lines.push(format!(
+                    "[Approval policy: the user has granted auto-approval for {class} proposals in this thread — {class} proposals are applied immediately without asking.]"
+                ));
+            }
+            SessionEvent::ApprovalGrantRevoked { class } => {
+                lines.push(format!(
+                    "[Approval policy: the auto-approval grant for {class} proposals in this thread was REVOKED — {class} proposals ask for approval again.]"
+                ));
+            }
+            SessionEvent::ProposalAutoApplied { kind, doc_title, .. } => {
+                lines.push(format!(
+                    "[Update: the proposed {kind} for “{doc_title}” was AUTO-APPROVED under this thread's approval grant and applied immediately.]"
+                ));
+            }
             _ => {}
         }
     }
@@ -818,6 +855,29 @@ fn approval_decided_line(doc_title: &str, decision: &str, version: Option<u64>) 
     } else {
         format!("[Update: the proposed edit to “{doc_title}” was REJECTED — nothing was written back.]")
     }
+}
+
+/// Piece 93 — the approval classes currently granted in a
+/// session log (grant events add, revoke events remove, in log
+/// order). This is the enforcement source for auto-apply: the
+/// propose path reads the thread's grants from its log — the
+/// grant is auditable precisely because it is an event.
+pub fn approval_grants(events: &[SessionEvent]) -> Vec<String> {
+    let mut active: Vec<String> = Vec::new();
+    for e in events {
+        match e {
+            SessionEvent::ApprovalGrant { class } => {
+                if !active.contains(class) {
+                    active.push(class.clone());
+                }
+            }
+            SessionEvent::ApprovalGrantRevoked { class } => {
+                active.retain(|c| c != class);
+            }
+            _ => {}
+        }
+    }
+    active
 }
 
 fn truncate_chars(s: &str, n: usize) -> String {
@@ -914,6 +974,13 @@ pub fn extractive_summary(events: &[SessionEvent]) -> String {
         }
     }
     lines.push(format!("Turns folded: {turns}"));
+    let grants = approval_grants(events);
+    if !grants.is_empty() {
+        lines.push(format!(
+            "Approval grants active in this thread: {} (proposals of these classes auto-apply).",
+            grants.join(", ")
+        ));
+    }
     if !docs_read.is_empty() {
         lines.push(format!(
             "Documents read: {}",
@@ -944,6 +1011,16 @@ pub fn compact_events(events: &[SessionEvent], budget: usize) -> Option<Vec<Sess
     if derive_context(events).chars().count() <= budget {
         return None;
     }
+    // Grants active at the fold point are re-emitted as events
+    // right after the Compaction event: enforcement reads grants
+    // from the log, so a folded grant must survive as an event,
+    // not only as summary text (Piece 93).
+    let with_grants = |prefix: &[SessionEvent], mut folded: Vec<SessionEvent>| -> Vec<SessionEvent> {
+        for (k, class) in approval_grants(prefix).into_iter().enumerate() {
+            folded.insert(1 + k, SessionEvent::ApprovalGrant { class });
+        }
+        folded
+    };
     let starts: Vec<usize> = events
         .iter()
         .enumerate()
@@ -954,6 +1031,7 @@ pub fn compact_events(events: &[SessionEvent], budget: usize) -> Option<Vec<Sess
         let summary = extractive_summary(&events[..i]);
         let mut folded = vec![SessionEvent::Compaction { summary, covered: i }];
         folded.extend_from_slice(&events[i..]);
+        let folded = with_grants(&events[..i], folded);
         if derive_context(&folded).chars().count() <= budget {
             return Some(folded);
         }
@@ -972,7 +1050,7 @@ pub fn compact_events(events: &[SessionEvent], budget: usize) -> Option<Vec<Sess
     }
     let mut folded = vec![SessionEvent::Compaction { summary, covered: last }];
     folded.extend_from_slice(&events[last..]);
-    Some(folded)
+    Some(with_grants(&events[..last], folded))
 }
 
 // ---------------------------------------------------------------------------
@@ -1461,6 +1539,30 @@ mod tests {
         assert_eq!(normalize_profile(Some("nonsense")), PROFILE_FULL);
         assert_eq!(normalize_profile(None), PROFILE_FULL);
         assert_eq!(normalize_profile(Some("Research")), PROFILE_RESEARCH);
+    }
+
+    #[test]
+    fn approval_grants_track_grant_and_revoke() {
+        let mut events = vec![
+            SessionEvent::ApprovalGrant { class: "edit".to_string() },
+            SessionEvent::ApprovalGrant { class: "create".to_string() },
+            SessionEvent::ApprovalGrant { class: "edit".to_string() },
+        ];
+        assert_eq!(approval_grants(&events), vec!["edit".to_string(), "create".to_string()]);
+        events.push(SessionEvent::ApprovalGrantRevoked { class: "edit".to_string() });
+        assert_eq!(approval_grants(&events), vec!["create".to_string()]);
+        let ctx = derive_context(&events);
+        assert!(ctx.contains("auto-approval for edit proposals"), "{ctx}");
+        assert!(ctx.contains("REVOKED"), "{ctx}");
+        // A grant survives compaction as an EVENT (enforcement
+        // reads the log), not just as summary text.
+        let mut long: Vec<SessionEvent> = vec![SessionEvent::ApprovalGrant { class: "edit".to_string() }];
+        for n in 1..=6 {
+            long.extend(fat_turn(n, "delta filler text "));
+        }
+        let folded = compact_events(&long, 3_000).expect("must fold");
+        assert_eq!(approval_grants(&folded), vec!["edit".to_string()]);
+        assert!(derive_context(&folded).contains("Approval grants active"), "summary names the grant");
     }
 
     #[test]

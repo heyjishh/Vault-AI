@@ -44,14 +44,16 @@ function ApprovalCard({ approval, record, busy, onDecide }: {
   approval: AgentApproval
   record?: EditRecord
   busy: boolean
-  onDecide: (id: string, approve: boolean) => void
+  onDecide: (id: string, approve: boolean, grant?: boolean) => void
 }) {
+  const [dlError, setDlError] = useState<string | null>(null)
   const status = record?.status ?? 'pending'
   const kind = record?.kind ?? approval.kind ?? 'edit'
   const chunks = record?.chunk_count ?? approval.chunk_count ?? 0
   // While a create is pending, the full content is held on the
   // record; the stream event carries only a preview.
   const preview = record?.edited_text || approval.content_preview || ''
+  const autoApplied = approval.auto_applied ?? null
   const heading =
     kind === 'create'
       ? `Pending your approval — create new document “${approval.doc_title}”`
@@ -66,6 +68,8 @@ function ApprovalCard({ approval, record, busy, onDecide }: {
       : kind === 'delete'
         ? 'Approval removes the document, its chunks, and its Workspace filings.'
         : 'Approval files a new version; the original stays in the vault.'
+  const statusLabel =
+    status === 'approved' ? 'Approved' : status === 'superseded' ? 'Superseded' : status === 'rejected' ? 'Rejected' : status
   return (
     <div className="rounded-lex-lg border border-amber-300/60 dark:border-amber-200/20 bg-amber-50 dark:bg-[#221a08] p-4">
       <p className="text-meta font-semibold text-stone-700 dark:text-stone-200">{heading}</p>
@@ -86,30 +90,91 @@ function ApprovalCard({ approval, record, busy, onDecide }: {
           vault and unfiles it from every Workspace. This cannot be undone.
         </p>
       )}
-      {status === 'pending' ? (
-        <div className="flex items-center gap-2 mt-3">
-          <button
-            onClick={() => onDecide(approval.edit_id, true)}
-            disabled={busy}
-            className="btn-brand flex items-center gap-1.5 rounded-lex text-ivory px-3.5 py-1.5 text-meta2 font-medium disabled:opacity-40"
-          >
-            <Check size={14} /> {approveLabel}
-          </button>
-          <button
-            onClick={() => onDecide(approval.edit_id, false)}
-            disabled={busy}
-            className="flex items-center gap-1.5 rounded-lex border border-stone-300 dark:border-white/15 px-3.5 py-1.5 text-meta2 font-medium text-stone-600 dark:text-stone-300 disabled:opacity-40"
-          >
-            <X size={14} /> Reject
-          </button>
-          <span className="text-meta text-stone-400 dark:text-stone-500">{footnote}</span>
-        </div>
+      {autoApplied && status === 'pending' ? (
+        <p className="text-meta2 mt-3 text-stone-600 dark:text-stone-300">
+          Auto-approved under this thread’s approval grant — {autoApplied}
+        </p>
+      ) : status === 'pending' ? (
+        <>
+          <div className="flex flex-wrap items-center gap-2 mt-3">
+            <button
+              onClick={() => onDecide(approval.edit_id, true)}
+              disabled={busy}
+              className="btn-brand flex items-center gap-1.5 rounded-lex text-ivory px-3.5 py-1.5 text-meta2 font-medium disabled:opacity-40"
+            >
+              <Check size={14} /> {approveLabel}
+            </button>
+            <button
+              onClick={() => onDecide(approval.edit_id, true, true)}
+              disabled={busy}
+              title="Approve this one and stop asking for this kind of change in this thread. You can revoke the grant from the thread header at any time."
+              className="flex items-center gap-1.5 rounded-lex border border-brand-green/50 px-3.5 py-1.5 text-meta2 font-medium text-stone-700 dark:text-stone-200 disabled:opacity-40"
+            >
+              <Check size={14} /> Approve &amp; don’t ask again in this thread
+            </button>
+            <button
+              onClick={() => onDecide(approval.edit_id, false)}
+              disabled={busy}
+              className="flex items-center gap-1.5 rounded-lex border border-stone-300 dark:border-white/15 px-3.5 py-1.5 text-meta2 font-medium text-stone-600 dark:text-stone-300 disabled:opacity-40"
+            >
+              <X size={14} /> Reject
+            </button>
+            <span className="text-meta text-stone-400 dark:text-stone-500">{footnote}</span>
+          </div>
+          {kind !== 'delete' && (
+            <div className="flex flex-wrap items-center gap-1.5 mt-2.5">
+              <span className="text-meta text-stone-400 dark:text-stone-500 mr-1">Download the proposed document:</span>
+              {(['original', 'docx', 'rtf', 'pdf'] as const).map((f) => (
+                <button
+                  key={f}
+                  onClick={() => {
+                    setDlError(null)
+                    ragApi.downloadEditProposal(approval.edit_id, f).catch((e) => setDlError((e as Error).message))
+                  }}
+                  className="rounded-lex border border-stone-300 dark:border-white/15 px-2.5 py-1 text-meta font-medium text-stone-600 dark:text-stone-300"
+                >
+                  {f === 'original' ? 'Original' : f === 'docx' ? 'Word (.docx)' : f === 'rtf' ? 'RTF' : 'PDF'}
+                </button>
+              ))}
+              {dlError && <span className="text-meta text-[#a02c2c]">{dlError}</span>}
+            </div>
+          )}
+        </>
       ) : (
         <p className="text-meta2 mt-3 text-stone-600 dark:text-stone-300">
-          {status === 'approved' ? 'Approved' : 'Rejected'}
+          {statusLabel}
           {record?.receipt ? ` — ${record.receipt}` : ''}
         </p>
       )}
+    </div>
+  )
+}
+
+/** Piece 93: when one message carries several pending proposals,
+ *  decide them together instead of one card at a time. */
+function BatchDecideBar({ count, busy, onAll }: {
+  count: number
+  busy: boolean
+  onAll: (approve: boolean) => void
+}) {
+  if (count < 2) return null
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-4 py-2.5">
+      <span className="text-meta2 font-medium text-stone-600 dark:text-stone-300">{count} proposals are waiting in this message:</span>
+      <button
+        onClick={() => onAll(true)}
+        disabled={busy}
+        className="btn-brand flex items-center gap-1.5 rounded-lex text-ivory px-3 py-1.5 text-meta2 font-medium disabled:opacity-40"
+      >
+        <Check size={14} /> Approve all
+      </button>
+      <button
+        onClick={() => onAll(false)}
+        disabled={busy}
+        className="flex items-center gap-1.5 rounded-lex border border-stone-300 dark:border-white/15 px-3 py-1.5 text-meta2 font-medium text-stone-600 dark:text-stone-300 disabled:opacity-40"
+      >
+        <X size={14} /> Reject all
+      </button>
     </div>
   )
 }
@@ -227,14 +292,51 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
   }
 
   const decide = useMutation({
-    mutationFn: (args: { id: string; approve: boolean }) =>
-      args.approve ? ragApi.approveEdit(args.id) : ragApi.rejectEdit(args.id),
-    onSuccess: (rec) => {
+    mutationFn: (args: { id: string; approve: boolean; grant?: boolean }) =>
+      args.approve
+        ? ragApi.approveEdit(args.id, { grant: args.grant ?? false, threadId: thread?.id || undefined })
+        : ragApi.rejectEdit(args.id),
+    onSuccess: (rec, args) => {
       setDecided((d) => ({ ...d, [rec.id]: rec }))
       setEditTick((t) => t + 1)
+      // A fresh grant changes the thread header's grant chips —
+      // reload the thread so they appear without a manual refresh.
+      if (args.grant && thread?.id) {
+        ragApi.agentChatThread(thread.id).then(setThread).catch(() => undefined)
+      }
     },
     onError: (e) => setSendError((e as Error).message),
   })
+
+  /** Piece 93: the thread's active approval grants, derived from
+   *  its session event log (grant events minus revocations). */
+  const activeGrants = useMemo(() => {
+    const set = new Set<string>()
+    for (const e of thread?.events ?? []) {
+      if (e.type === 'approval_grant' && e.class) set.add(e.class)
+      if (e.type === 'approval_grant_revoked' && e.class) set.delete(e.class)
+    }
+    return [...set]
+  }, [thread])
+
+  async function revokeGrant(cls: string) {
+    if (!thread?.id) return
+    try {
+      const t = await ragApi.agentChatRevokeGrant(thread.id, cls)
+      setThread(t)
+    } catch (e) {
+      setSendError((e as Error).message)
+    }
+  }
+
+  /** Piece 93: decide every still-pending proposal of a list. */
+  async function decideAll(approvals: AgentApproval[], approve: boolean) {
+    for (const a of approvals) {
+      const rec = editsById.get(a.edit_id)
+      if (a.auto_applied || (rec && rec.status !== 'pending')) continue
+      await decide.mutateAsync({ id: a.edit_id, approve }).catch(() => undefined)
+    }
+  }
 
   async function send() {
     const message = input.trim()
@@ -329,6 +431,9 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
         kind: r.kind ?? 'edit',
         chunk_count: r.chunk_count ?? 0,
         content_preview: r.edited_text ?? '',
+        // History renders from the record: an auto-applied
+        // proposal is already decided there, with its receipt.
+        auto_applied: null,
       }))
     return (
       <div key={i} className="space-y-3">
@@ -349,8 +454,13 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
             </ReactMarkdown>
           </div>
         </div>
+        <BatchDecideBar
+          count={approvals.filter((a) => !a.auto_applied && (editsById.get(a.edit_id)?.status ?? 'pending') === 'pending').length}
+          busy={decide.isPending}
+          onAll={(approve) => void decideAll(approvals, approve)}
+        />
         {approvals.map((a) => (
-          <ApprovalCard key={a.edit_id} approval={a} record={editsById.get(a.edit_id)} busy={decide.isPending} onDecide={(id, approve) => decide.mutate({ id, approve })} />
+          <ApprovalCard key={a.edit_id} approval={a} record={editsById.get(a.edit_id)} busy={decide.isPending} onDecide={(id, approve, grant) => decide.mutate({ id, approve, grant })} />
         ))}
         {citations.length > 0 && (
           <div className="grid gap-2">
@@ -438,8 +548,13 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
                     <LiveEventList events={live.events} />
                   </div>
                 </div>
+                <BatchDecideBar
+                  count={live.approvals.filter((a) => !a.auto_applied && (editsById.get(a.edit_id)?.status ?? 'pending') === 'pending').length}
+                  busy={decide.isPending}
+                  onAll={(approve) => void decideAll(live.approvals, approve)}
+                />
                 {live.approvals.map((a) => (
-                  <ApprovalCard key={a.edit_id} approval={a} record={editsById.get(a.edit_id)} busy={decide.isPending} onDecide={(id, approve) => decide.mutate({ id, approve })} />
+                  <ApprovalCard key={a.edit_id} approval={a} record={editsById.get(a.edit_id)} busy={decide.isPending} onDecide={(id, approve, grant) => decide.mutate({ id, approve, grant })} />
                 ))}
                 {live.text && (
                   <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-ivory dark:bg-[#14120f] p-5">
@@ -507,6 +622,19 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
                     {docsInScope.find((d) => d.id === id)?.title ?? id}
                     <button onClick={() => setRefDocIds((r) => r.filter((x) => x !== id))} aria-label="Remove reference">
                       <X size={12} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            {thread?.id && activeGrants.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2">
+                <span className="text-meta text-stone-400 dark:text-stone-500">Approvals in this thread — don’t ask again for:</span>
+                {activeGrants.map((cls) => (
+                  <span key={cls} className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-400/20 px-2.5 py-1 text-meta text-emerald-800 dark:text-emerald-200">
+                    {cls === 'edit' ? 'Edits' : cls === 'create' ? 'Creates' : 'Deletes'}
+                    <button onClick={() => void revokeGrant(cls)} className="font-semibold underline underline-offset-2" aria-label={`Revoke the ${cls} approval grant`}>
+                      Revoke
                     </button>
                   </span>
                 ))}

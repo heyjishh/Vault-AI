@@ -67,6 +67,12 @@ pub struct EditRecord {
     /// The proposed edited text; held only while pending.
     #[serde(default)]
     pub edited_text: String,
+    /// Piece 93 — sha256 of the held text, kept after the text
+    /// itself is dropped on decision: the cross-run dedupe key
+    /// (owner + lineage + resulting-text hash). Empty in
+    /// pre-93 records (they simply never dedupe-match).
+    #[serde(default)]
+    pub text_hash: String,
     pub diff: legal_rag_rag::PassageDiff,
     /// Run-history id of the run recorded for the proposal.
     #[serde(default)]
@@ -128,6 +134,44 @@ impl EditStore {
         }
     }
 
+    /// Piece 93 — cross-run proposal dedupe: an existing
+    /// proposal from the same owner, of the same kind, whose
+    /// RESULTING text hash matches (for edits: within the same
+    /// lineage; for creates: same title + content; for deletes:
+    /// same target) is returned instead of storing a duplicate.
+    /// Matched statuses: pending or approved — a REJECTED
+    /// proposal deliberately does not dedupe, so a change the
+    /// user rejected can be proposed again if they later ask
+    /// for it in a new turn.
+    fn find_duplicate(
+        &self,
+        owner_email: &str,
+        kind: &str,
+        root_doc_id: &str,
+        doc_id: &str,
+        doc_title: &str,
+        text_hash: &str,
+    ) -> Option<EditRecord> {
+        let data = self.data.read().unwrap();
+        data.edits
+            .iter()
+            .find(|e| {
+                e.owner_email == owner_email
+                    && e.kind == kind
+                    && (e.status == "pending" || e.status == "approved")
+                    && match kind {
+                        "delete" => e.doc_id == doc_id,
+                        "create" => {
+                            !text_hash.is_empty()
+                                && e.text_hash == text_hash
+                                && e.doc_title.eq_ignore_ascii_case(doc_title)
+                        }
+                        _ => !text_hash.is_empty() && e.text_hash == text_hash && e.root_doc_id == root_doc_id,
+                    }
+            })
+            .cloned()
+    }
+
     /// Record a new pending edit; returns the stored record.
     #[allow(clippy::too_many_arguments)]
     pub fn propose(
@@ -142,6 +186,13 @@ impl EditStore {
         edited_text: &str,
         diff: legal_rag_rag::PassageDiff,
     ) -> EditRecord {
+        let capped = cap_text(edited_text);
+        let text_hash = crate::private_vault::sha256_hex(capped.as_bytes());
+        if let Some(existing) =
+            self.find_duplicate(owner_email, "edit", root_doc_id, doc_id, doc_title, &text_hash)
+        {
+            return existing;
+        }
         let record = EditRecord {
             id: legal_rag_common::new_id(),
             owner_email: owner_email.to_string(),
@@ -156,7 +207,8 @@ impl EditStore {
             doc_title: doc_title.to_string(),
             instruction: instruction.to_string(),
             status: "pending".to_string(),
-            edited_text: cap_text(edited_text),
+            edited_text: capped,
+            text_hash,
             diff,
             run_id: None,
             created_at: Utc::now(),
@@ -199,6 +251,13 @@ impl EditStore {
         chunk_count: usize,
         format: Option<String>,
     ) -> EditRecord {
+        let capped = cap_text(held_text);
+        let text_hash = crate::private_vault::sha256_hex(capped.as_bytes());
+        if let Some(existing) =
+            self.find_duplicate(owner_email, kind, doc_id, doc_id, doc_title, &text_hash)
+        {
+            return existing;
+        }
         let record = EditRecord {
             id: legal_rag_common::new_id(),
             owner_email: owner_email.to_string(),
@@ -213,7 +272,8 @@ impl EditStore {
             doc_title: doc_title.to_string(),
             instruction: instruction.to_string(),
             status: "pending".to_string(),
-            edited_text: cap_text(held_text),
+            edited_text: capped,
+            text_hash,
             diff,
             run_id: None,
             created_at: Utc::now(),
@@ -376,6 +436,38 @@ impl EditStore {
         self.save();
         Some(out)
     }
+
+    /// Piece 93 — mark a pending proposal SUPERSEDED: at approve
+    /// time its change turned out to already be in the document
+    /// (an earlier approval applied it). Nothing is ingested and
+    /// no version is claimed; the receipt says exactly that.
+    /// Held text is dropped, like any decision. `already_in_doc`
+    /// names the document version that already carries the
+    /// change, when known.
+    pub fn supersede(
+        &self,
+        owner_email: &str,
+        id: &str,
+        approver: &str,
+        receipt: String,
+        already_in_doc: Option<String>,
+    ) -> Option<EditRecord> {
+        let mut data = self.data.write().unwrap();
+        let e = data
+            .edits
+            .iter_mut()
+            .find(|e| e.id == id && e.owner_email == owner_email && e.status == "pending")?;
+        e.status = "superseded".to_string();
+        e.decided_at = Some(Utc::now());
+        e.approver = Some(approver.to_string());
+        e.receipt = Some(receipt);
+        e.result_doc_id = already_in_doc;
+        e.edited_text = String::new();
+        let out = e.clone();
+        drop(data);
+        self.save();
+        Some(out)
+    }
 }
 
 #[cfg(test)]
@@ -509,5 +601,46 @@ mod tests {
         v.lock("u1");
         let err = v.doc_text("u1", &meta.id).unwrap_err();
         assert!(err.contains("locked"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_proposals_dedupe_by_resulting_text_hash() {
+        let s = store();
+        // The incident shape: the same change proposed again and
+        // again (across runs) must yield ONE record.
+        let p1 = s.propose("a@x.test", "u1", "shared", "doc-1", "doc-1", "Note", "change 1961 to 1962", "text 1962", diff());
+        let p2 = s.propose("a@x.test", "u1", "shared", "doc-1", "doc-1", "Note", "update the year to 1962", "text 1962", diff());
+        assert_eq!(p1.id, p2.id, "identical resulting text dedupes to the existing proposal");
+        assert_eq!(s.list_for("a@x.test", None).len(), 1);
+        // A different resulting text is a different proposal.
+        let p3 = s.propose("a@x.test", "u1", "shared", "doc-1", "doc-1", "Note", "change to 1963", "text 1963", diff());
+        assert_ne!(p3.id, p1.id);
+        // After approval the identical text still dedupes (the
+        // change is already applied)…
+        s.decide("a@x.test", &p1.id, "a@x.test", true, Some(("doc-2".into(), 2, "ok".into())));
+        let p4 = s.propose("a@x.test", "u1", "shared", "doc-2", "doc-1", "Note", "change 1961 to 1962", "text 1962", diff());
+        assert_eq!(p4.id, p1.id);
+        assert_eq!(p4.status, "approved");
+        // …but a REJECTED proposal does not block re-proposing.
+        let p5 = s.propose("a@x.test", "u1", "shared", "doc-1", "doc-1", "Note", "change to 1970", "text 1970", diff());
+        s.decide("a@x.test", &p5.id, "a@x.test", false, None);
+        let p6 = s.propose("a@x.test", "u1", "shared", "doc-1", "doc-1", "Note", "change to 1970 please", "text 1970", diff());
+        assert_ne!(p6.id, p5.id);
+        assert_eq!(p6.status, "pending");
+    }
+
+    #[test]
+    fn supersede_marks_decided_without_a_version() {
+        let s = store();
+        let p = s.propose("a@x.test", "u1", "shared", "doc-1", "doc-1", "Note", "change", "new text", diff());
+        let done = s
+            .supersede("a@x.test", &p.id, "a@x.test", "Superseded: already in the document.".into(), Some("doc-2".into()))
+            .unwrap();
+        assert_eq!(done.status, "superseded");
+        assert!(done.version.is_none(), "a superseded approval claims no version");
+        assert_eq!(done.result_doc_id.as_deref(), Some("doc-2"));
+        assert!(done.edited_text.is_empty(), "held text drops on supersede too");
+        // And it cannot be decided afterwards.
+        assert!(s.decide("a@x.test", &p.id, "a@x.test", true, None).is_none());
     }
 }

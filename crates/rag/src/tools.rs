@@ -604,6 +604,12 @@ pub struct EditProposalInfo {
     pub chunk_count: usize,
     #[serde(default)]
     pub content_preview: String,
+    /// Piece 93 — when the proposal was auto-approved under a
+    /// per-thread approval grant, the write's receipt; the card
+    /// then renders as already applied, and the per-run proposal
+    /// guard no longer counts it as pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_applied: Option<String>,
 }
 
 /// The seam for document edits: the loop can only PROPOSE. The
@@ -903,7 +909,11 @@ FILE OPERATIONS: create_document parks a proposal for a NEW vault document (titl
 user approves before it exists; never say the file has been created while it is only proposed. \
 delete_document likewise parks a deletion proposal the user must approve; never say a document is \
 deleted while the proposal is pending. rename_document and file_document are direct, reversible \
-metadata changes: they take effect immediately, so report exactly what they returned.";
+metadata changes: they take effect immediately, so report exactly what they returned. \
+PROPOSALS: once edit_document, create_document, or delete_document returns a proposal, that change is \
+DONE for this run — never propose the same change again in different words, and never propose a second \
+change to a document that already has a pending proposal from this run. At most 3 proposals per run. \
+If a proposal call returns an error saying one already exists, finish your answer and let the user decide.";
 
 const SYNTH_SYSTEM: &str = "You are a senior legal researcher writing the final report of an \
 autonomous tool-using research run that ended before the agent produced its own final answer. \
@@ -1222,21 +1232,8 @@ impl ToolAgent {
                 "tool '{tool}' is not exposed for single-call execution — the MCP surface serves only the read-only harness plugins ({}).",
                 crate::harness::MCP_PLUGINS.join(", ")
             );
-            let mut out = CallOutcome {
-                tool: tool.to_string(),
-                args_digest: args_digest(tool, &args),
-                status: "error".to_string(),
-                error: Some(msg.clone()),
-                result_text: format!("ERROR: {msg}"),
-                result_chars: 0,
-                tokens_estimate: 0,
-                duration_ms: started.elapsed().as_millis() as u64,
-                citations: Vec::new(),
-                proposals: Vec::new(),
-                child: None,
-                drafts: Vec::new(),
-            };
-            out.result_chars = out.result_text.chars().count();
+            let mut out = error_outcome(tool, &args, msg);
+            out.duration_ms = started.elapsed().as_millis() as u64;
             return out.into();
         }
         let ctx = ToolRunContext {
@@ -1423,13 +1420,72 @@ impl ToolAgent {
                                 args_digest: args_digest(&call.tool, &call.args),
                             },
                         );
+                        // Piece 93 (P0) — per-run proposal guard:
+                        // at most ONE pending proposal per (run,
+                        // document), and at most 3 proposals per
+                        // run. A repeat call creates NOTHING and
+                        // is fed back as an error — this is the
+                        // execution-level stop for the duplicate-
+                        // proposal loop seen in production (one
+                        // instruction re-proposed 11 times).
+                        let guard_msg = if matches!(
+                            call.tool.as_str(),
+                            "edit_document" | "create_document" | "delete_document"
+                        ) {
+                            let kind = match call.tool.as_str() {
+                                "edit_document" => "edit",
+                                "create_document" => "create",
+                                _ => "delete",
+                            };
+                            // Only still-pending proposals count:
+                            // an auto-applied one (Piece 93 grant)
+                            // is completed work, not a pending ask.
+                            let proposals: Vec<&EditProposalInfo> = proposals
+                                .iter()
+                                .filter(|p| p.auto_applied.is_none())
+                                .collect();
+                            if proposals.len() >= 3 {
+                                Some(
+                                    "this run has already created 3 proposals — the per-run proposal limit. \
+                                     Do not propose further changes in this run; finish your answer and let the user decide the pending proposals."
+                                        .to_string(),
+                                )
+                            } else if kind == "create" {
+                                let title = call.args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                                proposals
+                                    .iter()
+                                    .find(|p| p.kind == "create" && p.doc_title.eq_ignore_ascii_case(title))
+                                    .map(|p| {
+                                        format!(
+                                            "a create proposal for “{}” is already proposed in this run (proposal {}, pending the user's approval) — do not propose it again; finish your answer.",
+                                            p.doc_title, p.edit_id
+                                        )
+                                    })
+                            } else {
+                                let doc_id = call.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
+                                proposals
+                                    .iter()
+                                    .find(|p| p.kind == kind && p.doc_id == doc_id)
+                                    .map(|p| {
+                                        format!(
+                                            "an {} for this document is already proposed in this run (proposal {}, pending the user's approval) — do not propose it again; finish your answer.",
+                                            if kind == "edit" { "edit" } else { "deletion" },
+                                            p.edit_id
+                                        )
+                                    })
+                            }
+                        } else {
+                            None
+                        };
                         // Piece 92 — admission is enforced at
                         // execution, not just in the prompt: a call
                         // to a tool outside this run's admitted set
                         // (a write plugin under the Research
                         // profile, a seam plugin without its seam)
                         // is refused and fed back, never executed.
-                        let out = if call.tool != "finish" && !allowed.iter().any(|a| a == &call.tool) {
+                        let out = if let Some(msg) = guard_msg {
+                            error_outcome(&call.tool, &call.args, msg)
+                        } else if call.tool != "finish" && !allowed.iter().any(|a| a == &call.tool) {
                             let msg = format!(
                                 "tool \"{}\" is not admitted for this run{} — use one of the listed tools",
                                 call.tool,
@@ -1438,22 +1494,7 @@ impl ToolAgent {
                                     crate::harness::normalize_profile(hooks.profile.as_deref())
                                 )).unwrap_or_default()
                             );
-                            let mut out = CallOutcome {
-                                tool: call.tool.clone(),
-                                args_digest: args_digest(&call.tool, &call.args),
-                                status: "error".to_string(),
-                                error: Some(msg.clone()),
-                                result_text: format!("ERROR: {msg}"),
-                                result_chars: 0,
-                                tokens_estimate: 0,
-                                duration_ms: 0,
-                                citations: Vec::new(),
-                                child: None,
-                                proposals: Vec::new(),
-                                drafts: Vec::new(),
-                            };
-                            out.result_chars = out.result_text.chars().count();
-                            out
+                            error_outcome(&call.tool, &call.args, msg)
                         } else {
                             self.execute_call(call, &ctx, budget, tokens_estimate, steps_done, depth, hooks)
                                 .await
@@ -2003,12 +2044,23 @@ impl ToolAgent {
                         Ok(info) => {
                             out.tokens_estimate = usage::estimate_tokens(instruction)
                                 + usage::estimate_tokens(&info.diff.summary_line());
-                            out.result_text = format!(
-                                "EDIT PROPOSED for “{}” (proposal {}): {}. NOTHING has been written back — the proposal is pending the user's approval. In your final answer, say the edit is proposed and awaiting approval; do not say the document has been changed.",
-                                info.doc_title,
-                                info.edit_id,
-                                info.diff.summary_line()
-                            );
+                            out.result_text = match &info.auto_applied {
+                                // Piece 93: the thread holds an
+                                // approval grant for edits — the
+                                // seam already applied the write.
+                                Some(receipt) => format!(
+                                    "EDIT AUTO-APPROVED for “{}” (proposal {}) under this thread's approval grant and APPLIED: {}. The document HAS been changed — say so plainly.",
+                                    info.doc_title,
+                                    info.edit_id,
+                                    receipt
+                                ),
+                                None => format!(
+                                    "EDIT PROPOSED for “{}” (proposal {}): {}. NOTHING has been written back — the proposal is pending the user's approval. In your final answer, say the edit is proposed and awaiting approval; do not say the document has been changed.",
+                                    info.doc_title,
+                                    info.edit_id,
+                                    info.diff.summary_line()
+                                ),
+                            };
                             out.result_chars = out.result_text.chars().count();
                             out.proposals.push(info);
                         }
@@ -2029,10 +2081,16 @@ impl ToolAgent {
                     Some(proposer) => match proposer.propose_create(title, content, format).await {
                         Ok(info) => {
                             out.tokens_estimate = usage::estimate_tokens(title) + usage::estimate_tokens(content);
-                            out.result_text = format!(
-                                "CREATE PROPOSED for a new document titled “{}” (proposal {}): the user must approve it before the document is created in the vault. NOTHING has been filed yet. In your final answer, say the document is proposed and awaiting approval; do not say it exists.",
-                                info.doc_title, info.edit_id
-                            );
+                            out.result_text = match &info.auto_applied {
+                                Some(receipt) => format!(
+                                    "CREATE AUTO-APPROVED for a new document titled “{}” (proposal {}) under this thread's approval grant and APPLIED: {}. The document EXISTS now — say so plainly.",
+                                    info.doc_title, info.edit_id, receipt
+                                ),
+                                None => format!(
+                                    "CREATE PROPOSED for a new document titled “{}” (proposal {}): the user must approve it before the document is created in the vault. NOTHING has been filed yet. In your final answer, say the document is proposed and awaiting approval; do not say it exists.",
+                                    info.doc_title, info.edit_id
+                                ),
+                            };
                             out.result_chars = out.result_text.chars().count();
                             out.proposals.push(info);
                         }
@@ -2062,10 +2120,16 @@ impl ToolAgent {
                     ),
                     Some(proposer) => match proposer.propose_delete(doc_id).await {
                         Ok(info) => {
-                            out.result_text = format!(
-                                "DELETE PROPOSED for “{}” (proposal {}): {} chunks would be removed. NOTHING has been deleted — the proposal is pending the user's approval. In your final answer, say the deletion is proposed and awaiting approval; do not say the document is gone.",
-                                info.doc_title, info.edit_id, info.chunk_count
-                            );
+                            out.result_text = match &info.auto_applied {
+                                Some(receipt) => format!(
+                                    "DELETE AUTO-APPROVED for “{}” (proposal {}) under this thread's approval grant and APPLIED: {}. The document IS deleted — say so plainly.",
+                                    info.doc_title, info.edit_id, receipt
+                                ),
+                                None => format!(
+                                    "DELETE PROPOSED for “{}” (proposal {}): {} chunks would be removed. NOTHING has been deleted — the proposal is pending the user's approval. In your final answer, say the deletion is proposed and awaiting approval; do not say the document is gone.",
+                                    info.doc_title, info.edit_id, info.chunk_count
+                                ),
+                            };
                             out.result_chars = out.result_text.chars().count();
                             out.proposals.push(info);
                         }
@@ -2278,6 +2342,28 @@ fn format_research_report(report: &crate::research::ResearchReport) -> String {
             out.push_str(&format!("\n- {d}"));
         }
     }
+    out
+}
+
+/// Build an error outcome fed back to the model — the shape
+/// every refusal in the loop shares (admission, proposal guard,
+/// single-call refusal).
+fn error_outcome(tool: &str, args: &Value, msg: String) -> CallOutcome {
+    let mut out = CallOutcome {
+        tool: tool.to_string(),
+        args_digest: args_digest(tool, args),
+        status: "error".to_string(),
+        error: Some(msg.clone()),
+        result_text: format!("ERROR: {msg}"),
+        result_chars: 0,
+        tokens_estimate: 0,
+        duration_ms: 0,
+        citations: Vec::new(),
+        child: None,
+        proposals: Vec::new(),
+        drafts: Vec::new(),
+    };
+    out.result_chars = out.result_text.chars().count();
     out
 }
 
@@ -2666,6 +2752,7 @@ mod tests {
                 kind: "edit".to_string(),
                 chunk_count: 0,
                 content_preview: String::new(),
+                auto_applied: None,
             })
         }
     }
@@ -3234,6 +3321,7 @@ mod tests {
                 kind: "create".to_string(),
                 chunk_count: 0,
                 content_preview: content.chars().take(80).collect(),
+                auto_applied: None,
             })
         }
     }
@@ -3258,6 +3346,7 @@ mod tests {
                 kind: "delete".to_string(),
                 chunk_count: 3,
                 content_preview: String::new(),
+                auto_applied: None,
             })
         }
     }
@@ -3425,6 +3514,33 @@ mod tests {
             let out = agent.execute_single(tool, json!({ "doc_id": "doc-a", "query": "x", "question": "x" })).await;
             assert_eq!(out.status, "error", "{tool} must be refused");
             assert!(out.result_text.contains("not exposed"), "{tool}: {}", out.result_text);
+        }
+    }
+
+    // -- Piece 93 (P0): the per-run proposal guard ----------------------------
+
+    #[tokio::test]
+    async fn repeated_edit_calls_in_one_run_create_exactly_one_proposal() {
+        // The production incident: one instruction re-proposed in
+        // different words until the budget died. The guard must
+        // turn calls 2..n into feedback and let the run finish.
+        let call = "{\"tool\": \"edit_document\", \"args\": {\"doc_id\": \"doc-a\", \"instruction\": \"change 1961 to 1962\"}}";
+        let agent = agent_with(vec![call, call, call, "{\"final\": \"One proposal is parked for your approval.\"}"]);
+        let proposer = Arc::new(FakeProposer { calls: Mutex::new(Vec::new()) });
+        let run = agent
+            .run_hooked("change 1961 to 1962", &[], ToolRunContext::default(), RunBudget::default(), edit_hooks(&proposer))
+            .await
+            .unwrap();
+        assert_eq!(run.stopped, "finished", "the run must end with an answer, not a budget death");
+        assert_eq!(proposer.calls.lock().unwrap().len(), 1, "exactly one proposal is created");
+        assert_eq!(run.proposals.len(), 1);
+        let edits: Vec<&ToolTraceEntry> = run.trace.iter().filter(|t| t.tool == "edit_document").collect();
+        assert_eq!(edits.len(), 3);
+        assert_eq!(edits[0].status, "ok");
+        for e in &edits[1..] {
+            assert_eq!(e.status, "error");
+            assert!(e.error.as_deref().unwrap_or("").contains("already proposed in this run"), "{:?}", e.error);
+            assert!(e.error.as_deref().unwrap_or("").contains("edit-1"), "the feedback names the pending proposal: {:?}", e.error);
         }
     }
 

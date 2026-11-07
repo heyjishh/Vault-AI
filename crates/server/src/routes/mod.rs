@@ -118,6 +118,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/knowledge/agents/edits/propose", post(doc_edits::propose_edit))
         .route("/api/v1/knowledge/agents/edits", get(doc_edits::list_edits))
         .route("/api/v1/knowledge/agents/edits/{id}", get(doc_edits::get_edit))
+        .route("/api/v1/knowledge/agents/edits/{id}/download", get(doc_edits::download_edit))
         .route("/api/v1/knowledge/agents/edits/{id}/approve", post(doc_edits::approve_edit))
         .route("/api/v1/knowledge/agents/edits/{id}/reject", post(doc_edits::reject_edit))
         .route("/api/v1/vault/documents/{id}/versions", get(doc_edits::document_versions))
@@ -128,6 +129,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agent/chat/threads/{id}", get(agent_chat::get_thread))
         .route("/api/v1/agent/chat/threads/{id}/fork", post(agent_chat::fork_thread))
         .route("/api/v1/agent/chat/threads/{id}/cancel", post(agent_chat::cancel_thread))
+        .route("/api/v1/agent/chat/threads/{id}/grants/revoke", post(agent_chat::revoke_grant))
         .route("/api/v1/knowledge/stats", get(knowledge::stats))
         .route("/api/v1/knowledge/graph", get(knowledge::graph_view))
         // Create: Interact with a document + Draft generation.

@@ -66,6 +66,49 @@ fn not_found(msg: &str) -> ApiError {
 struct ChatEditProposer {
     state: AppState,
     user: legal_rag_auth::User,
+    /// Piece 93 — the thread this run belongs to (approval
+    /// grants are read from its session log).
+    thread_id: Option<String>,
+}
+
+/// Piece 93 — thread-grant enforcement, shared by all three
+/// proposal seams. When the thread's session log carries an
+/// approval grant for the proposal's class, the proposal is
+/// applied IMMEDIATELY through the normal decide path
+/// (`approve_proposal` — guards included) and the write's
+/// receipt is returned; the card then renders as applied.
+/// A proposal the store deduped onto an already-approved record
+/// reports that record's receipt the same way. Any failure
+/// leaves the proposal pending for a normal decision — the
+/// grant never swallows an error silently into a write.
+async fn maybe_auto_apply(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    thread_id: Option<&str>,
+    rec: &crate::edits::EditRecord,
+) -> Option<String> {
+    if rec.status == "approved" {
+        return rec.receipt.clone();
+    }
+    if rec.status != "pending" {
+        return None;
+    }
+    let tid = thread_id?;
+    let thread = state.agent_chats.get(&user.email, tid)?;
+    if !legal_rag_rag::approval_grants(&thread.events).contains(&rec.kind) {
+        return None;
+    }
+    match crate::routes::doc_edits::approve_proposal(state, user, &rec.id).await {
+        Ok(done) => done.receipt,
+        Err(e) => {
+            tracing::warn!(
+                proposal = %rec.id,
+                error = %e.0,
+                "auto-apply under a thread grant failed; the proposal stays pending"
+            );
+            None
+        }
+    }
 }
 
 #[async_trait]
@@ -87,6 +130,8 @@ impl legal_rag_rag::EditProposer for ChatEditProposer {
         )
         .await
         .map_err(|e| e.0.to_string())?;
+        let auto_applied =
+            maybe_auto_apply(&self.state, &self.user, self.thread_id.as_deref(), &rec).await;
         Ok(legal_rag_rag::EditProposalInfo {
             edit_id: rec.id,
             doc_id: rec.doc_id,
@@ -96,6 +141,7 @@ impl legal_rag_rag::EditProposer for ChatEditProposer {
             kind: "edit".to_string(),
             chunk_count: 0,
             content_preview: String::new(),
+            auto_applied,
         })
     }
 }
@@ -113,6 +159,8 @@ struct ChatCreateProposer {
     /// The turn's Workspace: a scoped run's created document is
     /// filed there on approval (carried on the proposal record).
     matter_id: Option<String>,
+    /// Piece 93 — the run's thread (approval grants).
+    thread_id: Option<String>,
 }
 
 #[async_trait]
@@ -133,6 +181,8 @@ impl legal_rag_rag::CreateProposer for ChatCreateProposer {
         )
         .await
         .map_err(|e| e.0.to_string())?;
+        let auto_applied =
+            maybe_auto_apply(&self.state, &self.user, self.thread_id.as_deref(), &rec).await;
         Ok(legal_rag_rag::EditProposalInfo {
             edit_id: rec.id,
             doc_id: rec.doc_id,
@@ -142,6 +192,7 @@ impl legal_rag_rag::CreateProposer for ChatCreateProposer {
             kind: "create".to_string(),
             chunk_count: 0,
             content_preview: content.chars().take(2000).collect(),
+            auto_applied,
         })
     }
 }
@@ -149,6 +200,8 @@ impl legal_rag_rag::CreateProposer for ChatCreateProposer {
 struct ChatDeleteProposer {
     state: AppState,
     user: legal_rag_auth::User,
+    /// Piece 93 — the run's thread (approval grants).
+    thread_id: Option<String>,
 }
 
 #[async_trait]
@@ -160,6 +213,8 @@ impl legal_rag_rag::DeleteProposer for ChatDeleteProposer {
         let rec = crate::routes::doc_edits::create_delete_proposal(&self.state, &self.user, doc_id)
             .await
             .map_err(|e| e.0.to_string())?;
+        let auto_applied =
+            maybe_auto_apply(&self.state, &self.user, self.thread_id.as_deref(), &rec).await;
         Ok(legal_rag_rag::EditProposalInfo {
             edit_id: rec.id,
             doc_id: rec.doc_id,
@@ -169,6 +224,7 @@ impl legal_rag_rag::DeleteProposer for ChatDeleteProposer {
             kind: "delete".to_string(),
             chunk_count: rec.chunk_count,
             content_preview: String::new(),
+            auto_applied,
         })
     }
 }
@@ -527,6 +583,11 @@ pub enum AgentChatEvent {
         chunk_count: usize,
         #[serde(default)]
         content_preview: String,
+        /// Piece 93 — when the proposal was auto-approved under
+        /// a per-thread approval grant, the write's receipt; the
+        /// card renders as already applied, not pending.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_applied: Option<String>,
     },
     Sources {
         citations: Vec<legal_rag_rag::Citation>,
@@ -620,6 +681,7 @@ fn map_loop_event(ev: legal_rag_rag::ToolLoopEvent) -> Option<AgentChatEvent> {
             kind: proposal.kind,
             chunk_count: proposal.chunk_count,
             content_preview: proposal.content_preview,
+            auto_applied: proposal.auto_applied,
         },
         E::Sources { citations } => AgentChatEvent::Sources { citations },
         E::Delta { text } => AgentChatEvent::Delta { text },
@@ -1012,7 +1074,7 @@ fn session_events_of(ev: &legal_rag_rag::ToolLoopEvent) -> Vec<legal_rag_rag::Se
             out
         }
         E::EditProposed { proposal } => {
-            if proposal.kind == "edit" {
+            let mut out = if proposal.kind == "edit" {
                 vec![S::ApprovalRequired {
                     edit_id: proposal.edit_id.clone(),
                     doc_id: proposal.doc_id.clone(),
@@ -1029,7 +1091,18 @@ fn session_events_of(ev: &legal_rag_rag::ToolLoopEvent) -> Vec<legal_rag_rag::Se
                     doc_title: proposal.doc_title.clone(),
                     instruction: proposal.instruction.clone(),
                 }]
+            };
+            // Piece 93 — a proposal applied immediately under a
+            // thread grant logs its auto-application alongside,
+            // so the history shows WHY no approval was asked.
+            if proposal.auto_applied.is_some() {
+                out.push(S::ProposalAutoApplied {
+                    edit_id: proposal.edit_id.clone(),
+                    kind: proposal.kind.clone(),
+                    doc_title: proposal.doc_title.clone(),
+                });
             }
+            out
         }
         _ => Vec::new(),
     }
@@ -1067,6 +1140,7 @@ async fn execute_turn(
         edit_proposer: Some(Arc::new(ChatEditProposer {
             state: state.clone(),
             user: user.clone(),
+            thread_id: Some(prep.thread_id.clone()),
         })),
         allow_edit: true,
         draft_generator: Some(Arc::new(ChatDraftGenerator {
@@ -1096,11 +1170,13 @@ async fn execute_turn(
             state: state.clone(),
             user: user.clone(),
             matter_id: prep.matter_id.clone(),
+            thread_id: Some(prep.thread_id.clone()),
         })),
         allow_create: true,
         delete_proposer: Some(Arc::new(ChatDeleteProposer {
             state: state.clone(),
             user: user.clone(),
+            thread_id: Some(prep.thread_id.clone()),
         })),
         allow_delete: true,
         doc_admin: Some(Arc::new(ChatDocAdmin {
@@ -1409,6 +1485,44 @@ pub async fn cancel_thread(
     Ok(Json(serde_json::json!({ "thread_id": id, "cancel_requested": in_flight })))
 }
 
+#[derive(serde::Deserialize)]
+pub struct RevokeGrantBody {
+    pub class: String,
+}
+
+/// POST /api/v1/agent/chat/threads/{id}/grants/revoke — Piece
+/// 93: end a per-thread approval grant. A revocation event is
+/// appended to the thread's session log (already-applied
+/// proposals stay applied, with their receipts); subsequent
+/// proposals of that class ask again. Owner-checked.
+pub async fn revoke_grant(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<RevokeGrantBody>,
+) -> Result<Json<ChatThread>, ApiError> {
+    let class = body.class.trim().to_string();
+    if !matches!(class.as_str(), "edit" | "create" | "delete") {
+        return Err(bad_request(format!(
+            "unknown approval class “{class}” (use edit, create or delete)"
+        )));
+    }
+    state
+        .agent_chats
+        .get(&user.email, &id)
+        .ok_or_else(|| not_found("chat thread not found"))?;
+    state.agent_chats.append_events(
+        &user.email,
+        &id,
+        vec![legal_rag_rag::SessionEvent::ApprovalGrantRevoked { class }],
+    );
+    state
+        .agent_chats
+        .get(&user.email, &id)
+        .map(Json)
+        .ok_or_else(|| not_found("chat thread not found"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1476,6 +1590,7 @@ mod tests {
                 kind: "edit".to_string(),
                 chunk_count: 0,
                 content_preview: String::new(),
+                auto_applied: None,
             },
         })
         .unwrap();
@@ -1500,6 +1615,7 @@ mod tests {
                 kind: "create".to_string(),
                 chunk_count: 0,
                 content_preview: "four months' notice".to_string(),
+                auto_applied: None,
             },
         })
         .unwrap();
@@ -1520,6 +1636,7 @@ mod tests {
                 kind: "create".to_string(),
                 chunk_count: 0,
                 content_preview: "x".to_string(),
+                auto_applied: None,
             },
         });
         assert!(matches!(

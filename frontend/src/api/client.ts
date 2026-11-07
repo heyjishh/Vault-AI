@@ -187,12 +187,34 @@ export const ragApi = {
   async listEdits(status?: string): Promise<EditRecord[]> {
     const r = await api.get<EditRecord[]>('/knowledge/agents/edits', { params: status ? { status } : {} }); return r.data
   },
-  /** Piece 85: approve a pending edit — writes back a new version. */
-  async approveEdit(id: string): Promise<EditRecord> {
+  /** Piece 85: approve a pending edit — writes back a new version.
+   *  Piece 93: `grant` + `threadId` record a per-thread "don't ask
+   *  again" approval grant for the proposal's class. */
+  async approveEdit(id: string, opts?: { grant?: boolean; threadId?: string }): Promise<EditRecord> {
     try {
-      const r = await api.post<EditRecord>(`/knowledge/agents/edits/${id}/approve`, {})
+      const r = await api.post<EditRecord>(`/knowledge/agents/edits/${id}/approve`, {
+        grant: opts?.grant ?? false,
+        thread_id: opts?.threadId,
+      })
       return r.data
     } catch (e) { throw new Error(err(e)) }
+  },
+  /** Piece 93: download a PENDING proposal's document from its
+   *  approval card — original format, Word, RTF or PDF (server
+   *  endpoint; the proposal text lives server-side). */
+  async downloadEditProposal(id: string, format: 'original' | 'docx' | 'rtf' | 'pdf'): Promise<void> {
+    const r = await api.get<Blob>(`/knowledge/agents/edits/${id}/download`, {
+      params: { format },
+      responseType: 'blob',
+    })
+    const disposition = (r.headers?.['content-disposition'] as string | undefined) ?? ''
+    const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? `proposal.${format === 'original' ? 'txt' : format}`
+    const url = URL.createObjectURL(r.data)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    a.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
   },
   /** Piece 85: reject a pending edit — the proposal is discarded. */
   async rejectEdit(id: string): Promise<EditRecord> {
@@ -236,6 +258,10 @@ export const ragApi = {
   /** Piece 92: request cancellation of a thread's in-flight turn. */
   async agentChatCancel(id: string): Promise<{ thread_id: string; cancel_requested: boolean }> {
     const r = await api.post<{ thread_id: string; cancel_requested: boolean }>(`/agent/chat/threads/${id}/cancel`, {}); return r.data
+  },
+  /** Piece 93: revoke a per-thread approval grant (edit | create | delete). */
+  async agentChatRevokeGrant(id: string, cls: string): Promise<AgentChatThread> {
+    const r = await api.post<AgentChatThread>(`/agent/chat/threads/${id}/grants/revoke`, { class: cls }); return r.data
   },
   async agentRun(id: string): Promise<RunRecord> {
     const r = await api.get<RunRecord>(`/knowledge/agents/runs/${id}`); return r.data
@@ -1172,6 +1198,7 @@ export async function agentChatStream(
             kind: String(parsed.kind ?? 'edit'),
             chunk_count: Number(parsed.chunk_count ?? 0),
             content_preview: String(parsed.content_preview ?? ''),
+            auto_applied: parsed.auto_applied != null ? String(parsed.auto_applied) : null,
           })
         } else if (event === 'sources') {
           handlers.onSources?.((parsed.citations as Citation[]) ?? [])
