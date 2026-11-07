@@ -232,6 +232,51 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 &["doc_id", "instruction"],
             ),
         },
+        ToolDef {
+            name: "create_document",
+            description: "Propose a NEW document for the vault: a title and the document's full content (plain text or markdown). This creates a PENDING PROPOSAL — the user sees the title and content and must approve before the document is created, ingested, and searchable; it never files anything by itself. Use when the user asks to create, save, or add a new file/note/document to the vault. For drafting a document the user will read in the chat (not file), use draft_document instead.",
+            input_schema: schema(
+                json!({
+                    "title": { "type": "string" },
+                    "content": { "type": "string" },
+                    "format": { "type": "string", "enum": ["md", "txt"] }
+                }),
+                &["title", "content"],
+            ),
+        },
+        ToolDef {
+            name: "delete_document",
+            description: "Propose deleting one document from the vault: the document id. This creates a PENDING PROPOSAL naming the document and its chunk count — the user must approve before anything is removed; it never deletes by itself. Use when the user asks to delete or remove a document. Only the user's own documents can be proposed; Confidential Vault documents are always refused.",
+            input_schema: schema(
+                json!({
+                    "doc_id": { "type": "string" }
+                }),
+                &["doc_id"],
+            ),
+        },
+        ToolDef {
+            name: "rename_document",
+            description: "Rename one document: change only its display title. Content and citations are untouched, and the change takes effect immediately (no approval needed — it is reversible metadata). Use when the user asks to rename a document or fix its title.",
+            input_schema: schema(
+                json!({
+                    "doc_id": { "type": "string" },
+                    "new_title": { "type": "string" }
+                }),
+                &["doc_id", "new_title"],
+            ),
+        },
+        ToolDef {
+            name: "file_document",
+            description: "File one document into a Workspace (matter): the document id and the Workspace's id or its exact title. With move=true the document is also unfiled from every other Workspace. Takes effect immediately and is traced. A Workspace-scoped run can only file its own documents into its own Workspace.",
+            input_schema: schema(
+                json!({
+                    "doc_id": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "move": { "type": "boolean" }
+                }),
+                &["doc_id", "workspace"],
+            ),
+        },
     ]
 }
 
@@ -248,7 +293,17 @@ pub fn all_tool_names() -> Vec<String> {
     tool_defs()
         .iter()
         .map(|d| d.name.to_string())
-        .filter(|n| n != "edit_document" && n != "draft_document" && n != "analyze_documents" && n != "run_workflow" && n != "team_research")
+        .filter(|n| {
+            n != "edit_document"
+                && n != "draft_document"
+                && n != "analyze_documents"
+                && n != "run_workflow"
+                && n != "team_research"
+                && n != "create_document"
+                && n != "delete_document"
+                && n != "rename_document"
+                && n != "file_document"
+        })
         .collect()
 }
 
@@ -526,8 +581,16 @@ pub enum ToolLoopEvent {
 /// emitting must never block or fail the run.
 pub type ToolEventSink = Arc<dyn Fn(ToolLoopEvent) + Send + Sync>;
 
-/// A pending document-edit proposal created by the `edit_document`
-/// tool — the Piece 85 lifecycle's first half, as the loop sees it.
+fn default_proposal_kind() -> String {
+    "edit".to_string()
+}
+
+/// A pending proposal created by a file-operation tool — the
+/// Piece 85 lifecycle's first half, as the loop sees it. Born as
+/// the `edit_document` shape (Piece 86); Piece 90 generalized it:
+/// `kind` says which operation is proposed (edit | create |
+/// delete), and the card fields (`chunk_count` for a delete,
+/// `content_preview` for a create) ride along.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditProposalInfo {
     pub edit_id: String,
@@ -535,6 +598,12 @@ pub struct EditProposalInfo {
     pub doc_title: String,
     pub instruction: String,
     pub diff: crate::edits::PassageDiff,
+    #[serde(default = "default_proposal_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub chunk_count: usize,
+    #[serde(default)]
+    pub content_preview: String,
 }
 
 /// The seam for document edits: the loop can only PROPOSE. The
@@ -662,6 +731,55 @@ pub trait TeamResearcher: Send + Sync {
     ) -> std::result::Result<TeamRunInfo, String>;
 }
 
+/// The seam for document creation (Piece 90): like
+/// [`EditProposer`], the loop can only PROPOSE — the server parks
+/// the new document's title + content as a pending proposal, and
+/// ingestion happens only on the user's approval through the
+/// proposal store's decide path.
+#[async_trait]
+pub trait CreateProposer: Send + Sync {
+    async fn propose_create(
+        &self,
+        title: &str,
+        content: &str,
+        format: Option<&str>,
+    ) -> std::result::Result<EditProposalInfo, String>;
+}
+
+/// The seam for document deletion (Piece 90): the loop can only
+/// PROPOSE — the server validates ownership (and refuses
+/// Confidential Vault documents outright), parks the proposal, and
+/// removal happens only on approval.
+#[async_trait]
+pub trait DeleteProposer: Send + Sync {
+    async fn propose_delete(
+        &self,
+        doc_id: &str,
+    ) -> std::result::Result<EditProposalInfo, String>;
+}
+
+/// The seam for direct document administration (Piece 90):
+/// rename and filing — reversible metadata operations that
+/// execute immediately and are traced. The seam receives the
+/// run's Workspace scope and enforces it (a filing out of scope,
+/// or of a document outside the scope, is refused).
+#[async_trait]
+pub trait DocAdmin: Send + Sync {
+    async fn rename_document(
+        &self,
+        doc_id: &str,
+        new_title: &str,
+        scope_docs: &Option<Vec<String>>,
+    ) -> std::result::Result<String, String>;
+    async fn file_document(
+        &self,
+        doc_id: &str,
+        workspace: &str,
+        move_doc: bool,
+        scope_docs: &Option<Vec<String>>,
+    ) -> std::result::Result<String, String>;
+}
+
 /// Per-run extras a caller may hand the loop: a live event sink and
 /// the edit-proposal seam. Default: neither — the loop then behaves
 /// exactly as Piece 84 shipped.
@@ -686,6 +804,16 @@ pub struct ToolRunHooks {
     pub team_researcher: Option<Arc<dyn TeamResearcher>>,
     /// Offer `team_research` in this run's tool list (Piece 88).
     pub allow_team_research: bool,
+    pub create_proposer: Option<Arc<dyn CreateProposer>>,
+    /// Offer `create_document` in this run's tool list (Piece 90).
+    pub allow_create: bool,
+    pub delete_proposer: Option<Arc<dyn DeleteProposer>>,
+    /// Offer `delete_document` in this run's tool list (Piece 90).
+    pub allow_delete: bool,
+    pub doc_admin: Option<Arc<dyn DocAdmin>>,
+    /// Offer `rename_document` / `file_document` in this run's
+    /// tool list (Piece 90).
+    pub allow_doc_admin: bool,
 }
 
 fn emit(sink: &Option<ToolEventSink>, ev: ToolLoopEvent) {
@@ -763,7 +891,12 @@ reconciled report — do not re-run its branches yourself. \
 When draft_document returns a draft, the draft itself is attached verbatim below your final answer — introduce \
 it in a sentence or two; never reproduce, shorten, or summarise it in your final text. \
 If the user asks to change a document and edit_document is among your tools, use it: it parks a proposal \
-the user approves before anything is written back — never claim a document is already changed.";
+the user approves before anything is written back — never claim a document is already changed. \
+FILE OPERATIONS: create_document parks a proposal for a NEW vault document (title + full content) — the \
+user approves before it exists; never say the file has been created while it is only proposed. \
+delete_document likewise parks a deletion proposal the user must approve; never say a document is \
+deleted while the proposal is pending. rename_document and file_document are direct, reversible \
+metadata changes: they take effect immediately, so report exactly what they returned.";
 
 const SYNTH_SYSTEM: &str = "You are a senior legal researcher writing the final report of an \
 autonomous tool-using research run that ended before the agent produced its own final answer. \
@@ -851,6 +984,10 @@ fn args_digest(tool: &str, args: &Value) -> String {
         "read_document" => pick(&["doc_id"]),
         "spawn_subagent" => pick(&["goal"]),
         "edit_document" => pick(&["instruction"]),
+        "create_document" => pick(&["title"]),
+        "delete_document" => pick(&["doc_id"]),
+        "rename_document" => pick(&["new_title", "doc_id"]),
+        "file_document" => pick(&["workspace", "doc_id"]),
         _ => String::new(),
     }
 }
@@ -1039,6 +1176,15 @@ impl ToolAgent {
         }
         if hooks.allow_team_research && hooks.team_researcher.is_some() {
             seams.push(crate::harness::Seam::Team.key());
+        }
+        if hooks.allow_create && hooks.create_proposer.is_some() {
+            seams.push(crate::harness::Seam::Create.key());
+        }
+        if hooks.allow_delete && hooks.delete_proposer.is_some() {
+            seams.push(crate::harness::Seam::Delete.key());
+        }
+        if hooks.allow_doc_admin && hooks.doc_admin.is_some() {
+            seams.push(crate::harness::Seam::DocAdmin.key());
         }
         let allowed = crate::harness::registry()
             .admitted_names(crate::harness::RunAudience::TopLevel, &seams);
@@ -1734,6 +1880,122 @@ impl ToolAgent {
                     },
                 }
             }
+            "create_document" => {
+                let title = call.args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let content = call.args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let format = call.args.get("format").and_then(|v| v.as_str());
+                match &hooks.create_proposer {
+                    None => fail(
+                        &mut out,
+                        started,
+                        "create_document is not available in this run — new documents are proposed from the Agent Chat, where the user reviews and approves them".to_string(),
+                    ),
+                    Some(proposer) => match proposer.propose_create(title, content, format).await {
+                        Ok(info) => {
+                            out.tokens_estimate = usage::estimate_tokens(title) + usage::estimate_tokens(content);
+                            out.result_text = format!(
+                                "CREATE PROPOSED for a new document titled “{}” (proposal {}): the user must approve it before the document is created in the vault. NOTHING has been filed yet. In your final answer, say the document is proposed and awaiting approval; do not say it exists.",
+                                info.doc_title, info.edit_id
+                            );
+                            out.result_chars = out.result_text.chars().count();
+                            out.proposals.push(info);
+                        }
+                        Err(msg) => fail(&mut out, started, format!("create_document failed: {msg}")),
+                    },
+                }
+            }
+            "delete_document" => {
+                let doc_id = call.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(scope) = &ctx.scope_docs {
+                    if !scope.iter().any(|d| d == doc_id) {
+                        fail(
+                            &mut out,
+                            started,
+                            format!(
+                                "document {doc_id} is outside this run's Workspace — deletions can only be proposed for documents inside the run's scope; use list_workspace to see what is available"
+                            ),
+                        );
+                        return out;
+                    }
+                }
+                match &hooks.delete_proposer {
+                    None => fail(
+                        &mut out,
+                        started,
+                        "delete_document is not available in this run — document deletions are proposed from the Agent Chat, where the user reviews and approves them".to_string(),
+                    ),
+                    Some(proposer) => match proposer.propose_delete(doc_id).await {
+                        Ok(info) => {
+                            out.result_text = format!(
+                                "DELETE PROPOSED for “{}” (proposal {}): {} chunks would be removed. NOTHING has been deleted — the proposal is pending the user's approval. In your final answer, say the deletion is proposed and awaiting approval; do not say the document is gone.",
+                                info.doc_title, info.edit_id, info.chunk_count
+                            );
+                            out.result_chars = out.result_text.chars().count();
+                            out.proposals.push(info);
+                        }
+                        Err(msg) => fail(&mut out, started, format!("delete_document failed: {msg}")),
+                    },
+                }
+            }
+            "rename_document" => {
+                let doc_id = call.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
+                let new_title = call.args.get("new_title").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(scope) = &ctx.scope_docs {
+                    if !scope.iter().any(|d| d == doc_id) {
+                        fail(
+                            &mut out,
+                            started,
+                            format!(
+                                "document {doc_id} is outside this run's Workspace — documents can only be renamed inside the run's scope; use list_workspace to see what is available"
+                            ),
+                        );
+                        return out;
+                    }
+                }
+                match &hooks.doc_admin {
+                    None => fail(
+                        &mut out,
+                        started,
+                        "rename_document is not available in this run — document administration is offered from the Agent Chat".to_string(),
+                    ),
+                    Some(admin) => match admin.rename_document(doc_id, new_title, &ctx.scope_docs).await {
+                        Ok(summary) => {
+                            out.result_text = summary;
+                        }
+                        Err(msg) => fail(&mut out, started, format!("rename_document failed: {msg}")),
+                    },
+                }
+            }
+            "file_document" => {
+                let doc_id = call.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
+                let workspace = call.args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+                let move_doc = call.args.get("move").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(scope) = &ctx.scope_docs {
+                    if !scope.iter().any(|d| d == doc_id) {
+                        fail(
+                            &mut out,
+                            started,
+                            format!(
+                                "document {doc_id} is outside this run's Workspace — only documents inside the run's scope can be filed from here; use list_workspace to see what is available"
+                            ),
+                        );
+                        return out;
+                    }
+                }
+                match &hooks.doc_admin {
+                    None => fail(
+                        &mut out,
+                        started,
+                        "file_document is not available in this run — document administration is offered from the Agent Chat".to_string(),
+                    ),
+                    Some(admin) => match admin.file_document(doc_id, workspace, move_doc, &ctx.scope_docs).await {
+                        Ok(summary) => {
+                            out.result_text = summary;
+                        }
+                        Err(msg) => fail(&mut out, started, format!("file_document failed: {msg}")),
+                    },
+                }
+            }
             "spawn_subagent" => {
                 if depth >= 1 {
                     fail(
@@ -2236,6 +2498,9 @@ mod tests {
                 doc_title: "Tenancy note".to_string(),
                 instruction: instruction.to_string(),
                 diff: crate::edits::compute_diff("old text", "new text"),
+                kind: "edit".to_string(),
+                chunk_count: 0,
+                content_preview: String::new(),
             })
         }
     }
@@ -2773,6 +3038,202 @@ mod tests {
         // And it is seam-gated in the registry views.
         assert!(!all_tool_names().contains(&"team_research".to_string()));
         assert!(chat_tool_names().contains(&"team_research".to_string()));
+    }
+
+    // -- Piece 90: file-operation plugins ----------------------------
+
+    struct FakeCreateProposer {
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl CreateProposer for FakeCreateProposer {
+        async fn propose_create(
+            &self,
+            title: &str,
+            content: &str,
+            _format: Option<&str>,
+        ) -> std::result::Result<EditProposalInfo, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((title.to_string(), content.to_string()));
+            Ok(EditProposalInfo {
+                edit_id: "op-create-1".to_string(),
+                doc_id: String::new(),
+                doc_title: title.to_string(),
+                instruction: format!("Create a new document titled “{title}”"),
+                diff: crate::edits::compute_diff("", content),
+                kind: "create".to_string(),
+                chunk_count: 0,
+                content_preview: content.chars().take(80).collect(),
+            })
+        }
+    }
+
+    struct FakeDeleteProposer {
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl DeleteProposer for FakeDeleteProposer {
+        async fn propose_delete(&self, doc_id: &str) -> std::result::Result<EditProposalInfo, String> {
+            self.calls.lock().unwrap().push(doc_id.to_string());
+            if doc_id == "pv-1" {
+                return Err("Confidential Vault documents cannot be deleted by the agent".to_string());
+            }
+            Ok(EditProposalInfo {
+                edit_id: "op-delete-1".to_string(),
+                doc_id: doc_id.to_string(),
+                doc_title: "Tenancy note".to_string(),
+                instruction: "Delete this document".to_string(),
+                diff: crate::edits::compute_diff("", ""),
+                kind: "delete".to_string(),
+                chunk_count: 3,
+                content_preview: String::new(),
+            })
+        }
+    }
+
+    struct FakeDocAdmin {
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl DocAdmin for FakeDocAdmin {
+        async fn rename_document(
+            &self,
+            doc_id: &str,
+            new_title: &str,
+            _scope_docs: &Option<Vec<String>>,
+        ) -> std::result::Result<String, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("rename {doc_id} -> {new_title}"));
+            Ok(format!("Renamed “{doc_id}” to “{new_title}”."))
+        }
+        async fn file_document(
+            &self,
+            doc_id: &str,
+            workspace: &str,
+            move_doc: bool,
+            _scope_docs: &Option<Vec<String>>,
+        ) -> std::result::Result<String, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("file {doc_id} -> {workspace} move={move_doc}"));
+            Ok(format!("Filed “{doc_id}” into “{workspace}”."))
+        }
+    }
+
+    fn file_op_hooks(
+        create: &Arc<FakeCreateProposer>,
+        delete: &Arc<FakeDeleteProposer>,
+        admin: &Arc<FakeDocAdmin>,
+    ) -> ToolRunHooks {
+        ToolRunHooks {
+            create_proposer: Some(create.clone() as Arc<dyn CreateProposer>),
+            allow_create: true,
+            delete_proposer: Some(delete.clone() as Arc<dyn DeleteProposer>),
+            allow_delete: true,
+            doc_admin: Some(admin.clone() as Arc<dyn DocAdmin>),
+            allow_doc_admin: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn file_operations_run_through_their_seams() {
+        let agent = agent_with(vec![
+            "{\"tool\": \"create_document\", \"args\": {\"title\": \"Harness check note\", \"content\": \"the landlord must give four months' notice\"}}",
+            "{\"tool\": \"rename_document\", \"args\": {\"doc_id\": \"doc-a\", \"new_title\": \"Renamed note\"}}",
+            "{\"tool\": \"file_document\", \"args\": {\"doc_id\": \"doc-a\", \"workspace\": \"Tenancy\"}}",
+            "{\"tool\": \"delete_document\", \"args\": {\"doc_id\": \"doc-b\"}}",
+            "{\"final\": \"All four operations handled.\"}",
+        ]);
+        let create = Arc::new(FakeCreateProposer { calls: Mutex::new(Vec::new()) });
+        let delete = Arc::new(FakeDeleteProposer { calls: Mutex::new(Vec::new()) });
+        let admin = Arc::new(FakeDocAdmin { calls: Mutex::new(Vec::new()) });
+        let run = agent
+            .run_hooked(
+                "create, rename, file, delete",
+                &[],
+                ToolRunContext::default(),
+                RunBudget::default(),
+                file_op_hooks(&create, &delete, &admin),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.stopped, "finished");
+        // Proposals of both gated kinds land on the run, in order.
+        assert_eq!(run.proposals.len(), 2);
+        assert_eq!(run.proposals[0].kind, "create");
+        assert_eq!(run.proposals[1].kind, "delete");
+        assert_eq!(run.proposals[1].chunk_count, 3);
+        for tool in ["create_document", "rename_document", "file_document", "delete_document"] {
+            let entry = run.trace.iter().find(|t| t.tool == tool).unwrap_or_else(|| panic!("{tool} traced"));
+            assert_eq!(entry.status, "ok", "{tool}: {:?}", entry.error);
+        }
+        assert_eq!(create.calls.lock().unwrap().len(), 1);
+        assert_eq!(delete.calls.lock().unwrap()[0], "doc-b");
+        assert_eq!(admin.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn file_operations_without_seams_are_clean_feedback() {
+        let agent = agent_with(vec![]);
+        for (tool, args) in [
+            ("create_document", json!({ "title": "T", "content": "body" })),
+            ("delete_document", json!({ "doc_id": "doc-a" })),
+            ("rename_document", json!({ "doc_id": "doc-a", "new_title": "X" })),
+            ("file_document", json!({ "doc_id": "doc-a", "workspace": "W" })),
+        ] {
+            let out = agent
+                .execute_call(&call(tool, args), &ToolRunContext::default(), RunBudget::default(), 0, 0, 0, &ToolRunHooks::default())
+                .await;
+            assert_eq!(out.status, "error", "{tool}");
+            assert!(out.result_text.contains("not available in this run"), "{tool}: {}", out.result_text);
+        }
+        // And all four are seam-gated in the registry views.
+        for name in ["create_document", "delete_document", "rename_document", "file_document"] {
+            assert!(!all_tool_names().contains(&name.to_string()), "{name} out of the default set");
+            assert!(chat_tool_names().contains(&name.to_string()), "{name} in the chat set");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_operations_respect_workspace_scope() {
+        let agent = agent_with(vec![]);
+        let delete = Arc::new(FakeDeleteProposer { calls: Mutex::new(Vec::new()) });
+        let admin = Arc::new(FakeDocAdmin { calls: Mutex::new(Vec::new()) });
+        let create = Arc::new(FakeCreateProposer { calls: Mutex::new(Vec::new()) });
+        let hooks = file_op_hooks(&create, &delete, &admin);
+        let ctx = ToolRunContext {
+            scope_docs: Some(vec!["doc-a".to_string()]),
+            ..Default::default()
+        };
+        // A delete naming a document outside the scope is refused
+        // before the seam is ever reached (the hook pipeline also
+        // guards it; either way the proposer sees nothing).
+        let out = agent
+            .execute_call(&call("delete_document", json!({ "doc_id": "doc-outside" })), &ctx, RunBudget::default(), 0, 0, 0, &hooks)
+            .await;
+        assert_eq!(out.status, "error");
+        assert!(out.result_text.contains("outside this run's Workspace"), "{}", out.result_text);
+        assert!(delete.calls.lock().unwrap().is_empty(), "the seam must not be reached out of scope");
+        // Same for filing an out-of-scope document.
+        let out = agent
+            .execute_call(&call("file_document", json!({ "doc_id": "doc-outside", "workspace": "W" })), &ctx, RunBudget::default(), 0, 0, 0, &hooks)
+            .await;
+        assert_eq!(out.status, "error");
+        assert!(admin.calls.lock().unwrap().is_empty());
+        // In-scope calls go through.
+        let out = agent
+            .execute_call(&call("rename_document", json!({ "doc_id": "doc-a", "new_title": "In scope" })), &ctx, RunBudget::default(), 0, 0, 0, &hooks)
+            .await;
+        assert_eq!(out.status, "ok", "{}", out.result_text);
     }
 
     struct RejectVaultHook;

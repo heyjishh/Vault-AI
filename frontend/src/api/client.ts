@@ -1159,6 +1159,9 @@ export async function agentChatStream(
             doc_title: String(parsed.doc_title ?? ''),
             instruction: String(parsed.instruction ?? ''),
             diff: (parsed.diff as PassageDiff) ?? { added: [], removed: [] },
+            kind: String(parsed.kind ?? 'edit'),
+            chunk_count: Number(parsed.chunk_count ?? 0),
+            content_preview: String(parsed.content_preview ?? ''),
           })
         } else if (event === 'sources') {
           handlers.onSources?.((parsed.citations as Citation[]) ?? [])

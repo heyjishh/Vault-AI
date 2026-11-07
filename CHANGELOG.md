@@ -14,6 +14,38 @@ live**, what is **built but unverified**, and what is **roadmap**.
 
 ## [Unreleased]
 
+### Added
+- **Complete file operations in the harness (7 Nov 2026,
+  Piece 90).** JISHAN asked whether the harness could read, edit,
+  AND create files; read and edit were live-proven, create was
+  not — `draft_document` returned text in chat but filed nothing.
+  Four plugins close the gap, all registered in the Piece 88
+  harness as seam plugins (top-level hooked chat runs only;
+  sub-agents are registry-excluded): **`create_document`** parks
+  a proposal (title + full content, capped at the Piece 85
+  120k-char edit limit) on an approval card with a content
+  preview; approval ingests it through the upload pipeline as a
+  brand-new document (original retained, owner stamped, filed
+  into the chat's Workspace when scoped) and the decided create
+  enters the session log as a fact. **`delete_document`** parks
+  a proposal naming the document and its chunk count; approval
+  removes it through the user single-delete machinery — the
+  Vault page delete's own path (`remove_document` + unfile
+  everywhere + original removal), NOT the admin user-data purge.
+  Only the uploader's own documents can be proposed, ownership
+  is re-verified at decision time, and Confidential Vault
+  documents are refused outright. **`rename_document`** and
+  **`file_document`** are direct, traced metadata operations
+  (title-only rename via a new pipeline primitive; filing via
+  the existing Workspace filing machinery, with a scoped run
+  confined to filing its own documents into its own Workspace).
+  Implementation reused the Piece 85 store rather than forking
+  one: the edit store is now kind-tagged (`edit | create |
+  delete`) with one lifecycle and the same decide endpoints
+  dispatching on kind, and the chat's approval cards render all
+  three kinds (diff / content preview / delete warning). The
+  Agents page gains a "Create a file" suggestion chip.
+
 ### Changed
 - **The Agents page is now THE one agent box (7 Nov 2026,
   Piece 89).** The page JISHAN screenshotted carried three

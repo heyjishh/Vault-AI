@@ -34,9 +34,12 @@ interface LiveTurn {
 
 const EMPTY_LIVE: LiveTurn = { events: [], text: '', citations: [], approvals: [], status: '', error: null }
 
-/** An edit awaiting (or having received) the user's decision.
- *  Pending shows the diff and the Approve / Reject buttons, wired
- *  to the Piece 85 decide endpoints; decided shows the receipt. */
+/** A proposal awaiting (or having received) the user's decision.
+ *  Pending shows what will happen and the Approve / Reject
+ *  buttons, wired to the Piece 85 decide endpoints (the same
+ *  endpoints serve every kind); decided shows the receipt.
+ *  Kinds (Piece 90): edit shows the diff; create shows the new
+ *  document's content preview; delete shows the removal warning. */
 function ApprovalCard({ approval, record, busy, onDecide }: {
   approval: AgentApproval
   record?: EditRecord
@@ -44,15 +47,45 @@ function ApprovalCard({ approval, record, busy, onDecide }: {
   onDecide: (id: string, approve: boolean) => void
 }) {
   const status = record?.status ?? 'pending'
+  const kind = record?.kind ?? approval.kind ?? 'edit'
+  const chunks = record?.chunk_count ?? approval.chunk_count ?? 0
+  // While a create is pending, the full content is held on the
+  // record; the stream event carries only a preview.
+  const preview = record?.edited_text || approval.content_preview || ''
+  const heading =
+    kind === 'create'
+      ? `Pending your approval — create new document “${approval.doc_title}”`
+      : kind === 'delete'
+        ? `Pending your approval — delete “${approval.doc_title}”`
+        : `Pending your approval — edit to “${approval.doc_title}”`
+  const approveLabel =
+    kind === 'create' ? 'Approve & create document' : kind === 'delete' ? 'Approve & delete' : 'Approve & write back'
+  const footnote =
+    kind === 'create'
+      ? 'Approval ingests this as a new document in your vault and makes it searchable.'
+      : kind === 'delete'
+        ? 'Approval removes the document, its chunks, and its Workspace filings.'
+        : 'Approval files a new version; the original stays in the vault.'
   return (
     <div className="rounded-lex-lg border border-amber-300/60 dark:border-amber-200/20 bg-amber-50 dark:bg-[#221a08] p-4">
-      <p className="text-meta font-semibold text-stone-700 dark:text-stone-200">
-        Pending your approval — edit to “{approval.doc_title}”
-      </p>
+      <p className="text-meta font-semibold text-stone-700 dark:text-stone-200">{heading}</p>
       <p className="text-meta2 text-stone-500 dark:text-stone-400 mt-1">{approval.instruction}</p>
-      <div className="mt-3">
-        <DiffView diff={approval.diff} />
-      </div>
+      {kind === 'edit' && (
+        <div className="mt-3">
+          <DiffView diff={approval.diff} />
+        </div>
+      )}
+      {kind === 'create' && preview && (
+        <pre className="mt-3 max-h-64 overflow-y-auto whitespace-pre-wrap rounded-lex border border-stone-200 dark:border-white/10 bg-white/70 dark:bg-black/20 p-3 text-meta2 text-stone-700 dark:text-stone-200">
+          {preview}
+        </pre>
+      )}
+      {kind === 'delete' && (
+        <p className="mt-3 rounded-lex border border-brand-red/30 bg-[#feeaea] px-3 py-2 text-meta2 text-[#a02c2c]">
+          This permanently removes “{approval.doc_title}” and its {chunks} chunk{chunks === 1 ? '' : 's'} from the
+          vault and unfiles it from every Workspace. This cannot be undone.
+        </p>
+      )}
       {status === 'pending' ? (
         <div className="flex items-center gap-2 mt-3">
           <button
@@ -60,7 +93,7 @@ function ApprovalCard({ approval, record, busy, onDecide }: {
             disabled={busy}
             className="btn-brand flex items-center gap-1.5 rounded-lex text-ivory px-3.5 py-1.5 text-meta2 font-medium disabled:opacity-40"
           >
-            <Check size={14} /> Approve & write back
+            <Check size={14} /> {approveLabel}
           </button>
           <button
             onClick={() => onDecide(approval.edit_id, false)}
@@ -69,7 +102,7 @@ function ApprovalCard({ approval, record, busy, onDecide }: {
           >
             <X size={14} /> Reject
           </button>
-          <span className="text-meta text-stone-400 dark:text-stone-500">Approval files a new version; the original stays in the vault.</span>
+          <span className="text-meta text-stone-400 dark:text-stone-500">{footnote}</span>
         </div>
       ) : (
         <p className="text-meta2 mt-3 text-stone-600 dark:text-stone-300">
@@ -264,7 +297,16 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     const approvals = (m.edit_ids ?? [])
       .map((id) => editsById.get(id))
       .filter((r): r is EditRecord => !!r)
-      .map((r) => ({ edit_id: r.id, doc_id: r.doc_id, doc_title: r.doc_title, instruction: r.instruction, diff: r.diff }))
+      .map((r) => ({
+        edit_id: r.id,
+        doc_id: r.doc_id,
+        doc_title: r.doc_title,
+        instruction: r.instruction,
+        diff: r.diff,
+        kind: r.kind ?? 'edit',
+        chunk_count: r.chunk_count ?? 0,
+        content_preview: r.edited_text ?? '',
+      }))
     return (
       <div key={i} className="space-y-3">
         {!!m.trace?.length && (
@@ -308,7 +350,7 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
         <Bot className="text-stone-500 dark:text-stone-400" /> {heading}
       </h1>
       <p className="text-stone-500 dark:text-stone-400 mt-1.5 text-[15px]">
-        {subheading ?? 'One box: ask a question, commission research, or tell it to change a document — the agent picks its own tools. Document edits are always proposed first and written back only on your approval.'}
+        {subheading ?? 'One box: ask a question, commission research, or tell it to change a document — the agent picks its own tools. Document edits, creations, and deletions are always proposed first and happen only on your approval.'}
       </p>
 
       <div className="flex flex-col lg:flex-row gap-6 mt-6 items-start">

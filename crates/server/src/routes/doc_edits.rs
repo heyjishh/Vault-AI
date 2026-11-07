@@ -83,7 +83,7 @@ async fn shared_source_text(state: &AppState, doc_id: &str) -> Result<String, Ap
 
 /// Can this user edit this shared document? The uploader can; so can
 /// an editor of any Workspace the document is filed in.
-fn can_edit_shared(state: &AppState, user: &legal_rag_auth::User, doc_id: &str) -> bool {
+pub(crate) fn can_edit_shared(state: &AppState, user: &legal_rag_auth::User, doc_id: &str) -> bool {
     if let Some(info) = state.rag.doc_info(doc_id) {
         if info.uploaded_by.as_deref() == Some(user.id.as_str()) {
             return true;
@@ -222,6 +222,278 @@ pub(crate) async fn create_edit_proposal(
     Ok(state.edits.get(&user.email, &record.id).unwrap_or(record))
 }
 
+// ---------------------------------------------------------------------------
+// Piece 90 — create / delete proposals: the same propose → decide
+// lifecycle as edits, over the same store (kind-tagged records).
+// The chat seams call these cores; approval/rejection flows
+// through the SAME decide endpoints below, dispatched on kind.
+// ---------------------------------------------------------------------------
+
+/// The create-proposal core (Piece 90): validate, park the new
+/// document's title + full content as a PENDING proposal, record
+/// the run. NOTHING is ingested here — ingestion is the approve
+/// path's job, exactly like an edit's write-back.
+pub(crate) async fn create_create_proposal(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    title: &str,
+    content: &str,
+    format: Option<&str>,
+    matter_id: Option<&str>,
+) -> Result<EditRecord, ApiError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(bad_request("the new document's title is empty".to_string()));
+    }
+    if title.chars().count() > 300 {
+        return Err(bad_request("the new document's title is too long (limit 300 chars)".to_string()));
+    }
+    if content.trim().is_empty() {
+        return Err(bad_request("the new document's content is empty".to_string()));
+    }
+    if content.chars().count() > EDIT_TEXT_LIMIT {
+        return Err(bad_request(format!(
+            "the new document is too large for one proposal ({} chars, limit {EDIT_TEXT_LIMIT})",
+            content.chars().count()
+        )));
+    }
+    if let Some(mid) = matter_id {
+        let matter = state
+            .matters
+            .get(mid)
+            .ok_or_else(|| not_found("workspace not found"))?;
+        crate::routes::matters::require_edit(state, user, &matter)?;
+    }
+    let format = match format {
+        Some("txt") => Some("txt".to_string()),
+        _ => Some("md".to_string()),
+    };
+    let instruction = format!("Create a new document titled “{title}”");
+    let diff = legal_rag_rag::compute_diff("", content);
+    let record = state.edits.propose_file_op(
+        &user.email,
+        &user.id,
+        "create",
+        "",
+        title,
+        &instruction,
+        content,
+        diff,
+        matter_id.map(|s| s.to_string()),
+        0,
+        format,
+    );
+    let run = state.runs.record(
+        &user.email,
+        "document_create",
+        "Document create (proposed)",
+        &instruction,
+        "pending",
+        1,
+        0,
+        &format!(
+            "Creation of “{title}” proposed ({} chars). Awaiting approval — nothing has been filed in the vault.",
+            content.chars().count()
+        ),
+        None,
+    );
+    state.edits.set_run_id(&record.id, &run.id);
+    Ok(state.edits.get(&user.email, &record.id).unwrap_or(record))
+}
+
+/// The delete-proposal core (Piece 90): ownership is the gate —
+/// only the uploader's own documents, and Confidential Vault
+/// documents are refused outright (they are not the agent's to
+/// remove; the Private Vault page owns them). Parks the proposal;
+/// removal is the approve path's job.
+pub(crate) async fn create_delete_proposal(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    doc_id: &str,
+) -> Result<EditRecord, ApiError> {
+    let is_private = state
+        .private_vault
+        .list_docs(&user.id)
+        .map(|docs| docs.iter().any(|d| d.id == doc_id))
+        .unwrap_or(false);
+    if is_private {
+        return Err(bad_request(
+            "Confidential Vault documents cannot be deleted by the agent — manage them from the Private Vault page".to_string(),
+        ));
+    }
+    let info = state
+        .rag
+        .doc_info(doc_id)
+        .ok_or_else(|| not_found("document not found"))?;
+    if info.uploaded_by.as_deref() != Some(user.id.as_str()) {
+        return Err(bad_request(
+            "only documents you uploaded can be deleted by the agent".to_string(),
+        ));
+    }
+    let record = state.edits.propose_file_op(
+        &user.email,
+        &user.id,
+        "delete",
+        doc_id,
+        &info.title,
+        "Delete this document",
+        "",
+        legal_rag_rag::compute_diff("", ""),
+        None,
+        info.chunks,
+        None,
+    );
+    let run = state.runs.record(
+        &user.email,
+        "document_delete",
+        "Document delete (proposed)",
+        &format!("{} — delete", info.title),
+        "pending",
+        1,
+        0,
+        &format!(
+            "Deletion of “{}” proposed ({} chunks). Awaiting approval — nothing has been removed.",
+            info.title, info.chunks
+        ),
+        None,
+    );
+    state.edits.set_run_id(&record.id, &run.id);
+    Ok(state.edits.get(&user.email, &record.id).unwrap_or(record))
+}
+
+/// Approve a CREATE proposal: ingest the held content as a
+/// brand-new document through the upload pipeline, retain it as
+/// an original, stamp the owner, and file it into the run's
+/// Workspace when the proposal carries one.
+async fn approve_create(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    rec: &EditRecord,
+) -> Result<Json<EditRecord>, ApiError> {
+    let content = rec.edited_text.clone();
+    if content.trim().is_empty() {
+        return Err(bad_request("the proposal holds no content".to_string()));
+    }
+    let ext = rec.format.as_deref().unwrap_or("md");
+    let slug: String = rec
+        .doc_title
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug = if slug.is_empty() { "document".to_string() } else { slug };
+    let file_name = format!("{slug}.{ext}");
+    let scope = legal_rag_rag::usage::new_scope();
+    let report = legal_rag_rag::usage::scope_usage(scope.clone(), async {
+        state
+            .rag
+            .process_document_complete(&file_name, content.as_bytes(), Some(rec.doc_title.clone()), None)
+            .await
+    })
+    .await?;
+    if let Err(e) = crate::originals::save_original(&report.doc_id, &file_name, None, content.as_bytes()) {
+        tracing::warn!(
+            doc_id = %report.doc_id,
+            error = %e,
+            "could not retain the created document's file; it is indexed without one"
+        );
+    }
+    state.rag.set_document_owner(&report.doc_id, &user.id);
+    let mut filed_note = String::new();
+    if let Some(mid) = &rec.matter_id {
+        if state.matters.add_document(mid, &report.doc_id).is_some() {
+            filed_note = " Filed into the chat's Workspace.".to_string();
+        }
+    }
+    let receipt = format!(
+        "Created “{}” as a new document in the vault ({} chunks) and made it searchable.{filed_note}",
+        rec.doc_title, report.chunks
+    );
+    crate::routes::billing::settle_with_payload(
+        state,
+        user,
+        &scope,
+        "upload",
+        &rec.doc_title,
+        "Document create",
+        &format!("{} chunks", report.chunks),
+        0,
+        Some(serde_json::json!({ "proposal_id": rec.id, "doc_id": report.doc_id })),
+    );
+    let done = state
+        .edits
+        .decide_with_receipt(
+            &user.email,
+            &rec.id,
+            &user.email,
+            true,
+            Some(report.doc_id.clone()),
+            None,
+            Some(receipt.clone()),
+        )
+        .ok_or_else(|| not_found("proposal not found"))?;
+    state.runs.record(
+        &user.email,
+        "document_create",
+        "Document create (approved)",
+        &rec.doc_title,
+        "completed",
+        1,
+        0,
+        &receipt,
+        None,
+    );
+    Ok(Json(done))
+}
+
+/// Approve a DELETE proposal: remove the document through the
+/// user single-delete machinery — the SAME removal the Vault
+/// page's delete performs (`RagAnything::remove_document` for the
+/// registry + chunks + graph + treatments, unfile from every
+/// Workspace, drop the retained original) — NOT the admin
+/// user-data purge, which is a different, admin-only operation.
+/// Ownership is re-verified at decision time.
+async fn approve_delete(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    rec: &EditRecord,
+) -> Result<Json<EditRecord>, ApiError> {
+    let info = state
+        .rag
+        .doc_info(&rec.doc_id)
+        .ok_or_else(|| not_found("document no longer exists"))?;
+    if info.uploaded_by.as_deref() != Some(user.id.as_str()) {
+        return Err(bad_request(
+            "only documents you uploaded can be deleted by the agent".to_string(),
+        ));
+    }
+    let removed = state.rag.remove_document(&rec.doc_id).await?;
+    let unfiled = state.matters.unfile_document_everywhere(&rec.doc_id);
+    crate::originals::delete_original(&rec.doc_id);
+    let receipt = format!(
+        "Deleted “{}” from the vault: {removed} chunk(s) removed and the document unfiled from {unfiled} workspace filing(s); its retained original file was removed too. Your account, billing, other documents, and the Confidential Vault are untouched.",
+        rec.doc_title
+    );
+    let done = state
+        .edits
+        .decide_with_receipt(&user.email, &rec.id, &user.email, true, None, None, Some(receipt.clone()))
+        .ok_or_else(|| not_found("proposal not found"))?;
+    state.runs.record(
+        &user.email,
+        "document_delete",
+        "Document delete (approved)",
+        &rec.doc_title,
+        "completed",
+        1,
+        0,
+        &receipt,
+        None,
+    );
+    Ok(Json(done))
+}
+
 #[derive(Deserialize)]
 pub struct ListEditsQuery {
     pub status: Option<String>,
@@ -307,6 +579,15 @@ pub async fn approve_edit(
         .ok_or_else(|| not_found("edit not found"))?;
     if rec.status != "pending" {
         return Err(bad_request(format!("edit is no longer pending (status: {})", rec.status)));
+    }
+    // Piece 90: the decide endpoints serve every proposal kind in
+    // the store — dispatch before the edit-specific flow (a delete
+    // proposal legitimately holds no text).
+    if rec.kind == "create" {
+        return approve_create(&state, &user, &rec).await;
+    }
+    if rec.kind == "delete" {
+        return approve_delete(&state, &user, &rec).await;
     }
     let edited = rec.edited_text.clone();
     if edited.trim().is_empty() {
@@ -457,15 +738,34 @@ pub async fn reject_edit(
         .edits
         .decide(&user.email, &id, &user.email, false, None)
         .ok_or_else(|| not_found("edit not found"))?;
+    // Piece 90: same rejection lifecycle for every kind; only the
+    // run-history wording differs.
+    let (kind, name, note) = match rec.kind.as_str() {
+        "create" => (
+            "document_create",
+            "Document create (rejected)",
+            "Proposal rejected by the approver; the content was discarded and no document was created.",
+        ),
+        "delete" => (
+            "document_delete",
+            "Document delete (rejected)",
+            "Proposal rejected by the approver; the document is unchanged.",
+        ),
+        _ => (
+            "document_edit",
+            "Document edit (rejected)",
+            "Proposal rejected by the approver; the edited text was discarded and nothing was written back.",
+        ),
+    };
     state.runs.record(
         &user.email,
-        "document_edit",
-        "Document edit (rejected)",
+        kind,
+        name,
         &format!("{} — {}", rec.doc_title, rec.instruction),
         "rejected",
         1,
         0,
-        "Proposal rejected by the approver; the edited text was discarded and nothing was written back.",
+        note,
         None,
     );
     Ok(Json(done))

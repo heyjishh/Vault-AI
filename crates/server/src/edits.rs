@@ -27,6 +27,10 @@ pub const EDITS_CAP: usize = 200;
 /// bounded on disk.
 pub const EDIT_TEXT_CAP: usize = 1_000_000;
 
+fn default_kind() -> String {
+    "edit".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditRecord {
     pub id: String,
@@ -34,6 +38,23 @@ pub struct EditRecord {
     pub owner_id: String,
     /// shared | private
     pub source: String,
+    /// The proposal's kind (Piece 90 generalized this store from
+    /// edit-only to the agent's file-operation proposals):
+    /// edit | create | delete. Absent in pre-90 records = edit.
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// create: the Workspace a scoped run asked the new document
+    /// to be filed into on approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matter_id: Option<String>,
+    /// delete: the target's chunk count at proposal time, shown on
+    /// the approval card so the approver sees the blast radius.
+    #[serde(default)]
+    pub chunk_count: usize,
+    /// create: the requested file format (md | txt), chosen at
+    /// proposal time and used for the ingested file's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
     /// The document version this edit applies to.
     pub doc_id: String,
     /// Lineage root: the first version's document id. An edit of v1
@@ -126,12 +147,73 @@ impl EditStore {
             owner_email: owner_email.to_string(),
             owner_id: owner_id.to_string(),
             source: source.to_string(),
+            kind: "edit".to_string(),
+            matter_id: None,
+            chunk_count: 0,
+            format: None,
             doc_id: doc_id.to_string(),
             root_doc_id: root_doc_id.to_string(),
             doc_title: doc_title.to_string(),
             instruction: instruction.to_string(),
             status: "pending".to_string(),
             edited_text: cap_text(edited_text),
+            diff,
+            run_id: None,
+            created_at: Utc::now(),
+            decided_at: None,
+            approver: None,
+            result_doc_id: None,
+            version: None,
+            receipt: None,
+        };
+        {
+            let mut data = self.data.write().unwrap();
+            data.edits.push(record.clone());
+            if data.edits.len() > EDITS_CAP {
+                let excess = data.edits.len() - EDITS_CAP;
+                data.edits.drain(0..excess);
+            }
+        }
+        self.save();
+        record
+    }
+
+    /// Record a new pending FILE-OPERATION proposal (Piece 90):
+    /// a create (doc_id empty, `held_text` = the new document's
+    /// full content, `diff` = the all-added diff of that content)
+    /// or a delete (doc_id = the target, held text empty,
+    /// `chunk_count` = the target's chunks). Same lifecycle as an
+    /// edit proposal: held text drops on any decision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_file_op(
+        &self,
+        owner_email: &str,
+        owner_id: &str,
+        kind: &str,
+        doc_id: &str,
+        doc_title: &str,
+        instruction: &str,
+        held_text: &str,
+        diff: legal_rag_rag::PassageDiff,
+        matter_id: Option<String>,
+        chunk_count: usize,
+        format: Option<String>,
+    ) -> EditRecord {
+        let record = EditRecord {
+            id: legal_rag_common::new_id(),
+            owner_email: owner_email.to_string(),
+            owner_id: owner_id.to_string(),
+            source: "shared".to_string(),
+            kind: kind.to_string(),
+            matter_id,
+            chunk_count,
+            format,
+            doc_id: doc_id.to_string(),
+            root_doc_id: doc_id.to_string(),
+            doc_title: doc_title.to_string(),
+            instruction: instruction.to_string(),
+            status: "pending".to_string(),
+            edited_text: cap_text(held_text),
             diff,
             run_id: None,
             created_at: Utc::now(),
@@ -235,6 +317,37 @@ impl EditStore {
         approved: bool,
         outcome: Option<(String, usize, String)>,
     ) -> Option<EditRecord> {
+        match outcome {
+            Some((doc, version, receipt)) => self.decide_with_receipt(
+                owner_email,
+                id,
+                approver,
+                approved,
+                Some(doc),
+                Some(version),
+                Some(receipt),
+            ),
+            None => self.decide_with_receipt(owner_email, id, approver, approved, None, None, None),
+        }
+    }
+
+    /// Decide a pending proposal of ANY kind (Piece 90) with an
+    /// explicit outcome: the resulting document id (a create's new
+    /// document; None for a delete), its lineage version (edits
+    /// only), and the human receipt. An approval with no receipt
+    /// keeps the historic edit semantics ("no textual change, no
+    /// new version"). Held text is dropped either way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_with_receipt(
+        &self,
+        owner_email: &str,
+        id: &str,
+        approver: &str,
+        approved: bool,
+        result_doc_id: Option<String>,
+        version: Option<usize>,
+        receipt: Option<String>,
+    ) -> Option<EditRecord> {
         let mut data = self.data.write().unwrap();
         let e = data
             .edits
@@ -243,17 +356,19 @@ impl EditStore {
         e.status = if approved { "approved" } else { "rejected" }.to_string();
         e.decided_at = Some(Utc::now());
         e.approver = Some(approver.to_string());
-        if approved && outcome.is_none() {
-            // Approved with no write-back outcome: the edit made no
-            // textual change, so no new version was created.
+        if approved && receipt.is_none() {
             e.receipt = Some(
                 "Approved; the edit made no textual change, so no new version was created.".to_string(),
             );
         }
-        if let Some((result_doc_id, version, receipt)) = outcome {
-            e.result_doc_id = Some(result_doc_id);
-            e.version = Some(version);
-            e.receipt = Some(receipt);
+        if let Some(r) = receipt {
+            e.receipt = Some(r);
+        }
+        if result_doc_id.is_some() {
+            e.result_doc_id = result_doc_id;
+        }
+        if version.is_some() {
+            e.version = version;
         }
         e.edited_text = String::new();
         let out = e.clone();
@@ -309,6 +424,70 @@ mod tests {
         assert!(done.edited_text.is_empty());
         assert_eq!(s.list_for("a@x.test", Some("rejected")).len(), 1);
         assert_eq!(s.list_for("a@x.test", Some("pending")).len(), 0);
+    }
+
+    #[test]
+    fn file_op_proposals_share_the_lifecycle() {
+        let s = store();
+        // Create: content held while pending, dropped on approval,
+        // the new document id + receipt land on the record.
+        let c = s.propose_file_op(
+            "a@x.test",
+            "u1",
+            "create",
+            "",
+            "Harness check note",
+            "Create a new document",
+            "the landlord must give four months' notice",
+            legal_rag_rag::compute_diff("", "the landlord must give four months' notice"),
+            Some("matter-1".to_string()),
+            0,
+            Some("md".to_string()),
+        );
+        assert_eq!(c.kind, "create");
+        assert_eq!(c.status, "pending");
+        assert!(c.edited_text.contains("four months"));
+        let done = s
+            .decide_with_receipt(
+                "a@x.test",
+                &c.id,
+                "a@x.test",
+                true,
+                Some("doc-new".to_string()),
+                None,
+                Some("Created.".to_string()),
+            )
+            .unwrap();
+        assert_eq!(done.result_doc_id.as_deref(), Some("doc-new"));
+        assert!(done.version.is_none());
+        assert!(done.edited_text.is_empty(), "held content drops once decided");
+        // Delete: a rejected proposal changes nothing but the record.
+        let d = s.propose_file_op(
+            "a@x.test",
+            "u1",
+            "delete",
+            "doc-9",
+            "Old note",
+            "Delete this document",
+            "",
+            legal_rag_rag::compute_diff("", ""),
+            None,
+            7,
+            None,
+        );
+        assert_eq!(d.kind, "delete");
+        assert_eq!(d.chunk_count, 7);
+        let rejected = s
+            .decide_with_receipt("a@x.test", &d.id, "a@x.test", false, None, None, None)
+            .unwrap();
+        assert_eq!(rejected.status, "rejected");
+        assert!(rejected.result_doc_id.is_none());
+        // Legacy records (no kind field) still load as edits.
+        let legacy = r#"{"edits":[{"id":"e-old","owner_email":"a@x.test","owner_id":"u1","source":"shared","doc_id":"doc-1","root_doc_id":"doc-1","doc_title":"T","instruction":"x","status":"approved","diff":{"added":[],"removed":[]},"created_at":"2026-01-01T00:00:00Z"}]}"#;
+        let path = PathBuf::from(format!("/tmp/legal-rag-edits-legacy-{}.json", std::process::id()));
+        std::fs::write(&path, legacy).unwrap();
+        let s2 = EditStore::load(path);
+        assert_eq!(s2.list_for("a@x.test", None)[0].kind, "edit");
     }
 
     #[test]

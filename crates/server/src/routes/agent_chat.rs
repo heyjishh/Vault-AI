@@ -51,6 +51,10 @@ fn bad_request(msg: String) -> ApiError {
     legal_rag_common::Error::BadRequest(msg).into()
 }
 
+fn default_approval_kind() -> String {
+    "edit".to_string()
+}
+
 fn not_found(msg: &str) -> ApiError {
     legal_rag_common::Error::NotFound(msg.to_string()).into()
 }
@@ -89,7 +93,216 @@ impl legal_rag_rag::EditProposer for ChatEditProposer {
             doc_title: rec.doc_title,
             instruction: rec.instruction,
             diff: rec.diff,
+            kind: "edit".to_string(),
+            chunk_count: 0,
+            content_preview: String::new(),
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Piece 90 — the file-operation seams: create/delete proposers
+// (the Piece 90 cores in doc_edits) and the direct doc-admin seam
+// (rename + filing). All mirror the edit seam's shape: the loop
+// proposes or names; the server validates and executes.
+// ---------------------------------------------------------------------------
+
+struct ChatCreateProposer {
+    state: AppState,
+    user: legal_rag_auth::User,
+    /// The turn's Workspace: a scoped run's created document is
+    /// filed there on approval (carried on the proposal record).
+    matter_id: Option<String>,
+}
+
+#[async_trait]
+impl legal_rag_rag::CreateProposer for ChatCreateProposer {
+    async fn propose_create(
+        &self,
+        title: &str,
+        content: &str,
+        format: Option<&str>,
+    ) -> Result<legal_rag_rag::EditProposalInfo, String> {
+        let rec = crate::routes::doc_edits::create_create_proposal(
+            &self.state,
+            &self.user,
+            title,
+            content,
+            format,
+            self.matter_id.as_deref(),
+        )
+        .await
+        .map_err(|e| e.0.to_string())?;
+        Ok(legal_rag_rag::EditProposalInfo {
+            edit_id: rec.id,
+            doc_id: rec.doc_id,
+            doc_title: rec.doc_title,
+            instruction: rec.instruction,
+            diff: rec.diff,
+            kind: "create".to_string(),
+            chunk_count: 0,
+            content_preview: content.chars().take(2000).collect(),
+        })
+    }
+}
+
+struct ChatDeleteProposer {
+    state: AppState,
+    user: legal_rag_auth::User,
+}
+
+#[async_trait]
+impl legal_rag_rag::DeleteProposer for ChatDeleteProposer {
+    async fn propose_delete(
+        &self,
+        doc_id: &str,
+    ) -> Result<legal_rag_rag::EditProposalInfo, String> {
+        let rec = crate::routes::doc_edits::create_delete_proposal(&self.state, &self.user, doc_id)
+            .await
+            .map_err(|e| e.0.to_string())?;
+        Ok(legal_rag_rag::EditProposalInfo {
+            edit_id: rec.id,
+            doc_id: rec.doc_id,
+            doc_title: rec.doc_title,
+            instruction: rec.instruction,
+            diff: rec.diff,
+            kind: "delete".to_string(),
+            chunk_count: rec.chunk_count,
+            content_preview: String::new(),
+        })
+    }
+}
+
+/// Piece 90 — the direct doc-admin seam: rename + filing. Both
+/// operations are owner/editor-gated and Workspace-scope-checked
+/// server-side (the loop's own scope checks are a second line).
+struct ChatDocAdmin {
+    state: AppState,
+    user: legal_rag_auth::User,
+    /// The turn's Workspace (a scoped run may only file into it).
+    matter_id: Option<String>,
+}
+
+impl ChatDocAdmin {
+    fn guard_doc(&self, doc_id: &str) -> Result<legal_rag_rag::DocumentInfo, String> {
+        let is_private = self
+            .state
+            .private_vault
+            .list_docs(&self.user.id)
+            .map(|docs| docs.iter().any(|d| d.id == doc_id))
+            .unwrap_or(false);
+        if is_private {
+            return Err(
+                "Confidential Vault documents are not administered by the agent — manage them from the Private Vault page"
+                    .to_string(),
+            );
+        }
+        let info = self
+            .state
+            .rag
+            .doc_info(doc_id)
+            .ok_or_else(|| "document not found".to_string())?;
+        if !crate::routes::doc_edits::can_edit_shared(&self.state, &self.user, doc_id) {
+            return Err("you do not have edit access to this document".to_string());
+        }
+        Ok(info)
+    }
+}
+
+#[async_trait]
+impl legal_rag_rag::DocAdmin for ChatDocAdmin {
+    async fn rename_document(
+        &self,
+        doc_id: &str,
+        new_title: &str,
+        scope_docs: &Option<Vec<String>>,
+    ) -> Result<String, String> {
+        let new_title = new_title.trim();
+        if new_title.is_empty() {
+            return Err("the new title is empty".to_string());
+        }
+        if new_title.chars().count() > 300 {
+            return Err("the new title is too long (limit 300 chars)".to_string());
+        }
+        if let Some(scope) = scope_docs {
+            if !scope.iter().any(|d| d == doc_id) {
+                return Err(format!(
+                    "document {doc_id} is outside this run's Workspace — documents can only be renamed inside the run's scope"
+                ));
+            }
+        }
+        let info = self.guard_doc(doc_id)?;
+        let old = info.title.clone();
+        if !self.state.rag.rename_document(doc_id, new_title) {
+            return Err("document not found".to_string());
+        }
+        Ok(format!("Renamed “{old}” to “{new_title}”. The document's content and citations are unchanged."))
+    }
+
+    async fn file_document(
+        &self,
+        doc_id: &str,
+        workspace: &str,
+        move_doc: bool,
+        scope_docs: &Option<Vec<String>>,
+    ) -> Result<String, String> {
+        if let Some(scope) = scope_docs {
+            if !scope.iter().any(|d| d == doc_id) {
+                return Err(format!(
+                    "document {doc_id} is outside this run's Workspace — only documents inside the run's scope can be filed from here"
+                ));
+            }
+        }
+        let info = self.guard_doc(doc_id)?;
+        // Resolve the target Workspace by id or exact title, among
+        // the Workspaces this user may edit.
+        let needle = workspace.trim();
+        let matters = self.state.matters.list();
+        let target = matters.iter().find(|m| {
+            (m.id == needle || m.title.eq_ignore_ascii_case(needle))
+                && crate::routes::matters::require_edit(&self.state, &self.user, m).is_ok()
+        });
+        let Some(target) = target else {
+            let available: Vec<String> = matters
+                .iter()
+                .filter(|m| crate::routes::matters::require_edit(&self.state, &self.user, m).is_ok())
+                .map(|m| m.title.clone())
+                .collect();
+            return Err(format!(
+                "no editable Workspace matches “{needle}” — available Workspaces: {}",
+                available.join(", ")
+            ));
+        };
+        // A scoped run files ONLY into its own Workspace: letting
+        // it file elsewhere would move data across the boundary.
+        if scope_docs.is_some() {
+            if self.matter_id.as_deref() != Some(target.id.as_str()) {
+                return Err(
+                    "a Workspace-scoped run can only file documents into its own Workspace — filing elsewhere would cross the scope boundary"
+                        .to_string(),
+                );
+            }
+        }
+        let mut moved_from = 0usize;
+        if move_doc {
+            for m in self.state.matters.matters_of_document(doc_id) {
+                if m.id != target.id {
+                    self.state.matters.remove_document(&m.id, doc_id);
+                    moved_from += 1;
+                }
+            }
+        }
+        self.state.matters.add_document(&target.id, doc_id);
+        Ok(format!(
+            "Filed “{}” into the Workspace “{}”.{}",
+            info.title,
+            target.title,
+            if moved_from > 0 {
+                format!(" Moved: removed from {moved_from} other Workspace(s).")
+            } else {
+                String::new()
+            }
+        ))
     }
 }
 
@@ -299,12 +512,21 @@ pub enum AgentChatEvent {
     /// A document edit was proposed and is pending the user's
     /// decision (Piece 85 decide endpoints). Carries the full diff
     /// so the approval card renders without another fetch.
+    /// Piece 90: also carries create/delete proposals — `kind`
+    /// says which, a delete carries its `chunk_count`, a create
+    /// carries a `content_preview`.
     ApprovalRequired {
         edit_id: String,
         doc_id: String,
         doc_title: String,
         instruction: String,
         diff: legal_rag_rag::PassageDiff,
+        #[serde(default = "default_approval_kind")]
+        kind: String,
+        #[serde(default)]
+        chunk_count: usize,
+        #[serde(default)]
+        content_preview: String,
     },
     Sources {
         citations: Vec<legal_rag_rag::Citation>,
@@ -395,6 +617,9 @@ fn map_loop_event(ev: legal_rag_rag::ToolLoopEvent) -> Option<AgentChatEvent> {
             doc_title: proposal.doc_title,
             instruction: proposal.instruction,
             diff: proposal.diff,
+            kind: proposal.kind,
+            chunk_count: proposal.chunk_count,
+            content_preview: proposal.content_preview,
         },
         E::Sources { citations } => AgentChatEvent::Sources { citations },
         E::Delta { text } => AgentChatEvent::Delta { text },
@@ -524,12 +749,22 @@ fn prepare_turn(
                 });
                 for edit_id in &m.edit_ids {
                     if let Some(rec) = state.edits.get(&user.email, edit_id) {
-                        backfill.push(legal_rag_rag::SessionEvent::ApprovalRequired {
-                            edit_id: rec.id.clone(),
-                            doc_id: rec.doc_id.clone(),
-                            doc_title: rec.doc_title.clone(),
-                            instruction: rec.instruction.clone(),
-                        });
+                        if rec.kind == "edit" {
+                            backfill.push(legal_rag_rag::SessionEvent::ApprovalRequired {
+                                edit_id: rec.id.clone(),
+                                doc_id: rec.doc_id.clone(),
+                                doc_title: rec.doc_title.clone(),
+                                instruction: rec.instruction.clone(),
+                            });
+                        } else {
+                            backfill.push(legal_rag_rag::SessionEvent::FileOpRequired {
+                                op_id: rec.id.clone(),
+                                kind: rec.kind.clone(),
+                                doc_id: rec.doc_id.clone(),
+                                doc_title: rec.doc_title.clone(),
+                                instruction: rec.instruction.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -551,17 +786,31 @@ fn prepare_turn(
                 seen.push(edit_id.clone());
                 let already = log_events.iter().any(|e| {
                     matches!(e, legal_rag_rag::SessionEvent::ApprovalDecided { edit_id: id, .. } if id == edit_id)
+                        || matches!(e, legal_rag_rag::SessionEvent::FileOpDecided { op_id: id, .. } if id == edit_id)
                 });
                 if already {
                     continue;
                 }
                 if let Some(rec) = state.edits.get(&user.email, edit_id) {
                     if rec.status == "approved" || rec.status == "rejected" {
-                        let ev = legal_rag_rag::SessionEvent::ApprovalDecided {
-                            edit_id: edit_id.clone(),
-                            doc_title: rec.doc_title.clone(),
-                            decision: rec.status.clone(),
-                            version: rec.version.map(|v| v as u64),
+                        // Piece 90: decided create/delete proposals
+                        // sync in as file-operation events; edits
+                        // keep their Piece 88 event.
+                        let ev = if rec.kind == "edit" {
+                            legal_rag_rag::SessionEvent::ApprovalDecided {
+                                edit_id: edit_id.clone(),
+                                doc_title: rec.doc_title.clone(),
+                                decision: rec.status.clone(),
+                                version: rec.version.map(|v| v as u64),
+                            }
+                        } else {
+                            legal_rag_rag::SessionEvent::FileOpDecided {
+                                op_id: edit_id.clone(),
+                                kind: rec.kind.clone(),
+                                doc_title: rec.doc_title.clone(),
+                                decision: rec.status.clone(),
+                                result_doc_id: rec.result_doc_id.clone(),
+                            }
                         };
                         state
                             .agent_chats
@@ -599,6 +848,20 @@ fn prepare_turn(
             // the model never answers from the stale turn.
             for edit_id in &m.edit_ids {
                 if let Some(rec) = state.edits.get(&user.email, edit_id) {
+                    if rec.kind != "edit" {
+                        // Piece 90: decided file operations speak
+                        // with the projection's own wording.
+                        if rec.status == "approved" || rec.status == "rejected" {
+                            goal.push_str(&legal_rag_rag::file_op_decided_line(
+                                &rec.kind,
+                                &rec.doc_title,
+                                &rec.status,
+                                rec.result_doc_id.as_deref(),
+                            ));
+                            goal.push('\n');
+                        }
+                        continue;
+                    }
                     match rec.status.as_str() {
                         "approved" => goal.push_str(&format!(
                             "[Update: the proposed edit to “{}” was APPROVED and written back as version {} — the document's current text is the edited text.]\n",
@@ -691,12 +954,26 @@ fn session_events_of(ev: &legal_rag_rag::ToolLoopEvent) -> Vec<legal_rag_rag::Se
             status: status.clone(),
             summary: summary.clone(),
         }],
-        E::EditProposed { proposal } => vec![S::ApprovalRequired {
-            edit_id: proposal.edit_id.clone(),
-            doc_id: proposal.doc_id.clone(),
-            doc_title: proposal.doc_title.clone(),
-            instruction: proposal.instruction.clone(),
-        }],
+        E::EditProposed { proposal } => {
+            if proposal.kind == "edit" {
+                vec![S::ApprovalRequired {
+                    edit_id: proposal.edit_id.clone(),
+                    doc_id: proposal.doc_id.clone(),
+                    doc_title: proposal.doc_title.clone(),
+                    instruction: proposal.instruction.clone(),
+                }]
+            } else {
+                // Piece 90: create/delete proposals log as
+                // file-operation events (their own projection).
+                vec![S::FileOpRequired {
+                    op_id: proposal.edit_id.clone(),
+                    kind: proposal.kind.clone(),
+                    doc_id: proposal.doc_id.clone(),
+                    doc_title: proposal.doc_title.clone(),
+                    instruction: proposal.instruction.clone(),
+                }]
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -758,6 +1035,23 @@ async fn execute_turn(
             terms: prep.terms.clone(),
         })),
         allow_team_research: true,
+        create_proposer: Some(Arc::new(ChatCreateProposer {
+            state: state.clone(),
+            user: user.clone(),
+            matter_id: prep.matter_id.clone(),
+        })),
+        allow_create: true,
+        delete_proposer: Some(Arc::new(ChatDeleteProposer {
+            state: state.clone(),
+            user: user.clone(),
+        })),
+        allow_delete: true,
+        doc_admin: Some(Arc::new(ChatDocAdmin {
+            state: state.clone(),
+            user: user.clone(),
+            matter_id: prep.matter_id.clone(),
+        })),
+        allow_doc_admin: true,
     };
     let ctx = legal_rag_rag::ToolRunContext {
         scope_docs: prep.scope_docs.clone(),
@@ -1037,6 +1331,9 @@ mod tests {
                 doc_title: "Tenancy note".to_string(),
                 instruction: "make it three months".to_string(),
                 diff: diff(),
+                kind: "edit".to_string(),
+                chunk_count: 0,
+                content_preview: String::new(),
             },
         })
         .unwrap();
@@ -1047,6 +1344,46 @@ mod tests {
         assert_eq!(v["edit_id"], "edit-9");
         assert_eq!(v["diff"]["added"][0], "within three months");
         assert_eq!(v["diff"]["removed"][0], "within fifteen days");
+    }
+
+    #[test]
+    fn create_proposals_become_approval_required_with_kind_and_preview() {
+        let ev = map_loop_event(legal_rag_rag::ToolLoopEvent::EditProposed {
+            proposal: legal_rag_rag::EditProposalInfo {
+                edit_id: "op-1".to_string(),
+                doc_id: String::new(),
+                doc_title: "Harness check note".to_string(),
+                instruction: "Create a new document titled “Harness check note”".to_string(),
+                diff: legal_rag_rag::compute_diff("", "four months' notice"),
+                kind: "create".to_string(),
+                chunk_count: 0,
+                content_preview: "four months' notice".to_string(),
+            },
+        })
+        .unwrap();
+        let (name, data) = ev.to_sse();
+        assert_eq!(name, "approval_required");
+        let v: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(v["kind"], "create");
+        assert_eq!(v["content_preview"], "four months' notice");
+        // …and the session log records it as a file-op event, not
+        // an edit event.
+        let logged = session_events_of(&legal_rag_rag::ToolLoopEvent::EditProposed {
+            proposal: legal_rag_rag::EditProposalInfo {
+                edit_id: "op-1".to_string(),
+                doc_id: String::new(),
+                doc_title: "Harness check note".to_string(),
+                instruction: "create".to_string(),
+                diff: legal_rag_rag::compute_diff("", "x"),
+                kind: "create".to_string(),
+                chunk_count: 0,
+                content_preview: "x".to_string(),
+            },
+        });
+        assert!(matches!(
+            logged[0],
+            legal_rag_rag::SessionEvent::FileOpRequired { ref kind, .. } if kind == "create"
+        ));
     }
 
     #[test]

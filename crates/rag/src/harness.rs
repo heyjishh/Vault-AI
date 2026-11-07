@@ -59,6 +59,12 @@ pub enum Seam {
     Analyze,
     Workflow,
     Team,
+    /// Piece 90: create-a-new-document proposals.
+    Create,
+    /// Piece 90: delete-a-document proposals.
+    Delete,
+    /// Piece 90: direct document administration (rename, filing).
+    DocAdmin,
 }
 
 impl Seam {
@@ -69,6 +75,9 @@ impl Seam {
             Seam::Analyze => "analyze",
             Seam::Workflow => "workflow",
             Seam::Team => "team",
+            Seam::Create => "create",
+            Seam::Delete => "delete",
+            Seam::DocAdmin => "doc_admin",
         }
     }
 }
@@ -157,6 +166,10 @@ pub fn build_registry() -> HarnessRegistry {
             "analyze_documents" => manifest(def, "Analyse documents", false, Some(Seam::Analyze), false, ScopeBehavior::SeamEnforced),
             "run_workflow" => manifest(def, "Run workflow", false, Some(Seam::Workflow), false, ScopeBehavior::SeamEnforced),
             "team_research" => manifest(def, "Research team", false, Some(Seam::Team), false, ScopeBehavior::SeamEnforced),
+            "create_document" => manifest(def, "Create document", false, Some(Seam::Create), false, ScopeBehavior::SeamEnforced),
+            "delete_document" => manifest(def, "Delete document", false, Some(Seam::Delete), false, ScopeBehavior::Confined),
+            "rename_document" => manifest(def, "Rename document", false, Some(Seam::DocAdmin), false, ScopeBehavior::Confined),
+            "file_document" => manifest(def, "File document", false, Some(Seam::DocAdmin), false, ScopeBehavior::Confined),
             _ => manifest(def, "Tool", true, None, true, ScopeBehavior::Confined),
         };
         plugins.push(m);
@@ -335,6 +348,32 @@ impl PreExecuteHook for WorkspaceScopeHook {
                     ));
                 }
             }
+            // Piece 90: the file operations that name a document
+            // are confined exactly like reads and edits.
+            "delete_document" => {
+                let doc_id = ctx.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
+                if !in_scope(doc_id) {
+                    return Err(format!(
+                        "document {doc_id} is outside this run's Workspace — deletions can only be proposed for documents inside the run's scope; use list_workspace to see what is available"
+                    ));
+                }
+            }
+            "rename_document" => {
+                let doc_id = ctx.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
+                if !in_scope(doc_id) {
+                    return Err(format!(
+                        "document {doc_id} is outside this run's Workspace — documents can only be renamed inside the run's scope; use list_workspace to see what is available"
+                    ));
+                }
+            }
+            "file_document" => {
+                let doc_id = ctx.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
+                if !in_scope(doc_id) {
+                    return Err(format!(
+                        "document {doc_id} is outside this run's Workspace — only documents inside the run's scope can be filed from here; use list_workspace to see what is available"
+                    ));
+                }
+            }
             "deep_research" => {
                 return Err(
                     "deep_research runs over the whole vault and cannot be confined to this run's Workspace — use vault_search or graph_query for a Workspace-scoped question, or run the research from an unscoped chat"
@@ -503,6 +542,31 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<u64>,
     },
+    /// A create/delete file-operation proposal was parked
+    /// (Piece 90) — the create/delete sibling of
+    /// [`SessionEvent::ApprovalRequired`].
+    FileOpRequired {
+        op_id: String,
+        /// create | delete
+        kind: String,
+        doc_id: String,
+        doc_title: String,
+        instruction: String,
+    },
+    /// A create/delete proposal was decided (Piece 90). Decided
+    /// file operations are facts the model must never lose — the
+    /// Piece 91 compaction summary preserves them verbatim.
+    FileOpDecided {
+        op_id: String,
+        /// create | delete
+        kind: String,
+        doc_title: String,
+        /// approved | rejected
+        decision: String,
+        /// create + approved: the new document's id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_doc_id: Option<String>,
+    },
     TurnEnd {
         /// finished | budget | budget_tokens | turn_cap | failed
         stopped: String,
@@ -557,10 +621,56 @@ pub fn derive_context(events: &[SessionEvent]) -> String {
                     ));
                 }
             }
+            SessionEvent::FileOpRequired {
+                kind,
+                doc_title,
+                ..
+            } => {
+                if kind == "create" {
+                    lines.push(format!(
+                        "[A new document titled “{doc_title}” was proposed for creation and is pending the user's approval — it does not exist in the vault yet.]"
+                    ));
+                } else {
+                    lines.push(format!(
+                        "[Deletion of the document “{doc_title}” was proposed and is pending the user's approval — the document still exists.]"
+                    ));
+                }
+            }
+            SessionEvent::FileOpDecided {
+                kind,
+                doc_title,
+                decision,
+                result_doc_id,
+                ..
+            } => {
+                lines.push(file_op_decided_line(kind, doc_title, decision, result_doc_id.as_deref()));
+            }
             _ => {}
         }
     }
     lines.join("\n")
+}
+
+/// The projection line for one decided file operation (Piece 90)
+/// — shared by [`derive_context`] and the Piece 91 compaction
+/// summary, so a decided create/delete reads identically wherever
+/// it survives.
+pub fn file_op_decided_line(kind: &str, doc_title: &str, decision: &str, result_doc_id: Option<&str>) -> String {
+    match (kind, decision) {
+        ("create", "approved") => format!(
+            "[Update: the proposed new document “{doc_title}” was APPROVED and created in the vault{} — it now exists and can be searched and read.]",
+            result_doc_id.map(|id| format!(" as document {id}")).unwrap_or_default()
+        ),
+        ("create", _) => format!(
+            "[Update: the proposed new document “{doc_title}” was REJECTED — it was not created.]"
+        ),
+        ("delete", "approved") => format!(
+            "[Update: the document “{doc_title}” was DELETED from the vault on the user's approval — it no longer exists; do not look for it or cite it.]"
+        ),
+        _ => format!(
+            "[Update: the proposed deletion of “{doc_title}” was REJECTED — the document is unchanged.]"
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -641,14 +751,15 @@ mod tests {
             name_set(reg.admitted_names(RunAudience::TopLevel, &[])),
             name_set(crate::tools::all_tool_names())
         );
-        // Top-level with every seam = the historic chat set plus
-        // team_research (Piece 88).
+        // Top-level with every seam = the full chat registry
+        // (team_research is already in chat_tool_names since
+        // Piece 88; the assertion keeps the historic shape).
         let mut want = name_set(crate::tools::chat_tool_names());
         want.insert("team_research".to_string());
         assert_eq!(
             name_set(reg.admitted_names(
                 RunAudience::TopLevel,
-                &["edit", "draft", "analyze", "workflow", "team"]
+                &["edit", "draft", "analyze", "workflow", "team", "create", "delete", "doc_admin"]
             )),
             want
         );
@@ -657,15 +768,28 @@ mod tests {
         assert!(only_edit.contains(&"edit_document".to_string()));
         assert!(!only_edit.contains(&"draft_document".to_string()));
         assert!(!only_edit.contains(&"team_research".to_string()));
+        // Piece 90: the file-operation seams admit their own
+        // plugins and nothing else's.
+        let only_create = reg.admitted_names(RunAudience::TopLevel, &["create"]);
+        assert!(only_create.contains(&"create_document".to_string()));
+        assert!(!only_create.contains(&"delete_document".to_string()));
+        let only_admin = reg.admitted_names(RunAudience::TopLevel, &["doc_admin"]);
+        assert!(only_admin.contains(&"rename_document".to_string()));
+        assert!(only_admin.contains(&"file_document".to_string()));
+        assert!(!only_admin.contains(&"create_document".to_string()));
         // Sub-agents: no spawn, no seam plugins, but the retrieval
         // legs (including deep_research) are available.
-        let sub = name_set(reg.admitted_names(RunAudience::SubAgent, &["edit", "draft", "analyze", "workflow", "team"]));
+        let sub = name_set(reg.admitted_names(RunAudience::SubAgent, &["edit", "draft", "analyze", "workflow", "team", "create", "delete", "doc_admin"]));
         assert!(!sub.contains("spawn_subagent"));
         assert!(!sub.contains("edit_document"));
         assert!(!sub.contains("draft_document"));
         assert!(!sub.contains("analyze_documents"));
         assert!(!sub.contains("run_workflow"));
         assert!(!sub.contains("team_research"));
+        assert!(!sub.contains("create_document"));
+        assert!(!sub.contains("delete_document"));
+        assert!(!sub.contains("rename_document"));
+        assert!(!sub.contains("file_document"));
         assert!(sub.contains("vault_search"));
         assert!(sub.contains("deep_research"));
         assert!(reg.subagent_may_use("vault_search"));
@@ -830,6 +954,48 @@ mod tests {
         }];
         assert!(derive_context(&rejected).contains("REJECTED — nothing was written back"));
         // The log round-trips through JSON (the thread store's format).
+        let bytes = serde_json::to_string(&events).unwrap();
+        let back: Vec<SessionEvent> = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(back, events);
+    }
+
+    #[test]
+    fn session_projection_includes_decided_file_operations() {
+        let events = vec![
+            SessionEvent::FileOpRequired {
+                op_id: "op-1".to_string(),
+                kind: "create".to_string(),
+                doc_id: String::new(),
+                doc_title: "Harness check note".to_string(),
+                instruction: "create it".to_string(),
+            },
+            SessionEvent::FileOpDecided {
+                op_id: "op-1".to_string(),
+                kind: "create".to_string(),
+                doc_title: "Harness check note".to_string(),
+                decision: "approved".to_string(),
+                result_doc_id: Some("doc-new".to_string()),
+            },
+            SessionEvent::FileOpDecided {
+                op_id: "op-2".to_string(),
+                kind: "delete".to_string(),
+                doc_title: "Old note".to_string(),
+                decision: "approved".to_string(),
+                result_doc_id: None,
+            },
+            SessionEvent::FileOpDecided {
+                op_id: "op-3".to_string(),
+                kind: "delete".to_string(),
+                doc_title: "Keep me".to_string(),
+                decision: "rejected".to_string(),
+                result_doc_id: None,
+            },
+        ];
+        let ctx = derive_context(&events);
+        assert!(ctx.contains("proposed for creation and is pending"), "{ctx}");
+        assert!(ctx.contains("created in the vault as document doc-new"), "{ctx}");
+        assert!(ctx.contains("“Old note” was DELETED from the vault"), "{ctx}");
+        assert!(ctx.contains("proposed deletion of “Keep me” was REJECTED"), "{ctx}");
         let bytes = serde_json::to_string(&events).unwrap();
         let back: Vec<SessionEvent> = serde_json::from_str(&bytes).unwrap();
         assert_eq!(back, events);

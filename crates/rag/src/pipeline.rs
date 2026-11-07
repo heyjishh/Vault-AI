@@ -531,6 +531,23 @@ impl RagAnything {
         }
     }
 
+    /// Rename a document (Piece 90): change only its display title
+    /// in the registry. Content, chunks, and citations are
+    /// untouched (citation titles resolve live through
+    /// [`Self::doc_title`]), and the registry snapshot persists the
+    /// new title the same way it persists an owner stamp. Returns
+    /// false when the document does not exist.
+    pub fn rename_document(&self, doc_id: &str, new_title: &str) -> bool {
+        let mut docs = self.documents.write().expect("lock poisoned");
+        match docs.get_mut(doc_id) {
+            Some(doc) => {
+                doc.title = new_title.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Every document recorded as uploaded by this user (the admin
     /// user-data purge's deletion set).
     pub fn documents_of_user(&self, user_id: &str) -> Vec<DocumentInfo> {
@@ -1902,6 +1919,23 @@ mod tests {
         let doc_id = rag.list_documents()[0].id.clone();
         rag.remove_document(&doc_id).await.unwrap();
         assert_eq!(rag.treatment_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn rename_document_changes_only_the_title() {
+        let rag = rag();
+        let report = rag
+            .process_document_complete("note.txt", b"The notice period is two months.", Some("Old title".into()), None)
+            .await
+            .unwrap();
+        assert_eq!(rag.doc_title(&report.doc_id).as_deref(), Some("Old title"));
+        assert!(rag.rename_document(&report.doc_id, "New title"));
+        assert_eq!(rag.doc_title(&report.doc_id).as_deref(), Some("New title"));
+        assert_eq!(rag.list_documents()[0].title, "New title");
+        // Content is untouched by a rename.
+        let text = rag.document_text(&report.doc_id, 1_000).await.unwrap();
+        assert!(text.contains("two months"), "{text}");
+        assert!(!rag.rename_document("doc-missing", "Nope"));
     }
 
     #[tokio::test]

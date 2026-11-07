@@ -24,6 +24,7 @@ const SUGGESTIONS: AgentSuggestion[] = [
   { label: 'Deep research', prompt: 'Use deep research to investigate this question and give me a verdict-first report: ' },
   { label: 'Draft a document', prompt: 'Draft a legal notice for: ' },
   { label: 'Research team', prompt: 'Use the research team to investigate this goal and reconcile one cited report: ' },
+  { label: 'Create a file', prompt: 'Create a new document in the vault. Title: ' },
 ]
 
 function kindLabel(kind: string): string {
@@ -36,6 +37,10 @@ function kindLabel(kind: string): string {
       return 'Agent'
     case 'document_edit':
       return 'Document edit'
+    case 'document_create':
+      return 'Document create'
+    case 'document_delete':
+      return 'Document delete'
     case 'autonomous':
       return 'Autonomous'
     default:

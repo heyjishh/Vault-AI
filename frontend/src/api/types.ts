@@ -371,13 +371,23 @@ export interface PassageDiff {
   removed: string[]
 }
 
-/** Piece 85: a document edit proposal and its provenance receipt. */
+/** Piece 85: a document edit proposal and its provenance receipt.
+ *  Piece 90: the same store carries create/delete proposals —
+ *  `kind` says which operation the record proposes. */
 export interface EditRecord {
   id: string
   owner_email: string
   owner_id: string
   /** shared | private */
   source: string
+  /** edit | create | delete */
+  kind: string
+  /** create: the Workspace the new document is filed into on approval. */
+  matter_id?: string | null
+  /** delete: the target's chunk count at proposal time. */
+  chunk_count?: number
+  /** create: the requested file format (md | txt). */
+  format?: string | null
   doc_id: string
   root_doc_id: string
   doc_title: string
@@ -408,13 +418,18 @@ export interface VersionView {
   decided_at?: string | null
 }
 
-/** Piece 86: a pending edit proposal as the agent loop reports it. */
+/** Piece 86: a pending edit proposal as the agent loop reports it.
+ *  Piece 90: generalized to file operations (kind + card fields). */
 export interface EditProposalInfo {
   edit_id: string
   doc_id: string
   doc_title: string
   instruction: string
   diff: PassageDiff
+  /** edit | create | delete */
+  kind: string
+  chunk_count: number
+  content_preview: string
 }
 
 /** Piece 86: one message in an Agent Chat thread. */
@@ -461,13 +476,18 @@ export interface AgentChatTurn {
   proposals: EditProposalInfo[]
 }
 
-/** Piece 86: an approval_required stream event's payload. */
+/** Piece 86: an approval_required stream event's payload.
+ *  Piece 90: kind + the create/delete card fields ride along. */
 export interface AgentApproval {
   edit_id: string
   doc_id: string
   doc_title: string
   instruction: string
   diff: PassageDiff
+  /** edit | create | delete */
+  kind: string
+  chunk_count: number
+  content_preview: string
 }
 
 export interface AgentStepTrace {
