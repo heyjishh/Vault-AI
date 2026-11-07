@@ -209,13 +209,14 @@ export const ragApi = {
     const r = await api.get<RunSummary[]>('/knowledge/agents/runs', { params: { limit } }); return r.data
   },
   /** Piece 86: one blocking Agent Chat turn (the stream's fallback). */
-  async agentChatSend(payload: { message: string; thread_id?: string; matter_id?: string; doc_ids?: string[] }): Promise<AgentChatTurn> {
+  async agentChatSend(payload: { message: string; thread_id?: string; matter_id?: string; doc_ids?: string[]; profile?: string }): Promise<AgentChatTurn> {
     try {
       const r = await api.post<AgentChatTurn>('/agent/chat', {
         message: payload.message,
         thread_id: payload.thread_id ?? null,
         matter_id: payload.matter_id ?? null,
         doc_ids: payload.doc_ids ?? [],
+        profile: payload.profile ?? null,
       })
       return r.data
     } catch (e) { throw new Error(err(e)) }
@@ -227,6 +228,14 @@ export const ragApi = {
   /** Piece 86: one Agent Chat thread in full. */
   async agentChatThread(id: string): Promise<AgentChatThread> {
     const r = await api.get<AgentChatThread>(`/agent/chat/threads/${id}`); return r.data
+  },
+  /** Piece 92: fork a thread after `messages` messages into a new thread. */
+  async agentChatFork(id: string, messages: number): Promise<AgentChatThread> {
+    const r = await api.post<AgentChatThread>(`/agent/chat/threads/${id}/fork`, { messages }); return r.data
+  },
+  /** Piece 92: request cancellation of a thread's in-flight turn. */
+  async agentChatCancel(id: string): Promise<{ thread_id: string; cancel_requested: boolean }> {
+    const r = await api.post<{ thread_id: string; cancel_requested: boolean }>(`/agent/chat/threads/${id}/cancel`, {}); return r.data
   },
   async agentRun(id: string): Promise<RunRecord> {
     const r = await api.get<RunRecord>(`/knowledge/agents/runs/${id}`); return r.data
@@ -1087,7 +1096,7 @@ export interface AgentChatStreamHandlers {
  * not throw for the missing Done.
  */
 export async function agentChatStream(
-  payload: { message: string; thread_id?: string; matter_id?: string; doc_ids?: string[] },
+  payload: { message: string; thread_id?: string; matter_id?: string; doc_ids?: string[]; profile?: string },
   handlers: AgentChatStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -1103,6 +1112,7 @@ export async function agentChatStream(
         thread_id: payload.thread_id ?? null,
         matter_id: payload.matter_id ?? null,
         doc_ids: payload.doc_ids ?? [],
+        profile: payload.profile ?? null,
       }),
       signal,
     })

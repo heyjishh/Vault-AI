@@ -126,6 +126,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agent/chat/stream", post(agent_chat::chat_stream))
         .route("/api/v1/agent/chat/threads", get(agent_chat::list_threads))
         .route("/api/v1/agent/chat/threads/{id}", get(agent_chat::get_thread))
+        .route("/api/v1/agent/chat/threads/{id}/fork", post(agent_chat::fork_thread))
+        .route("/api/v1/agent/chat/threads/{id}/cancel", post(agent_chat::cancel_thread))
         .route("/api/v1/knowledge/stats", get(knowledge::stats))
         .route("/api/v1/knowledge/graph", get(knowledge::graph_view))
         // Create: Interact with a document + Draft generation.

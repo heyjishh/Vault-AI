@@ -15,6 +15,38 @@ live**, what is **built but unverified**, and what is **roadmap**.
 ## [Unreleased]
 
 ### Added
+- **DeepSeek Harness parity: fork, cancellation, profiles,
+  attempt records (7 Nov 2026, Piece 92).** Inventory first:
+  thread fork did not exist; the chat's Stop only aborted the
+  browser fetch (the server run continued to completion — no
+  server-side cancel path existed anywhere); profiles did not
+  exist; failed tool calls were logged as tool results but
+  there was no durable attempt record type. Built: **(1)
+  Thread fork** — `POST /agent/chat/threads/{id}/fork` creates
+  a new thread inheriting the messages and the session log up
+  to a chosen message (event cut is turn-aligned: through the
+  TurnEnd of the last inherited assistant message), so the
+  fork's context projection derives from the copied log; a
+  "Fork from here" action sits on every assistant message.
+  **(2) Run cancellation** — Stop now also calls
+  `POST /agent/chat/threads/{id}/cancel`: the turn's
+  cancellation flag (registered before the turn starts) is set,
+  the tool loop halts between steps, the run is recorded as
+  `cancelled` (not completed/error), the session log's TurnEnd
+  records the cancellation, and a cancelled run commits no
+  synthesized report — proposals only ever exist whole, from
+  completed calls, so nothing is left half-applied. **(3)
+  Agent profiles** — named composition layers over the harness
+  registry (`full` / `research` / `drafting`), selectable next
+  to the Workspace selector and persisted on the thread: a
+  profile is an admission filter that only narrows — Research
+  removes every write plugin at the registry level, and the
+  loop now enforces admission at execution (a call to a
+  non-admitted tool is refused and fed back, never executed),
+  so a profile can never grant a sub-agent a seam plugin.
+  **(4) Attempt records** — failed tool calls and failed runs
+  are written to the session log as `SessionEvent::Attempt`
+  entries, durable but excluded from the context projection.
 - **Harness completeness: context compaction + MCP rewiring
   (7 Nov 2026, Piece 91).** (1) **Context compaction** — an
   Agent Chat thread's projected context is now budgeted

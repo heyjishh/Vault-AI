@@ -452,6 +452,8 @@ export interface AgentChatThread {
   matter_id?: string | null
   title: string
   messages: AgentChatMessage[]
+  /** Piece 92: the thread's agent profile (full | research | drafting). */
+  profile?: string
   created_at: string
   updated_at: string
 }
@@ -462,6 +464,8 @@ export interface AgentChatThreadSummary {
   matter_id?: string | null
   title: string
   message_count: number
+  /** Piece 92: the thread's agent profile. */
+  profile?: string
   updated_at: string
 }
 

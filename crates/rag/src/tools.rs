@@ -814,6 +814,13 @@ pub struct ToolRunHooks {
     /// Offer `rename_document` / `file_document` in this run's
     /// tool list (Piece 90).
     pub allow_doc_admin: bool,
+    /// Piece 92 — the thread's agent profile key (`full` |
+    /// `research` | `drafting`): an admission filter over the
+    /// registry-computed tool set. It can only narrow, never widen.
+    pub profile: Option<String>,
+    /// Piece 92 — live cancellation: when set, the loop stops
+    /// between steps with `stopped = "cancelled"`.
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 fn emit(sink: &Option<ToolEventSink>, ev: ToolLoopEvent) {
@@ -1186,8 +1193,15 @@ impl ToolAgent {
         if hooks.allow_doc_admin && hooks.doc_admin.is_some() {
             seams.push(crate::harness::Seam::DocAdmin.key());
         }
-        let allowed = crate::harness::registry()
+        let admitted = crate::harness::registry()
             .admitted_names(crate::harness::RunAudience::TopLevel, &seams);
+        // Piece 92 — the run's profile narrows the admitted set
+        // (never widens it; sub-agent runs compute their own set
+        // in the spawn arm and never see this filter).
+        let allowed = crate::harness::profile_admitted(
+            crate::harness::normalize_profile(hooks.profile.as_deref()),
+            &admitted,
+        );
         self.run_inner(goal, plan, ctx, budget, allowed, 0, &hooks).await
     }
 
@@ -1275,6 +1289,17 @@ impl ToolAgent {
         let mut results_emitted: usize = 0;
 
         for _turn in 0..MAX_TURNS {
+            // Piece 92 — live cancellation lands between turns:
+            // once set, no further model or tool call is made.
+            if hooks
+                .cancel
+                .as_ref()
+                .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+                .unwrap_or(false)
+            {
+                stopped = "cancelled".to_string();
+                break;
+            }
             // Budget gates sit between turns/calls; a run always makes
             // at least one tool call (a cap is not a veto).
             if steps_done > 0 {
@@ -1377,6 +1402,18 @@ impl ToolAgent {
                             self.absorb(out, &mut trace, &mut transcript, &mut findings, &mut citations, &mut seen_chunks, &mut proposals, &mut drafts, &hooks.sink, &mut results_emitted);
                             continue;
                         }
+                        // Piece 92 — cancellation between the
+                        // calls of a batch, before anything else
+                        // is emitted or executed.
+                        if hooks
+                            .cancel
+                            .as_ref()
+                            .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+                            .unwrap_or(false)
+                        {
+                            stopped = "cancelled".to_string();
+                            break;
+                        }
                         calls_emitted += 1;
                         emit(
                             &hooks.sink,
@@ -1386,14 +1423,46 @@ impl ToolAgent {
                                 args_digest: args_digest(&call.tool, &call.args),
                             },
                         );
-                        let out = self
-                            .execute_call(call, &ctx, budget, tokens_estimate, steps_done, depth, hooks)
-                            .await;
+                        // Piece 92 — admission is enforced at
+                        // execution, not just in the prompt: a call
+                        // to a tool outside this run's admitted set
+                        // (a write plugin under the Research
+                        // profile, a seam plugin without its seam)
+                        // is refused and fed back, never executed.
+                        let out = if call.tool != "finish" && !allowed.iter().any(|a| a == &call.tool) {
+                            let msg = format!(
+                                "tool \"{}\" is not admitted for this run{} — use one of the listed tools",
+                                call.tool,
+                                hooks.profile.as_ref().map(|_| format!(
+                                    " (profile: {})",
+                                    crate::harness::normalize_profile(hooks.profile.as_deref())
+                                )).unwrap_or_default()
+                            );
+                            let mut out = CallOutcome {
+                                tool: call.tool.clone(),
+                                args_digest: args_digest(&call.tool, &call.args),
+                                status: "error".to_string(),
+                                error: Some(msg.clone()),
+                                result_text: format!("ERROR: {msg}"),
+                                result_chars: 0,
+                                tokens_estimate: 0,
+                                duration_ms: 0,
+                                citations: Vec::new(),
+                                child: None,
+                                proposals: Vec::new(),
+                                drafts: Vec::new(),
+                            };
+                            out.result_chars = out.result_text.chars().count();
+                            out
+                        } else {
+                            self.execute_call(call, &ctx, budget, tokens_estimate, steps_done, depth, hooks)
+                                .await
+                        };
                         steps_done += 1;
                         tokens_estimate += out.tokens_estimate;
                         self.absorb(out, &mut trace, &mut transcript, &mut findings, &mut citations, &mut seen_chunks, &mut proposals, &mut drafts, &hooks.sink, &mut results_emitted);
                     }
-                    if stopped == "budget" {
+                    if stopped == "budget" || stopped == "cancelled" {
                         break;
                     }
                 }
@@ -1405,6 +1474,20 @@ impl ToolAgent {
 
         let final_report = match final_report {
             Some(text) => text,
+            // Piece 92 — a cancelled run commits no synthesized
+            // report: the record states the stop plainly and keeps
+            // whatever findings were already gathered. No extra
+            // model call is spent on a run the user stopped.
+            None if stopped == "cancelled" => {
+                if findings.is_empty() {
+                    "This run was stopped by the user before it completed any work.".to_string()
+                } else {
+                    format!(
+                        "This run was stopped by the user. Work completed before the stop:\n\n{}",
+                        findings.join("\n\n")
+                    )
+                }
+            }
             None => {
                 // No model-authored final: synthesize from the
                 // findings, labelled partial when a budget/turn cap
@@ -2644,7 +2727,9 @@ mod tests {
         assert!(run.proposals.is_empty());
         let entry = run.trace.iter().find(|t| t.tool == "edit_document").unwrap();
         assert_eq!(entry.status, "error");
-        assert!(entry.error.as_deref().unwrap().contains("not available"), "{:?}", entry.error);
+        // Piece 92: without a proposer the plugin is not admitted,
+        // and admission refusal at execution is the clean feedback.
+        assert!(entry.error.as_deref().unwrap().contains("not admitted"), "{:?}", entry.error);
     }
 
     #[tokio::test]
@@ -3341,6 +3426,81 @@ mod tests {
             assert_eq!(out.status, "error", "{tool} must be refused");
             assert!(out.result_text.contains("not exposed"), "{tool}: {}", out.result_text);
         }
+    }
+
+    // -- Piece 92: profiles + cancellation -----------------------------------
+
+    #[tokio::test]
+    async fn research_profile_refuses_edit_document_at_execution() {
+        let agent = agent_with(vec![
+            "{\"tool\": \"edit_document\", \"args\": {\"doc_id\": \"doc-a\", \"instruction\": \"extend the deposit window\"}}",
+            "{\"final\": \"I cannot edit in this profile.\"}",
+        ]);
+        let proposer = Arc::new(FakeProposer { calls: Mutex::new(Vec::new()) });
+        let mut hooks = edit_hooks(&proposer);
+        hooks.profile = Some("research".to_string());
+        let run = agent
+            .run_hooked("extend the deposit window", &[], ToolRunContext::default(), RunBudget::default(), hooks)
+            .await
+            .unwrap();
+        assert_eq!(run.stopped, "finished");
+        // The seam was never invoked — the refusal happened before
+        // the arm, at admission enforcement.
+        assert!(proposer.calls.lock().unwrap().is_empty(), "no proposal may be created under the research profile");
+        assert!(run.proposals.is_empty());
+        let entry = run.trace.iter().find(|t| t.tool == "edit_document").expect("refusal is traced");
+        assert_eq!(entry.status, "error");
+        assert!(entry.error.as_deref().unwrap_or("").contains("not admitted"), "{:?}", entry.error);
+        assert!(entry.error.as_deref().unwrap_or("").contains("research"), "{:?}", entry.error);
+    }
+
+    #[tokio::test]
+    async fn full_profile_still_admits_edit_document() {
+        let agent = agent_with(vec![
+            "{\"tool\": \"edit_document\", \"args\": {\"doc_id\": \"doc-a\", \"instruction\": \"extend the deposit window\"}}",
+            "{\"final\": \"Proposed.\"}",
+        ]);
+        let proposer = Arc::new(FakeProposer { calls: Mutex::new(Vec::new()) });
+        let mut hooks = edit_hooks(&proposer);
+        hooks.profile = Some("full".to_string());
+        let run = agent
+            .run_hooked("extend the deposit window", &[], ToolRunContext::default(), RunBudget::default(), hooks)
+            .await
+            .unwrap();
+        assert_eq!(run.proposals.len(), 1, "the full profile keeps the historic behavior");
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_the_loop_between_steps() {
+        let agent = agent_with(vec![
+            "{\"tool\": \"vault_search\", \"args\": {\"query\": \"q1\"}}",
+            "{\"tool\": \"vault_search\", \"args\": {\"query\": \"q2\"}}",
+            "{\"final\": \"never reached\"}",
+        ]);
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag2 = flag.clone();
+        // The user hits Stop the moment the first result lands.
+        let sink: ToolEventSink = Arc::new(move |ev| {
+            if matches!(ev, ToolLoopEvent::ToolResult { .. }) {
+                flag2.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let hooks = ToolRunHooks {
+            sink: Some(sink),
+            cancel: Some(flag),
+            ..Default::default()
+        };
+        let run = agent
+            .run_hooked("search twice", &[], ToolRunContext::default(), RunBudget::default(), hooks)
+            .await
+            .unwrap();
+        assert_eq!(run.stopped, "cancelled");
+        assert_eq!(
+            run.trace.iter().filter(|t| t.tool == "vault_search").count(),
+            1,
+            "exactly the in-flight call completed; the loop stopped before the next step"
+        );
+        assert!(run.final_report.contains("stopped by the user"), "{}", run.final_report);
     }
 
     struct RejectVaultHook;

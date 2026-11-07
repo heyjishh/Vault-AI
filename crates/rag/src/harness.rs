@@ -248,6 +248,70 @@ impl HarnessRegistry {
 }
 
 // ---------------------------------------------------------------------------
+// Agent profiles (Piece 92) — composition layers over the registry
+// ---------------------------------------------------------------------------
+
+/// The named agent profiles, selectable per chat thread. A
+/// profile is an admission FILTER over the registry-computed
+/// tool set for a run: it can only remove plugins, never add
+/// one — a profile can never grant a sub-agent a seam plugin,
+/// and the Research profile removes the write plugins at the
+/// registry level (the loop refuses them at execution, not just
+/// in the prompt).
+pub const PROFILE_FULL: &str = "full";
+pub const PROFILE_RESEARCH: &str = "research";
+pub const PROFILE_DRAFTING: &str = "drafting";
+
+/// Normalize a user-supplied profile key; unknown keys fall back
+/// to `full` (the historic behavior).
+pub fn normalize_profile(key: Option<&str>) -> &'static str {
+    match key.map(|k| k.trim().to_ascii_lowercase()).as_deref() {
+        Some("research") => PROFILE_RESEARCH,
+        Some("drafting") | Some("drafting_files") | Some("drafting & files") => PROFILE_DRAFTING,
+        _ => PROFILE_FULL,
+    }
+}
+
+/// The plugins the Research profile keeps: search/read/research/
+/// team/graph only — no write plugin survives this filter.
+const RESEARCH_PROFILE_PLUGINS: &[&str] = &[
+    "vault_search",
+    "read_document",
+    "list_workspace",
+    "web_research",
+    "deep_research",
+    "graph_query",
+    "team_research",
+    "spawn_subagent",
+];
+
+/// The plugins the Drafting & files profile keeps: drafting and
+/// the file operations, plus the read tools they depend on.
+const DRAFTING_PROFILE_PLUGINS: &[&str] = &[
+    "draft_document",
+    "edit_document",
+    "create_document",
+    "delete_document",
+    "rename_document",
+    "file_document",
+    "read_document",
+    "list_workspace",
+    "vault_search",
+];
+
+/// Apply a profile to a registry-computed admission set. The
+/// result is always a subset of the input (a profile narrows;
+/// it never widens).
+pub fn profile_admitted(profile: &str, admitted: &[String]) -> Vec<String> {
+    let keep: &[&str] = match profile {
+        PROFILE_RESEARCH => RESEARCH_PROFILE_PLUGINS,
+        PROFILE_DRAFTING => DRAFTING_PROFILE_PLUGINS,
+        _ => return admitted.to_vec(),
+    };
+    admitted.iter().filter(|n| keep.contains(&n.as_str())).cloned().collect()
+}
+
+// ---------------------------------------------------------------------------
 // Hook pipeline — tools/pre-execute → execute → tools/post-execute
 // ---------------------------------------------------------------------------
 
@@ -605,6 +669,16 @@ pub enum SessionEvent {
     Compaction {
         summary: String,
         covered: usize,
+    },
+    /// Piece 92 — a failed attempt (a tool call that errored, a
+    /// model call that failed) recorded durably in the log but
+    /// EXCLUDED from [`derive_context`]: the log remembers what
+    /// was tried; the model is not re-fed its own failures as
+    /// conversation history (DeepSeek Harness attempt records).
+    Attempt {
+        /// The tool that failed, or "" for a model-call failure.
+        tool: String,
+        message: String,
     },
     TurnEnd {
         /// finished | budget | budget_tokens | turn_cap | failed
@@ -1349,5 +1423,61 @@ mod tests {
         for p in reg.mcp_manifests() {
             assert!(p.in_default_set && p.seam.is_none(), "MCP plugin {} must be default-set + seam-free", p.id);
         }
+    }
+
+    #[test]
+    fn profiles_only_narrow_admission() {
+        // A top-level run carrying every seam: the widest set.
+        let reg = build_registry();
+        let all_seams = ["edit", "draft", "analyze", "workflow", "team", "create", "delete", "doc_admin"];
+        let full = reg.admitted_names(RunAudience::TopLevel, &all_seams);
+        // Full is the identity filter.
+        assert_eq!(profile_admitted(PROFILE_FULL, &full), full);
+        // Research: every write plugin is gone, research tools stay.
+        let research = profile_admitted(PROFILE_RESEARCH, &full);
+        for gone in ["edit_document", "create_document", "delete_document", "rename_document", "file_document", "draft_document", "run_workflow", "analyze_documents"] {
+            assert!(!research.iter().any(|n| n == gone), "research profile must exclude {gone}");
+        }
+        for kept in ["vault_search", "read_document", "web_research", "deep_research", "graph_query", "team_research"] {
+            assert!(research.iter().any(|n| n == kept), "research profile must keep {kept}");
+        }
+        // Drafting & files: draft + file ops stay; team/workflow/research-only go.
+        let drafting = profile_admitted(PROFILE_DRAFTING, &full);
+        for kept in ["draft_document", "edit_document", "create_document", "delete_document", "rename_document", "file_document", "read_document"] {
+            assert!(drafting.iter().any(|n| n == kept), "drafting profile must keep {kept}");
+        }
+        for gone in ["team_research", "run_workflow", "analyze_documents", "deep_research", "spawn_subagent", "web_research", "graph_query"] {
+            assert!(!drafting.iter().any(|n| n == gone), "drafting profile must exclude {gone}");
+        }
+        // A profile never widens: filtering a sub-agent's set can
+        // never produce a seam plugin.
+        let sub = reg.admitted_names(RunAudience::SubAgent, &all_seams);
+        for profile in [PROFILE_FULL, PROFILE_RESEARCH, PROFILE_DRAFTING] {
+            let narrowed = profile_admitted(profile, &sub);
+            assert!(narrowed.iter().all(|n| sub.contains(n)), "profile {profile} widened the sub-agent set");
+            assert!(narrowed.iter().all(|n| reg.subagent_may_use(n)), "profile {profile} granted a seam plugin to a sub-agent");
+        }
+        // Unknown keys normalize to full.
+        assert_eq!(normalize_profile(Some("nonsense")), PROFILE_FULL);
+        assert_eq!(normalize_profile(None), PROFILE_FULL);
+        assert_eq!(normalize_profile(Some("Research")), PROFILE_RESEARCH);
+    }
+
+    #[test]
+    fn attempt_events_are_recorded_but_excluded_from_the_projection() {
+        let events = vec![
+            SessionEvent::UserMessage { text: "find the deposit clause".to_string() },
+            SessionEvent::Attempt {
+                tool: "vault_search".to_string(),
+                message: "SECRET_ATTEMPT_MARKER upstream timeout".to_string(),
+            },
+            SessionEvent::AssistantMessage { text: "Found it.".to_string() },
+        ];
+        let ctx = derive_context(&events);
+        assert!(ctx.contains("find the deposit clause"));
+        assert!(ctx.contains("Found it."));
+        assert!(!ctx.contains("SECRET_ATTEMPT_MARKER"), "attempts must not pollute model context: {ctx}");
+        // …but the event itself is durable in the log.
+        assert_eq!(events.len(), 3);
     }
 }

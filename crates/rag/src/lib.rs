@@ -54,10 +54,11 @@ pub use tools::{
 };
 pub use harness::{
     compact_events, context_budget_chars, derive_context, extractive_summary, file_op_decided_line,
-    BudgetGuardHook, CitationCaptureHook, HarnessRegistry, HookPipeline, PluginManifest,
-    PostExecuteHook, PreExecuteHook, PromptAssembler, PromptSection, RunAudience, ScopeBehavior,
-    Seam, SessionEvent, ToolCallContext, ToolCallRecord, TraceRecordHook, WorkspaceScopeHook,
-    MCP_PLUGINS,
+    normalize_profile, profile_admitted, BudgetGuardHook, CitationCaptureHook, HarnessRegistry,
+    HookPipeline, PluginManifest, PostExecuteHook, PreExecuteHook, PromptAssembler, PromptSection,
+    RunAudience, ScopeBehavior, Seam, SessionEvent, ToolCallContext, ToolCallRecord,
+    TraceRecordHook, WorkspaceScopeHook, MCP_PLUGINS, PROFILE_DRAFTING, PROFILE_FULL,
+    PROFILE_RESEARCH,
 };
 pub use edits::{apply_edit, compute_diff, text_to_rtf, PassageDiff};
 pub use subagents::{

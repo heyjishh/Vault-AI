@@ -110,8 +110,17 @@ pub struct ChatThread {
     /// message-based context until new turns log events.
     #[serde(default)]
     pub events: Vec<legal_rag_rag::SessionEvent>,
+    /// Piece 92 — the thread's agent profile (`full` | `research`
+    /// | `drafting`): an admission filter over the harness
+    /// registry for every run in this thread.
+    #[serde(default = "default_profile")]
+    pub profile: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+fn default_profile() -> String {
+    "full".to_string()
 }
 
 /// A thread without its messages — the sidebar list row.
@@ -122,6 +131,9 @@ pub struct ChatThreadSummary {
     pub matter_id: Option<String>,
     pub title: String,
     pub message_count: usize,
+    /// Piece 92 — the thread's agent profile key.
+    #[serde(default = "default_profile")]
+    pub profile: String,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -132,6 +144,7 @@ impl From<&ChatThread> for ChatThreadSummary {
             matter_id: t.matter_id.clone(),
             title: t.title.clone(),
             message_count: t.messages.len(),
+            profile: t.profile.clone(),
             updated_at: t.updated_at,
         }
     }
@@ -145,6 +158,11 @@ struct ChatData {
 pub struct ChatStore {
     data: RwLock<ChatData>,
     path: PathBuf,
+    /// Piece 92 — in-flight run cancellation flags, keyed by
+    /// thread id. A flag exists only while a turn is executing;
+    /// the cancel endpoint sets it, the tool loop reads it
+    /// between steps.
+    cancels: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 fn cap_text(s: &str) -> String {
@@ -173,6 +191,7 @@ impl ChatStore {
         Self {
             data: RwLock::new(data),
             path,
+            cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -197,6 +216,7 @@ impl ChatStore {
             title: title_of(first_message),
             messages: Vec::new(),
             events: Vec::new(),
+            profile: default_profile(),
             created_at: now,
             updated_at: now,
         };
@@ -281,6 +301,91 @@ impl ChatStore {
         Some(out)
     }
 
+    /// Piece 92 — set a thread's agent profile (normalized by
+    /// the caller via the harness). Owner-checked.
+    pub fn set_profile(&self, owner_email: &str, thread_id: &str, profile: &str) -> Option<ChatThread> {
+        let mut data = self.data.write().unwrap();
+        let t = data
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id && t.owner_email == owner_email)?;
+        t.profile = profile.to_string();
+        t.updated_at = Utc::now();
+        let out = t.clone();
+        drop(data);
+        self.save();
+        Some(out)
+    }
+
+    /// Piece 92 — fork a thread: a new thread inheriting the
+    /// first `message_count` messages and the first `event_count`
+    /// session events (the caller computes the turn-aligned
+    /// event cut). The fork's context projection derives from
+    /// the copied log, exactly like the original's would.
+    pub fn fork(
+        &self,
+        owner_email: &str,
+        thread_id: &str,
+        message_count: usize,
+        event_count: usize,
+    ) -> Option<ChatThread> {
+        let now = Utc::now();
+        let mut data = self.data.write().unwrap();
+        let src = data
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id && t.owner_email == owner_email)?;
+        let forked = ChatThread {
+            id: legal_rag_common::new_id(),
+            owner_email: src.owner_email.clone(),
+            matter_id: src.matter_id.clone(),
+            title: format!("{} (fork)", src.title),
+            messages: src.messages.iter().take(message_count).cloned().collect(),
+            events: src.events.iter().take(event_count).cloned().collect(),
+            profile: src.profile.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        data.threads.push(forked.clone());
+        if data.threads.len() > THREADS_CAP {
+            let excess = data.threads.len() - THREADS_CAP;
+            data.threads.drain(0..excess);
+        }
+        drop(data);
+        self.save();
+        Some(forked)
+    }
+
+    /// Piece 92 — register the cancellation flag for a thread's
+    /// in-flight turn; the returned flag is handed to the tool
+    /// loop. Replaces any stale flag for the thread.
+    pub fn register_cancel(&self, thread_id: &str) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.cancels
+            .lock()
+            .unwrap()
+            .insert(thread_id.to_string(), flag.clone());
+        flag
+    }
+
+    /// Piece 92 — request cancellation of a thread's in-flight
+    /// turn. Returns true when a turn was actually in flight.
+    pub fn cancel(&self, thread_id: &str) -> bool {
+        match self.cancels.lock().unwrap().get(thread_id) {
+            Some(flag) => {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Piece 92 — clear a thread's cancellation flag when its
+    /// turn ends (called on every exit path of a turn).
+    pub fn clear_cancel(&self, thread_id: &str) {
+        self.cancels.lock().unwrap().remove(thread_id);
+    }
+
     /// One thread, owner-checked.
     pub fn get(&self, owner_email: &str, id: &str) -> Option<ChatThread> {
         let data = self.data.read().unwrap();
@@ -355,6 +460,72 @@ mod tests {
         // The thread survives a reload from disk.
         let s2 = ChatStore::load(s.path.clone());
         assert_eq!(s2.get("a@x.test", &t.id).unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn fork_inherits_a_prefix_and_diverges() {
+        use legal_rag_rag::SessionEvent as S;
+        let s = store();
+        let t = s.create("a@x.test", None, "first question");
+        let t = s.append("a@x.test", &t.id, ChatMessage::user("first question", vec![])).unwrap();
+        let t = s
+            .append(
+                "a@x.test",
+                &t.id,
+                ChatMessage::assistant("first answer", Some("r1".into()), 10, "finished", vec![], vec![], vec![]),
+            )
+            .unwrap();
+        let t = s.append("a@x.test", &t.id, ChatMessage::user("second question", vec![])).unwrap();
+        let _ = s.append(
+            "a@x.test",
+            &t.id,
+            ChatMessage::assistant("second answer", Some("r2".into()), 10, "finished", vec![], vec![], vec![]),
+        );
+        s.append_events(
+            "a@x.test",
+            &t.id,
+            vec![
+                S::UserMessage { text: "first question".into() },
+                S::TurnStart { goal: "first question".into() },
+                S::AssistantMessage { text: "first answer".into() },
+                S::TurnEnd { stopped: "finished".into() },
+                S::UserMessage { text: "second question".into() },
+                S::TurnStart { goal: "second question".into() },
+                S::AssistantMessage { text: "second answer".into() },
+                S::TurnEnd { stopped: "finished".into() },
+            ],
+        );
+        // Fork after the first turn: 2 messages, 4 events.
+        let forked = s.fork("a@x.test", &t.id, 2, 4).unwrap();
+        assert_ne!(forked.id, t.id);
+        assert_eq!(forked.messages.len(), 2);
+        assert_eq!(forked.events.len(), 4);
+        assert!(forked.title.ends_with("(fork)"));
+        let ctx = legal_rag_rag::derive_context(&forked.events);
+        assert!(ctx.contains("first question"), "{ctx}");
+        assert!(!ctx.contains("second question"), "the fork must not inherit later turns: {ctx}");
+        // The original is untouched; forks are owner-scoped.
+        assert_eq!(s.get("a@x.test", &t.id).unwrap().messages.len(), 4);
+        assert!(s.fork("b@x.test", &t.id, 2, 4).is_none());
+        // Profile persists and is inherited by the fork.
+        s.set_profile("a@x.test", &t.id, "research");
+        let forked2 = s.fork("a@x.test", &t.id, 2, 4).unwrap();
+        assert_eq!(forked2.profile, "research");
+        let s2 = ChatStore::load(s.path.clone());
+        assert_eq!(s2.get("a@x.test", &t.id).unwrap().profile, "research");
+    }
+
+    #[test]
+    fn cancel_flags_are_per_thread_and_clear() {
+        let s = store();
+        let t = s.create("a@x.test", None, "q");
+        assert!(!s.cancel(&t.id), "nothing in flight yet");
+        let flag = s.register_cancel(&t.id);
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(s.cancel(&t.id), "a turn is in flight");
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst), "the loop's flag is set");
+        s.clear_cancel(&t.id);
+        assert!(!s.cancel(&t.id), "cleared with the turn");
     }
 
     #[test]

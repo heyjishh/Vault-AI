@@ -652,6 +652,12 @@ pub struct ChatRequest {
     pub max_steps: Option<usize>,
     /// Estimated-token budget (Piece 80 semantics).
     pub max_tokens: Option<u64>,
+    /// Piece 92 — the agent profile for the thread (`full` |
+    /// `research` | `drafting`). When present it updates the
+    /// thread's persisted profile; when absent the thread's own
+    /// profile stands.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -682,6 +688,11 @@ struct Prepared {
     matter_id: Option<String>,
     terms: Vec<String>,
     budget: legal_rag_rag::RunBudget,
+    /// Piece 92 — the thread's agent profile key for this turn.
+    profile: String,
+    /// Piece 92 — the turn's cancellation flag (registered in
+    /// the store so the cancel endpoint can reach it).
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn prepare_turn(
@@ -924,6 +935,24 @@ fn prepare_turn(
         ],
     );
 
+    // Piece 92 — resolve the thread's agent profile: a profile
+    // in the request updates the thread's persisted profile;
+    // otherwise the thread's own profile stands.
+    let profile = match &body.profile {
+        Some(p) => {
+            let normalized = legal_rag_rag::normalize_profile(Some(p)).to_string();
+            if normalized != thread.profile {
+                state.agent_chats.set_profile(&user.email, &thread.id, &normalized);
+            }
+            normalized
+        }
+        None => legal_rag_rag::normalize_profile(Some(thread.profile.as_str())).to_string(),
+    };
+    // Piece 92 — register this turn's cancellation flag before
+    // anything runs, so the cancel endpoint can reach the turn
+    // from its first step.
+    let cancel = state.agent_chats.register_cancel(&thread.id);
+
     Ok(Prepared {
         thread_id: thread.id,
         user_message: message,
@@ -935,6 +964,8 @@ fn prepare_turn(
             max_steps: Some(body.max_steps.unwrap_or(12).clamp(1, 24)),
             max_tokens: body.max_tokens,
         },
+        profile,
+        cancel,
     })
 }
 
@@ -962,12 +993,24 @@ fn session_events_of(ev: &legal_rag_rag::ToolLoopEvent) -> Vec<legal_rag_rag::Se
             status,
             summary,
             ..
-        } => vec![S::ToolResult {
-            n: *n,
-            tool: tool.clone(),
-            status: status.clone(),
-            summary: summary.clone(),
-        }],
+        } => {
+            let mut out = vec![S::ToolResult {
+                n: *n,
+                tool: tool.clone(),
+                status: status.clone(),
+                summary: summary.clone(),
+            }];
+            // Piece 92 — failed attempts are durable attempt
+            // records: logged, but excluded from the context
+            // projection (derive_context skips Attempt events).
+            if status == "error" {
+                out.push(S::Attempt {
+                    tool: tool.clone(),
+                    message: summary.clone(),
+                });
+            }
+            out
+        }
         E::EditProposed { proposal } => {
             if proposal.kind == "edit" {
                 vec![S::ApprovalRequired {
@@ -1066,6 +1109,8 @@ async fn execute_turn(
             matter_id: prep.matter_id.clone(),
         })),
         allow_doc_admin: true,
+        profile: Some(prep.profile.clone()),
+        cancel: Some(prep.cancel.clone()),
     };
     let ctx = legal_rag_rag::ToolRunContext {
         scope_docs: prep.scope_docs.clone(),
@@ -1140,6 +1185,7 @@ async fn execute_turn(
             });
             state.agent_chats.append_events(&user.email, &prep.thread_id, log);
             state.agent_chats.append(&user.email, &prep.thread_id, message);
+            state.agent_chats.clear_cancel(&prep.thread_id);
             Ok(response)
         }
         Err(e) => {
@@ -1168,15 +1214,21 @@ async fn execute_turn(
                     Vec::new(),
                 ),
             );
-            // …and in the session log (Piece 88).
+            // …and in the session log (Piece 88), as an error
+            // plus a Piece 92 attempt record.
             let mut log = collected.lock().map(|v| v.clone()).unwrap_or_default();
             log.push(legal_rag_rag::SessionEvent::Error {
+                message: e.to_string(),
+            });
+            log.push(legal_rag_rag::SessionEvent::Attempt {
+                tool: String::new(),
                 message: e.to_string(),
             });
             log.push(legal_rag_rag::SessionEvent::TurnEnd {
                 stopped: "failed".to_string(),
             });
             state.agent_chats.append_events(&user.email, &prep.thread_id, log);
+            state.agent_chats.clear_cancel(&prep.thread_id);
             Err(e.into())
         }
     }
@@ -1279,6 +1331,82 @@ pub async fn get_thread(
         .get(&user.email, &id)
         .map(Json)
         .ok_or_else(|| not_found("chat thread not found"))
+}
+
+#[derive(Deserialize)]
+pub struct ForkRequest {
+    /// Fork after this many messages (1-based count of messages
+    /// to inherit; clamped to the thread's length). The inherited
+    /// session log is cut at the TurnEnd matching the last
+    /// inherited assistant message, so the fork's projection
+    /// derives from exactly the turns it inherits.
+    pub messages: usize,
+}
+
+/// POST /api/v1/agent/chat/threads/{id}/fork — Piece 92: fork a
+/// thread from a chosen message into a new thread that inherits
+/// the history (messages + session log) up to that point and
+/// then diverges.
+pub async fn fork_thread(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<ForkRequest>,
+) -> Result<Json<ChatThread>, ApiError> {
+    let src = state
+        .agent_chats
+        .get(&user.email, &id)
+        .ok_or_else(|| not_found("chat thread not found"))?;
+    let message_count = body.messages.clamp(1, src.messages.len().max(1));
+    // Turn-aligned event cut: inherit events through the TurnEnd
+    // of the last inherited assistant message. With no assistant
+    // message inherited, inherit no events — the fork's first
+    // turn backfills from its messages like a legacy thread.
+    let assistant_count = src
+        .messages
+        .iter()
+        .take(message_count)
+        .filter(|m| m.role == "assistant")
+        .count();
+    let mut event_count = 0usize;
+    if assistant_count > 0 {
+        let mut ends = 0usize;
+        event_count = src.events.len();
+        for (i, e) in src.events.iter().enumerate() {
+            if matches!(e, legal_rag_rag::SessionEvent::TurnEnd { .. }) {
+                ends += 1;
+                if ends == assistant_count {
+                    event_count = i + 1;
+                    break;
+                }
+            }
+        }
+    }
+    state
+        .agent_chats
+        .fork(&user.email, &id, message_count, event_count)
+        .map(Json)
+        .ok_or_else(|| not_found("chat thread not found"))
+}
+
+/// POST /api/v1/agent/chat/threads/{id}/cancel — Piece 92: stop
+/// the thread's in-flight turn. The loop halts between steps,
+/// the run is recorded as `cancelled`, and no proposal/write is
+/// left half-applied (proposals are only ever created whole, by
+/// completed tool calls).
+pub async fn cancel_thread(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // Owner check first — a cancel must never reach another
+    // user's run.
+    state
+        .agent_chats
+        .get(&user.email, &id)
+        .ok_or_else(|| not_found("chat thread not found"))?;
+    let in_flight = state.agent_chats.cancel(&id);
+    Ok(Json(serde_json::json!({ "thread_id": id, "cancel_requested": in_flight })))
 }
 
 #[cfg(test)]

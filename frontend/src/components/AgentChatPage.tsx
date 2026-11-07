@@ -169,6 +169,8 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
   const [thread, setThread] = useState<AgentChatThread | null>(null)
   const [input, setInput] = useState('')
   const [matterId, setMatterId] = useState('')
+  // Piece 92: the thread's agent profile (full | research | drafting).
+  const [profile, setProfile] = useState('full')
   const [refDocIds, setRefDocIds] = useState<string[]>([])
   const [attachOpen, setAttachOpen] = useState(false)
   const [live, setLive] = useState<LiveTurn | null>(null)
@@ -194,8 +196,26 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     const t = await ragApi.agentChatThread(id)
     setThread(t)
     setMatterId(t.matter_id ?? '')
+    setProfile(t.profile ?? 'full')
     setRefDocIds([])
     setSendError(null)
+  }
+
+  // Piece 92: fork the current thread after message `messageIndex`
+  // into a new thread that inherits the history up to that point.
+  async function forkFrom(messageIndex: number) {
+    if (!thread?.id || live) return
+    try {
+      const t = await ragApi.agentChatFork(thread.id, messageIndex + 1)
+      setThread(t)
+      setMatterId(t.matter_id ?? '')
+      setProfile(t.profile ?? 'full')
+      setRefDocIds([])
+      setThreadTick((x) => x + 1)
+      setSendError(null)
+    } catch (e) {
+      setSendError((e as Error).message)
+    }
   }
 
   function newChat() {
@@ -240,7 +260,7 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     let doneThreadId = ''
     try {
       await agentChatStream(
-        { message, thread_id: thread?.id || undefined, matter_id: matterId || undefined, doc_ids: refDocIds },
+        { message, thread_id: thread?.id || undefined, matter_id: matterId || undefined, doc_ids: refDocIds, profile },
         {
           onStatus: (m) => setLive((l) => (l ? { ...l, status: m } : l)),
           onToolCall: (n, tool, digest) =>
@@ -272,7 +292,10 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
       const reloadId = doneThreadId || thread?.id
       if (reloadId) {
         const t = await ragApi.agentChatThread(reloadId).catch(() => null)
-        if (t) setThread(t)
+        if (t) {
+          setThread(t)
+          setProfile(t.profile ?? 'full')
+        }
       }
       onTurnDone?.()
     }
@@ -338,6 +361,18 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
           {m.stopped && m.stopped !== 'finished' ? `Stopped: ${m.stopped} · ` : ''}
           {(m.tokens ?? 0) > 0 ? `~${(m.tokens ?? 0).toLocaleString()} tokens billed` : ''}
           {m.run_id ? ` · run ${m.run_id.slice(0, 8)}` : ''}
+          {thread?.id && (
+            <>
+              {' · '}
+              <button
+                onClick={() => void forkFrom(i)}
+                className="underline underline-offset-2 hover:text-stone-600 dark:hover:text-stone-200"
+                title="Fork a new thread inheriting the conversation up to this message"
+              >
+                Fork from here
+              </button>
+            </>
+          )}
         </p>
       </div>
     )
@@ -490,6 +525,17 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
                     <option key={m.id} value={m.id}>{m.title}</option>
                   ))}
                 </select>
+                <select
+                  value={profile}
+                  onChange={(e) => setProfile(e.target.value)}
+                  className="rounded-lex border border-stone-300 dark:border-white/10 px-2 py-1.5 text-meta2 bg-white dark:bg-[#0a1a12] outline-none focus:border-ink max-w-[170px]"
+                  aria-label="Agent profile"
+                  title="Agent profile: Full (all tools), Research (read-only — no file changes), Drafting & files (drafting and file operations). A profile only ever narrows what the agent may do in this thread."
+                >
+                  <option value="full">Full</option>
+                  <option value="research">Research</option>
+                  <option value="drafting">Drafting &amp; files</option>
+                </select>
                 <button
                   onClick={() => setAttachOpen((o) => !o)}
                   className="flex items-center gap-1.5 rounded-lex border border-stone-300 dark:border-white/10 px-2.5 py-1.5 text-meta2 text-stone-600 dark:text-stone-300"
@@ -499,7 +545,13 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
               </div>
               {live ? (
                 <button
-                  onClick={() => abortRef.current?.abort()}
+                  onClick={() => {
+                    // Piece 92: Stop cancels the run server-side
+                    // (the loop halts between steps and the run is
+                    // recorded as cancelled), not just the stream.
+                    if (thread?.id) void ragApi.agentChatCancel(thread.id).catch(() => undefined)
+                    abortRef.current?.abort()
+                  }}
                   className="flex items-center gap-2 rounded-lex border border-stone-300 dark:border-white/10 px-4 py-2 text-meta2 font-medium text-stone-600 dark:text-stone-300"
                 >
                   <Square size={13} /> Stop
