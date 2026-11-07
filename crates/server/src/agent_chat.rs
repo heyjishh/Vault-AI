@@ -257,6 +257,30 @@ impl ChatStore {
         Some(out)
     }
 
+    /// Piece 91 — replace a thread's whole session log (context
+    /// compaction persists the folded log so the thread stays
+    /// bounded; the fold itself is computed by
+    /// `legal_rag_rag::compact_events`). Owner-checked like every
+    /// other store operation.
+    pub fn replace_events(
+        &self,
+        owner_email: &str,
+        thread_id: &str,
+        events: Vec<legal_rag_rag::SessionEvent>,
+    ) -> Option<ChatThread> {
+        let mut data = self.data.write().unwrap();
+        let t = data
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id && t.owner_email == owner_email)?;
+        t.events = events;
+        t.updated_at = Utc::now();
+        let out = t.clone();
+        drop(data);
+        self.save();
+        Some(out)
+    }
+
     /// One thread, owner-checked.
     pub fn get(&self, owner_email: &str, id: &str) -> Option<ChatThread> {
         let data = self.data.read().unwrap();

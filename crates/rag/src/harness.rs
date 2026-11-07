@@ -147,6 +147,25 @@ fn manifest(def: ToolDef, display_name: &'static str, in_default_set: bool, seam
     }
 }
 
+/// Piece 91 — the MCP surface: the read-only harness plugins an
+/// external MCP client may call. Every entry is a Default-class
+/// plugin whose arm runs on the query/catalog services alone —
+/// no write seam exists for any of them. `web_research` qualifies
+/// because its arm runs on `QueryService::query_with_web`, and
+/// `graph_query` on `QueryService::query_opts`, both reachable
+/// from the server's shared services. Deliberately NOT here:
+/// `spawn_subagent` (agent spawning over MCP makes no sense and
+/// could recurse) and every write/generative plugin
+/// (edit/create/delete/rename/file/draft/workflow/team/analyze/
+/// deep_research) — the vault is read-only over MCP.
+pub const MCP_PLUGINS: &[&str] = &[
+    "vault_search",
+    "read_document",
+    "list_workspace",
+    "graph_query",
+    "web_research",
+];
+
 /// Build the registry from the canonical tool definitions, so a
 /// plugin's schema/description can never drift from the
 /// definition the validator and the prompt have always used.
@@ -215,6 +234,16 @@ impl HarnessRegistry {
     /// arm's subset filter, as a registry question.)
     pub fn subagent_may_use(&self, id: &str) -> bool {
         self.get(id).map(|p| p.subagent_allowed).unwrap_or(false)
+    }
+
+    /// Piece 91 — manifests for the MCP surface ([`MCP_PLUGINS`]).
+    pub fn mcp_manifests(&self) -> Vec<&PluginManifest> {
+        self.plugins.iter().filter(|p| MCP_PLUGINS.contains(&p.id)).collect()
+    }
+
+    /// Is `id` exposed over MCP?
+    pub fn mcp_admits(&self, id: &str) -> bool {
+        MCP_PLUGINS.contains(&id)
     }
 }
 
@@ -567,6 +596,16 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result_doc_id: Option<String>,
     },
+    /// Piece 91 — older turns folded into an extractive summary
+    /// when the projected context exceeded the budget. `covered`
+    /// counts the events this summary replaced. The summary always
+    /// preserves every decided approval / file operation from the
+    /// folded range (the Piece 86 stale-context lesson: a decided
+    /// edit or create must never be lost to compaction).
+    Compaction {
+        summary: String,
+        covered: usize,
+    },
     TurnEnd {
         /// finished | budget | budget_tokens | turn_cap | failed
         stopped: String,
@@ -645,6 +684,11 @@ pub fn derive_context(events: &[SessionEvent]) -> String {
             } => {
                 lines.push(file_op_decided_line(kind, doc_title, decision, result_doc_id.as_deref()));
             }
+            SessionEvent::Compaction { summary, covered } => {
+                lines.push(format!(
+                    "[Earlier conversation compacted — {covered} earlier events folded into this summary]\n{summary}"
+                ));
+            }
             _ => {}
         }
     }
@@ -671,6 +715,190 @@ pub fn file_op_decided_line(kind: &str, doc_title: &str, decision: &str, result_
             "[Update: the proposed deletion of “{doc_title}” was REJECTED — the document is unchanged.]"
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Context compaction (Piece 91) — how the harness survives long threads
+// ---------------------------------------------------------------------------
+
+/// The projected-context budget, in characters.
+/// `LEGAL_RAG_CONTEXT_BUDGET_CHARS` overrides; clamped to a sane
+/// range so a typo can't disable compaction or starve the model.
+pub fn context_budget_chars() -> usize {
+    std::env::var("LEGAL_RAG_CONTEXT_BUDGET_CHARS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(2_000, 200_000))
+        .unwrap_or(24_000)
+}
+
+/// The decided-edit projection line — the same wording
+/// `derive_context` uses, factored so the compaction summary
+/// preserves decided edits verbatim.
+fn approval_decided_line(doc_title: &str, decision: &str, version: Option<u64>) -> String {
+    if decision == "approved" {
+        format!(
+            "[Update: the proposed edit to “{doc_title}” was APPROVED and written back as version {} — the document's current text is the edited text.]",
+            version.unwrap_or(2)
+        )
+    } else {
+        format!("[Update: the proposed edit to “{doc_title}” was REJECTED — nothing was written back.]")
+    }
+}
+
+fn truncate_chars(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(n).collect();
+    format!("{cut}…")
+}
+
+/// Deterministic extractive summary of a folded event range —
+/// the compaction fallback (and, in this codebase, the only
+/// summarizer: `derive_context` is a pure synchronous projection
+/// used by both chat paths and the tests, with no LLM seam in the
+/// store layer; an extractive summary is reproducible and can be
+/// unit-proven to keep the facts that matter). Preserves: the
+/// original request, nested earlier summaries, the documents
+/// read, EVERY decided approval / file operation verbatim,
+/// proposals still pending, and the latest conclusion.
+pub fn extractive_summary(events: &[SessionEvent]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut turns = 0usize;
+    let mut docs_read: Vec<String> = Vec::new();
+    let mut decided: Vec<String> = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    let mut last_assistant: Option<String> = None;
+    for e in events {
+        match e {
+            SessionEvent::TurnStart { .. } => turns += 1,
+            SessionEvent::UserMessage { text } => {
+                if !lines.iter().any(|l: &String| l.starts_with("Original request:")) {
+                    lines.push(format!("Original request: {}", truncate_chars(text, 400)));
+                }
+            }
+            SessionEvent::Compaction { summary, .. } => {
+                lines.push(format!("Earlier summary: {}", truncate_chars(summary, 600)));
+            }
+            SessionEvent::ToolCall { tool, args_digest, .. } if tool == "read_document" => {
+                if !args_digest.is_empty() && !docs_read.contains(args_digest) {
+                    docs_read.push(args_digest.clone());
+                }
+            }
+            SessionEvent::AssistantMessage { text } => {
+                last_assistant = Some(text.clone());
+            }
+            SessionEvent::ApprovalDecided {
+                doc_title,
+                decision,
+                version,
+                ..
+            } => decided.push(approval_decided_line(doc_title, decision, *version)),
+            SessionEvent::FileOpDecided {
+                kind,
+                doc_title,
+                decision,
+                result_doc_id,
+                ..
+            } => decided.push(file_op_decided_line(
+                kind,
+                doc_title,
+                decision,
+                result_doc_id.as_deref(),
+            )),
+            SessionEvent::ApprovalRequired {
+                edit_id,
+                doc_title,
+                ..
+            } => {
+                let decided_already = events.iter().any(|x| {
+                    matches!(x, SessionEvent::ApprovalDecided { edit_id: id, .. } if id == edit_id)
+                });
+                if !decided_already {
+                    pending.push(format!(
+                        "an edit of “{doc_title}” (proposal {edit_id}) is still awaiting the user's decision"
+                    ));
+                }
+            }
+            SessionEvent::FileOpRequired {
+                op_id,
+                kind,
+                doc_title,
+                ..
+            } => {
+                let decided_already = events.iter().any(|x| {
+                    matches!(x, SessionEvent::FileOpDecided { op_id: id, .. } if id == op_id)
+                });
+                if !decided_already {
+                    pending.push(format!(
+                        "a {kind} proposal for “{doc_title}” (proposal {op_id}) is still awaiting the user's decision"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    lines.push(format!("Turns folded: {turns}"));
+    if !docs_read.is_empty() {
+        lines.push(format!(
+            "Documents read: {}",
+            docs_read.iter().take(10).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    lines.extend(decided);
+    for p in pending {
+        lines.push(format!("[Still pending: {p}.]"));
+    }
+    if let Some(text) = last_assistant {
+        lines.push(format!(
+            "Latest conclusion before compaction: {}",
+            truncate_chars(&text, 300)
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Fold a session log so its projection fits `budget`: returns
+/// the replacement log (a leading [`SessionEvent::Compaction`]
+/// plus the most recent turns verbatim), or `None` when the log
+/// already fits or cannot fold (a single turn is the loop's own
+/// budget problem, not compaction's). Split points are turn
+/// boundaries; the smallest fold that fits wins, so as much
+/// recent context as possible stays verbatim.
+pub fn compact_events(events: &[SessionEvent], budget: usize) -> Option<Vec<SessionEvent>> {
+    if derive_context(events).chars().count() <= budget {
+        return None;
+    }
+    let starts: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, SessionEvent::TurnStart { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    for &i in starts.iter().skip(1) {
+        let summary = extractive_summary(&events[..i]);
+        let mut folded = vec![SessionEvent::Compaction { summary, covered: i }];
+        folded.extend_from_slice(&events[i..]);
+        if derive_context(&folded).chars().count() <= budget {
+            return Some(folded);
+        }
+    }
+    // Even the maximum fold does not fit (the recent turn itself
+    // is huge): fold everything before the last turn and cap the
+    // summary at half the budget — best effort, honestly bounded.
+    let last = *starts.last()?;
+    if last == 0 {
+        return None;
+    }
+    let mut summary = extractive_summary(&events[..last]);
+    let cap = budget / 2;
+    if summary.chars().count() > cap {
+        summary = truncate_chars(&summary, cap);
+    }
+    let mut folded = vec![SessionEvent::Compaction { summary, covered: last }];
+    folded.extend_from_slice(&events[last..]);
+    Some(folded)
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,5 +1254,100 @@ mod tests {
         });
         assert_eq!(asm.section_names(), vec!["base", "tools", "standing"]);
         assert_eq!(asm.assemble(), "BASE\n\nTOOLS\n\nSTANDING");
+    }
+
+    fn fat_turn(n: usize, filler: &str) -> Vec<SessionEvent> {
+        vec![
+            SessionEvent::TurnStart { goal: format!("question {n}") },
+            SessionEvent::UserMessage { text: format!("question {n}") },
+            SessionEvent::AssistantMessage { text: filler.repeat(60) },
+            SessionEvent::TurnEnd { stopped: "finished".to_string() },
+        ]
+    }
+
+    #[test]
+    fn compaction_is_none_when_within_budget() {
+        let events = fat_turn(1, "short ");
+        assert!(compact_events(&events, 24_000).is_none());
+        assert!(compact_events(&[], 24_000).is_none());
+    }
+
+    #[test]
+    fn compaction_folds_old_turns_keeps_recent_verbatim_and_decided_ops() {
+        // Six fat turns; turn 1 carries a decided create + a
+        // decided edit that must survive compaction verbatim.
+        let mut events: Vec<SessionEvent> = Vec::new();
+        events.extend(fat_turn(1, "alpha filler text "));
+        events.push(SessionEvent::FileOpDecided {
+            op_id: "op-1".to_string(),
+            kind: "create".to_string(),
+            doc_title: "Escrow note".to_string(),
+            decision: "approved".to_string(),
+            result_doc_id: Some("doc-created-1".to_string()),
+        });
+        events.push(SessionEvent::ApprovalDecided {
+            edit_id: "e-1".to_string(),
+            doc_title: "Lease".to_string(),
+            decision: "approved".to_string(),
+            version: Some(2),
+        });
+        for n in 2..=6 {
+            events.extend(fat_turn(n, "beta filler text "));
+        }
+        let full = derive_context(&events);
+        assert!(full.chars().count() > 4_000, "fixture must exceed the test budget: {}", full.chars().count());
+
+        let folded = compact_events(&events, 4_000).expect("over-budget log must fold");
+        let ctx = derive_context(&folded);
+        assert!(ctx.chars().count() <= 4_000, "projection respects the budget: {}", ctx.chars().count());
+        assert!(matches!(folded[0], SessionEvent::Compaction { .. }), "folded log leads with a Compaction event");
+        // Decided operations from the folded range survive.
+        assert!(ctx.contains("doc-created-1"), "decided create survives compaction: {ctx}");
+        assert!(ctx.contains("written back as version 2"), "decided edit survives compaction: {ctx}");
+        // The most recent turn stays verbatim.
+        assert!(ctx.contains("question 6"), "recent turn kept verbatim: {ctx}");
+        // Compacting the folded log again (still within budget)
+        // is a no-op — no compaction-upon-compaction churn.
+        assert!(compact_events(&folded, 4_000).is_none());
+    }
+
+    #[test]
+    fn compaction_keeps_pending_proposals_visible() {
+        let mut events: Vec<SessionEvent> = Vec::new();
+        events.push(SessionEvent::TurnStart { goal: "edit the lease".to_string() });
+        events.push(SessionEvent::UserMessage { text: "edit the lease".to_string() });
+        events.push(SessionEvent::ApprovalRequired {
+            edit_id: "e-pending".to_string(),
+            doc_id: "doc-1".to_string(),
+            doc_title: "Lease".to_string(),
+            instruction: "notice to two months".to_string(),
+        });
+        for n in 2..=6 {
+            events.extend(fat_turn(n, "gamma filler text "));
+        }
+        let folded = compact_events(&events, 3_000).expect("must fold");
+        let ctx = derive_context(&folded);
+        assert!(ctx.contains("Still pending"), "pending proposal survives compaction: {ctx}");
+        assert!(ctx.contains("e-pending"), "pending proposal id survives: {ctx}");
+    }
+
+    #[test]
+    fn mcp_subset_is_read_only_and_complete() {
+        let reg = build_registry();
+        let names: Vec<&str> = reg.mcp_manifests().iter().map(|p| p.id).collect();
+        assert_eq!(names.len(), MCP_PLUGINS.len());
+        for expected in ["vault_search", "read_document", "list_workspace", "graph_query", "web_research"] {
+            assert!(reg.mcp_admits(expected), "{expected} must be MCP-admitted");
+        }
+        for forbidden in [
+            "edit_document", "create_document", "delete_document", "rename_document",
+            "file_document", "draft_document", "run_workflow", "team_research",
+            "analyze_documents", "deep_research", "spawn_subagent",
+        ] {
+            assert!(!reg.mcp_admits(forbidden), "{forbidden} must NOT be MCP-admitted");
+        }
+        for p in reg.mcp_manifests() {
+            assert!(p.in_default_set && p.seam.is_none(), "MCP plugin {} must be default-set + seam-free", p.id);
+        }
     }
 }

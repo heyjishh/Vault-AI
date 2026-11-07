@@ -1191,6 +1191,59 @@ impl ToolAgent {
         self.run_inner(goal, plan, ctx, budget, allowed, 0, &hooks).await
     }
 
+    /// Piece 91 — execute ONE tool call outside the agent loop,
+    /// through the same hook pipeline the loop uses (schema →
+    /// budget → scope pre-hooks; trace + citation post-hooks).
+    /// This is the MCP server's execution path. Admission is
+    /// enforced HERE, at execution level: only the read-only MCP
+    /// subset ([`crate::harness::MCP_PLUGINS`]) may run, and the
+    /// hooks are the defaults — no write seam is attached, so a
+    /// write plugin could not execute even if it were named.
+    /// Like every executor path, failures come back as an `error`
+    /// outcome; this never returns Err.
+    pub async fn execute_single(&self, tool: &str, args: Value) -> SingleCallOutcome {
+        let started = Instant::now();
+        if !crate::harness::registry().mcp_admits(tool) {
+            let msg = format!(
+                "tool '{tool}' is not exposed for single-call execution — the MCP surface serves only the read-only harness plugins ({}).",
+                crate::harness::MCP_PLUGINS.join(", ")
+            );
+            let mut out = CallOutcome {
+                tool: tool.to_string(),
+                args_digest: args_digest(tool, &args),
+                status: "error".to_string(),
+                error: Some(msg.clone()),
+                result_text: format!("ERROR: {msg}"),
+                result_chars: 0,
+                tokens_estimate: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+                citations: Vec::new(),
+                proposals: Vec::new(),
+                child: None,
+                drafts: Vec::new(),
+            };
+            out.result_chars = out.result_text.chars().count();
+            return out.into();
+        }
+        let ctx = ToolRunContext {
+            scope_docs: None,
+            terms: Vec::new(),
+            citator: crate::query::CitatorContext::default(),
+        };
+        let call = ToolCallReq { tool: tool.to_string(), args };
+        self.execute_call(
+            &call,
+            &ctx,
+            RunBudget { max_steps: Some(1), max_tokens: None },
+            0,
+            0,
+            0,
+            &ToolRunHooks::default(),
+        )
+        .await
+        .into()
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_inner(
         &self,
@@ -2158,6 +2211,35 @@ struct CallOutcome {
     child: Option<ToolChildSummary>,
     proposals: Vec<EditProposalInfo>,
     drafts: Vec<DraftInfo>,
+}
+
+/// Piece 91 — the public result of [`ToolAgent::execute_single`]
+/// (the MCP server's execution path); the loop's internal
+/// `CallOutcome` stays private to this module.
+#[derive(Debug, Clone, Serialize)]
+pub struct SingleCallOutcome {
+    pub tool: String,
+    /// ok | error
+    pub status: String,
+    pub error: Option<String>,
+    pub result_text: String,
+    pub duration_ms: u64,
+    pub tokens_estimate: u64,
+    pub citations: Vec<Citation>,
+}
+
+impl From<CallOutcome> for SingleCallOutcome {
+    fn from(out: CallOutcome) -> Self {
+        Self {
+            tool: out.tool,
+            status: out.status,
+            error: out.error,
+            result_text: out.result_text,
+            duration_ms: out.duration_ms,
+            tokens_estimate: out.tokens_estimate,
+            citations: out.citations,
+        }
+    }
 }
 
 
@@ -3234,6 +3316,31 @@ mod tests {
             .execute_call(&call("rename_document", json!({ "doc_id": "doc-a", "new_title": "In scope" })), &ctx, RunBudget::default(), 0, 0, 0, &hooks)
             .await;
         assert_eq!(out.status, "ok", "{}", out.result_text);
+    }
+
+    // -- Piece 91: single-call execution (the MCP path) ----------------------
+
+    #[tokio::test]
+    async fn execute_single_runs_the_mcp_subset_and_refuses_everything_else() {
+        let agent = agent_with(vec![]);
+        // A read-only plugin executes through the hook pipeline.
+        let out = agent.execute_single("read_document", json!({ "doc_id": "doc-a" })).await;
+        assert_eq!(out.status, "ok", "{}", out.result_text);
+        assert!(out.result_text.contains("security deposit"), "{}", out.result_text);
+        let out = agent.execute_single("list_workspace", json!({})).await;
+        assert_eq!(out.status, "ok", "{}", out.result_text);
+        // Schema validation is the pipeline's, not a re-implementation:
+        // a missing required argument is rejected pre-execution.
+        let out = agent.execute_single("read_document", json!({})).await;
+        assert_eq!(out.status, "error");
+        assert!(out.result_text.contains("doc_id"), "{}", out.result_text);
+        // Write + spawn + generative plugins are refused at
+        // execution level, before any arm runs.
+        for tool in ["edit_document", "create_document", "delete_document", "spawn_subagent", "deep_research"] {
+            let out = agent.execute_single(tool, json!({ "doc_id": "doc-a", "query": "x", "question": "x" })).await;
+            assert_eq!(out.status, "error", "{tool} must be refused");
+            assert!(out.result_text.contains("not exposed"), "{tool}: {}", out.result_text);
+        }
     }
 
     struct RejectVaultHook;

@@ -1,8 +1,19 @@
 //! `/mcp` — Model Context Protocol server (streamable-HTTP style,
 //! single POST endpoint, JSON-RPC 2.0). Exposes the vault to external
-//! MCP clients (Claude, IDEs, other agents) through three tools:
-//! `search_vault` (retrieval only), `list_documents`, and `ask`
-//! (grounded answer with citations).
+//! MCP clients (Claude, IDEs, other agents).
+//!
+//! Piece 91 — the MCP server serves HARNESS PLUGINS, not
+//! hand-written tools: `tools/list` is generated from the harness
+//! registry's MCP subset ([`legal_rag_rag::MCP_PLUGINS`] —
+//! `vault_search`, `read_document`, `list_workspace`,
+//! `graph_query`, `web_research`), and every `tools/call` executes
+//! through the same registry admission + hook pipeline the agent
+//! loop uses (`ToolAgent::execute_single`: schema → budget → scope
+//! pre-hooks, trace + citation post-hooks). The subset is
+//! read-only by construction: every write/generative plugin
+//! (edit/create/delete/rename/file/draft/workflow/team/analyze/
+//! deep_research) and `spawn_subagent` are deliberately NOT
+//! exposed over MCP.
 //!
 //! Auth: the caller's normal bearer token (AuthUser) — an MCP client
 //! connects as a user and inherits exactly that user's access, quota
@@ -11,7 +22,6 @@
 use axum::extract::State;
 use axum::Json;
 use legal_rag_auth::{AdminUser, AuthUser};
-use legal_rag_rag::QueryMode;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -22,53 +32,30 @@ pub fn mcp_enabled() -> bool {
     std::env::var("LEGAL_RAG_MCP").map(|v| v != "0").unwrap_or(true)
 }
 
-const TOOLS: &[(&str, &str)] = &[
-    (
-        "search_vault",
-        "Search the Juris Vault AI corpus and return the top matching passages (chunk id, document, score, text). Retrieval only — no generated answer.",
-    ),
-    (
-        "list_documents",
-        "List the documents in the vault (id, title, chunk count).",
-    ),
-    (
-        "ask",
-        "Ask a legal question and get a grounded answer with citations from the vault corpus.",
-    ),
-];
-
+/// The MCP tool list, generated from the harness registry so a
+/// plugin's name/description/schema can never drift between the
+/// agent loop and the MCP surface.
 fn tool_defs() -> Value {
-    json!([
-        {
-            "name": "search_vault",
-            "description": TOOLS[0].1,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "top_k": { "type": "integer", "minimum": 1, "maximum": 20 }
-                },
-                "required": ["query"]
-            }
-        },
-        {
-            "name": "list_documents",
-            "description": TOOLS[1].1,
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "ask",
-            "description": TOOLS[2].1,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "question": { "type": "string" },
-                    "top_k": { "type": "integer", "minimum": 1, "maximum": 20 }
-                },
-                "required": ["question"]
-            }
-        }
-    ])
+    let defs: Vec<Value> = legal_rag_rag::harness::registry()
+        .mcp_manifests()
+        .iter()
+        .map(|p| {
+            json!({
+                "name": p.id,
+                "description": p.description,
+                "inputSchema": p.input_schema,
+            })
+        })
+        .collect();
+    Value::Array(defs)
+}
+
+fn tool_summaries() -> Vec<Value> {
+    legal_rag_rag::harness::registry()
+        .mcp_manifests()
+        .iter()
+        .map(|p| json!({ "name": p.id, "description": p.description }))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -135,70 +122,41 @@ pub async fn handle(
     result.map(Json)
 }
 
+/// Execute one MCP tool call through the harness. Admission is
+/// enforced inside `ToolAgent::execute_single` (the read-only MCP
+/// subset, execution level); the outcome's trace facts are logged
+/// here, and the pipeline's own trace/citation post-hooks have
+/// already observed the call.
 async fn call_tool(
     state: &AppState,
     user_id: &str,
     name: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    match name {
-        "search_vault" => {
-            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            if query.trim().is_empty() {
-                return Err("query is empty".to_string());
-            }
-            let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
-            let report = state
-                .query
-                .hit_test(query.trim(), top_k.clamp(1, 20))
-                .await
-                .map_err(|e| e.to_string())?;
-            let hits = report
-                .stages
-                .last()
-                .map(|s| {
-                    s.hits
-                        .iter()
-                        .map(|h| {
-                            json!({
-                                "chunk_id": h.chunk_id,
-                                "doc_id": h.doc_id,
-                                "doc_title": h.doc_title,
-                                "score": h.score,
-                                "text": h.snippet,
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            Ok(json!({ "query": query, "hits": hits }))
-        }
-        "list_documents" => {
-            let docs = state
-                .rag
-                .list_documents()
-                .into_iter()
-                .map(|d| json!({ "id": d.id, "title": d.title, "chunks": d.chunks }))
-                .collect::<Vec<_>>();
-            Ok(json!({ "documents": docs }))
-        }
-        "ask" => {
-            let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("");
-            if question.trim().is_empty() {
-                return Err("question is empty".to_string());
-            }
-            crate::routes::billing::ensure_quota(state, user_id)
-                .map_err(|e| e.0.to_string())?;
-            let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-            let answer = state
-                .query
-                .query(question.trim(), QueryMode::Mix, top_k.clamp(1, 20), legal_rag_rag::CitatorContext::default())
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(&answer).unwrap_or(json!({})))
-        }
-        other => Err(format!("unknown tool: {other}")),
+    if !legal_rag_rag::harness::registry().mcp_admits(name) {
+        return Err(format!(
+            "tool '{name}' is not exposed over MCP — the MCP surface serves only the read-only harness plugins ({})",
+            legal_rag_rag::MCP_PLUGINS.join(", ")
+        ));
     }
+    crate::routes::billing::ensure_quota(state, user_id).map_err(|e| e.0.to_string())?;
+    let out = state.tool_agent.execute_single(name, args.clone()).await;
+    tracing::info!(
+        tool = name,
+        status = %out.status,
+        duration_ms = out.duration_ms,
+        citations = out.citations.len(),
+        "mcp harness tool call"
+    );
+    if out.status == "error" {
+        return Err(out.error.clone().unwrap_or_else(|| out.result_text.clone()));
+    }
+    Ok(json!({
+        "tool": name,
+        "status": out.status,
+        "result": out.result_text,
+        "citations": serde_json::to_value(&out.citations).unwrap_or(json!([])),
+    }))
 }
 
 /// GET /mcp — connection info for humans and the admin panel.
@@ -209,7 +167,8 @@ pub async fn info() -> Json<Value> {
         "endpoint": "/mcp",
         "enabled": mcp_enabled(),
         "auth": "Bearer token (the user's normal API token)",
-        "tools": TOOLS.iter().map(|(n, d)| json!({ "name": n, "description": d })).collect::<Vec<_>>(),
+        "surface": "harness plugins (read-only subset); write plugins are not exposed over MCP",
+        "tools": tool_summaries(),
     }))
 }
 
@@ -223,6 +182,7 @@ pub async fn admin_info(
         "endpoint": "/mcp",
         "transport": "streamable-http",
         "protocol_version": "2024-11-05",
-        "tools": TOOLS.iter().map(|(n, d)| json!({ "name": n, "description": d })).collect::<Vec<_>>(),
+        "surface": "harness plugins (read-only subset)",
+        "tools": tool_summaries(),
     }))
 }

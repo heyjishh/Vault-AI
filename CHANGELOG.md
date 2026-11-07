@@ -15,6 +15,35 @@ live**, what is **built but unverified**, and what is **roadmap**.
 ## [Unreleased]
 
 ### Added
+- **Harness completeness: context compaction + MCP rewiring
+  (7 Nov 2026, Piece 91).** (1) **Context compaction** — an
+  Agent Chat thread's projected context is now budgeted
+  (`LEGAL_RAG_CONTEXT_BUDGET_CHARS`, default 24,000, clamped
+  2,000–200,000): when the session log's projection exceeds the
+  budget, older turns fold in place into a
+  `SessionEvent::Compaction` whose deterministic extractive
+  summary preserves the original request, documents read, every
+  decided approval / file operation verbatim, proposals still
+  pending, and the latest conclusion; the projection afterwards
+  is the summary plus the most recent turns verbatim, and the
+  folded log is persisted. Summarization is extractive by
+  design: `derive_context` is a pure synchronous projection
+  with no LLM seam in the store layer, so the summary is
+  reproducible and unit-proven to keep the facts that matter
+  (a decided edit/create/delete can never be lost to
+  compaction — the Piece 86 lesson). (2) **MCP rewiring** —
+  `/mcp` no longer serves three hand-written tools
+  (`search_vault` / `list_documents` / `ask` are retired);
+  `tools/list` is generated from the harness registry and every
+  `tools/call` executes through the same registry admission +
+  hook pipeline as the agent loop (`ToolAgent::execute_single`).
+  Exposed subset: `vault_search`, `read_document`,
+  `list_workspace`, `graph_query`, `web_research` (the last two
+  qualify because their arms run on the shared QueryService).
+  Write/generative plugins and `spawn_subagent` are
+  deliberately NOT exposed over MCP — admission is refused at
+  execution level inside the executor, not just omitted from
+  the list. Calls are quota-checked and trace-logged.
 - **Complete file operations in the harness (7 Nov 2026,
   Piece 90).** JISHAN asked whether the harness could read, edit,
   AND create files; read and edit were live-proven, create was

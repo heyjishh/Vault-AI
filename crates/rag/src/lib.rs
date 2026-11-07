@@ -48,15 +48,16 @@ pub use orchestrator::{AgentStepTrace, AutonomousAgent, AutonomousRun, PlannedSt
 pub use tools::{
     all_tool_names, chat_tool_names, tool_defs, validate_tool_args, AnalysisInfo, CreateProposer,
     DeleteProposer, DocAdmin, DocCatalog, DocListEntry, DocumentAnalyzer, DraftGenerator, DraftInfo,
-    EditProposalInfo, EditProposer, TeamResearcher, TeamRunInfo, ToolAgent, ToolChildSummary,
+    EditProposalInfo, EditProposer, SingleCallOutcome, TeamResearcher, TeamRunInfo, ToolAgent, ToolChildSummary,
     ToolDef, ToolEventSink, ToolLoopEvent, ToolRun, ToolRunContext, ToolRunHooks, ToolTraceEntry,
     WorkflowInfo, WorkflowRunner,
 };
 pub use harness::{
-    derive_context, file_op_decided_line, BudgetGuardHook, CitationCaptureHook, HarnessRegistry,
-    HookPipeline, PluginManifest, PostExecuteHook, PreExecuteHook, PromptAssembler, PromptSection,
-    RunAudience, ScopeBehavior, Seam, SessionEvent, ToolCallContext, ToolCallRecord,
-    TraceRecordHook, WorkspaceScopeHook,
+    compact_events, context_budget_chars, derive_context, extractive_summary, file_op_decided_line,
+    BudgetGuardHook, CitationCaptureHook, HarnessRegistry, HookPipeline, PluginManifest,
+    PostExecuteHook, PreExecuteHook, PromptAssembler, PromptSection, RunAudience, ScopeBehavior,
+    Seam, SessionEvent, ToolCallContext, ToolCallRecord, TraceRecordHook, WorkspaceScopeHook,
+    MCP_PLUGINS,
 };
 pub use edits::{apply_edit, compute_diff, text_to_rtf, PassageDiff};
 pub use subagents::{

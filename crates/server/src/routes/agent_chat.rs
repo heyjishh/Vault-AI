@@ -821,6 +821,20 @@ fn prepare_turn(
             }
         }
     }
+    // Piece 91 — context compaction: when the log's projection
+    // exceeds the budget, fold older turns into a Compaction
+    // event (decided file operations are preserved inside the
+    // summary by construction) and persist the folded log, so a
+    // long thread's context stays bounded across turns.
+    if let Some(folded) = legal_rag_rag::compact_events(
+        &log_events,
+        legal_rag_rag::context_budget_chars(),
+    ) {
+        state
+            .agent_chats
+            .replace_events(&user.email, &thread.id, folded.clone());
+        log_events = folded;
+    }
     let session_ctx = legal_rag_rag::derive_context(&log_events);
 
     // Goal: a compact transcript of the earlier turns (so "now make
