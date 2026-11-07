@@ -412,6 +412,9 @@ async fn main() -> anyhow::Result<()> {
     let agent_chats = std::sync::Arc::new(
         legal_rag_server::agent_chat::ChatStore::load(data_dir.join("agent_chats.json")),
     );
+    let exports = std::sync::Arc::new(
+        legal_rag_server::exports::ExportStore::load(data_dir.join("exports.json")),
+    );
     let annotations = std::sync::Arc::new(
         legal_rag_server::annotations::AnnotationStore::load(data_dir.join("annotations.json")),
     );
@@ -479,6 +482,7 @@ async fn main() -> anyhow::Result<()> {
         runs,
         edits,
         agent_chats,
+        exports,
         connectors,
         annotations,
         matters,

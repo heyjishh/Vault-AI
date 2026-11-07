@@ -48,6 +48,9 @@ pub struct AppState {
     pub edits: Arc<crate::edits::EditStore>,
     /// Piece 86: Agent Chat threads (one-box agent conversations).
     pub agent_chats: Arc<crate::agent_chat::ChatStore>,
+    /// Piece 94: agent document exports (records only; the bytes
+    /// are rendered at download time).
+    pub exports: Arc<crate::exports::ExportStore>,
     pub connectors: Arc<crate::connectors::ConnectorStore>,
     pub annotations: Arc<crate::annotations::AnnotationStore>,
     pub matters: Arc<crate::matters::MatterStore>,

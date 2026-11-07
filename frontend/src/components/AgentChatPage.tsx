@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Bot, Check, Paperclip, Plus, Send, Square, X } from 'lucide-react'
+import { Bot, Check, Download, Paperclip, Plus, Send, Square, X } from 'lucide-react'
 import { agentChatStream, mattersApi, ragApi, vaultApi } from '../api/client'
-import type { AgentApproval, AgentChatMessage, AgentChatThread, Citation, EditRecord } from '../api/types'
+import type { AgentApproval, AgentChatMessage, AgentChatThread, Citation, EditRecord, ExportInfo } from '../api/types'
 import { CitationCard } from './ui'
 import { SourceModal, citeMarkdownComponents, linkifyCitations } from './SourceModal'
 import { DiffView, ToolTraceList } from './AgentShared'
@@ -28,11 +28,13 @@ interface LiveTurn {
   text: string
   citations: Citation[]
   approvals: AgentApproval[]
+  /** Piece 94: files the in-flight turn has handed over so far. */
+  exports: ExportInfo[]
   status: string
   error: string | null
 }
 
-const EMPTY_LIVE: LiveTurn = { events: [], text: '', citations: [], approvals: [], status: '', error: null }
+const EMPTY_LIVE: LiveTurn = { events: [], text: '', citations: [], approvals: [], exports: [], status: '', error: null }
 
 /** A proposal awaiting (or having received) the user's decision.
  *  Pending shows what will happen and the Approve / Reject
@@ -179,6 +181,37 @@ function BatchDecideBar({ count, busy, onAll }: {
   )
 }
 
+/** Piece 94: the download buttons for the files one turn handed
+ *  over. The file is rendered by the server at click time (or the
+ *  retained original served), so the chip carries only the
+ *  export's id + its display name. */
+function ExportChips({ exports }: { exports: ExportInfo[] }) {
+  const [dlError, setDlError] = useState<string | null>(null)
+  if (exports.length === 0) return null
+  const label = (f: string) =>
+    f === 'pdf' ? 'PDF' : f === 'docx' ? 'Word (.docx)' : f === 'rtf' ? 'RTF' : f === 'original' ? 'Original file' : f.toUpperCase()
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="text-meta text-stone-400 dark:text-stone-500 mr-1">Attached:</span>
+      {exports.map((x) => (
+        <button
+          key={x.id}
+          onClick={() => {
+            setDlError(null)
+            ragApi.downloadExport(x.id).catch((e) => setDlError((e as Error).message))
+          }}
+          title={`Download “${x.doc_title}” as ${label(x.format)}`}
+          className="flex items-center gap-1.5 rounded-lex border border-stone-300 dark:border-white/15 bg-white dark:bg-[#0a1a12] px-2.5 py-1.5 text-meta font-medium text-stone-600 dark:text-stone-300"
+        >
+          <Download size={13} /> {x.filename}
+          <span className="text-stone-400 dark:text-stone-500">{label(x.format)}</span>
+        </button>
+      ))}
+      {dlError && <span className="text-meta text-[#a02c2c]">{dlError}</span>}
+    </div>
+  )
+}
+
 function LiveEventList({ events }: { events: LiveEvent[] }) {
   if (events.length === 0) return null
   return (
@@ -228,6 +261,9 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
   const vaultDocs = useQuery({ queryKey: ['vault-docs-for-chat'], queryFn: vaultApi.list })
   const [editTick, setEditTick] = useState(0)
   const edits = useQuery({ queryKey: ['agent-chat-edits', editTick], queryFn: () => ragApi.listEdits() })
+  // Piece 94: export records resolve the same way as edit records
+  // (the same tick refreshes both after a turn completes).
+  const exportsQuery = useQuery({ queryKey: ['agent-chat-exports', editTick], queryFn: () => ragApi.listExports() })
   const [threadTick, setThreadTick] = useState(0)
   const threads = useQuery({ queryKey: ['agent-chat-threads', threadTick], queryFn: ragApi.agentChatThreads })
 
@@ -251,6 +287,12 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     for (const [id, rec] of Object.entries(decided)) map.set(id, rec)
     return map
   }, [edits.data, decided])
+
+  const exportsById = useMemo(() => {
+    const map = new Map<string, ExportInfo>()
+    for (const x of exportsQuery.data ?? []) map.set(x.id, x)
+    return map
+  }, [exportsQuery.data])
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
@@ -373,10 +415,24 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
             setLive((l) => (l ? { ...l, events: [...l.events, { kind: 'sub', n, phase, goal, stopped, steps, tokens }] } : l)),
           onApprovalRequired: (approval) =>
             setLive((l) => (l ? { ...l, approvals: [...l.approvals, approval] } : l)),
+          onExportCreated: (exp) =>
+            setLive((l) => (l && exp ? { ...l, exports: [...l.exports.filter((x) => x.id !== exp.id), exp] } : l)),
           onSources: (citations) => setLive((l) => (l ? { ...l, citations } : l)),
           onDelta: (text) => setLive((l) => (l ? { ...l, text: l.text + text } : l)),
           onError: (m) => setLive((l) => (l ? { ...l, error: m } : l)),
-          onDone: (d) => { doneThreadId = d.thread_id },
+          onDone: (d) => {
+            doneThreadId = d.thread_id
+            // The done event carries the turn's exports too — merge
+            // any the live export_created events missed.
+            if (d.exports?.length) {
+              setLive((l) => {
+                if (!l) return l
+                const merged = [...l.exports]
+                for (const x of d.exports) if (!merged.some((y) => y.id === x.id)) merged.push(x)
+                return { ...l, exports: merged }
+              })
+            }
+          },
         },
         controller.signal,
       )
@@ -419,6 +475,9 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
       )
     }
     const citations = m.citations ?? []
+    const messageExports = (m.export_ids ?? [])
+      .map((id) => exportsById.get(id))
+      .filter((x): x is ExportInfo => !!x)
     const approvals = (m.edit_ids ?? [])
       .map((id) => editsById.get(id))
       .filter((r): r is EditRecord => !!r)
@@ -462,6 +521,7 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
         {approvals.map((a) => (
           <ApprovalCard key={a.edit_id} approval={a} record={editsById.get(a.edit_id)} busy={decide.isPending} onDecide={(id, approve, grant) => decide.mutate({ id, approve, grant })} />
         ))}
+        <ExportChips exports={messageExports} />
         {citations.length > 0 && (
           <div className="grid gap-2">
             {citations.map((c) => <CitationCard key={c.chunk_id} citation={c} go={go} />)}
@@ -565,6 +625,7 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
                     </div>
                   </div>
                 )}
+                <ExportChips exports={live.exports} />
                 {live.error && (
                   <div className="rounded-lex border border-brand-red/30 bg-[#feeaea] px-4 py-3 text-meta2 text-[#a02c2c]">{live.error}</div>
                 )}

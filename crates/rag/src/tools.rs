@@ -277,6 +277,17 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 &["doc_id", "workspace"],
             ),
         },
+        ToolDef {
+            name: "export_document",
+            description: "Export a vault document as a downloadable file in the requested format — pdf, docx (Word), rtf, or original (the file exactly as uploaded). Use when the user asks for a PDF, Word or RTF file, the original file, or a download of a document. The file is attached under your final answer as a download button — never invent, guess, or print a URL for it; say the file is attached below your answer.",
+            input_schema: schema(
+                json!({
+                    "doc_id": { "type": "string" },
+                    "format": { "type": "string", "enum": ["pdf", "docx", "rtf", "original"], "default": "pdf" }
+                }),
+                &["doc_id"],
+            ),
+        },
     ]
 }
 
@@ -303,6 +314,7 @@ pub fn all_tool_names() -> Vec<String> {
                 && n != "delete_document"
                 && n != "rename_document"
                 && n != "file_document"
+                && n != "export_document"
         })
         .collect()
 }
@@ -523,6 +535,12 @@ pub struct ToolRun {
     /// attached verbatim at the end of `final_report`.
     #[serde(default)]
     pub drafts: Vec<DraftInfo>,
+    /// Document exports this run created (Piece 94): records in
+    /// the server's export store, rendered by the chat as download
+    /// buttons under the answer. The bytes are never in the run —
+    /// the download endpoint re-renders/serves them on demand.
+    #[serde(default)]
+    pub exports: Vec<ExportInfo>,
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +581,12 @@ pub enum ToolLoopEvent {
     /// write itself waits for an approval decision outside the loop.
     EditProposed {
         proposal: EditProposalInfo,
+    },
+    /// An `export_document` call created a downloadable file
+    /// (Piece 94) — the chat renders it as a download button under
+    /// the answer.
+    ExportCreated {
+        export: ExportInfo,
     },
     /// The run's citation set, emitted before the answer deltas so
     /// the UI can render sources early (the Ask stream convention).
@@ -786,6 +810,36 @@ pub trait DocAdmin: Send + Sync {
     ) -> std::result::Result<String, String>;
 }
 
+/// One downloadable export of a vault document (Piece 94): a
+/// record in the server's export store. The file itself is NOT
+/// held here — the download endpoint re-renders it (pdf / docx /
+/// rtf) from the document's current text, or serves the retained
+/// original, when the user clicks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportInfo {
+    pub id: String,
+    pub doc_id: String,
+    pub doc_title: String,
+    /// pdf | docx | rtf | original
+    pub format: String,
+    /// The download's file name (slugged title + extension, or
+    /// the original's own name for format = original).
+    pub filename: String,
+}
+
+/// The seam for document export (Piece 94): the server validates
+/// visibility (refusing Confidential Vault documents), records the
+/// export, and returns its info; the loop only names a document +
+/// format. Read-class — no approval, no write to the document.
+#[async_trait]
+pub trait DocumentExporter: Send + Sync {
+    async fn export_document(
+        &self,
+        doc_id: &str,
+        format: &str,
+    ) -> std::result::Result<ExportInfo, String>;
+}
+
 /// Per-run extras a caller may hand the loop: a live event sink and
 /// the edit-proposal seam. Default: neither — the loop then behaves
 /// exactly as Piece 84 shipped.
@@ -820,6 +874,10 @@ pub struct ToolRunHooks {
     /// Offer `rename_document` / `file_document` in this run's
     /// tool list (Piece 90).
     pub allow_doc_admin: bool,
+    pub document_exporter: Option<Arc<dyn DocumentExporter>>,
+    /// Offer `export_document` in this run's tool list (Piece 94).
+    /// Only takes effect together with an exporter seam.
+    pub allow_export: bool,
     /// Piece 92 — the thread's agent profile key (`full` |
     /// `research` | `drafting`): an admission filter over the
     /// registry-computed tool set. It can only narrow, never widen.
@@ -913,7 +971,11 @@ metadata changes: they take effect immediately, so report exactly what they retu
 PROPOSALS: once edit_document, create_document, or delete_document returns a proposal, that change is \
 DONE for this run — never propose the same change again in different words, and never propose a second \
 change to a document that already has a pending proposal from this run. At most 3 proposals per run. \
-If a proposal call returns an error saying one already exists, finish your answer and let the user decide.";
+If a proposal call returns an error saying one already exists, finish your answer and let the user decide. \
+EXPORTING: when the user asks for a file of a document — a PDF, a Word document, an RTF, the original \
+file, or a download — call export_document with the document's id and the format they asked for. The \
+file is attached under your final answer as a download button; say it is attached below — never invent \
+or print a URL, and never claim you cannot produce a file when export_document is among your tools.";
 
 const SYNTH_SYSTEM: &str = "You are a senior legal researcher writing the final report of an \
 autonomous tool-using research run that ended before the agent produced its own final answer. \
@@ -1005,6 +1067,11 @@ fn args_digest(tool: &str, args: &Value) -> String {
         "delete_document" => pick(&["doc_id"]),
         "rename_document" => pick(&["new_title", "doc_id"]),
         "file_document" => pick(&["workspace", "doc_id"]),
+        "export_document" => {
+            let doc = pick(&["doc_id"]);
+            let fmt = args.get("format").and_then(|v| v.as_str()).unwrap_or("pdf");
+            if doc.is_empty() { fmt.to_string() } else { format!("{doc} · {fmt}") }
+        }
         _ => String::new(),
     }
 }
@@ -1203,6 +1270,9 @@ impl ToolAgent {
         if hooks.allow_doc_admin && hooks.doc_admin.is_some() {
             seams.push(crate::harness::Seam::DocAdmin.key());
         }
+        if hooks.allow_export && hooks.document_exporter.is_some() {
+            seams.push(crate::harness::Seam::Export.key());
+        }
         let admitted = crate::harness::registry()
             .admitted_names(crate::harness::RunAudience::TopLevel, &seams);
         // Piece 92 — the run's profile narrows the admitted set
@@ -1279,6 +1349,7 @@ impl ToolAgent {
         let mut final_report: Option<String> = None;
         let mut proposals: Vec<EditProposalInfo> = Vec::new();
         let mut drafts: Vec<DraftInfo> = Vec::new();
+        let mut exports: Vec<ExportInfo> = Vec::new();
         // Live-event sequence numbers: ToolCall and ToolResult are
         // emitted in call order, so the k-th result pairs with the
         // k-th call.
@@ -1396,7 +1467,7 @@ impl ToolAgent {
                             let out = results[i].take().unwrap();
                             steps_done += 1;
                             tokens_estimate += out.tokens_estimate;
-                            self.absorb(out, &mut trace, &mut transcript, &mut findings, &mut citations, &mut seen_chunks, &mut proposals, &mut drafts, &hooks.sink, &mut results_emitted);
+                            self.absorb(out, &mut trace, &mut transcript, &mut findings, &mut citations, &mut seen_chunks, &mut proposals, &mut drafts, &mut exports, &hooks.sink, &mut results_emitted);
                             continue;
                         }
                         // Piece 92 — cancellation between the
@@ -1501,7 +1572,7 @@ impl ToolAgent {
                         };
                         steps_done += 1;
                         tokens_estimate += out.tokens_estimate;
-                        self.absorb(out, &mut trace, &mut transcript, &mut findings, &mut citations, &mut seen_chunks, &mut proposals, &mut drafts, &hooks.sink, &mut results_emitted);
+                        self.absorb(out, &mut trace, &mut transcript, &mut findings, &mut citations, &mut seen_chunks, &mut proposals, &mut drafts, &mut exports, &hooks.sink, &mut results_emitted);
                     }
                     if stopped == "budget" || stopped == "cancelled" {
                         break;
@@ -1603,6 +1674,7 @@ impl ToolAgent {
             plan: plan.to_vec(),
             proposals,
             drafts,
+            exports,
         })
     }
 
@@ -1620,6 +1692,7 @@ impl ToolAgent {
         seen_chunks: &mut HashSet<String>,
         proposals: &mut Vec<EditProposalInfo>,
         drafts: &mut Vec<DraftInfo>,
+        exports: &mut Vec<ExportInfo>,
         sink: &Option<ToolEventSink>,
         results_emitted: &mut usize,
     ) {
@@ -1629,6 +1702,15 @@ impl ToolAgent {
             }
         }
         drafts.extend(out.drafts.iter().cloned());
+        for export in &out.exports {
+            exports.push(export.clone());
+            emit(
+                sink,
+                ToolLoopEvent::ExportCreated {
+                    export: export.clone(),
+                },
+            );
+        }
         if out.status == "ok" {
             findings.push(format!(
                 "## {} ({})\n{}",
@@ -1746,6 +1828,7 @@ impl ToolAgent {
             child: None,
             proposals: Vec::new(),
             drafts: Vec::new(),
+            exports: Vec::new(),
         };
         let fail = |out: &mut CallOutcome, started: Instant, msg: String| {
             out.status = "error".to_string();
@@ -2196,6 +2279,48 @@ impl ToolAgent {
                     },
                 }
             }
+            "export_document" => {
+                let doc_id = call.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
+                let format = call
+                    .args
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "pdf".to_string());
+                if let Some(scope) = &ctx.scope_docs {
+                    if !scope.iter().any(|d| d == doc_id) {
+                        fail(
+                            &mut out,
+                            started,
+                            format!(
+                                "document {doc_id} is outside this run's Workspace — exports can only be made for documents inside the run's scope; use list_workspace to see what is available"
+                            ),
+                        );
+                        return out;
+                    }
+                }
+                match &hooks.document_exporter {
+                    None => fail(
+                        &mut out,
+                        started,
+                        "export_document is not available in this run — document exports are offered from the Agent Chat, where the file is attached under the answer as a download".to_string(),
+                    ),
+                    Some(exporter) => match exporter.export_document(doc_id, &format).await {
+                        Ok(info) => {
+                            out.result_text = format!(
+                                "EXPORTED “{}” as {} — the file “{}” is attached under your final answer as a download button. Tell the user the file is attached below; do NOT invent or print a URL.",
+                                info.doc_title,
+                                info.format.to_uppercase(),
+                                info.filename
+                            );
+                            out.result_chars = out.result_text.chars().count();
+                            out.exports.push(info);
+                        }
+                        Err(msg) => fail(&mut out, started, format!("export_document failed: {msg}")),
+                    },
+                }
+            }
             "spawn_subagent" => {
                 if depth >= 1 {
                     fail(
@@ -2362,6 +2487,7 @@ fn error_outcome(tool: &str, args: &Value, msg: String) -> CallOutcome {
         child: None,
         proposals: Vec::new(),
         drafts: Vec::new(),
+        exports: Vec::new(),
     };
     out.result_chars = out.result_text.chars().count();
     out
@@ -2380,6 +2506,7 @@ struct CallOutcome {
     child: Option<ToolChildSummary>,
     proposals: Vec<EditProposalInfo>,
     drafts: Vec<DraftInfo>,
+    exports: Vec<ExportInfo>,
 }
 
 /// Piece 91 — the public result of [`ToolAgent::execute_single`]
@@ -3689,5 +3816,167 @@ mod tests {
         let tools_at = full.find("TOOLS:").unwrap();
         let scope_at = full.find("This run may use the whole vault.").unwrap();
         assert!(base_at < tools_at && tools_at < scope_at);
+    }
+
+    // -- Piece 94: the export seam ---------------------------------------
+
+    /// Records every export request; stands in for the server's
+    /// export store.
+    struct FakeExporter {
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl DocumentExporter for FakeExporter {
+        async fn export_document(
+            &self,
+            doc_id: &str,
+            format: &str,
+        ) -> std::result::Result<ExportInfo, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((doc_id.to_string(), format.to_string()));
+            let ext = match format {
+                "original" => "rtf",
+                other => other,
+            };
+            Ok(ExportInfo {
+                id: "export-1".to_string(),
+                doc_id: doc_id.to_string(),
+                doc_title: "Tenancy note".to_string(),
+                format: format.to_string(),
+                filename: format!("Tenancy-note.{ext}"),
+            })
+        }
+    }
+
+    fn export_hooks(exporter: &Arc<FakeExporter>) -> ToolRunHooks {
+        ToolRunHooks {
+            document_exporter: Some(exporter.clone() as Arc<dyn DocumentExporter>),
+            allow_export: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn export_document_schema_and_registry_views() {
+        let def = tool_def("export_document").unwrap();
+        assert!(validate_tool_args(&def, &json!({ "doc_id": "doc-1" })).is_ok(), "format defaults to pdf");
+        assert!(validate_tool_args(&def, &json!({ "doc_id": "doc-1", "format": "docx" })).is_ok());
+        assert!(validate_tool_args(&def, &json!({ "doc_id": "doc-1", "format": "original" })).is_ok());
+        let e = validate_tool_args(&def, &json!({ "doc_id": "doc-1", "format": "epub" })).unwrap_err();
+        assert!(e.contains("must be one of"), "{e}");
+        let e = validate_tool_args(&def, &json!({ "format": "pdf" })).unwrap_err();
+        assert!(e.contains("missing required argument \"doc_id\""), "{e}");
+        // Seam-gated like every other server-backed tool: out of
+        // the default set, in the chat set.
+        assert!(!all_tool_names().contains(&"export_document".to_string()));
+        assert!(chat_tool_names().contains(&"export_document".to_string()));
+        // The manifest: export seam, top-level only, confined.
+        let reg = crate::harness::registry();
+        let m = reg.get("export_document").expect("export_document plugin registered");
+        assert_eq!(m.seam, Some(crate::harness::Seam::Export));
+        assert!(!m.in_default_set);
+        assert!(!m.subagent_allowed);
+        assert_eq!(m.scope, crate::harness::ScopeBehavior::Confined);
+        assert!(!reg.mcp_admits("export_document"), "exports are not an MCP surface");
+    }
+
+    #[tokio::test]
+    async fn export_document_runs_through_its_seam_and_lands_on_the_run() {
+        let agent = agent_with(vec![
+            "{\"tool\": \"export_document\", \"args\": {\"doc_id\": \"doc-a\", \"format\": \"pdf\"}}",
+            "{\"final\": \"The PDF is attached below.\"}",
+        ]);
+        let exporter = Arc::new(FakeExporter { calls: Mutex::new(Vec::new()) });
+        let events: Arc<Mutex<Vec<ToolLoopEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let mut hooks = export_hooks(&exporter);
+        hooks.sink = Some(Arc::new(move |ev| sink_events.lock().unwrap().push(ev)));
+        let run = agent
+            .run_hooked("give me the PDF of the tenancy note", &[], ToolRunContext::default(), RunBudget::default(), hooks)
+            .await
+            .unwrap();
+        assert_eq!(run.stopped, "finished");
+        assert_eq!(exporter.calls.lock().unwrap().as_slice(), &[("doc-a".to_string(), "pdf".to_string())]);
+        assert_eq!(run.exports.len(), 1);
+        assert_eq!(run.exports[0].id, "export-1");
+        assert_eq!(run.exports[0].format, "pdf");
+        assert_eq!(run.exports[0].filename, "Tenancy-note.pdf");
+        let entry = run.trace.iter().find(|t| t.tool == "export_document").expect("export traced");
+        assert_eq!(entry.status, "ok");
+        // The live stream saw the export as its own event.
+        let evs = events.lock().unwrap();
+        let created = evs
+            .iter()
+            .find_map(|e| match e {
+                ToolLoopEvent::ExportCreated { export } => Some(export),
+                _ => None,
+            })
+            .expect("an export_created event");
+        assert_eq!(created.id, "export-1");
+        assert_eq!(created.doc_title, "Tenancy note");
+    }
+
+    #[tokio::test]
+    async fn export_document_defaults_to_pdf_and_fails_cleanly_without_the_seam() {
+        let agent = agent_with(vec![]);
+        let exporter = Arc::new(FakeExporter { calls: Mutex::new(Vec::new()) });
+        let out = agent
+            .execute_call(&call("export_document", json!({ "doc_id": "doc-a" })), &ToolRunContext::default(), RunBudget::default(), 0, 0, 0, &export_hooks(&exporter))
+            .await;
+        assert_eq!(out.status, "ok", "{}", out.result_text);
+        assert_eq!(exporter.calls.lock().unwrap().as_slice(), &[("doc-a".to_string(), "pdf".to_string())], "no format arg defaults to pdf");
+        assert_eq!(out.exports.len(), 1);
+        assert!(out.result_text.contains("attached under your final answer"), "{}", out.result_text);
+        // Without the seam the call is clean feedback, never a panic.
+        let out = agent
+            .execute_call(&call("export_document", json!({ "doc_id": "doc-a", "format": "rtf" })), &ToolRunContext::default(), RunBudget::default(), 0, 0, 0, &ToolRunHooks::default())
+            .await;
+        assert_eq!(out.status, "error");
+        assert!(out.result_text.contains("not available in this run"), "{}", out.result_text);
+    }
+
+    #[tokio::test]
+    async fn export_document_respects_workspace_scope() {
+        let agent = agent_with(vec![]);
+        let exporter = Arc::new(FakeExporter { calls: Mutex::new(Vec::new()) });
+        let hooks = export_hooks(&exporter);
+        let ctx = ToolRunContext {
+            scope_docs: Some(vec!["doc-a".to_string()]),
+            ..Default::default()
+        };
+        let out = agent
+            .execute_call(&call("export_document", json!({ "doc_id": "doc-outside", "format": "pdf" })), &ctx, RunBudget::default(), 0, 0, 0, &hooks)
+            .await;
+        assert_eq!(out.status, "error");
+        assert!(out.result_text.contains("outside this run's Workspace"), "{}", out.result_text);
+        assert!(exporter.calls.lock().unwrap().is_empty(), "the seam must not be reached out of scope");
+        let out = agent
+            .execute_call(&call("export_document", json!({ "doc_id": "doc-a", "format": "docx" })), &ctx, RunBudget::default(), 0, 0, 0, &hooks)
+            .await;
+        assert_eq!(out.status, "ok", "{}", out.result_text);
+    }
+
+    #[tokio::test]
+    async fn research_profile_keeps_export_document() {
+        // Export is read-class (Piece 94): a Research-profile chat
+        // run still hands over files, unlike the write plugins the
+        // profile refuses (Piece 92's edit refusal test above).
+        let agent = agent_with(vec![
+            "{\"tool\": \"export_document\", \"args\": {\"doc_id\": \"doc-a\", \"format\": \"rtf\"}}",
+            "{\"final\": \"The RTF is attached below.\"}",
+        ]);
+        let exporter = Arc::new(FakeExporter { calls: Mutex::new(Vec::new()) });
+        let mut hooks = export_hooks(&exporter);
+        hooks.profile = Some("research".to_string());
+        let run = agent
+            .run_hooked("export the note as RTF", &[], ToolRunContext::default(), RunBudget::default(), hooks)
+            .await
+            .unwrap();
+        assert_eq!(run.stopped, "finished");
+        assert_eq!(run.exports.len(), 1);
+        assert_eq!(run.exports[0].format, "rtf");
     }
 }

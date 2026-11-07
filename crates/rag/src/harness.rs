@@ -65,6 +65,8 @@ pub enum Seam {
     Delete,
     /// Piece 90: direct document administration (rename, filing).
     DocAdmin,
+    /// Piece 94: document export (downloadable file hand-over).
+    Export,
 }
 
 impl Seam {
@@ -78,6 +80,7 @@ impl Seam {
             Seam::Create => "create",
             Seam::Delete => "delete",
             Seam::DocAdmin => "doc_admin",
+            Seam::Export => "export",
         }
     }
 }
@@ -157,7 +160,9 @@ fn manifest(def: ToolDef, display_name: &'static str, in_default_set: bool, seam
 /// `spawn_subagent` (agent spawning over MCP makes no sense and
 /// could recurse) and every write/generative plugin
 /// (edit/create/delete/rename/file/draft/workflow/team/analyze/
-/// deep_research) — the vault is read-only over MCP.
+/// deep_research, and export_document — a download hand-over is
+/// a chat surface, not an MCP one) — the vault is read-only
+/// over MCP.
 pub const MCP_PLUGINS: &[&str] = &[
     "vault_search",
     "read_document",
@@ -189,6 +194,7 @@ pub fn build_registry() -> HarnessRegistry {
             "delete_document" => manifest(def, "Delete document", false, Some(Seam::Delete), false, ScopeBehavior::Confined),
             "rename_document" => manifest(def, "Rename document", false, Some(Seam::DocAdmin), false, ScopeBehavior::Confined),
             "file_document" => manifest(def, "File document", false, Some(Seam::DocAdmin), false, ScopeBehavior::Confined),
+            "export_document" => manifest(def, "Export document", false, Some(Seam::Export), false, ScopeBehavior::Confined),
             _ => manifest(def, "Tool", true, None, true, ScopeBehavior::Confined),
         };
         plugins.push(m);
@@ -274,6 +280,8 @@ pub fn normalize_profile(key: Option<&str>) -> &'static str {
 
 /// The plugins the Research profile keeps: search/read/research/
 /// team/graph only — no write plugin survives this filter.
+/// `export_document` stays (Piece 94): handing the user a file of
+/// a document they can already read is a read-class action.
 const RESEARCH_PROFILE_PLUGINS: &[&str] = &[
     "vault_search",
     "read_document",
@@ -283,6 +291,7 @@ const RESEARCH_PROFILE_PLUGINS: &[&str] = &[
     "graph_query",
     "team_research",
     "spawn_subagent",
+    "export_document",
 ];
 
 /// The plugins the Drafting & files profile keeps: drafting and
@@ -702,6 +711,18 @@ pub enum SessionEvent {
         kind: String,
         doc_title: String,
     },
+    /// Piece 94 — a document was exported for the user as a
+    /// downloadable file (an `export_document` call). Durable so
+    /// the fact (and the download chip, which the chat resolves
+    /// from the message's export ids) survives the thread.
+    DocumentExported {
+        export_id: String,
+        doc_id: String,
+        doc_title: String,
+        /// pdf | docx | rtf | original
+        format: String,
+        filename: String,
+    },
     TurnEnd {
         /// finished | budget | budget_tokens | turn_cap | failed
         stopped: String,
@@ -798,6 +819,12 @@ pub fn derive_context(events: &[SessionEvent]) -> String {
             SessionEvent::ProposalAutoApplied { kind, doc_title, .. } => {
                 lines.push(format!(
                     "[Update: the proposed {kind} for “{doc_title}” was AUTO-APPROVED under this thread's approval grant and applied immediately.]"
+                ));
+            }
+            SessionEvent::DocumentExported { doc_title, format, filename, .. } => {
+                lines.push(format!(
+                    "[Export: “{doc_title}” was exported as {} ({filename}) — the file was attached under that answer as a download button.]",
+                    format.to_uppercase()
                 ));
             }
             _ => {}
@@ -903,6 +930,7 @@ pub fn extractive_summary(events: &[SessionEvent]) -> String {
     let mut docs_read: Vec<String> = Vec::new();
     let mut decided: Vec<String> = Vec::new();
     let mut pending: Vec<String> = Vec::new();
+    let mut exports: Vec<String> = Vec::new();
     let mut last_assistant: Option<String> = None;
     for e in events {
         match e {
@@ -970,6 +998,9 @@ pub fn extractive_summary(events: &[SessionEvent]) -> String {
                     ));
                 }
             }
+            SessionEvent::DocumentExported { doc_title, format, filename, .. } => {
+                exports.push(format!("“{doc_title}” as {} ({filename})", format.to_uppercase()));
+            }
             _ => {}
         }
     }
@@ -988,6 +1019,12 @@ pub fn extractive_summary(events: &[SessionEvent]) -> String {
         ));
     }
     lines.extend(decided);
+    if !exports.is_empty() {
+        lines.push(format!(
+            "Exports handed over: {}",
+            exports.iter().take(10).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
     for p in pending {
         lines.push(format!("[Still pending: {p}.]"));
     }
@@ -1139,7 +1176,7 @@ mod tests {
         assert_eq!(
             name_set(reg.admitted_names(
                 RunAudience::TopLevel,
-                &["edit", "draft", "analyze", "workflow", "team", "create", "delete", "doc_admin"]
+                &["edit", "draft", "analyze", "workflow", "team", "create", "delete", "doc_admin", "export"]
             )),
             want
         );
@@ -1170,6 +1207,7 @@ mod tests {
         assert!(!sub.contains("delete_document"));
         assert!(!sub.contains("rename_document"));
         assert!(!sub.contains("file_document"));
+        assert!(!sub.contains("export_document"));
         assert!(sub.contains("vault_search"));
         assert!(sub.contains("deep_research"));
         assert!(reg.subagent_may_use("vault_search"));
@@ -1494,7 +1532,7 @@ mod tests {
         for forbidden in [
             "edit_document", "create_document", "delete_document", "rename_document",
             "file_document", "draft_document", "run_workflow", "team_research",
-            "analyze_documents", "deep_research", "spawn_subagent",
+            "analyze_documents", "deep_research", "spawn_subagent", "export_document",
         ] {
             assert!(!reg.mcp_admits(forbidden), "{forbidden} must NOT be MCP-admitted");
         }
@@ -1507,7 +1545,7 @@ mod tests {
     fn profiles_only_narrow_admission() {
         // A top-level run carrying every seam: the widest set.
         let reg = build_registry();
-        let all_seams = ["edit", "draft", "analyze", "workflow", "team", "create", "delete", "doc_admin"];
+        let all_seams = ["edit", "draft", "analyze", "workflow", "team", "create", "delete", "doc_admin", "export"];
         let full = reg.admitted_names(RunAudience::TopLevel, &all_seams);
         // Full is the identity filter.
         assert_eq!(profile_admitted(PROFILE_FULL, &full), full);
@@ -1516,7 +1554,9 @@ mod tests {
         for gone in ["edit_document", "create_document", "delete_document", "rename_document", "file_document", "draft_document", "run_workflow", "analyze_documents"] {
             assert!(!research.iter().any(|n| n == gone), "research profile must exclude {gone}");
         }
-        for kept in ["vault_search", "read_document", "web_research", "deep_research", "graph_query", "team_research"] {
+        // export_document is read-class (Piece 94): it survives
+        // the research profile like the other read tools.
+        for kept in ["vault_search", "read_document", "web_research", "deep_research", "graph_query", "team_research", "export_document"] {
             assert!(research.iter().any(|n| n == kept), "research profile must keep {kept}");
         }
         // Drafting & files: draft + file ops stay; team/workflow/research-only go.

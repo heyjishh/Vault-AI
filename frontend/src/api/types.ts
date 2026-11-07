@@ -432,6 +432,18 @@ export interface EditProposalInfo {
   content_preview: string
 }
 
+/** Piece 94: one document export the agent handed over — a
+ *  record in the export store; the file itself downloads from
+ *  the server when the button is clicked. */
+export interface ExportInfo {
+  id: string
+  doc_id: string
+  doc_title: string
+  /** pdf | docx | rtf | original */
+  format: string
+  filename: string
+}
+
 /** Piece 86: one message in an Agent Chat thread. */
 export interface AgentChatMessage {
   role: 'user' | 'assistant'
@@ -443,6 +455,8 @@ export interface AgentChatMessage {
   trace?: ToolTraceEntry[]
   citations?: Citation[]
   edit_ids?: string[]
+  /** Piece 94: export store ids of the files this turn handed over. */
+  export_ids?: string[]
   doc_ids?: string[]
 }
 
@@ -482,6 +496,8 @@ export interface AgentChatTurn {
   stopped: string
   citations: Citation[]
   proposals: EditProposalInfo[]
+  /** Piece 94: the turn's document exports. */
+  exports: ExportInfo[]
 }
 
 /** Piece 86: an approval_required stream event's payload.

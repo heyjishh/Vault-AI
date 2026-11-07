@@ -21,6 +21,7 @@ pub mod prompts;
 pub mod templates;
 pub mod connectors;
 pub mod doc_edits;
+pub mod exports;
 pub mod spaces;
 pub mod private_vault;
 pub mod uploads;
@@ -130,6 +131,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agent/chat/threads/{id}/fork", post(agent_chat::fork_thread))
         .route("/api/v1/agent/chat/threads/{id}/cancel", post(agent_chat::cancel_thread))
         .route("/api/v1/agent/chat/threads/{id}/grants/revoke", post(agent_chat::revoke_grant))
+        // Agent exports (Piece 94): the export_document tool's records + downloads.
+        .route("/api/v1/agent/exports", get(exports::list_exports))
+        .route("/api/v1/agent/exports/{id}/download", get(exports::download_export))
         .route("/api/v1/knowledge/stats", get(knowledge::stats))
         .route("/api/v1/knowledge/graph", get(knowledge::graph_view))
         // Create: Interact with a document + Draft generation.

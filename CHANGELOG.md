@@ -15,6 +15,49 @@ live**, what is **built but unverified**, and what is **roadmap**.
 ## [Unreleased]
 
 ### Added
+- **The agent hands over files: `export_document` (8 Nov 2026,
+  Piece 94).** Asked in the Agent Chat for “the PDF of the tenancy
+  note”, the agent previously answered — truthfully, at the time —
+  that no PDF or download link existed: none of its sixteen tools
+  could produce a file; downloads lived only on UI buttons. The
+  registry gains a seventeenth plugin, `export_document`
+  (doc_id + format — pdf / docx / rtf / original, default pdf),
+  gated on a new `DocumentExporter` seam exactly like the other
+  server-backed tools: offered only to top-level chat runs that
+  carry the seam, never to sub-agents, never over MCP. It is a
+  read-class action — no approval, nothing written — so the
+  Research profile keeps it alongside the other read tools. The
+  seam validates server-side (Confidential Vault documents are
+  refused outright, Spaces visibility applies, and an `original`
+  export of a document with no retained file is refused at
+  creation with the established not-retained message), then
+  records the hand-over in a new export store (`data/exports.json`
+  — id, owner, document, format, filename; **no bytes are
+  stored**). The turn's answer carries a real download button per
+  export — live, via an `export_created` stream event and the
+  done event's export list, and in thread history, where the
+  message's export ids resolve against the owner's export list
+  exactly like edit ids resolve against the edit store. Clicking
+  downloads from `GET /api/v1/agent/exports/{id}/download`
+  (auth + owner-scoped): pdf / docx / rtf are rendered at click
+  time from the document's **current** full text through the
+  Piece 85 converters (`text_to_pdf` / `text_to_docx` /
+  `text_to_rtf`) under a slugged filename, and `original` serves
+  the retained uploaded file byte-for-byte (404 with the
+  not-retained message if it is gone) — an export can therefore
+  never serve a stale copy. Exports are durable session facts: a
+  `DocumentExported` event joins the thread's session log, the
+  follow-up context projection states the file was handed over,
+  and the compaction summary preserves the hand-over list. The
+  model is instructed to say the file is attached below its
+  answer and never to invent or print a URL. Tests: rag-crate
+  schema/registry/admission tests (seam gating, scope refusal,
+  pdf default, Research-profile admission, MCP exclusion) and a
+  full-run test proving the export lands on the run and the live
+  event fires; server tests for the owner-scoped store, the
+  filename slug, and the stream/session-event mapping. **Built
+  and unit-verified; live verification on the test instance is
+  the main agent's pass after deploy.**
 - **Approval as policy, the edit-loop fix, and proposal
   downloads (7 Nov 2026, Piece 93).** Approval is no longer
   per-action nagging: an approval card gains **“Approve & don't

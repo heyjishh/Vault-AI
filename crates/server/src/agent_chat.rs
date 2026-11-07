@@ -49,6 +49,10 @@ pub struct ChatMessage {
     /// Edit proposals this turn created (edit store ids).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edit_ids: Vec<String>,
+    /// Document exports this turn created (export store ids,
+    /// Piece 94) — rendered as download buttons under the answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_ids: Vec<String>,
     /// Documents the user referenced with this message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doc_ids: Vec<String>,
@@ -66,10 +70,12 @@ impl ChatMessage {
             trace: Vec::new(),
             citations: Vec::new(),
             edit_ids: Vec::new(),
+            export_ids: Vec::new(),
             doc_ids,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn assistant(
         text: &str,
         run_id: Option<String>,
@@ -78,6 +84,7 @@ impl ChatMessage {
         trace: Vec<legal_rag_rag::ToolTraceEntry>,
         citations: Vec<legal_rag_rag::Citation>,
         edit_ids: Vec<String>,
+        export_ids: Vec<String>,
     ) -> Self {
         Self {
             role: "assistant".to_string(),
@@ -89,6 +96,7 @@ impl ChatMessage {
             trace,
             citations,
             edit_ids,
+            export_ids,
             doc_ids: Vec::new(),
         }
     }
@@ -444,12 +452,14 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     vec!["edit-1".into()],
+                    vec!["export-1".into()],
                 ),
             )
             .unwrap();
         assert_eq!(t.messages.len(), 2);
         assert_eq!(t.messages[1].run_id.as_deref(), Some("run-1"));
         assert_eq!(t.messages[1].edit_ids, vec!["edit-1".to_string()]);
+        assert_eq!(t.messages[1].export_ids, vec!["export-1".to_string()]);
         // Another owner can neither read nor append.
         assert!(s.get("b@x.test", &t.id).is_none());
         assert!(s.append("b@x.test", &t.id, ChatMessage::user("intrude", vec![])).is_none());
@@ -472,14 +482,14 @@ mod tests {
             .append(
                 "a@x.test",
                 &t.id,
-                ChatMessage::assistant("first answer", Some("r1".into()), 10, "finished", vec![], vec![], vec![]),
+                ChatMessage::assistant("first answer", Some("r1".into()), 10, "finished", vec![], vec![], vec![], vec![]),
             )
             .unwrap();
         let t = s.append("a@x.test", &t.id, ChatMessage::user("second question", vec![])).unwrap();
         let _ = s.append(
             "a@x.test",
             &t.id,
-            ChatMessage::assistant("second answer", Some("r2".into()), 10, "finished", vec![], vec![], vec![]),
+            ChatMessage::assistant("second answer", Some("r2".into()), 10, "finished", vec![], vec![], vec![], vec![]),
         );
         s.append_events(
             "a@x.test",

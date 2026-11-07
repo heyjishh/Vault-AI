@@ -34,6 +34,14 @@
 //! session event log — the follow-up context is projected from
 //! that log via `derive_context`, with edit decisions synced in
 //! as `ApprovalDecided` events when a later turn is prepared.
+//!
+//! Piece 94: chat runs also carry the [`DocumentExporter`] seam
+//! ([`ChatDocumentExporter`]): when the user asks for a PDF /
+//! Word / RTF / original file of a vault document, the loop's
+//! `export_document` call records the hand-over in the export
+//! store, the turn's message carries the export ids, and the
+//! chat renders a download button under the answer (the bytes
+//! are rendered at click time by the export download endpoint).
 
 use std::sync::Arc;
 
@@ -363,6 +371,78 @@ impl legal_rag_rag::DocAdmin for ChatDocAdmin {
 }
 
 // ---------------------------------------------------------------------------
+// The export seam (Piece 94): the loop names a document + format;
+// the server validates and records the hand-over in the export
+// store. Read-class — no approval, nothing is written. The bytes
+// are rendered/served later by the download endpoint, from the
+// document's current state.
+// ---------------------------------------------------------------------------
+
+struct ChatDocumentExporter {
+    state: AppState,
+    user: legal_rag_auth::User,
+}
+
+#[async_trait]
+impl legal_rag_rag::DocumentExporter for ChatDocumentExporter {
+    async fn export_document(
+        &self,
+        doc_id: &str,
+        format: &str,
+    ) -> Result<legal_rag_rag::ExportInfo, String> {
+        // Shared vault only: Confidential Vault documents are
+        // refused outright, consistent with every other agent seam.
+        let is_private = self
+            .state
+            .private_vault
+            .list_docs(&self.user.id)
+            .map(|docs| docs.iter().any(|d| d.id == doc_id))
+            .unwrap_or(false);
+        if is_private {
+            return Err(
+                "Confidential Vault documents cannot be exported by the agent — download them from the Private Vault page"
+                    .to_string(),
+            );
+        }
+        let info = self
+            .state
+            .rag
+            .doc_info(doc_id)
+            .ok_or_else(|| "document not found".to_string())?;
+        if !crate::routes::matters::doc_visible(&self.state, &self.user, doc_id) {
+            return Err("document not found".to_string());
+        }
+        // An "original" export needs the retained file to exist:
+        // refuse here, with the established not-retained message,
+        // rather than record a download that would fail at click.
+        let original_name = if format == "original" {
+            match crate::originals::resolve_original(doc_id) {
+                Some((_, name, _)) => Some(name),
+                None => {
+                    return Err("original file not retained for this document".to_string());
+                }
+            }
+        } else {
+            None
+        };
+        let filename = crate::routes::exports::export_filename(
+            &info.title,
+            format,
+            original_name.as_deref(),
+        );
+        let record =
+            self.state.exports.record(&self.user.email, doc_id, &info.title, format, &filename);
+        Ok(legal_rag_rag::ExportInfo {
+            id: record.id,
+            doc_id: record.doc_id,
+            doc_title: record.doc_title,
+            format: record.format,
+            filename: record.filename,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The draft seam (Piece 87): the Draft route's core behind the
 // loop's DraftGenerator trait — the same extraction pattern as the
 // edit seam above. Grounding is confined to the turn's Workspace
@@ -589,6 +669,11 @@ pub enum AgentChatEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_applied: Option<String>,
     },
+    /// A document export was created (Piece 94) — the chat
+    /// renders it as a download button under the answer.
+    ExportCreated {
+        export: legal_rag_rag::ExportInfo,
+    },
     Sources {
         citations: Vec<legal_rag_rag::Citation>,
     },
@@ -601,6 +686,10 @@ pub enum AgentChatEvent {
         tokens: u64,
         stopped: String,
         edit_ids: Vec<String>,
+        /// Piece 94 — the turn's exports, so a client that missed
+        /// the live `export_created` events still renders every
+        /// download button.
+        exports: Vec<legal_rag_rag::ExportInfo>,
     },
     /// A failed turn: labelled, and the thread still holds what
     /// happened — never a bare stream close.
@@ -619,6 +708,7 @@ impl AgentChatEvent {
             AgentChatEvent::ToolResult { .. } => "tool_result",
             AgentChatEvent::SubAgent { .. } => "subagent",
             AgentChatEvent::ApprovalRequired { .. } => "approval_required",
+            AgentChatEvent::ExportCreated { .. } => "export_created",
             AgentChatEvent::Sources { .. } => "sources",
             AgentChatEvent::Delta { .. } => "delta",
             AgentChatEvent::Done { .. } => "done",
@@ -683,6 +773,7 @@ fn map_loop_event(ev: legal_rag_rag::ToolLoopEvent) -> Option<AgentChatEvent> {
             content_preview: proposal.content_preview,
             auto_applied: proposal.auto_applied,
         },
+        E::ExportCreated { export } => AgentChatEvent::ExportCreated { export },
         E::Sources { citations } => AgentChatEvent::Sources { citations },
         E::Delta { text } => AgentChatEvent::Delta { text },
     })
@@ -735,6 +826,9 @@ pub struct ChatTurnResponse {
     /// Drafts produced this turn (Piece 87); their texts are also
     /// attached verbatim at the end of the message text.
     pub drafts: Vec<legal_rag_rag::DraftInfo>,
+    /// Document exports created this turn (Piece 94) — rendered
+    /// as download buttons under the answer.
+    pub exports: Vec<legal_rag_rag::ExportInfo>,
 }
 
 /// Everything a turn needs, resolved synchronously before any
@@ -1104,6 +1198,15 @@ fn session_events_of(ev: &legal_rag_rag::ToolLoopEvent) -> Vec<legal_rag_rag::Se
             }
             out
         }
+        // Piece 94 — an export is a durable session fact: the
+        // follow-up context must know the file was handed over.
+        E::ExportCreated { export } => vec![S::DocumentExported {
+            export_id: export.id.clone(),
+            doc_id: export.doc_id.clone(),
+            doc_title: export.doc_title.clone(),
+            format: export.format.clone(),
+            filename: export.filename.clone(),
+        }],
         _ => Vec::new(),
     }
 }
@@ -1185,6 +1288,11 @@ async fn execute_turn(
             matter_id: prep.matter_id.clone(),
         })),
         allow_doc_admin: true,
+        document_exporter: Some(Arc::new(ChatDocumentExporter {
+            state: state.clone(),
+            user: user.clone(),
+        })),
+        allow_export: true,
         profile: Some(prep.profile.clone()),
         cancel: Some(prep.cancel.clone()),
     };
@@ -1220,6 +1328,7 @@ async fn execute_turn(
                 run.trace.clone(),
             );
             let edit_ids: Vec<String> = run.proposals.iter().map(|p| p.edit_id.clone()).collect();
+            let export_ids: Vec<String> = run.exports.iter().map(|e| e.id.clone()).collect();
             let message = ChatMessage::assistant(
                 &run.final_report,
                 Some(record.id.clone()),
@@ -1228,6 +1337,7 @@ async fn execute_turn(
                 run.trace.clone(),
                 run.citations.clone(),
                 edit_ids.clone(),
+                export_ids,
             );
             let response = ChatTurnResponse {
                 thread_id: prep.thread_id.clone(),
@@ -1238,6 +1348,7 @@ async fn execute_turn(
                 citations: run.citations.clone(),
                 proposals: run.proposals.clone(),
                 drafts: run.drafts.clone(),
+                exports: run.exports.clone(),
             };
             crate::routes::billing::settle_with_payload(
                 state,
@@ -1285,6 +1396,7 @@ async fn execute_turn(
                     None,
                     tokens,
                     "failed",
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -1361,6 +1473,7 @@ pub async fn chat_stream(
                     tokens: response.tokens,
                     stopped: response.stopped,
                     edit_ids: response.message.edit_ids.clone(),
+                    exports: response.exports.clone(),
                 });
             }
             Err(e) => {
@@ -1396,7 +1509,8 @@ pub async fn list_threads(
 /// GET /api/v1/agent/chat/threads/{id} — one thread in full,
 /// owner-checked. Edit outcomes resolve against the live edit
 /// records (Piece 85 list/get endpoints), keyed by the messages'
-/// edit ids.
+/// edit ids; exports resolve the same way against the export
+/// store's list endpoint, keyed by the messages' export ids.
 pub async fn get_thread(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -1668,13 +1782,65 @@ mod tests {
             tokens: 99,
             stopped: "finished".to_string(),
             edit_ids: vec!["edit-9".to_string()],
+            exports: vec![sample_export()],
         }
         .to_sse();
         assert_eq!(name, "done");
         assert!(data.contains("\"run_id\":\"r-1\""), "{data}");
         assert!(data.contains("\"edit_ids\":[\"edit-9\"]"), "{data}");
+        assert!(data.contains("\"exports\":[{\"id\":\"export-1\""), "{data}");
         let (name, data) = AgentChatEvent::Error { message: "provider down".to_string(), partial: true }.to_sse();
         assert_eq!(name, "error");
         assert!(data.contains("\"partial\":true"), "{data}");
+    }
+
+    fn sample_export() -> legal_rag_rag::ExportInfo {
+        legal_rag_rag::ExportInfo {
+            id: "export-1".to_string(),
+            doc_id: "doc-1".to_string(),
+            doc_title: "Tenancy note".to_string(),
+            format: "pdf".to_string(),
+            filename: "Tenancy-note.pdf".to_string(),
+        }
+    }
+
+    #[test]
+    fn export_events_map_to_the_stream_and_the_session_log() {
+        // Piece 94: the loop's export event becomes the stream's
+        // `export_created` event…
+        let ev = map_loop_event(legal_rag_rag::ToolLoopEvent::ExportCreated {
+            export: sample_export(),
+        })
+        .expect("export events map onto the stream");
+        let AgentChatEvent::ExportCreated { export } = ev else {
+            panic!("expected an ExportCreated stream event");
+        };
+        assert_eq!(export.filename, "Tenancy-note.pdf");
+        let (name, data) = AgentChatEvent::ExportCreated { export }.to_sse();
+        assert_eq!(name, "export_created");
+        assert!(data.contains("\"format\":\"pdf\""), "{data}");
+        // …and a durable DocumentExported session event, so the
+        // follow-up context knows the file was handed over.
+        let logged = session_events_of(&legal_rag_rag::ToolLoopEvent::ExportCreated {
+            export: sample_export(),
+        });
+        assert_eq!(logged.len(), 1);
+        let legal_rag_rag::SessionEvent::DocumentExported {
+            export_id,
+            doc_title,
+            format,
+            filename,
+            ..
+        } = &logged[0]
+        else {
+            panic!("expected a DocumentExported session event, got {:?}", logged[0]);
+        };
+        assert_eq!(export_id, "export-1");
+        assert_eq!(doc_title, "Tenancy note");
+        assert_eq!(format, "pdf");
+        assert_eq!(filename, "Tenancy-note.pdf");
+        let ctx = legal_rag_rag::derive_context(&logged);
+        assert!(ctx.contains("exported as PDF"), "{ctx}");
+        assert!(ctx.contains("Tenancy-note.pdf"), "{ctx}");
     }
 }

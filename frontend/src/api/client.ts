@@ -5,7 +5,7 @@ import type {
   QueryAnswer, QueryMode, ResearchReport, SourceDocument, TimelineItem, TokenPair,
   WorkflowDef, WorkflowRun, AutonomousRun, PlanBranch, PlannedStep, RunRecord, RunSummary, ToolRun,
   EditRecord, VersionView,
-  AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, PassageDiff,
+  AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
   AlertCheckResult, WatchView,
 } from './types'
 
@@ -209,6 +209,28 @@ export const ragApi = {
     })
     const disposition = (r.headers?.['content-disposition'] as string | undefined) ?? ''
     const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? `proposal.${format === 'original' ? 'txt' : format}`
+    const url = URL.createObjectURL(r.data)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    a.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  },
+  /** Piece 94: the caller's agent document exports, newest first —
+   *  the chat resolves a message's export ids against this list. */
+  async listExports(): Promise<ExportInfo[]> {
+    const r = await api.get<ExportInfo[]>('/agent/exports'); return r.data
+  },
+  /** Piece 94: download one export's file — the format was fixed
+   *  when the export was created; the server renders it fresh
+   *  (or serves the retained original). Mirrors
+   *  downloadEditProposal's authed-blob flow. */
+  async downloadExport(id: string): Promise<void> {
+    const r = await api.get<Blob>(`/agent/exports/${id}/download`, {
+      responseType: 'blob',
+    })
+    const disposition = (r.headers?.['content-disposition'] as string | undefined) ?? ''
+    const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? 'export'
     const url = URL.createObjectURL(r.data)
     const a = document.createElement('a')
     a.href = url
@@ -1108,9 +1130,10 @@ export interface AgentChatStreamHandlers {
   onToolResult?: (n: number, tool: string, status: string, summary: string) => void
   onSubAgent?: (phase: string, n: number, goal?: string, stopped?: string, steps?: number, tokens?: number) => void
   onApprovalRequired?: (approval: AgentApproval) => void
+  onExportCreated?: (exp: ExportInfo) => void
   onSources?: (citations: Citation[]) => void
   onDelta?: (text: string) => void
-  onDone?: (done: { thread_id: string; run_id: string; tokens: number; stopped: string; edit_ids: string[] }) => void
+  onDone?: (done: { thread_id: string; run_id: string; tokens: number; stopped: string; edit_ids: string[]; exports: ExportInfo[] }) => void
   onError?: (message: string, partial: boolean) => void
 }
 
@@ -1200,6 +1223,8 @@ export async function agentChatStream(
             content_preview: String(parsed.content_preview ?? ''),
             auto_applied: parsed.auto_applied != null ? String(parsed.auto_applied) : null,
           })
+        } else if (event === 'export_created') {
+          handlers.onExportCreated?.(parsed.export as ExportInfo)
         } else if (event === 'sources') {
           handlers.onSources?.((parsed.citations as Citation[]) ?? [])
         } else if (event === 'delta') {
@@ -1212,6 +1237,7 @@ export async function agentChatStream(
             tokens: Number(parsed.tokens ?? 0),
             stopped: String(parsed.stopped ?? ''),
             edit_ids: (parsed.edit_ids as string[]) ?? [],
+            exports: (parsed.exports as ExportInfo[]) ?? [],
           })
         } else if (event === 'error') {
           sawError = true
