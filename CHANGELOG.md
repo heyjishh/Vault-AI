@@ -15,6 +15,42 @@ live**, what is **built but unverified**, and what is **roadmap**.
 ## [Unreleased]
 
 ### Added
+- **Multi-vault selection in Agent chat (12 Nov 2026, Piece 97).**
+  JISHAN asked why picking a Workspace in the Agent composer did
+  not narrow the reference documents: the composer had a single
+  Workspace dropdown and the Reference picker always listed the
+  whole vault. The composer now has a **Workspaces** control with
+  a **Whole vault** checkbox plus one checkbox per Workspace, and
+  the Reference picker shows only the checked Workspaces'
+  documents (their union); Whole vault — the default — still
+  shows everything. A reference picked in one Workspace drops
+  automatically when the selection no longer includes it. The
+  server confines the turn's retrieval to the union (404 on an
+  unknown Workspace id), validates referenced documents against
+  that union, stamps the selected Workspace names into the run's
+  scope note, and persists the selection on the thread so
+  reopening or forking a thread restores the same Workspaces.
+  Filing rule, stated in code: the FIRST selected Workspace is
+  the filing Workspace — a multi-Workspace run files its
+  new/edited documents there, never into several Workspaces at
+  once. The Confidential Vault stays unexposed to agents and the
+  Knowledge/Draft vault pills are untouched. Verified: workspace
+  suite **379 passed / 0 failed** (378 baseline + the new
+  `matter_ids` thread-store test), frontend typecheck + build
+  pass, new strings in the shipped bundle, and live :3001:
+  single-Workspace answers cite only that Workspace's documents,
+  the two-Workspace union cites both, Whole vault answers from
+  the whole vault, an out-of-scope reference is dropped (never
+  widens the scope), and a document created in a multi-Workspace
+  run files into the first selected Workspace only
+  (doc-27b63ab15631 landed in P97 Alpha, not P97 Beta). The
+  per-Workspace Reference listing was verified through the list
+  API (each Workspace returns only its own documents) — the
+  visual picker click-through still needs a browser check. One
+  direction is unproven: a Beta question asked inside the Alpha
+  scope never completed — the turn ran past 25 minutes and its
+  run was abandoned when the client disconnected, so no answer
+  was recorded. Built, not yet deployed — awaiting JISHAN's tap.
 - **Vault controls come to Draft (9 Nov 2026, Piece 96).** JISHAN
   asked why Draft had no vault; it had only the full-vault
   grounding checkbox, while Knowledge and Intelligence carried the

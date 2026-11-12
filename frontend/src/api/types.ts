@@ -464,6 +464,10 @@ export interface AgentChatMessage {
 export interface AgentChatThread {
   id: string
   matter_id?: string | null
+  /** Piece 97: the thread's multi-Workspace selection — the
+   *  Workspaces checked in the composer. Empty/absent = whole
+   *  vault (or the single `matter_id` for a pre-97 thread). */
+  matter_ids?: string[]
   title: string
   messages: AgentChatMessage[]
   /** Piece 92: the thread's agent profile (full | research | drafting). */

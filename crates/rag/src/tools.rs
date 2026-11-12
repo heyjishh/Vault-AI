@@ -510,6 +510,9 @@ pub struct ToolRunContext {
     /// Workspace document ids; `Some` = hard boundary (strict legs,
     /// read confinement). `None` = the whole vault.
     pub scope_docs: Option<Vec<String>>,
+    /// Piece 97 — the selected Workspaces' titles, for the scope
+    /// note (`["Alpha", "Beta"]`); empty = whole vault or unnamed.
+    pub scope_names: Vec<String>,
     pub terms: Vec<String>,
     pub citator: CitatorContext,
 }
@@ -1158,11 +1161,31 @@ impl ToolAgent {
                 plugin.input_schema
             ));
         }
+        // Piece 97 — the scope note names the selected
+        // Workspaces (one or several), not just a count: the
+        // user asked to see which vaults a run is confined to.
         let scope_note = match &ctx.scope_docs {
-            Some(docs) => format!(
-                "\n\nThis run is confined to one Workspace ({} documents). vault_search, graph_query and web_research see only those documents; read_document refuses anything outside them.",
-                docs.len()
-            ),
+            Some(docs) => {
+                if ctx.scope_names.is_empty() {
+                    format!(
+                        "\n\nThis run is confined to one Workspace ({} documents). vault_search, graph_query and web_research see only those documents; read_document refuses anything outside them.",
+                        docs.len()
+                    )
+                } else if ctx.scope_names.len() == 1 {
+                    format!(
+                        "\n\nThis run is confined to the Workspace “{}” ({} documents). vault_search, graph_query and web_research see only those documents; read_document refuses anything outside them.",
+                        ctx.scope_names[0],
+                        docs.len()
+                    )
+                } else {
+                    format!(
+                        "\n\nThis run is confined to {} Workspaces — {} — ({} documents). vault_search, graph_query and web_research see only those documents; read_document refuses anything outside them.",
+                        ctx.scope_names.len(),
+                        ctx.scope_names.join(", "),
+                        docs.len()
+                    )
+                }
+            }
             None => "\n\nThis run may use the whole vault.".to_string(),
         };
         let plan_note = if plan.is_empty() {
@@ -1308,6 +1331,7 @@ impl ToolAgent {
         }
         let ctx = ToolRunContext {
             scope_docs: None,
+            scope_names: Vec::new(),
             terms: Vec::new(),
             citator: crate::query::CitatorContext::default(),
         };

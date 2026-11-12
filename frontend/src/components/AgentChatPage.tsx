@@ -4,7 +4,7 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Bot, Check, Download, Paperclip, Plus, Send, Square, X } from 'lucide-react'
 import { agentChatStream, mattersApi, ragApi, vaultApi } from '../api/client'
-import type { AgentApproval, AgentChatMessage, AgentChatThread, Citation, EditRecord, ExportInfo } from '../api/types'
+import type { AgentApproval, AgentChatMessage, AgentChatThread, Citation, DocumentInfo, EditRecord, ExportInfo } from '../api/types'
 import { CitationCard } from './ui'
 import { SourceModal, citeMarkdownComponents, linkifyCitations } from './SourceModal'
 import { DiffView, ToolTraceList } from './AgentShared'
@@ -269,7 +269,12 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
 
   const [thread, setThread] = useState<AgentChatThread | null>(null)
   const [input, setInput] = useState('')
-  const [matterId, setMatterId] = useState('')
+  // Piece 97 — the Workspaces checked in the composer. Empty =
+  // whole vault (today's default). The FIRST selected Workspace
+  // is the filing Workspace for new/edited documents.
+  const [matterIds, setMatterIds] = useState<string[]>([])
+  const matterId = matterIds[0] ?? ''
+  const [scopeOpen, setScopeOpen] = useState(false)
   // Piece 92: the thread's agent profile (full | research | drafting).
   const [profile, setProfile] = useState('full')
   const [refDocIds, setRefDocIds] = useState<string[]>([])
@@ -302,7 +307,9 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     if (live) return
     const t = await ragApi.agentChatThread(id)
     setThread(t)
-    setMatterId(t.matter_id ?? '')
+    // Piece 97: restore the thread's multi-Workspace selection;
+    // a pre-97 thread restores its single Workspace instead.
+    setMatterIds(t.matter_ids?.length ? [...t.matter_ids] : t.matter_id ? [t.matter_id] : [])
     setProfile(t.profile ?? 'full')
     setRefDocIds([])
     setSendError(null)
@@ -315,7 +322,8 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     try {
       const t = await ragApi.agentChatFork(thread.id, messageIndex + 1)
       setThread(t)
-      setMatterId(t.matter_id ?? '')
+      // Piece 97: the fork inherits the thread's Workspaces.
+      setMatterIds(t.matter_ids?.length ? [...t.matter_ids] : t.matter_id ? [t.matter_id] : [])
       setProfile(t.profile ?? 'full')
       setRefDocIds([])
       setThreadTick((x) => x + 1)
@@ -329,6 +337,7 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     if (live) return
     setThread(null)
     setInput('')
+    setMatterIds([])
     setRefDocIds([])
     setSendError(null)
   }
@@ -396,7 +405,7 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     setThread((t) =>
       t
         ? { ...t, messages: [...t.messages, optimistic] }
-        : { id: '', title: message.slice(0, 80), matter_id: matterId || null, messages: [optimistic], created_at: optimistic.created_at, updated_at: optimistic.created_at },
+        : { id: '', title: message.slice(0, 80), matter_id: matterId || null, matter_ids: matterIds, messages: [optimistic], created_at: optimistic.created_at, updated_at: optimistic.created_at },
     )
     setLive({ ...EMPTY_LIVE, status: 'Agent is working on your message…' })
     const controller = new AbortController()
@@ -404,7 +413,7 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     let doneThreadId = ''
     try {
       await agentChatStream(
-        { message, thread_id: thread?.id || undefined, matter_id: matterId || undefined, doc_ids: refDocIds, profile },
+        { message, thread_id: thread?.id || undefined, matter_id: matterId || undefined, matter_ids: matterIds.length ? matterIds : undefined, doc_ids: refDocIds, profile },
         {
           onStatus: (m) => setLive((l) => (l ? { ...l, status: m } : l)),
           onToolCall: (n, tool, digest) =>
@@ -548,7 +557,35 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     )
   }
 
-  const docsInScope = (vaultDocs.data ?? [])
+  // Piece 97 — the Reference picker shows ONLY the checked
+  // Workspaces' documents (their union), never the whole vault
+  // behind a Workspace selection. Whole vault = every document.
+  // Workspace membership comes from the existing per-Workspace
+  // listing (vaultApi.listInMatter) — no second source of truth.
+  const scopeKey = [...matterIds].sort().join('|')
+  const scopedDocs = useQuery({
+    queryKey: ['vault-docs-in-matters', scopeKey],
+    queryFn: async () => {
+      const lists = await Promise.all(matterIds.map((id) => vaultApi.listInMatter(id)))
+      const seen = new Set<string>()
+      const out: DocumentInfo[] = []
+      for (const list of lists) for (const d of list) if (!seen.has(d.id)) { seen.add(d.id); out.push(d) }
+      return out
+    },
+    enabled: matterIds.length > 0,
+  })
+  const scopeReady = matterIds.length === 0 ? vaultDocs.isSuccess : scopedDocs.isSuccess
+  const docsInScope = matterIds.length === 0 ? (vaultDocs.data ?? []) : (scopedDocs.data ?? [])
+
+  // Piece 97 — a reference picked in one Workspace drops when
+  // the selection no longer includes it — but only once the new
+  // scope's documents have loaded, never on a still-loading
+  // empty list.
+  useEffect(() => {
+    if (!scopeReady) return
+    const inScope = new Set(docsInScope.map((d) => d.id))
+    setRefDocIds((r) => (r.some((id) => !inScope.has(id)) ? r.filter((id) => inScope.has(id)) : r))
+  }, [scopeReady, docsInScope])
   return (
     <div className="w-full px-6 py-10">
       <h1 className="font-display text-[2rem] tracking-tight flex items-center gap-3">
@@ -703,17 +740,21 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
             )}
             <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-3 pt-1">
               <div className="flex items-center gap-2">
-                <select
-                  value={matterId}
-                  onChange={(e) => setMatterId(e.target.value)}
-                  className="rounded-lex border border-stone-300 dark:border-white/10 px-2 py-1.5 text-meta2 bg-white dark:bg-[#0a1a12] outline-none focus:border-ink max-w-[220px]"
-                  aria-label="Workspace"
+                {/* Piece 97 — multi-Workspace selection: a
+                    "Whole vault" checkbox plus one checkbox per
+                    Workspace. Empty selection = whole vault. */}
+                <button
+                  onClick={() => setScopeOpen((o) => !o)}
+                  className="rounded-lex border border-stone-300 dark:border-white/10 px-2 py-1.5 text-meta2 bg-white dark:bg-[#0a1a12] outline-none focus:border-ink max-w-[220px] truncate"
+                  aria-label="Workspaces"
+                  title="Choose which Workspaces this chat answers from — check several, or leave Whole vault checked for everything."
                 >
-                  <option value="">Whole vault</option>
-                  {(matters.data ?? []).map((m) => (
-                    <option key={m.id} value={m.id}>{m.title}</option>
-                  ))}
-                </select>
+                  {matterIds.length === 0
+                    ? 'Whole vault'
+                    : matterIds.length === 1
+                      ? (matters.data ?? []).find((m) => m.id === matterIds[0])?.title ?? '1 Workspace'
+                      : `${matterIds.length} Workspaces`}
+                </button>
                 <select
                   value={profile}
                   onChange={(e) => setProfile(e.target.value)}
@@ -755,9 +796,35 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
                 </button>
               )}
             </div>
+            {scopeOpen && (
+              <div className="border-t border-stone-200 dark:border-white/10 px-4 py-3 max-h-56 overflow-y-auto">
+                <p className="text-meta text-stone-400 dark:text-stone-500 mb-2">The agent answers only from the checked Workspaces; Whole vault means every document. New documents file into the first checked Workspace.</p>
+                <div className="space-y-1">
+                  <label className="flex items-center gap-2 text-meta2 text-stone-600 dark:text-stone-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={matterIds.length === 0}
+                      onChange={() => setMatterIds([])}
+                    />
+                    Whole vault
+                  </label>
+                  {(matters.data ?? []).map((m) => (
+                    <label key={m.id} className="flex items-center gap-2 text-meta2 text-stone-600 dark:text-stone-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={matterIds.includes(m.id)}
+                        onChange={(e) => setMatterIds((r) => (e.target.checked ? [...r, m.id] : r.filter((x) => x !== m.id)))}
+                      />
+                      {m.title}
+                    </label>
+                  ))}
+                  {(matters.data ?? []).length === 0 && <p className="text-meta2 text-stone-400">No Workspaces yet — create one from the Workspace page.</p>}
+                </div>
+              </div>
+            )}
             {attachOpen && (
               <div className="border-t border-stone-200 dark:border-white/10 px-4 py-3 max-h-56 overflow-y-auto">
-                <p className="text-meta text-stone-400 dark:text-stone-500 mb-2">Referenced documents are named in your message; the agent reads them with read_document, inside the chosen Workspace's scope.</p>
+                <p className="text-meta text-stone-400 dark:text-stone-500 mb-2">Referenced documents are named in your message; the agent reads them with read_document, inside the checked Workspaces' scope (or the whole vault when Whole vault is on).</p>
                 <div className="space-y-1">
                   {docsInScope.map((d) => (
                     <label key={d.id} className="flex items-center gap-2 text-meta2 text-stone-600 dark:text-stone-300 cursor-pointer">

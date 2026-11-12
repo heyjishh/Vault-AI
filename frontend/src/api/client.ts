@@ -253,12 +253,13 @@ export const ragApi = {
     const r = await api.get<RunSummary[]>('/knowledge/agents/runs', { params: { limit } }); return r.data
   },
   /** Piece 86: one blocking Agent Chat turn (the stream's fallback). */
-  async agentChatSend(payload: { message: string; thread_id?: string; matter_id?: string; doc_ids?: string[]; profile?: string }): Promise<AgentChatTurn> {
+  async agentChatSend(payload: { message: string; thread_id?: string; matter_id?: string; matter_ids?: string[]; doc_ids?: string[]; profile?: string }): Promise<AgentChatTurn> {
     try {
       const r = await api.post<AgentChatTurn>('/agent/chat', {
         message: payload.message,
         thread_id: payload.thread_id ?? null,
         matter_id: payload.matter_id ?? null,
+        matter_ids: payload.matter_ids?.length ? payload.matter_ids : null,
         doc_ids: payload.doc_ids ?? [],
         profile: payload.profile ?? null,
       })
@@ -1145,7 +1146,7 @@ export interface AgentChatStreamHandlers {
  * not throw for the missing Done.
  */
 export async function agentChatStream(
-  payload: { message: string; thread_id?: string; matter_id?: string; doc_ids?: string[]; profile?: string },
+  payload: { message: string; thread_id?: string; matter_id?: string; matter_ids?: string[]; doc_ids?: string[]; profile?: string },
   handlers: AgentChatStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -1160,6 +1161,7 @@ export async function agentChatStream(
         message: payload.message,
         thread_id: payload.thread_id ?? null,
         matter_id: payload.matter_id ?? null,
+        matter_ids: payload.matter_ids?.length ? payload.matter_ids : null,
         doc_ids: payload.doc_ids ?? [],
         profile: payload.profile ?? null,
       }),

@@ -152,6 +152,37 @@ pub(crate) fn doc_scope(
     }
 }
 
+/// Piece 97 — resolve several matters to their UNION document
+/// scope (404 on an unknown id). Empty selection = whole vault
+/// (`None`), the same as a single absent matter. Duplicates
+/// collapse; order is first-seen per matter, in the order given.
+pub(crate) fn doc_scope_multi(
+    state: &AppState,
+    matter_ids: &[String],
+    user: &legal_rag_auth::User,
+) -> Result<Option<Vec<String>>, ApiError> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in matter_ids {
+        let id = id.trim();
+        if id.is_empty() || ids.iter().any(|x| x == id) {
+            continue;
+        }
+        ids.push(id.to_string());
+    }
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let mut docs: Vec<String> = Vec::new();
+    for id in &ids {
+        for d in crate::routes::matters::scope_docs(state, id, user)? {
+            if !docs.contains(&d) {
+                docs.push(d);
+            }
+        }
+    }
+    Ok(Some(docs))
+}
+
 /// Piece 12 — brief-vault resolution for one Ask request. Flag off:
 /// the request's matter passes through and there is no label (today's
 /// behavior, soft scoping with the disclosed zero-hit fallback). Flag
@@ -1108,8 +1139,17 @@ pub async fn tool_agent_run(
     }
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let docs = doc_scope(&state, &body.matter_id, &user)?;
+    // Piece 97 — name the single Workspace in the scope note.
+    let scope_names: Vec<String> = body
+        .matter_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|id| state.matters.get(id))
+        .map(|m| vec![m.title])
+        .unwrap_or_default();
     let ctx = legal_rag_rag::ToolRunContext {
         scope_docs: docs,
+        scope_names,
         terms: body_terms(&body.refine_terms),
         citator: crate::routes::citator_context(body.state.as_deref(), body.applicant.as_deref()),
     };

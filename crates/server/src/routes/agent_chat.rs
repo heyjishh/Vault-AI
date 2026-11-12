@@ -797,6 +797,14 @@ pub struct ChatRequest {
     /// Confine the turn to this Workspace (space-checked). Falls
     /// back to the thread's own Workspace when absent.
     pub matter_id: Option<String>,
+    /// Piece 97 — the Workspaces checked in the composer: the
+    /// turn is confined to the UNION of their documents. Empty =
+    /// whole vault (or the single `matter_id` / thread selection
+    /// when given). The FIRST selected Workspace is the filing
+    /// Workspace — new/edited documents file there, never into
+    /// several Workspaces at once.
+    #[serde(default)]
+    pub matter_ids: Vec<String>,
     /// Documents the user referenced with the message; confined to
     /// the turn's scope and visibility, like any tool input.
     #[serde(default)]
@@ -848,6 +856,9 @@ struct Prepared {
     /// The turn's Workspace (request or thread), for the draft
     /// seam's grounding scope.
     matter_id: Option<String>,
+    /// Piece 97 — the selected Workspaces' titles, for the
+    /// scope note (names, not just a count).
+    scope_names: Vec<String>,
     terms: Vec<String>,
     budget: legal_rag_rag::RunBudget,
     /// Piece 92 — the thread's agent profile key for this turn.
@@ -868,15 +879,58 @@ fn prepare_turn(
     }
     crate::routes::billing::ensure_quota(state, &user.id)?;
 
+    // Piece 97 — the turn's Workspace selection: the request's
+    // checked Workspaces win; else the single legacy matter_id;
+    // else the thread's stored selection (multi, or its single
+    // matter for a pre-97 thread). Empty = whole vault. The FIRST
+    // selected Workspace is the filing Workspace: a
+    // multi-Workspace run files its new/edited documents there,
+    // never into several Workspaces at once.
+    let requested_first = body
+        .matter_ids
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| body.matter_id.clone());
     let thread = match body.thread_id.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(id) => state
             .agent_chats
             .get(&user.email, id)
             .ok_or_else(|| not_found("chat thread not found"))?,
-        None => state.agent_chats.create(&user.email, body.matter_id.clone(), &message),
+        None => state
+            .agent_chats
+            .create(&user.email, requested_first.clone(), &message),
     };
-    let matter_id = body.matter_id.clone().or_else(|| thread.matter_id.clone());
-    let scope_docs = crate::routes::knowledge::doc_scope(state, &matter_id, user)?;
+    let thread_ids: Vec<String> = if thread.matter_ids.is_empty() {
+        thread.matter_id.clone().into_iter().collect()
+    } else {
+        thread.matter_ids.clone()
+    };
+    let mut matter_ids: Vec<String> = Vec::new();
+    for id in body.matter_ids.iter().chain(body.matter_id.iter()) {
+        let id = id.trim();
+        if !id.is_empty() && !matter_ids.iter().any(|x| x == id) {
+            matter_ids.push(id.to_string());
+        }
+    }
+    if matter_ids.is_empty() {
+        matter_ids = thread_ids;
+    }
+    let matter_id: Option<String> = matter_ids.first().cloned();
+    // Persist a changed selection on the thread (like the
+    // profile in Piece 92), so reopening / forking the thread
+    // restores the same Workspaces.
+    if matter_ids != thread.matter_ids || matter_id != thread.matter_id {
+        state
+            .agent_chats
+            .set_scope(&user.email, &thread.id, matter_id.clone(), matter_ids.clone());
+    }
+    let scope_docs = crate::routes::knowledge::doc_scope_multi(state, &matter_ids, user)?;
+    let scope_names: Vec<String> = matter_ids
+        .iter()
+        .filter_map(|id| state.matters.get(id).map(|m| m.title))
+        .collect();
 
     // Referenced documents: only ones the user can see, and only
     // ones inside the turn's scope when scoped — a reference is a
@@ -1121,6 +1175,7 @@ fn prepare_turn(
         goal,
         scope_docs,
         matter_id,
+        scope_names,
         terms: crate::routes::knowledge::body_terms(&body.refine_terms),
         budget: legal_rag_rag::RunBudget {
             max_steps: Some(body.max_steps.unwrap_or(12).clamp(1, 24)),
@@ -1304,6 +1359,7 @@ async fn execute_turn(
     };
     let ctx = legal_rag_rag::ToolRunContext {
         scope_docs: prep.scope_docs.clone(),
+        scope_names: prep.scope_names.clone(),
         terms: prep.terms.clone(),
         citator: legal_rag_rag::CitatorContext::default(),
     };

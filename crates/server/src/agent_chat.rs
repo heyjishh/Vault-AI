@@ -109,6 +109,12 @@ pub struct ChatThread {
     /// The Workspace (matter) the conversation is confined to.
     #[serde(default)]
     pub matter_id: Option<String>,
+    /// Piece 97 — the thread's multi-Workspace selection: the
+    /// Workspaces the user checked in the composer. Empty = the
+    /// whole vault, or — for a pre-97 thread — derive from the
+    /// single `matter_id` above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matter_ids: Vec<String>,
     pub title: String,
     pub messages: Vec<ChatMessage>,
     /// Append-only session event log (Piece 88, the harness's
@@ -221,6 +227,7 @@ impl ChatStore {
             id: legal_rag_common::new_id(),
             owner_email: owner_email.to_string(),
             matter_id,
+            matter_ids: Vec::new(),
             title: title_of(first_message),
             messages: Vec::new(),
             events: Vec::new(),
@@ -325,6 +332,30 @@ impl ChatStore {
         Some(out)
     }
 
+    /// Piece 97 — persist the thread's Workspace selection: the
+    /// filing Workspace (`matter_id`, the first selected) and the
+    /// full multi-Workspace selection (`matter_ids`). Owner-checked.
+    pub fn set_scope(
+        &self,
+        owner_email: &str,
+        thread_id: &str,
+        matter_id: Option<String>,
+        matter_ids: Vec<String>,
+    ) -> Option<ChatThread> {
+        let mut data = self.data.write().unwrap();
+        let t = data
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id && t.owner_email == owner_email)?;
+        t.matter_id = matter_id;
+        t.matter_ids = matter_ids;
+        t.updated_at = Utc::now();
+        let out = t.clone();
+        drop(data);
+        self.save();
+        Some(out)
+    }
+
     /// Piece 92 — fork a thread: a new thread inheriting the
     /// first `message_count` messages and the first `event_count`
     /// session events (the caller computes the turn-aligned
@@ -347,6 +378,7 @@ impl ChatStore {
             id: legal_rag_common::new_id(),
             owner_email: src.owner_email.clone(),
             matter_id: src.matter_id.clone(),
+            matter_ids: src.matter_ids.clone(),
             title: format!("{} (fork)", src.title),
             messages: src.messages.iter().take(message_count).cloned().collect(),
             events: src.events.iter().take(event_count).cloned().collect(),
@@ -523,6 +555,47 @@ mod tests {
         assert_eq!(forked2.profile, "research");
         let s2 = ChatStore::load(s.path.clone());
         assert_eq!(s2.get("a@x.test", &t.id).unwrap().profile, "research");
+    }
+
+    #[test]
+    fn matter_ids_persist_fork_and_legacy_default() {
+        // Piece 97 — a multi-Workspace selection persists on the
+        // thread, survives a reload, and is inherited by forks;
+        // a pre-97 thread (no matter_ids field at all) loads with
+        // an empty selection, deriving from its single matter_id.
+        let s = store();
+        let t = s.create("a@x.test", Some("m-1".to_string()), "scoped question");
+        assert!(t.matter_ids.is_empty(), "a fresh thread selects the whole vault");
+        let t = s
+            .set_scope("a@x.test", &t.id, Some("m-1".to_string()), vec!["m-1".to_string(), "m-2".to_string()])
+            .unwrap();
+        assert_eq!(t.matter_id.as_deref(), Some("m-1"), "the FIRST selected Workspace is the filing Workspace");
+        assert_eq!(t.matter_ids, vec!["m-1".to_string(), "m-2".to_string()]);
+        let s2 = ChatStore::load(s.path.clone());
+        let t2 = s2.get("a@x.test", &t.id).unwrap();
+        assert_eq!(t2.matter_ids, vec!["m-1".to_string(), "m-2".to_string()]);
+        let forked = s2.fork("a@x.test", &t.id, 0, 0).unwrap();
+        assert_eq!(forked.matter_ids, vec!["m-1".to_string(), "m-2".to_string()]);
+        assert_eq!(forked.matter_id.as_deref(), Some("m-1"));
+        // Another owner cannot change the scope.
+        assert!(s2
+            .set_scope("b@x.test", &t.id, Some("m-9".to_string()), vec!["m-9".to_string()])
+            .is_none());
+        // Legacy thread JSON with no matter_ids field at all.
+        let path = PathBuf::from(format!(
+            "/tmp/legal-rag-agent-chat-legacy97-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let legacy = r#"{"threads":[{"id":"t-old","owner_email":"a@x.test","matter_id":"m-7","title":"Old thread","messages":[],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let s3 = ChatStore::load(path);
+        let old = s3.get("a@x.test", "t-old").expect("legacy thread loads");
+        assert!(old.matter_ids.is_empty(), "absent matter_ids defaults to empty, not a crash");
+        assert_eq!(old.matter_id.as_deref(), Some("m-7"));
     }
 
     #[test]
