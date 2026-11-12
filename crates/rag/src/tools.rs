@@ -515,6 +515,16 @@ pub struct ToolRunContext {
     pub scope_names: Vec<String>,
     pub terms: Vec<String>,
     pub citator: CitatorContext,
+    /// Piece 98 — the composer Web toggle for this run. When false
+    /// (the default) the run is corpus-only: `web_research`
+    /// refuses and `deep_research` runs with web forced off, so
+    /// the toggle is a real gate, not a hint to the model.
+    pub web: bool,
+    /// Piece 98 — the composer Thinking toggle for this run.
+    /// When true the model is asked to reason step by step in a
+    /// `thinking` field on every reply, and the run collects those
+    /// traces for the user to read.
+    pub thinking: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -544,6 +554,11 @@ pub struct ToolRun {
     /// the download endpoint re-renders/serves them on demand.
     #[serde(default)]
     pub exports: Vec<ExportInfo>,
+    /// Piece 98 — the run's thinking traces, in turn order: one
+    /// entry per model reply that carried a `thinking` field while
+    /// the Thinking toggle was on. Empty when the toggle was off.
+    #[serde(default)]
+    pub thinking: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -600,6 +615,13 @@ pub enum ToolLoopEvent {
     /// whole (it is not a token stream), so deltas are a rendering
     /// cadence over the completed text, chunked at word boundaries.
     Delta {
+        text: String,
+    },
+    /// Piece 98 — one thinking trace from a model reply, emitted
+    /// while the Thinking toggle is on for the run. Shown to the
+    /// user as a collapsible "Thinking" section; never part of
+    /// the answer itself.
+    Thinking {
         text: String,
     },
 }
@@ -1043,6 +1065,24 @@ fn parse_one_call(v: &Value) -> Option<ToolCallReq> {
     Some(ToolCallReq { tool, args })
 }
 
+/// Piece 98 — pull the `thinking` field out of one raw model
+/// reply, if the model wrote one. Uses the same tolerant
+/// brace-matching extractor as `parse_action`, so a thinking trace
+/// survives fences and prose around the JSON object; an empty or
+/// absent field yields nothing. The trace is advisory text the
+/// user reads — never part of the answer, never a tool input.
+fn extract_thinking(raw: &str) -> Option<String> {
+    let obj = first_json_object(raw)?;
+    let v: Value = serde_json::from_str(obj).ok()?;
+    let t = v.get("thinking")?.as_str()?;
+    let t = t.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
 /// A short digest of a call's arguments for the trace: the salient
 /// field only, never a full argument dump.
 fn args_digest(tool: &str, args: &Value) -> String {
@@ -1188,6 +1228,26 @@ impl ToolAgent {
             }
             None => "\n\nThis run may use the whole vault.".to_string(),
         };
+        // Piece 98 — the Web toggle is a real gate, and the model
+        // is told which side of it this run is on, so it neither
+        // wastes a call on a refused tool nor ignores a live one.
+        let web_note = if ctx.web {
+            "\n\nWEB SEARCH IS ON for this run: when the vault cannot answer a question — recent or external facts, current law, news — use web_research, and pass web=true to deep_research when the research needs live sources. Cite web results as [web:N] exactly as they appear in the results, separate from vault [doc:N] citations."
+                .to_string()
+        } else {
+            "\n\nWEB SEARCH IS OFF for this run: answer from the vault only. Do not call web_research — it will refuse — and pass web=false (the default) to deep_research."
+                .to_string()
+        };
+        // Piece 98 — Thinking mode: the model reasons in a
+        // `thinking` field the user can read, instead of hiding
+        // its reasoning. The trace is shown, never graded, and
+        // the answer itself still goes in the final field.
+        let thinking_note = if ctx.thinking {
+            "\n\nTHINKING MODE is on for this run: before each tool call and before your final answer, reason step by step — weigh the alternatives, the evidence for and against, and what would change your mind — in a \"thinking\" field alongside the JSON action, e.g. {\"thinking\": \"...\", \"tool\": ...} or {\"thinking\": \"...\", \"final\": \"...\"}. The thinking field is shown to the user as a collapsible trace: keep it concise and substantive, and never put the answer itself only in the thinking field."
+                .to_string()
+        } else {
+            String::new()
+        };
         let plan_note = if plan.is_empty() {
             String::new()
         } else {
@@ -1221,6 +1281,16 @@ impl ToolAgent {
                 name: "scope",
                 order: 20,
                 body: scope_note,
+            })
+            .add(crate::harness::PromptSection {
+                name: "web",
+                order: 25,
+                body: web_note,
+            })
+            .add(crate::harness::PromptSection {
+                name: "thinking",
+                order: 26,
+                body: thinking_note,
             })
             .add(crate::harness::PromptSection {
                 name: "plan",
@@ -1334,6 +1404,9 @@ impl ToolAgent {
             scope_names: Vec::new(),
             terms: Vec::new(),
             citator: crate::query::CitatorContext::default(),
+            // Single-call (MCP) execution: no composer toggles.
+            web: false,
+            thinking: false,
         };
         let call = ToolCallReq { tool: tool.to_string(), args };
         self.execute_call(
@@ -1374,6 +1447,8 @@ impl ToolAgent {
         let mut proposals: Vec<EditProposalInfo> = Vec::new();
         let mut drafts: Vec<DraftInfo> = Vec::new();
         let mut exports: Vec<ExportInfo> = Vec::new();
+        // Piece 98 — the run's thinking traces, in turn order.
+        let mut thinking: Vec<String> = Vec::new();
         // Live-event sequence numbers: ToolCall and ToolResult are
         // emitted in call order, so the k-th result pairs with the
         // k-th call.
@@ -1420,6 +1495,16 @@ impl ToolAgent {
                 }
             };
             tokens_estimate += turn_tokens;
+            // Piece 98 — when Thinking is on, the model's
+            // `thinking` field (if any) is collected and projected
+            // live; when off, nothing is extracted, so an unasked
+            // trace never reaches the user.
+            if ctx.thinking {
+                if let Some(trace) = extract_thinking(&raw) {
+                    thinking.push(trace.clone());
+                    emit(&hooks.sink, ToolLoopEvent::Thinking { text: trace });
+                }
+            }
             match parse_action(&raw) {
                 ModelAction::Final(text) => {
                     trace.push(ToolTraceEntry {
@@ -1699,6 +1784,7 @@ impl ToolAgent {
             proposals,
             drafts,
             exports,
+            thinking,
         })
     }
 
@@ -1910,22 +1996,36 @@ impl ToolAgent {
             "web_research" => {
                 let query = call.args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let web_results = call.args.get("web_results").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
-                match self
-                    .query
-                    .query_with_web(query, QueryMode::Mix, 4, web_results, ctx.scope_docs.clone(), strict, ctx.citator.clone(), &opts)
-                    .await
-                {
-                    Ok(ans) => {
-                        out.tokens_estimate = usage::estimate_tokens(query) + usage::estimate_tokens(&ans.answer);
-                        out.result_text = with_scope_note(&ans);
-                        out.citations = ans.citations;
+                // Piece 98 — the Web toggle gates at execution
+                // level: with Web off the call fails fast with a
+                // plain reason instead of burning a sidecar run
+                // the user did not ask for.
+                if !ctx.web {
+                    fail(
+                        &mut out,
+                        started,
+                        "web search is off for this run — turn Web on in the composer to allow live web sources; answer from the vault instead".to_string(),
+                    );
+                } else {
+                    match self
+                        .query
+                        .query_with_web(query, QueryMode::Mix, 4, web_results, ctx.scope_docs.clone(), strict, ctx.citator.clone(), &opts)
+                        .await
+                    {
+                        Ok(ans) => {
+                            out.tokens_estimate = usage::estimate_tokens(query) + usage::estimate_tokens(&ans.answer);
+                            out.result_text = with_scope_note(&ans);
+                            out.citations = ans.citations;
+                        }
+                        Err(e) => fail(&mut out, started, format!("web_research failed: {e}")),
                     }
-                    Err(e) => fail(&mut out, started, format!("web_research failed: {e}")),
                 }
             }
             "deep_research" => {
                 let question = call.args.get("question").and_then(|v| v.as_str()).unwrap_or("");
-                let web = call.args.get("web").and_then(|v| v.as_bool()).unwrap_or(false);
+                // Piece 98 — the toggle is the master switch: a
+                // model-asked web=true means nothing with Web off.
+                let web = ctx.web && call.args.get("web").and_then(|v| v.as_bool()).unwrap_or(false);
                 if ctx.scope_docs.is_some() {
                     // The research pipeline retrieves over the whole
                     // vault (its evidence legs take no scope) — running
@@ -3026,13 +3126,104 @@ mod tests {
             "{\"tool\": \"web_research\", \"args\": {\"query\": \"latest rent control ruling\"}}",
             "{\"final\": \"Researched report.\"}",
         ]);
+        // Piece 98 — the Web toggle is the gate: the run must
+        // carry web=true for web_research to execute at all.
+        let ctx = ToolRunContext { web: true, ..Default::default() };
         let run = agent
-            .run("what is the latest ruling", &[], ToolRunContext::default(), RunBudget::default())
+            .run("what is the latest ruling", &[], ctx, RunBudget::default())
             .await
             .unwrap();
         assert_eq!(run.stopped, "finished");
         assert!(run.trace.iter().any(|t| t.tool == "web_research" && t.status == "ok"));
         assert!(run.proposals.is_empty());
+    }
+
+    /// Piece 98 — with Web off (the default) a web_research call
+    /// fails fast with a plain reason instead of touching the
+    /// sidecar, and the run still finishes from the vault.
+    #[tokio::test]
+    async fn web_research_refuses_when_web_toggle_off() {
+        let agent = agent_with(vec![
+            "{\"tool\": \"web_research\", \"args\": {\"query\": \"latest rent control ruling\"}}",
+            "{\"final\": \"Corpus-only report.\"}",
+        ]);
+        let run = agent
+            .run("what is the latest ruling", &[], ToolRunContext::default(), RunBudget::default())
+            .await
+            .unwrap();
+        assert_eq!(run.stopped, "finished");
+        let entry = run.trace.iter().find(|t| t.tool == "web_research").expect("web_research traced");
+        assert_eq!(entry.status, "error");
+        assert!(entry.error.as_deref().unwrap_or("").contains("web search is off"), "{:?}", entry.error);
+    }
+
+    /// Piece 98 — the thinking extractor: a `thinking` field is
+    /// pulled from fenced or bare JSON, and an absent or empty
+    /// field yields nothing.
+    #[test]
+    fn thinking_extracted_from_model_replies() {
+        assert_eq!(
+            extract_thinking("```json\n{\"thinking\": \"weigh the two readings\", \"tool\": \"vault_search\", \"args\": {\"query\": \"x\"}}\n```"),
+            Some("weigh the two readings".to_string())
+        );
+        assert_eq!(
+            extract_thinking("{\"final\": \"done\"}"),
+            None
+        );
+        assert_eq!(
+            extract_thinking("{\"thinking\": \"   \", \"final\": \"done\"}"),
+            None
+        );
+        assert_eq!(
+            extract_thinking("no json here at all"),
+            None
+        );
+    }
+
+    /// Piece 98 — Thinking on: the traces from each model reply
+    /// land on the run (in turn order) and stream as Thinking
+    /// events; Thinking off: nothing is collected, even when the
+    /// model writes a thinking field anyway.
+    #[tokio::test]
+    async fn thinking_trace_collected_and_streamed_when_on() {
+        let agent = agent_with(vec![
+            "{\"thinking\": \"first check the vault\", \"tool\": \"vault_search\", \"args\": {\"query\": \"tenancy deposit\"}}",
+            "{\"thinking\": \"the vault answered it\", \"final\": \"The deposit is refundable.\"}",
+        ]);
+        let events: Arc<Mutex<Vec<ToolLoopEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let hooks = ToolRunHooks {
+            sink: Some(Arc::new(move |ev| sink_events.lock().unwrap().push(ev))),
+            ..Default::default()
+        };
+        let ctx = ToolRunContext { thinking: true, ..Default::default() };
+        let run = agent
+            .run_hooked("what is the deposit rule", &[], ctx, RunBudget::default(), hooks)
+            .await
+            .unwrap();
+        assert_eq!(run.stopped, "finished");
+        assert_eq!(run.thinking, vec!["first check the vault".to_string(), "the vault answered it".to_string()]);
+        let streamed: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                ToolLoopEvent::Thinking { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, run.thinking);
+
+        // Off: the same scripted replies produce no traces.
+        let agent = agent_with(vec![
+            "{\"thinking\": \"first check the vault\", \"tool\": \"vault_search\", \"args\": {\"query\": \"tenancy deposit\"}}",
+            "{\"thinking\": \"the vault answered it\", \"final\": \"The deposit is refundable.\"}",
+        ]);
+        let run = agent
+            .run("what is the deposit rule", &[], ToolRunContext::default(), RunBudget::default())
+            .await
+            .unwrap();
+        assert!(run.thinking.is_empty());
     }
 
     #[tokio::test]

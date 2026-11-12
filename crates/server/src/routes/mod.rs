@@ -126,6 +126,7 @@ pub fn router(state: AppState) -> Router {
         // Agent Chat (Piece 86): one textbox — the model picks its tools.
         .route("/api/v1/agent/chat", post(agent_chat::chat_blocking))
         .route("/api/v1/agent/chat/stream", post(agent_chat::chat_stream))
+        .route("/api/v1/agent/chat/web", get(agent_chat::web_status))
         .route("/api/v1/agent/chat/threads", get(agent_chat::list_threads))
         .route("/api/v1/agent/chat/threads/{id}", get(agent_chat::get_thread))
         .route("/api/v1/agent/chat/threads/{id}/fork", post(agent_chat::fork_thread))

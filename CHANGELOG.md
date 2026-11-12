@@ -15,6 +15,59 @@ live**, what is **built but unverified**, and what is **roadmap**.
 ## [Unreleased]
 
 ### Added
+- **Prompts + Templates pills, Web, and Thinking mode in Agent chat (12 Nov 2026, Piece 98).**
+  Three additions, all in the one-box Agent composer. (1) The composer
+  gains the shared **Prompts** and **Templates** pills
+  (`withTemplates=true`), wired through the same `promptInsert` as
+  Draft/Interact — re-pick overwrites the previous pick, hand-typed
+  text is never overwritten, and templates take format/layout only.
+  (2) A **Web** toggle (default off, per-run) lets a run use the web
+  leg; when off, `web_research` refuses fast and `deep_research`
+  treats web as off, so answers stay corpus-only. `GET
+  /api/v1/agent/chat/web` reports whether the sidecar is available,
+  and the toggle says "Web unavailable" when it is not. (3) A
+  **Thinking** toggle (beside the profile select, default off,
+  per-run) adds deep-reasoning instructions; the model's per-turn
+  thinking is captured, streamed live as `thinking` SSE events, and
+  persisted on the assistant message, shown as a collapsible
+  "Thinking" section above the answer. Off behaviour is unchanged.
+  The web leg itself was rebuilt on JISHAN's direction: the old
+  urllib Bing parser and the invisible_playwright fetcher are gone,
+  replaced by a real headless Chromium (microsoft/playwright) with
+  playwright_stealth, in `tools/web` — `pwcommon.py` (loopback
+  forwarder to the IPv6-only egress proxy, `ignore_https_errors`
+  for the proxy's MITM CA), `websearch.py` (the r.jina.ai reader
+  renders the engine pages, the browser parses them — direct engine
+  queries are all blocked from this egress, stealth or not),
+  `webfetch.py` (direct navigation first, reader fallback for
+  Cloudflare-guarded pages and PDFs). Browsers install via
+  `tools/web/install-browser.sh` (curl-based — `playwright install`
+  fails through this proxy) into `~/.cache/ms-playwright`, which
+  survives VM replacements; no system packages are needed. The Rust
+  contract is unchanged: the sidecar dir stays `tools/web`, the
+  failure-isolated rule holds (a dead web leg means corpus-only with
+  the "Live web search was unavailable" note), and web results are
+  cited as `[web:N]`. Verified: workspace suite **382 passed / 0
+  failed** (379 baseline + 3 new tests), frontend typecheck + build
+  pass, pill/toggle strings in the shipped bundle and in the bundle
+  served by :3001, and live :3001 — web status `available: true,
+  name: "stealth-playwright"`; sidecar direct: search 8 merged
+  results in 9.5 s, Kanoon judgment fetched whole (20,000 chars);
+  Web on: `web_research` ran (ok, 91 s) with citations `web:0–4`
+  and an answer whose substance came from the web; Web off: no web
+  call, corpus-only citations; Thinking on: a 3-entry thinking
+  trace persisted on the message, 2 live `thinking` SSE events,
+  and a correct step-by-step comparison ($95.00 − $2.40 =
+  $92.60/kg); Thinking off: no thinking field on the message.
+  Honest gaps: the Web-on answer carried no inline `[web:N]`
+  markers in its text (the citations live in the run's citation
+  list), and the model misattributed the Delhi High Court Vedanta
+  judgment to the Supreme Court — both model behaviour, not leg
+  failures. The pills' visual click-through still needs a browser
+  check. `uv.lock` still pins the removed invisible-playwright
+  (not regenerated — `uv` is not on this box; the runtime uses the
+  pip-installed venv). Built, not yet deployed — awaiting JISHAN's
+  tap.
 - **Multi-vault selection in Agent chat (12 Nov 2026, Piece 97).**
   JISHAN asked why picking a Workspace in the Agent composer did
   not narrow the reference documents: the composer had a single

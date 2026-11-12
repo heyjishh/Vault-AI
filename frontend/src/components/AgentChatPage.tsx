@@ -8,6 +8,7 @@ import type { AgentApproval, AgentChatMessage, AgentChatThread, Citation, Docume
 import { CitationCard } from './ui'
 import { SourceModal, citeMarkdownComponents, linkifyCitations } from './SourceModal'
 import { DiffView, ToolTraceList } from './AgentShared'
+import { ComposerLibraryButtons, promptInsert } from './PromptPicker'
 
 /** A suggestion chip (Piece 89): a prompt, not a form — clicking it
  *  puts the prompt into the ONE composer for the user to complete
@@ -30,11 +31,13 @@ interface LiveTurn {
   approvals: AgentApproval[]
   /** Piece 94: files the in-flight turn has handed over so far. */
   exports: ExportInfo[]
+  /** Piece 98: the in-flight turn's thinking traces so far. */
+  thinking: string[]
   status: string
   error: string | null
 }
 
-const EMPTY_LIVE: LiveTurn = { events: [], text: '', citations: [], approvals: [], exports: [], status: '', error: null }
+const EMPTY_LIVE: LiveTurn = { events: [], text: '', citations: [], approvals: [], exports: [], thinking: [], status: '', error: null }
 
 /** A proposal awaiting (or having received) the user's decision.
  *  Pending shows what will happen and the Approve / Reject
@@ -277,6 +280,17 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
   const [scopeOpen, setScopeOpen] = useState(false)
   // Piece 92: the thread's agent profile (full | research | drafting).
   const [profile, setProfile] = useState('full')
+  // Piece 98 — the composer's per-run toggles. Web is off by
+  // default; Thinking is off by default; neither is a thread
+  // default, so a new run starts clean unless the user turns
+  // one on again. webAvailable is null until the server answers
+  // (unknown), false when the web sidecar is absent.
+  const [webOn, setWebOn] = useState(false)
+  const [thinkingOn, setThinkingOn] = useState(false)
+  const [webAvailable, setWebAvailable] = useState<boolean | null>(null)
+  useEffect(() => {
+    ragApi.agentChatWebStatus().then((s) => setWebAvailable(s.available)).catch(() => setWebAvailable(false))
+  }, [])
   const [refDocIds, setRefDocIds] = useState<string[]>([])
   const [attachOpen, setAttachOpen] = useState(false)
   const [live, setLive] = useState<LiveTurn | null>(null)
@@ -413,7 +427,7 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
     let doneThreadId = ''
     try {
       await agentChatStream(
-        { message, thread_id: thread?.id || undefined, matter_id: matterId || undefined, matter_ids: matterIds.length ? matterIds : undefined, doc_ids: refDocIds, profile },
+        { message, thread_id: thread?.id || undefined, matter_id: matterId || undefined, matter_ids: matterIds.length ? matterIds : undefined, doc_ids: refDocIds, profile, web: webOn, thinking: thinkingOn },
         {
           onStatus: (m) => setLive((l) => (l ? { ...l, status: m } : l)),
           onToolCall: (n, tool, digest) =>
@@ -427,6 +441,7 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
           onExportCreated: (exp) =>
             setLive((l) => (l && exp ? { ...l, exports: [...l.exports.filter((x) => x.id !== exp.id), exp] } : l)),
           onSources: (citations) => setLive((l) => (l ? { ...l, citations } : l)),
+          onThinking: (text) => setLive((l) => (l && text ? { ...l, thinking: [...l.thinking, text] } : l)),
           onDelta: (text) => setLive((l) => (l ? { ...l, text: l.text + text } : l)),
           onError: (m) => setLive((l) => (l ? { ...l, error: m } : l)),
           onDone: (d) => {
@@ -512,6 +527,18 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
             </summary>
             <div className="mt-3">
               <ToolTraceList trace={m.trace} />
+            </div>
+          </details>
+        )}
+        {!!m.thinking?.length && (
+          <details className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-4 py-3">
+            <summary className="cursor-pointer text-meta2 font-medium text-stone-600 dark:text-stone-300">
+              Thinking — {m.thinking.length} {m.thinking.length === 1 ? 'trace' : 'traces'}
+            </summary>
+            <div className="mt-3 space-y-3">
+              {m.thinking.map((t, j) => (
+                <p key={j} className="text-[14px] leading-relaxed text-stone-500 dark:text-stone-400 whitespace-pre-wrap">{t}</p>
+              ))}
             </div>
           </details>
         )}
@@ -645,6 +672,18 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
                     <LiveEventList events={live.events} />
                   </div>
                 </div>
+                {!!live.thinking.length && (
+                  <details className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-4 py-3" open>
+                    <summary className="cursor-pointer text-meta2 font-medium text-stone-600 dark:text-stone-300">
+                      Thinking — {live.thinking.length} {live.thinking.length === 1 ? 'trace' : 'traces'}
+                    </summary>
+                    <div className="mt-3 space-y-3">
+                      {live.thinking.map((t, i) => (
+                        <p key={i} className="text-[14px] leading-relaxed text-stone-500 dark:text-stone-400 whitespace-pre-wrap">{t}</p>
+                      ))}
+                    </div>
+                  </details>
+                )}
                 <BatchDecideBar
                   count={live.approvals.filter((a) => !a.auto_applied && (editsById.get(a.edit_id)?.status ?? 'pending') === 'pending').length}
                   busy={decide.isPending}
@@ -771,6 +810,31 @@ export function AgentChatPanel({ go, heading = 'Agent Chat', subheading, suggest
                   className="flex items-center gap-1.5 rounded-lex border border-stone-300 dark:border-white/10 px-2.5 py-1.5 text-meta2 text-stone-600 dark:text-stone-300"
                 >
                   <Paperclip size={13} /> Reference a document
+                </button>
+                {/* Piece 98 — library pills (Prompts + Templates,
+                    format-only on insert, same shared component as
+                    Draft/Interact) and the per-run Web + Thinking
+                    toggles. Web is disabled with an honest label
+                    while the server says the sidecar is absent. */}
+                <ComposerLibraryButtons withTemplates onPick={promptInsert(input, setInput, 'agent-chat-input')} />
+                <button
+                  type="button"
+                  onClick={() => webAvailable === false ? undefined : setWebOn((v) => !v)}
+                  disabled={webAvailable === false}
+                  aria-pressed={webOn}
+                  title={webAvailable === false ? 'Web search is unavailable on this server (the web sidecar is not installed) — answers come from the vault only.' : 'Web: when on, this run may use live web sources where the vault cannot answer; web results are cited as [web:N].'}
+                  className={`rounded-lex border px-2.5 py-1.5 text-meta2 ${webOn ? 'border-ink bg-ink text-ivory' : 'border-stone-300 dark:border-white/10 text-stone-600 dark:text-stone-300'} disabled:opacity-40`}
+                >
+                  {webAvailable === false ? 'Web unavailable' : `Web ${webOn ? 'on' : 'off'}`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setThinkingOn((v) => !v)}
+                  aria-pressed={thinkingOn}
+                  title="Thinking: when on, the agent reasons step by step in a Thinking trace shown above the answer. Off behaves as today."
+                  className={`rounded-lex border px-2.5 py-1.5 text-meta2 ${thinkingOn ? 'border-ink bg-ink text-ivory' : 'border-stone-300 dark:border-white/10 text-stone-600 dark:text-stone-300'}`}
+                >
+                  {`Thinking ${thinkingOn ? 'on' : 'off'}`}
                 </button>
               </div>
               {live ? (

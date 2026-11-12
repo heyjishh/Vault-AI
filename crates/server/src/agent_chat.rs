@@ -56,6 +56,11 @@ pub struct ChatMessage {
     /// Documents the user referenced with this message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doc_ids: Vec<String>,
+    /// Piece 98 — the turn's thinking traces, in turn order
+    /// (assistant messages, Thinking toggle on). Shown as a
+    /// collapsible "Thinking" section above the answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking: Vec<String>,
 }
 
 impl ChatMessage {
@@ -72,6 +77,7 @@ impl ChatMessage {
             edit_ids: Vec::new(),
             export_ids: Vec::new(),
             doc_ids,
+            thinking: Vec::new(),
         }
     }
 
@@ -98,6 +104,7 @@ impl ChatMessage {
             edit_ids,
             export_ids,
             doc_ids: Vec::new(),
+            thinking: Vec::new(),
         }
     }
 }

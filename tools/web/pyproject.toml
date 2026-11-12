@@ -1,12 +1,12 @@
 [project]
 name = "webfetch"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "Playwright Chromium + playwright_stealth web search/fetch sidecar for the legal RAG"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "invisible-playwright>=0.40.0",
-    "pypdf>=6.21.1",
+    "playwright>=1.49",
+    "playwright-stealth>=2.0",
 ]
 
 [project.scripts]

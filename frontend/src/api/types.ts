@@ -458,6 +458,9 @@ export interface AgentChatMessage {
   /** Piece 94: export store ids of the files this turn handed over. */
   export_ids?: string[]
   doc_ids?: string[]
+  /** Piece 98: the turn's thinking traces, in turn order
+   *  (Thinking toggle on) — rendered as a collapsible section. */
+  thinking?: string[]
 }
 
 /** Piece 86: a full Agent Chat thread. */

@@ -1152,6 +1152,11 @@ pub async fn tool_agent_run(
         scope_names,
         terms: body_terms(&body.refine_terms),
         citator: crate::routes::citator_context(body.state.as_deref(), body.applicant.as_deref()),
+        // The Ask surface has no composer toggles: its web leg is
+        // governed by the query path itself, and Thinking is an
+        // Agent-chat mode.
+        web: false,
+        thinking: false,
     };
     let budget = legal_rag_rag::RunBudget {
         max_steps: Some(body.max_steps.unwrap_or(12).clamp(1, 24)),

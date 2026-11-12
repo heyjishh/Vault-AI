@@ -3,11 +3,18 @@
 //! Two pieces:
 //!
 //! 1. **Search** — find fresh URLs for a query (latest amendments, recent
-//!    case law, news). The stealth provider drives a real search engine
-//!    through `invisible_playwright`, so no search API key is needed.
-//! 2. **Fetch** — pull page content through the anti-detect Firefox
-//!    (`tools/web/` sidecar). Court and government sites that block plain
-//!    HTTP clients and headless Chromium usually let this through.
+//!    case law, news). The Playwright Chromium sidecar (`tools/web/`,
+//!    microsoft/playwright + playwright_stealth) navigates to the
+//!    r.jina.ai reader's renderings of the search-engine pages and
+//!    parses the results — direct engine queries are all blocked
+//!    from this sandbox's egress, stealth or not, so the reader is
+//!    the transport and the browser is the engine. No search API
+//!    key is needed.
+//! 2. **Fetch** — pull page content through the same stealth
+//!    Chromium (`tools/web/` sidecar). Court and government sites
+//!    that block plain HTTP clients and headless Chromium usually
+//!    let this through; Cloudflare-guarded pages fall back to the
+//!    reader, navigated to by the browser.
 //!
 //! Both go through the [`WebSearch`] trait; [`NoopWebSearch`] disables the
 //! feature when the sidecar isn't installed. Fetched pages are cited as
@@ -61,9 +68,10 @@ impl WebSearch for NoopWebSearch {
     }
 }
 
-/// Web search powered by the `invisible_playwright` sidecar in `tools/web`.
-/// Search and fetch both run inside the anti-detect Firefox, so
-/// bot-guarded legal/government sites can be read like a human would.
+/// Web search powered by the Playwright Chromium + playwright_stealth
+/// sidecar in `tools/web`. Search and fetch both run inside the
+/// stealth browser, so bot-guarded legal/government sites can be
+/// read like a human would.
 pub struct StealthWebSearch {
     /// Directory holding `websearch.py` / `webfetch.py` (a uv project).
     sidecar_dir: PathBuf,

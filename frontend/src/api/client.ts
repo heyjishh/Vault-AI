@@ -253,7 +253,7 @@ export const ragApi = {
     const r = await api.get<RunSummary[]>('/knowledge/agents/runs', { params: { limit } }); return r.data
   },
   /** Piece 86: one blocking Agent Chat turn (the stream's fallback). */
-  async agentChatSend(payload: { message: string; thread_id?: string; matter_id?: string; matter_ids?: string[]; doc_ids?: string[]; profile?: string }): Promise<AgentChatTurn> {
+  async agentChatSend(payload: { message: string; thread_id?: string; matter_id?: string; matter_ids?: string[]; doc_ids?: string[]; profile?: string; web?: boolean; thinking?: boolean }): Promise<AgentChatTurn> {
     try {
       const r = await api.post<AgentChatTurn>('/agent/chat', {
         message: payload.message,
@@ -262,9 +262,18 @@ export const ragApi = {
         matter_ids: payload.matter_ids?.length ? payload.matter_ids : null,
         doc_ids: payload.doc_ids ?? [],
         profile: payload.profile ?? null,
+        web: payload.web ?? false,
+        thinking: payload.thinking ?? false,
       })
       return r.data
     } catch (e) { throw new Error(err(e)) }
+  },
+  /** Piece 98: whether the Web toggle can do anything on this
+   *  server — the composer asks once on load and says web is
+   *  unavailable when the stealth sidecar is absent, rather
+   *  than pretending a turn will search the live web. */
+  async agentChatWebStatus(): Promise<{ available: boolean; name: string }> {
+    const r = await api.get<{ available: boolean; name: string }>('/agent/chat/web'); return r.data
   },
   /** Piece 86: the caller's Agent Chat threads, newest first. */
   async agentChatThreads(): Promise<AgentChatThreadSummary[]> {
@@ -1134,6 +1143,8 @@ export interface AgentChatStreamHandlers {
   onExportCreated?: (exp: ExportInfo) => void
   onSources?: (citations: Citation[]) => void
   onDelta?: (text: string) => void
+  /** Piece 98: one thinking trace from the run (Thinking on). */
+  onThinking?: (text: string) => void
   onDone?: (done: { thread_id: string; run_id: string; tokens: number; stopped: string; edit_ids: string[]; exports: ExportInfo[] }) => void
   onError?: (message: string, partial: boolean) => void
 }
@@ -1146,7 +1157,7 @@ export interface AgentChatStreamHandlers {
  * not throw for the missing Done.
  */
 export async function agentChatStream(
-  payload: { message: string; thread_id?: string; matter_id?: string; matter_ids?: string[]; doc_ids?: string[]; profile?: string },
+  payload: { message: string; thread_id?: string; matter_id?: string; matter_ids?: string[]; doc_ids?: string[]; profile?: string; web?: boolean; thinking?: boolean },
   handlers: AgentChatStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -1164,6 +1175,8 @@ export async function agentChatStream(
         matter_ids: payload.matter_ids?.length ? payload.matter_ids : null,
         doc_ids: payload.doc_ids ?? [],
         profile: payload.profile ?? null,
+        web: payload.web ?? false,
+        thinking: payload.thinking ?? false,
       }),
       signal,
     })
@@ -1229,6 +1242,8 @@ export async function agentChatStream(
           handlers.onExportCreated?.(parsed.export as ExportInfo)
         } else if (event === 'sources') {
           handlers.onSources?.((parsed.citations as Citation[]) ?? [])
+        } else if (event === 'thinking') {
+          handlers.onThinking?.(String(parsed.text ?? ''))
         } else if (event === 'delta') {
           handlers.onDelta?.(String(parsed.text ?? ''))
         } else if (event === 'done') {

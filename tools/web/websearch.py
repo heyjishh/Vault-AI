@@ -1,43 +1,33 @@
 #!/usr/bin/env python3
-"""Web search for the legal RAG — rebuilt 2026-10-29.
+"""Web search for the legal RAG — Playwright rebuild (Piece 98).
 
-Why the rebuild: from this sandbox's egress the old paths are dead.
-DuckDuckGo HTML anomaly-blocks the datacenter IP (HTTP 202, direct AND
-via the stealth Firefox — the browser gets the same block page), Bing's
-SERP for this IP degenerated into location/dictionary junk (an
-"electoral bonds judgment" query returned US Electoral College
-dictionary entries), Brave answers 429, Mojeek captchas, and Indian
-Kanoon sits behind a Cloudflare challenge that neither plain HTTP
-(connection reset) nor the stealth Firefox ("Just a moment…") passes.
+The search engine is a real Chromium (microsoft/playwright) with
+playwright_stealth applied, driven through pwcommon. What it does
+from this sandbox, verified live 2026-11-12:
 
-What works from here (all verified live 2026-10-29): the r.jina.ai
-reader proxy fetches target pages from its own infrastructure, so it
-bypasses this egress's per-site blocks:
-
-1. **DDG via the reader proxy** — html.duckduckgo.com rendered by the
-   proxy returns real results in ~5s, primary authorities first for
-   Indian legal queries (incometaxindia.gov.in led the agriculture
-   query). Also used for `site:`-scoped primary-source probes
-   (sci.gov.in returned the actual ADR judgment PDF).
-2. **Indian Kanoon via the reader proxy** — Kanoon's own search,
-   fetched through the proxy: real case results with snippets in ~7s.
-   A direct primary-source probe that needs no general engine.
-3. **Lottery tickets** — one fast direct attempt each at DDG HTML and
-   Brave (8s timeout, no retries): if their throttling ever lifts they
-   add diversity for free; today they return nothing and cost ~1s in
-   parallel. (Bing is dropped entirely — its results from this IP are
-   actively misleading, not just thin.)
-
-All sources run concurrently under a hard global deadline
-(WEBSEARCH_DEADLINE, default 40s); whatever has merged by then is
-printed. Results are deduped by canonical URL and ranked by
-legal-authority domain tier so primary sources lead. Every source logs
-its outcome (count or failure reason) to stderr — a silent empty
-search is how the old leg hid its death for a week.
+- Direct search-engine queries from the browser are ALL blocked
+  from this egress, stealth or not: DuckDuckGo answers its
+  anomaly page (202), Brave serves a captcha, Mojeek 403s
+  ("automated queries"), Bing hangs, Google redirects to /sorry,
+  and Indian Kanoon stops at Cloudflare's "Just a moment…"
+  challenge even after a 15 s wait. A pure-browser search leg
+  returns nothing here — that is why the search sources below
+  ask the r.jina.ai reader to render the engine pages
+  (DDG HTML, Kanoon's own search) and the BROWSER parses the
+  rendered markdown. The reader is transport, not the search
+  engine; no urllib code, no Bing HTML parser, and no
+  invisible_playwright remain in this path.
+- Sources run sequentially in one browser (one page, ~5-7 s per
+  render) under a hard global deadline (WEBSEARCH_DEADLINE,
+  default 40 s); whatever has merged by then is printed.
+  Results are deduped by canonical URL and ranked by
+  legal-authority domain tier so primary sources lead. Every
+  source logs its outcome (count or failure reason) to stderr —
+  a silent empty search is how the old leg hid its death.
 
 Usage: websearch.py "<query>" [max_results]
-Returns up to 2x max_results candidates (min 8, cap 12) so the caller
-can fall back when a fetch fails.
+Returns up to 2x max_results candidates (min 8, cap 12) so the
+caller can fall back when a fetch fails.
 """
 import html
 import json
@@ -45,16 +35,14 @@ import os
 import re
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
-UA = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pwcommon import Browser, page_text  # noqa: E402
+
 JINA_BASE = os.environ.get("WEBSEARCH_JINA_BASE", "https://r.jina.ai/")
 DEADLINE = float(os.environ.get("WEBSEARCH_DEADLINE", "40"))
-JINA_TIMEOUT = 25
-DIRECT_TIMEOUT = 8
+PAGE_TIMEOUT_MS = 45000
 
 # Primary Indian legal authorities — these lead the merged list.
 TIER1 = (
@@ -99,28 +87,18 @@ def clean(s: str) -> str:
 
 
 def clean_md(s: str) -> str:
-    """Strip markdown dressing (images, links, bold) from proxy output."""
+    """Strip markdown dressing (images, links, bold) from reader output."""
     s = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", s)          # images
     s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)       # links -> text
     s = s.replace("**", " ").replace("__", " ")
     return re.sub(r"\s+", " ", html.unescape(s)).strip()
 
 
-def http_get(url: str, timeout: int) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", errors="ignore")
-
-
-def jina_get(url: str) -> str:
-    return http_get(JINA_BASE + url, JINA_TIMEOUT)
-
-
-# --- Source: DuckDuckGo via the reader proxy -------------------------------
+# --- Sources: reader-rendered engine pages, parsed by the browser --------
 
 def parse_ddg_markdown(md: str) -> list:
-    """Reader-proxy markdown of the DDG HTML results page: each result
-    is a `## [Title](https://duckduckgo.com/l/?uddg=<real>&rut=...)`
+    """Reader markdown of the DDG HTML results page: each result is
+    a `## [Title](https://duckduckgo.com/l/?uddg=<real>&rut=...)`
     heading followed by a snippet block."""
     out = []
     heads = list(re.finditer(
@@ -132,8 +110,6 @@ def parse_ddg_markdown(md: str) -> list:
             continue
         end = heads[i + 1].start() if i + 1 < len(heads) else len(md)
         snippet = clean_md(md[m.end():end])
-        # The block opens with a favicon link remnant + the snippet's
-        # own link text; drop a leading duplicate of the title.
         title = clean_md(m.group(1))
         if snippet.startswith(title):
             snippet = snippet[len(title):].strip()
@@ -141,96 +117,42 @@ def parse_ddg_markdown(md: str) -> list:
     return out
 
 
-def search_ddg_jina(query: str) -> list:
+def search_ddg_jina(page, query: str) -> list:
     url = ("https://html.duckduckgo.com/html/?q="
            + urllib.parse.quote_plus(query))
-    return parse_ddg_markdown(jina_get(url))
+    _, _, text = page_text(page, JINA_BASE + url, PAGE_TIMEOUT_MS)
+    return parse_ddg_markdown(text)
 
 
-def search_probe_jina(domain: str, terms: str) -> list:
+def search_probe_jina(page, domain: str, terms: str) -> list:
     """site:-scoped probe through the working DDG path, host-filtered
     (DDG's site: support leaks neighbouring domains)."""
     out = []
-    for r in search_ddg_jina(f"site:{domain} {terms}"):
+    for r in search_ddg_jina(page, f"site:{domain} {terms}"):
         host = urllib.parse.urlparse(r["url"]).netloc.lower().removeprefix("www.")
         if host == domain or host.endswith("." + domain):
             out.append(r)
     return out[:4]
 
 
-# --- Source: Indian Kanoon site search via the reader proxy ----------------
-
-def search_kanoon_jina(terms: str) -> list:
-    """Kanoon's own search — the single most useful primary source for
-    Indian law (bare Acts + case law). Kanoon blocks this egress
-    directly (Cloudflare), so it is read through the proxy."""
+def search_kanoon_jina(page, terms: str) -> list:
+    """Kanoon's own search — the single most useful primary source
+    for Indian law (bare Acts + case law)."""
     url = ("https://indiankanoon.org/search/?formInput="
            + urllib.parse.quote_plus(terms))
-    md = jina_get(url)
+    _, _, text = page_text(page, JINA_BASE + url, PAGE_TIMEOUT_MS)
     out = []
     heads = list(re.finditer(
         r"#### \[([^\]]+)\]\((https://indiankanoon\.org/(?:doc|docfragment)/\d+/)[^)]*\)",
-        md))
+        text))
     for i, m in enumerate(heads):
         doc_url = m.group(2)
         if "/docfragment/" in doc_url:
             doc_url = doc_url.replace("/docfragment/", "/doc/")
-        end = heads[i + 1].start() if i + 1 < len(heads) else len(md)
-        snippet = clean_md(md[m.end():end])
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        snippet = clean_md(text[m.end():end])
         out.append({"url": doc_url, "title": clean_md(m.group(1)),
                     "snippet": snippet[:400]})
-    return out
-
-
-# --- Lottery tickets: direct engines, one fast attempt ----------------------
-
-def search_ddg_direct(query: str) -> list:
-    """One attempt, no backoff loop: DDG anomaly-blocks this egress
-    (HTTP 202) — if that ever lifts, this rejoins for free."""
-    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query)
-    page = http_get(url, DIRECT_TIMEOUT)
-    out = []
-    for m in re.finditer(
-        r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', page, re.S
-    ):
-        href = html.unescape(m.group(1))
-        uddg = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("uddg")
-        real = uddg[0] if uddg else href
-        if not real.startswith("http"):
-            continue
-        tail = page[m.end():m.end() + 1200]
-        sn = re.search(r'class="result__snippet"[^>]*>(.*?)</a>', tail, re.S)
-        out.append({"url": real, "title": clean(m.group(2)),
-                    "snippet": clean(sn.group(1))[:400] if sn else ""})
-    return out
-
-
-def search_brave_direct(query: str) -> list:
-    """One attempt: Brave served real results from here on 2026-10-23
-    and 429s today — cheap to keep asking, in parallel."""
-    url = ("https://search.brave.com/search?q=" + urllib.parse.quote_plus(query)
-           + "&source=web")
-    page = http_get(url, DIRECT_TIMEOUT)
-    out = []
-    for block in re.split(r'<div class="snippet ', page)[1:]:
-        if 'data-type="web"' not in block[:300]:
-            continue
-        a = re.search(r'<a href="(https?://[^"]+)"[^>]*class="[^"]*\bl1\b', block)
-        if not a:
-            a = re.search(r'<a href="(https?://[^"]+)"', block)
-        if not a:
-            continue
-        href = html.unescape(a.group(1))
-        if "brave.com" in urllib.parse.urlparse(href).netloc:
-            continue
-        t = re.search(
-            r'class="title search-snippet-title[^"]*"[^>]*>(.*?)</div>',
-            block, re.S)
-        s = re.search(
-            r'class="content desktop-default-regular[^"]*"[^>]*>(.*?)</div>',
-            block, re.S)
-        out.append({"url": href, "title": clean(t.group(1)) if t else "",
-                    "snippet": clean(s.group(1))[:400] if s else ""})
     return out
 
 
@@ -270,11 +192,6 @@ def main() -> None:
     want = min(max(max_results * 2, 8), 12)
     terms = probe_terms(query) or query
 
-    sources = [
-        ("kanoon-jina", lambda: search_kanoon_jina(terms)),
-        ("ddg-jina", lambda: search_ddg_jina(query)),
-    ]
-    # Primary-source probes through the working DDG path.
     q = query.lower()
     probes = []
     if any(c in q for c in (
@@ -290,69 +207,39 @@ def main() -> None:
         # Legal product: a web question with no trigger words still
         # deserves the statute-book probe.
         probes = ["indiacode.nic.in"]
-    for d in dict.fromkeys(probes):
-        sources.append((f"probe:{d}",
-                        (lambda dom: lambda: search_probe_jina(dom, terms))(d)))
-    sources.append(("brave-direct", lambda: search_brave_direct(query)))
-    sources.append(("ddg-direct", lambda: search_ddg_direct(query)))
 
-    by_idx = {}
     t0 = time.time()
-    with ThreadPoolExecutor(max_workers=len(sources)) as ex:
-        futs = {ex.submit(run_source, name, fn): (i, name)
-                for i, (name, fn) in enumerate(sources)}
-        try:
-            for fut in as_completed(futs, timeout=DEADLINE):
-                by_idx[futs[fut][0]] = fut.result()
-        except TimeoutError:
-            pending = [futs[f][1] for f in futs if not f.done()]
-            print(f"websearch: deadline {DEADLINE:.0f}s hit; "
-                  f"abandoning: {', '.join(pending)}", file=sys.stderr)
-        # Never block on stragglers: their sockets carry their own
-        # timeouts (<=25s) and the process exits with what it has.
-        ex.shutdown(wait=False)
-    engines = [by_idx[i] for i in sorted(by_idx)]
-    print(f"websearch: {sum(len(e) for e in engines)} raw results "
-          f"in {time.time() - t0:.1f}s", file=sys.stderr)
+    merged = []
+    with Browser() as page:
+        sources = [
+            ("kanoon-jina", lambda: search_kanoon_jina(page, terms)),
+            ("ddg-jina", lambda: search_ddg_jina(page, query)),
+        ]
+        for d in dict.fromkeys(probes):
+            sources.append((f"probe:{d}",
+                            (lambda dom: lambda: search_probe_jina(page, dom, terms))(d)))
+        for name, fn in sources:
+            if time.time() - t0 > DEADLINE:
+                print(f"websearch: deadline reached, skipping {name}",
+                      file=sys.stderr)
+                break
+            merged.extend(run_source(name, fn))
 
-    merged = {}  # canonical -> (sort_key, engine_idx, result)
-    for engine_rank, results in enumerate(engines):
-        for rank, r in enumerate(results):
-            key = canonical(r["url"])
-            # Tier dominates; then earlier engine, then rank within it.
-            sort_key = (tier_of(r["url"]) * 1000 - engine_rank * 100 - rank)
-            if key in merged:
-                old_key, old_eng, old = merged[key]
-                if not old["snippet"] and r["snippet"]:
-                    old["snippet"] = r["snippet"]
-                if sort_key > old_key:
-                    r["snippet"] = r["snippet"] or old["snippet"]
-                    merged[key] = (sort_key, engine_rank, r)
-            else:
-                merged[key] = (sort_key, engine_rank, r)
-    ranked = [(eng, r) for _, eng, r in
-              sorted(merged.values(), key=lambda kv: -kv[0])]
-    # Round-robin interleave within each tier: the caller's fetch
-    # window takes the head of this list, and a single engine's sweep
-    # (e.g. 10 Kanoon hits, all tier-1) would otherwise fill the whole
-    # window, so the fetch stage never sees the official explainer
-    # pages (Income Tax Dept, India Code) sitting in another engine at
-    # the same tier. Interleaving keeps the head a mix — one result
-    # per engine per round — while tier still dominates across rounds.
-    from collections import defaultdict
-    queues_by_tier = defaultdict(lambda: defaultdict(list))
-    for eng, r in ranked:
-        queues_by_tier[tier_of(r["url"])][eng].append(r)
-    ordered = []
-    for tier in (2, 1, 0):
-        queues = [queues_by_tier[tier][e] for e in sorted(queues_by_tier[tier])]
-        i = 0
-        while any(i < len(q) for q in queues):
-            for q in queues:
-                if i < len(q):
-                    ordered.append(q[i])
-            i += 1
-    print(json.dumps(ordered[:want]))
+    # Dedupe by canonical URL, then rank: tier first, then the
+    # source order (Kanoon first), keeping the first copy.
+    seen = set()
+    ranked = []
+    for i, r in enumerate(merged):
+        key = canonical(r["url"])
+        if key in seen:
+            continue
+        seen.add(key)
+        ranked.append((tier_of(r["url"]), -i, r))
+    ranked.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    out = [r for _, _, r in ranked[:want]]
+    print(f"websearch: {len(out)} merged results in {time.time() - t0:.1f}s",
+          file=sys.stderr)
+    print(json.dumps(out))
 
 
 if __name__ == "__main__":

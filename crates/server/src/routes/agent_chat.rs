@@ -683,6 +683,12 @@ pub enum AgentChatEvent {
     Sources {
         citations: Vec<legal_rag_rag::Citation>,
     },
+    /// Piece 98 — one thinking trace from the run (Thinking
+    /// toggle on). The client renders it in a collapsible
+    /// "Thinking" section above the answer.
+    Thinking {
+        text: String,
+    },
     Delta {
         text: String,
     },
@@ -716,6 +722,7 @@ impl AgentChatEvent {
             AgentChatEvent::ApprovalRequired { .. } => "approval_required",
             AgentChatEvent::ExportCreated { .. } => "export_created",
             AgentChatEvent::Sources { .. } => "sources",
+            AgentChatEvent::Thinking { .. } => "thinking",
             AgentChatEvent::Delta { .. } => "delta",
             AgentChatEvent::Done { .. } => "done",
             AgentChatEvent::Error { .. } => "error",
@@ -781,6 +788,7 @@ fn map_loop_event(ev: legal_rag_rag::ToolLoopEvent) -> Option<AgentChatEvent> {
         },
         E::ExportCreated { export } => AgentChatEvent::ExportCreated { export },
         E::Sources { citations } => AgentChatEvent::Sources { citations },
+        E::Thinking { text } => AgentChatEvent::Thinking { text },
         E::Delta { text } => AgentChatEvent::Delta { text },
     })
 }
@@ -825,6 +833,16 @@ pub struct ChatRequest {
     /// profile stands.
     #[serde(default)]
     pub profile: Option<String>,
+    /// Piece 98 — the composer Web toggle for this turn (default
+    /// off): when true the run may use live web sources; when
+    /// false the run is corpus-only and `web_research` refuses.
+    #[serde(default)]
+    pub web: bool,
+    /// Piece 98 — the composer Thinking toggle for this turn
+    /// (default off): when true the model reasons step by step in
+    /// a `thinking` field shown to the user as a collapsible trace.
+    #[serde(default)]
+    pub thinking: bool,
 }
 
 #[derive(Serialize)]
@@ -866,6 +884,10 @@ struct Prepared {
     /// Piece 92 — the turn's cancellation flag (registered in
     /// the store so the cancel endpoint can reach it).
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Piece 98 — the composer Web toggle for this turn.
+    web: bool,
+    /// Piece 98 — the composer Thinking toggle for this turn.
+    thinking: bool,
 }
 
 fn prepare_turn(
@@ -1183,6 +1205,9 @@ fn prepare_turn(
         },
         profile,
         cancel,
+        // Piece 98 — per-run toggles, never thread defaults.
+        web: body.web,
+        thinking: body.thinking,
     })
 }
 
@@ -1362,6 +1387,9 @@ async fn execute_turn(
         scope_names: prep.scope_names.clone(),
         terms: prep.terms.clone(),
         citator: legal_rag_rag::CitatorContext::default(),
+        // Piece 98 — the composer's per-run toggles.
+        web: prep.web,
+        thinking: prep.thinking,
     };
     let scope = legal_rag_rag::usage::new_scope();
     let goal = prep.goal.clone();
@@ -1391,7 +1419,7 @@ async fn execute_turn(
             );
             let edit_ids: Vec<String> = run.proposals.iter().map(|p| p.edit_id.clone()).collect();
             let export_ids: Vec<String> = run.exports.iter().map(|e| e.id.clone()).collect();
-            let message = ChatMessage::assistant(
+            let mut message = ChatMessage::assistant(
                 &run.final_report,
                 Some(record.id.clone()),
                 tokens,
@@ -1401,6 +1429,10 @@ async fn execute_turn(
                 edit_ids.clone(),
                 export_ids,
             );
+            // Piece 98 — the run's thinking traces ride on the
+            // persisted message, so reopening the thread still
+            // shows them (the live stream only carries them once).
+            message.thinking = run.thinking.clone();
             let response = ChatTurnResponse {
                 thread_id: prep.thread_id.clone(),
                 message: message.clone(),
@@ -1566,6 +1598,22 @@ pub async fn list_threads(
     AuthUser(user): AuthUser,
 ) -> Result<Json<Vec<crate::agent_chat::ChatThreadSummary>>, ApiError> {
     Ok(Json(state.agent_chats.list_for(&user.email, 100)))
+}
+
+/// Piece 98 — whether the Web toggle can do anything at all on
+/// this server. The composer asks once on load: when the stealth
+/// sidecar is absent the server runs `NoopWebSearch` (name
+/// "none"), and the toggle must say web is unavailable rather
+/// than pretend a turn will search the live web.
+pub async fn web_status(
+    State(state): State<AppState>,
+    AuthUser(_user): AuthUser,
+) -> Json<serde_json::Value> {
+    let name = state.web.name();
+    Json(serde_json::json!({
+        "available": name != "none",
+        "name": name,
+    }))
 }
 
 /// GET /api/v1/agent/chat/threads/{id} — one thread in full,

@@ -159,7 +159,7 @@ async fn main() -> anyhow::Result<()> {
         (embeddings, llm, None, None)
     };
 
-    // Web search via the invisible_playwright stealth sidecar.
+    // Web search via the Playwright Chromium + playwright_stealth sidecar.
     // LEGAL_RAG_WEB_SIDECAR overrides the sidecar dir (default tools/web).
     let web: Arc<dyn WebSearch> = {
         let sidecar = env::var("LEGAL_RAG_WEB_SIDECAR").unwrap_or_else(|_| "tools/web".to_string());
