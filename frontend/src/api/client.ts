@@ -601,9 +601,9 @@ export const createApi = {
       return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async draft(kind: string, instructions: string, use_corpus: boolean, matter_id?: string, refine_terms?: string[]): Promise<DraftResponse> {
+  async draft(kind: string, instructions: string, use_corpus: boolean, matter_id?: string, refine_terms?: string[], priv?: boolean, brief_vault?: boolean): Promise<DraftResponse> {
     try {
-      const r = await api.post<DraftResponse>('/knowledge/draft', { kind, instructions, use_corpus, matter_id, refine_terms: refine_terms?.length ? refine_terms : undefined })
+      const r = await api.post<DraftResponse>('/knowledge/draft', { kind, instructions, use_corpus, matter_id, refine_terms: refine_terms?.length ? refine_terms : undefined, private: priv || undefined, brief_vault: brief_vault || undefined })
       return r.data
     } catch (e) { throw new Error(err(e)) }
   },

@@ -15,6 +15,46 @@ live**, what is **built but unverified**, and what is **roadmap**.
 ## [Unreleased]
 
 ### Added
+- **Vault controls come to Draft (9 Nov 2026, Piece 96).** JISHAN
+  asked why Draft had no vault; it had only the full-vault
+  grounding checkbox, while Knowledge and Intelligence carried the
+  vault controls. Draft now has both, wired end-to-end with Ask's
+  exact semantics: the **Workspace vault** pill (enabled when a
+  workspace is in scope; the server resolves the request's matter
+  or the default workspace, hard-scopes grounding to its documents
+  with no full-vault fallback, and stamps the workspace label; an
+  explainer strip above the composer discloses the mode) and the
+  **Private** pill (offered only while the Confidential Vault is
+  unlocked; the owner's top private hits join the grounding as
+  `[private:N]` sources with Ask's citation shape, generation goes
+  through the dedicated private LLM handle when configured, and —
+  as on Ask — a privately-grounded draft is never written into the
+  plaintext activity log or history payload). Locked vault + flag
+  on is an explicit error, never a silent skip. The agent's
+  `draft_document` path keeps its existing semantics and the
+  Confidential Vault stays unexposed to agents. Verified: backend
+  compiles, workspace suite **378 passed / 0 failed** (Piece 94's
+  baseline, no regressions), frontend typecheck + build pass, new
+  strings verified in the shipped bundle. Built, not yet deployed —
+  awaiting JISHAN's tap.
+- **History filters + prompt re-pick overwrites (9 Nov 2026,
+  Piece 95).** The Dashboard history ("Pick up where you left off")
+  gains a filter row: free-text search over entry titles plus type
+  chips (Knowledge / Research / Agents / Intelligence / Draft /
+  Uploads, with per-type counts, shown only for types present),
+  composing with the existing date-range chips; a dedicated empty
+  state distinguishes "no matches for your filters" from "nothing
+  in this period". Separately, picking a second prompt or template
+  from a composer's library now OVERWRITES the previous pick when
+  the input still holds it (wholesale, or as the tail after the
+  user's own text) instead of appending — the previous append
+  behaviour stacked prompts in the box. Text the user typed
+  themselves is never overwritten; a pick after manual typing still
+  appends. Applies to every composer using the shared library pills
+  (Knowledge, Intelligence, Draft, Research). Frontend-only;
+  typecheck + production build pass and the filter strings are
+  verified in the shipped bundle. Built, not yet deployed —
+  awaiting JISHAN's tap.
 - **The agent hands over files: `export_document` (8 Nov 2026,
   Piece 94).** Asked in the Agent Chat for “the PDF of the tenancy
   note”, the agent previously answered — truthfully, at the time —

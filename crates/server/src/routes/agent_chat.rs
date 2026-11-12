@@ -474,6 +474,12 @@ impl legal_rag_rag::DraftGenerator for ChatDraftGenerator {
             instructions,
             self.matter_id.as_deref(),
             &self.terms,
+            // The agent path keeps its Piece 87 semantics: corpus
+            // grounding on, Workspace vault mode off, and the
+            // Confidential Vault NEVER exposed to the agent.
+            true,
+            false,
+            false,
             legal_rag_rag::CitatorContext::default(),
         )
         .await

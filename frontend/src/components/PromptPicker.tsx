@@ -52,19 +52,40 @@ export function ComposerLibraryButtons({ onPick, withTemplates = false }: {
   )
 }
 
-/** Build the pick handler for a composer: appends the prompt to the
- *  input's current text (or fills an empty input), then focuses the
- *  field and HIGHLIGHTS the inserted prompt text in the input, as
- *  JISHAN asked — the selection shows exactly what was inserted and
- *  typing replaces it. */
+/** The last library body inserted into each composer, by element id.
+ *  Lets a re-pick REPLACE the previous pick instead of stacking. */
+const lastLibraryPick = new Map<string, string>()
+
+/** Build the pick handler for a composer. Picking a prompt/template
+ *  fills an empty input, and — per JISHAN (9 Nov 2026) — picking a
+ *  second one OVERWRITES the previous pick rather than appending to
+ *  it: when the input still holds the last picked body (as the whole
+ *  text, or as its tail after the user's own text), that body is
+ *  swapped for the new one. Text the user typed themselves is never
+ *  overwritten — a pick after manual typing appends, as before. The
+ *  inserted text is focused and HIGHLIGHTED, so the selection shows
+ *  exactly what was inserted and typing replaces it. */
 export function promptInsert(
   current: string,
   setValue: (v: string) => void,
   elementId: string,
 ): (body: string) => void {
   return (body: string) => {
-    const prefix = current.trim() ? `${current.replace(/\s+$/, '')}\n` : ''
+    const last = lastLibraryPick.get(elementId)
+    let prefix = ''
+    if (current.trim() && last && current === last) {
+      // The previous pick, untouched: overwrite it wholesale.
+      prefix = ''
+    } else if (current.trim() && last && current.endsWith(last)) {
+      // The previous pick sits at the tail (user text may precede it):
+      // keep the head, swap the tail.
+      prefix = `${current.slice(0, current.length - last.length).replace(/\s+$/, '')}\n`
+      if (prefix === '\n') prefix = ''
+    } else if (current.trim()) {
+      prefix = `${current.replace(/\s+$/, '')}\n`
+    }
     const next = prefix + body
+    lastLibraryPick.set(elementId, body)
     setValue(next)
     window.setTimeout(() => {
       const el = document.getElementById(elementId) as HTMLTextAreaElement | HTMLInputElement | null

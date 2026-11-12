@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ArrowRight, ArrowUp, Bot, Briefcase, Check, FileSearch, FlaskConical, ListChecks, Lock, MessageSquare, PenLine, Sparkles, Trash2, Upload,
+  ArrowRight, ArrowUp, Bot, Briefcase, Check, FileSearch, FlaskConical, ListChecks, Lock, MessageSquare, PenLine, Search, Sparkles, Trash2, Upload, X,
 } from 'lucide-react'
 import { dashboardApi, mattersApi, type ActivityEvent } from '../api/client'
 import { useAuth } from '../stores/auth'
@@ -17,6 +17,16 @@ const KIND_META: Record<string, { label: string; icon: React.ElementType; view: 
   interact: { label: 'Interacted', icon: FileSearch, view: 'interact' },
   draft: { label: 'Drafted', icon: PenLine, view: 'draft' },
   upload: { label: 'Uploaded', icon: Upload, view: 'vault' },
+}
+
+/** Noun labels for the history type-filter chips (KIND_META uses verbs). */
+const KIND_FILTER_LABELS: Record<string, string> = {
+  query: 'Knowledge',
+  research: 'Research',
+  workflow: 'Agents',
+  interact: 'Intelligence',
+  draft: 'Draft',
+  upload: 'Uploads',
 }
 
 function when(iso: string): string {
@@ -194,7 +204,23 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   const matters = useQuery({ queryKey: ['matters'], queryFn: mattersApi.list })
   const [heroQ, setHeroQ] = useState('')
   const [range, setRange] = useState<DateRange>('all')
-  const filteredActivity = (dash.data?.recent_activity ?? []).filter((e) => dateInRange(e.created_at, range))
+  // History filters: type chips + free-text search over entry titles,
+  // composing with the date-range chips above the list.
+  const [kindFilter, setKindFilter] = useState<string>('all')
+  const [histQuery, setHistQuery] = useState('')
+  const kindCounts = new Map<string, number>()
+  for (const e of dash.data?.recent_activity ?? []) {
+    kindCounts.set(e.kind, (kindCounts.get(e.kind) ?? 0) + 1)
+  }
+  const presentKinds = Object.keys(KIND_META).filter((k) => kindCounts.has(k))
+  const histQueryNorm = histQuery.trim().toLowerCase()
+  const filteredActivity = (dash.data?.recent_activity ?? []).filter(
+    (e) =>
+      dateInRange(e.created_at, range) &&
+      (kindFilter === 'all' || e.kind === kindFilter) &&
+      (!histQueryNorm || e.title.toLowerCase().includes(histQueryNorm)),
+  )
+  const filtersActive = kindFilter !== 'all' || histQueryNorm !== ''
   const act = usePagination(filteredActivity, 5)
   // Piece 64: multi-select delete for the history list.
   const qc = useQueryClient()
@@ -389,6 +415,34 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
               )}
             </div>
           </div>
+          <div className="flex items-center gap-2 flex-wrap mb-3">
+            <div className="flex items-center gap-2 rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-3 py-1.5 min-w-[180px] max-w-xs flex-1">
+              <Search size={13} className="text-stone-400 dark:text-stone-500 shrink-0" />
+              <input
+                value={histQuery}
+                onChange={(e) => { setHistQuery(e.target.value); act.setPage(1) }}
+                placeholder="Filter history…"
+                className="flex-1 min-w-0 bg-transparent outline-none text-[13px] placeholder:text-stone-400"
+              />
+              {histQuery && (
+                <button onClick={() => { setHistQuery(''); act.setPage(1) }} title="Clear search" className="text-stone-400 hover:text-ink shrink-0">
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {[{ id: 'all', label: 'All' }, ...presentKinds.map((k) => ({ id: k, label: KIND_FILTER_LABELS[k] ?? k }))].map((chip) => (
+                <button
+                  key={chip.id}
+                  onClick={() => { setKindFilter(chip.id); act.setPage(1) }}
+                  className={`rounded-lex px-3 py-1.5 text-[12.5px] border transition-colors ${kindFilter === chip.id ? 'bg-ink text-ivory border-ink' : 'border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] text-stone-500 dark:text-stone-400 hover:text-ink hover:border-stone-300'}`}
+                >
+                  {chip.label}
+                  {chip.id !== 'all' && <span className="ml-1 tabular-nums opacity-70">{kindCounts.get(chip.id)}</span>}
+                </button>
+              ))}
+            </div>
+          </div>
           {selecting && (
             <div className="flex items-center gap-2 flex-wrap mb-3 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-4 py-2.5">
               <span className="text-[13px] font-medium">{selected.size} selected</span>
@@ -425,7 +479,11 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
           {d.recent_activity.length === 0 ? (
             <EmptyState title="Nothing yet" hint="Ask Clause your first question and it will appear here." />
           ) : filteredActivity.length === 0 ? (
-            <EmptyState title="Nothing in this period" hint="Try a wider date range — your older work is still here." />
+            filtersActive ? (
+              <EmptyState title="No history matches your filters" hint="Try a different search, or clear the type filter — your work is still here." />
+            ) : (
+              <EmptyState title="Nothing in this period" hint="Try a wider date range — your older work is still here." />
+            )
           ) : (
             <>
               <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-hidden">

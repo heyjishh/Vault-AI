@@ -896,6 +896,14 @@ pub struct DraftRequest {
     /// Refinement terms (Piece 13), folded into the grounding
     /// query's expansion pool.
     pub refine_terms: Option<Vec<String>>,
+    /// Piece 96: Workspace vault mode, as on Ask since Piece 12 —
+    /// ground ONLY in the named (or default) workspace's documents,
+    /// with no full-vault fallback.
+    pub brief_vault: Option<bool>,
+    /// Piece 96: blend the owner's unlocked Confidential Vault hits
+    /// as `[private:N]` sources, as on Ask. Flag on with a locked
+    /// vault is an explicit error, never a silent skip.
+    pub private: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -919,6 +927,9 @@ pub(crate) async fn generate_draft(
     instructions: &str,
     matter_id: Option<&str>,
     refine_terms: &[String],
+    use_corpus: bool,
+    brief_vault: bool,
+    want_private: bool,
     ctx: legal_rag_rag::CitatorContext,
 ) -> Result<(String, Vec<Citation>), ApiError> {
     let template = draft_template(kind)?;
@@ -930,40 +941,91 @@ pub(crate) async fn generate_draft(
         }
         _ => None,
     };
+    // Piece 96: Workspace vault mode — the query layer hard-scopes
+    // to the workspace's documents and stamps the label, exactly as
+    // on Ask (Piece 12). The handler resolves the effective matter
+    // (request's, or the default) before calling.
+    let bv_label = if brief_vault {
+        Some(
+            matter_id
+                .and_then(|mid| state.matters.get(mid))
+                .map(|m| m.title)
+                .unwrap_or_else(|| "this workspace".to_string()),
+        )
+    } else {
+        None
+    };
     let ground_opts = legal_rag_rag::AskOptions {
-        brief_vault: None,
+        brief_vault: bv_label,
         refine_terms: refine_terms.to_vec(),
     };
-    let answer = state
-        .query
-        .query_opts(
-            instructions,
-            QueryMode::Mix,
-            5,
-            scoped.clone(),
-            false,
-            &ground_opts,
-            ctx,
-        )
-        .await;
-    if let Ok(answer) = answer {
-        for (i, c) in answer.citations.iter().enumerate() {
-            grounding.push_str(&format!(
-                "[doc:{}] {} — {}\n",
-                i + 1,
-                c.doc_title.clone().unwrap_or_else(|| c.doc_id.clone()),
-                c.snippet
-            ));
+    if use_corpus {
+        let answer = state
+            .query
+            .query_opts(
+                instructions,
+                QueryMode::Mix,
+                5,
+                scoped.clone(),
+                brief_vault,
+                &ground_opts,
+                ctx,
+            )
+            .await;
+        if let Ok(answer) = answer {
+            for (i, c) in answer.citations.iter().enumerate() {
+                grounding.push_str(&format!(
+                    "[doc:{}] {} — {}\n",
+                    i + 1,
+                    c.doc_title.clone().unwrap_or_else(|| c.doc_id.clone()),
+                    c.snippet
+                ));
+            }
+            citations = answer.citations;
         }
-        citations = answer.citations;
+    }
+    // Piece 96: Confidential Vault sources, resolved exactly as on
+    // Ask (locked vault + flag on is an explicit error). Labels are
+    // 0-based `[private:N]`, matching the citation doc_ids the
+    // frontend resolves markers against — Ask's convention.
+    let extras =
+        crate::routes::knowledge::private_sources(state, &user.id, instructions, want_private)
+            .await?;
+    if !extras.is_empty() {
+        grounding.push_str(
+            "Confidential sources (the user's own private documents, visible to them alone):\n",
+        );
+        for (i, s) in extras.iter().enumerate() {
+            grounding.push_str(&format!(
+                "[private:{}] {}\n{}\n",
+                i,
+                s.title,
+                s.text.chars().take(1500).collect::<String>()
+            ));
+            citations.push(Citation {
+                doc_id: format!("private:{i}"),
+                doc_title: Some(s.title.clone()),
+                chunk_id: format!("private:{i}"),
+                ordinal: i,
+                score: s.score,
+                snippet: s.text.chars().take(1500).collect(),
+                sentence: None,
+                stale: None,
+                source_url: None,
+                source_date: None,
+                treatment: None,
+            });
+        }
     }
     let prompt = format!(
         "{template}\n\nClient instructions:\n{}\n\n{}",
         instructions.trim(),
         if grounding.is_empty() {
             String::new()
-        } else {
+        } else if extras.is_empty() {
             format!("Source material from the vault (cite as [doc:N] where relied on):\n{grounding}")
+        } else {
+            format!("Source material from the vault (cite as [doc:N] or [private:N] where relied on):\n{grounding}")
         }
     );
     let drafter_system = state
@@ -972,7 +1034,14 @@ pub(crate) async fn generate_draft(
         .prompts
         .draft
         .unwrap_or_else(|| DRAFTER_SYSTEM.to_string());
-    let text = state.llm.complete(&drafter_system, &prompt).await?;
+    // Confidential text goes through the dedicated private LLM
+    // handle when one is configured, as on Ask.
+    let llm = if extras.is_empty() {
+        state.llm.clone()
+    } else {
+        state.private_llm.clone().unwrap_or_else(|| state.llm.clone())
+    };
+    let text = llm.complete(&drafter_system, &prompt).await?;
     Ok((text, citations))
 }
 
@@ -999,17 +1068,37 @@ pub async fn draft(
         return Err(legal_rag_common::Error::BadRequest("instructions are empty".into()).into());
     }
     crate::routes::billing::ensure_quota(&state, &user.id)?;
+    // Piece 96: Workspace vault mode resolves its effective matter
+    // like Ask (Piece 12) — the request's matter or the default
+    // workspace; no workspace at all is an explicit error.
+    let brief_vault = body.brief_vault.unwrap_or(false);
+    let want_private = body.private.unwrap_or(false);
+    let eff_matter_id = if brief_vault {
+        match body.matter_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(mid) => Some(mid.to_string()),
+            None => Some(state.matters.default_id().ok_or_else(|| {
+                ApiError::from(legal_rag_common::Error::BadRequest(
+                    "Workspace vault mode needs an active workspace".to_string(),
+                ))
+            })?),
+        }
+    } else {
+        body.matter_id.clone()
+    };
     let scope = new_scope();
     let (draft_text, citations) = scope_usage(scope.clone(), async {
-        if body.use_corpus.unwrap_or(true) {
+        if body.use_corpus.unwrap_or(true) || brief_vault || want_private {
             let ctx = crate::routes::citator_context(body.state.as_deref(), body.applicant.as_deref());
             generate_draft(
                 &state,
                 &user,
                 &body.kind,
                 &body.instructions,
-                body.matter_id.as_deref(),
+                eff_matter_id.as_deref(),
                 &crate::routes::knowledge::body_terms(&body.refine_terms),
+                body.use_corpus.unwrap_or(true) || brief_vault,
+                brief_vault,
+                want_private,
                 ctx,
             )
             .await
@@ -1033,6 +1122,20 @@ pub async fn draft(
         }
     })
     .await?;
+    // A privately-grounded draft may quote confidential text
+    // verbatim — never write it into the (plaintext) activity log,
+    // exactly as Ask treats private answers.
+    let activity_result = if want_private { String::new() } else { draft_text.clone() };
+    let payload = if want_private {
+        None
+    } else {
+        Some(serde_json::json!({
+            "kind": body.kind,
+            "instructions": body.instructions,
+            "draft": draft_text,
+            "citations": citations,
+        }))
+    };
     crate::routes::billing::settle_matter_payload(
         &state,
         &user,
@@ -1040,15 +1143,10 @@ pub async fn draft(
         "draft",
         &body.instructions,
         &body.kind,
-        &draft_text,
+        &activity_result,
         citations.len(),
-        body.matter_id.clone(),
-        Some(serde_json::json!({
-            "kind": body.kind,
-            "instructions": body.instructions,
-            "draft": draft_text,
-            "citations": citations,
-        })),
+        eff_matter_id.clone(),
+        payload,
     );
     Ok(Json(DraftResponse { kind: body.kind, draft: draft_text, citations }))
 }
