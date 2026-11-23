@@ -46,7 +46,7 @@ pub use batch::{filter_supported_files, BatchItemResult};
 pub use agent::{StepResult, WorkflowDef, WorkflowEngine, WorkflowRun, BUILTIN_WORKFLOWS};
 pub use orchestrator::{AgentStepTrace, AutonomousAgent, AutonomousRun, PlannedStep, RunBudget};
 pub use tools::{
-    all_tool_names, chat_tool_names, tool_defs, validate_tool_args, AnalysisInfo, CreateProposer,
+    all_tool_names, chat_tool_names, is_direct_answer, tool_defs, validate_tool_args, AnalysisInfo, CreateProposer,
     DeleteProposer, DocAdmin, DocCatalog, DocListEntry, DocumentAnalyzer, DocumentExporter,
     DraftGenerator, DraftInfo, EditProposalInfo, EditProposer, ExportInfo, SingleCallOutcome,
     TeamResearcher, TeamRunInfo, ToolAgent, ToolChildSummary, ToolDef, ToolEventSink, ToolLoopEvent,

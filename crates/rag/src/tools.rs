@@ -975,6 +975,8 @@ When the goal is covered, answer with {\"final\": ...} instead of calling more t
 Choose the lightest tool that fits: vault_search for a question the documents can answer, web_research for \
 recent or external facts, deep_research ONLY when the user asks to research or investigate, or the question is \
 contested and needs a weighed verdict. \
+If the goal is a greeting, small talk, or a general question that does not ask about the user's documents, \
+answer it directly with {\"final\": ...} and do not call any tool. \
 DRAFTING IS NEVER DONE BY HAND: when the user asks for a document to be drafted — a notice, agreement, memo, \
 petition, or letter — your FIRST call must be draft_document; never write the draft yourself in the final answer. \
 For a structured pass over specific named documents use analyze_documents (summary / chronology / clauses / \
@@ -1001,6 +1003,111 @@ EXPORTING: when the user asks for a file of a document — a PDF, a Word documen
 file, or a download — call export_document with the document's id and the format they asked for. The \
 file is attached under your final answer as a download button; say it is attached below — never invent \
 or print a URL, and never claim you cannot produce a file when export_document is among your tools.";
+
+// ---------------------------------------------------------------------------
+// Direct-answer gate — the fast path for messages that need no
+// tools at all. The tool loop's standing instruction used to be
+// "search before you conclude" with no exception, so a greeting
+// like "say hi in Punjabi" ran a dozen vault_search calls over
+// unrelated documents and burned the run's token budget before
+// answering. Cursor/Claude/Codex answer that kind of message
+// straight from the model; the gate below does the same, and it
+// is deterministic — no model call decides it — so a greeting
+// can never slip into retrieval again.
+// ---------------------------------------------------------------------------
+
+/// System prompt for the direct path: one model call, no tools,
+/// plain-text reply. The caller passes the prepared goal (recent
+/// transcript + the message) so a follow-up like "and in French?"
+/// still has its context.
+const DIRECT_SYSTEM: &str = "You are Clause, the Juris Vault AI assistant. Answer the user's message directly, in plain text — no JSON, no tool calls, no citations. If they greet you, greet them back warmly in the same language they used. If they ask a general question, answer it from your own knowledge and say plainly when you are unsure. Never invent cases, citations, or document references.";
+
+const DIRECT_ANSWER_MAX_CHARS: usize = 1000;
+
+/// Words that mean "do something with the vault / documents".
+/// Matched as whole-word prefixes on the lowercased message, so
+/// "already" does not trip "read" and "in case" does not trip
+/// "case".
+const TOOL_TRIGGER_STEMS: &[&str] = &[
+    "search", "find", "summar", "draft", "edit", "analys", "analyz", "compar",
+    "research", "investigat", "read", "review", "memo", "notice", "agreement",
+    "petition", "letter", "workflow", "export", "download", "delete", "rename",
+    "create", "upload", "document", "doc", "vault", "workspace", "clause",
+    "citation", "cite", "lease", "contract", "judgment", "judgement",
+    "tribunal", "court", "file", "list",
+];
+
+/// Phrases that mean "about my documents" even without a trigger word.
+const TOOL_TRIGGER_PHRASES: &[&str] = &[
+    "my case", "my matter", "my doc", "this document", "these documents",
+    "the document", "my vault", "my workspace", "my files", "my notes",
+];
+
+/// Greeting / small-talk openers. A message that opens with one
+/// of these (and carries no tool trigger) is conversation, not work.
+const GREETING_OPENERS: &[&str] = &[
+    "hi", "hii", "hiii", "hello", "hey", "heyy", "namaste", "namaskar",
+    "sat sri akal", "sat shri akal", "good morning", "good afternoon",
+    "good evening", "good night", "how are you", "how r you", "whats up",
+    "what's up", "wassup", "thank you", "thanks", "thank u", "shukriya",
+    "dhanyavad", "bye", "goodbye", "say hi", "say hello", "who are you",
+    "what can you do", "what can u do", "help",
+];
+
+fn has_tool_trigger(normalized: &str) -> bool {
+    if TOOL_TRIGGER_PHRASES
+        .iter()
+        .any(|p| normalized.contains(p))
+    {
+        return true;
+    }
+    normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| TOOL_TRIGGER_STEMS.iter().any(|s| w.starts_with(s)))
+}
+
+fn is_greeting(normalized: &str) -> bool {
+    let trimmed = normalized.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+    GREETING_OPENERS.iter().any(|g| {
+        trimmed == *g
+            || trimmed.starts_with(&format!("{g} "))
+            || trimmed.starts_with(&format!("{g},"))
+            || trimmed.starts_with(&format!("{g}!"))
+            || trimmed.starts_with(&format!("{g}?"))
+            || trimmed.starts_with(&format!("{g}."))
+    })
+}
+
+/// Whether this user message needs no tools at all — a greeting,
+/// small talk, or a general question that does not ask about the
+/// user's documents. Deterministic: no model call, no retrieval.
+///
+/// - A referenced document (`has_doc_refs`) is never direct: the
+///   user pointed at vault content, so the tool loop owns it.
+/// - A greeting is direct even with Web on; anything else goes
+///   through the loop when Web is on, since the user may want
+///   live information the model alone cannot give.
+/// - Otherwise direct when the message carries no tool trigger
+///   (draft/edit/summarise/search/read/… or a document noun) and
+///   is short enough to be conversation rather than pasted text.
+pub fn is_direct_answer(message: &str, has_doc_refs: bool, web_on: bool) -> bool {
+    if has_doc_refs {
+        return false;
+    }
+    let normalized = message.trim().to_lowercase();
+    if normalized.is_empty() || normalized.chars().count() > DIRECT_ANSWER_MAX_CHARS {
+        return false;
+    }
+    let triggered = has_tool_trigger(&normalized);
+    if is_greeting(&normalized) && !triggered {
+        return true;
+    }
+    if web_on {
+        return false;
+    }
+    !triggered
+}
 
 const SYNTH_SYSTEM: &str = "You are a senior legal researcher writing the final report of an \
 autonomous tool-using research run that ended before the agent produced its own final answer. \
@@ -1181,6 +1288,16 @@ impl ToolAgent {
         usage::record_embeddings(embeddings);
         let tokens = prompt + completion + embeddings;
         out.map(|text| (text, tokens))
+    }
+
+    /// One direct model call with no tools: the fast path for
+    /// greetings, small talk, and general questions (see
+    /// [`is_direct_answer`]). Returns the plain-text reply and the
+    /// token estimate. On error the caller falls back to the full
+    /// tool loop rather than failing the turn.
+    pub async fn answer_direct(&self, goal: &str) -> Result<(String, u64)> {
+        let (text, tokens) = self.llm_call(DIRECT_SYSTEM, goal).await?;
+        Ok((text.trim().to_string(), tokens))
     }
 
     /// Assemble the system prompt from named sections (Piece 88):
@@ -1442,6 +1559,14 @@ impl ToolAgent {
         let mut seen_chunks: HashSet<String> = HashSet::new();
         let mut tokens_estimate: u64 = 0;
         let mut steps_done: usize = 0;
+        // Empty-search cap: a vault_search that returns no citations
+        // means the vault has nothing on the goal. One rephrase is
+        // allowed (a first query can simply be badly worded); after
+        // the second consecutive empty result further vault_search
+        // calls are refused at execution, so the loop can never burn
+        // the run rephrasing a question the vault cannot answer.
+        let mut empty_vault_searches: usize = 0;
+        let mut vault_search_blocked = false;
         let mut stopped = "finished".to_string();
         let mut final_report: Option<String> = None;
         let mut proposals: Vec<EditProposalInfo> = Vec::new();
@@ -1608,7 +1733,12 @@ impl ToolAgent {
                         // execution-level stop for the duplicate-
                         // proposal loop seen in production (one
                         // instruction re-proposed 11 times).
-                        let guard_msg = if matches!(
+                        let guard_msg = if call.tool == "vault_search" && vault_search_blocked {
+                            Some(
+                                "vault_search already returned no relevant documents twice in this run — do not search again; answer from the findings so far, or say plainly the vault has nothing on this."
+                                    .to_string(),
+                            )
+                        } else if matches!(
                             call.tool.as_str(),
                             "edit_document" | "create_document" | "delete_document"
                         ) {
@@ -1681,7 +1811,21 @@ impl ToolAgent {
                         };
                         steps_done += 1;
                         tokens_estimate += out.tokens_estimate;
+                        let out_tool = out.tool.clone();
+                        let out_status = out.status.clone();
+                        let out_citations = out.citations.len();
                         self.absorb(out, &mut trace, &mut transcript, &mut findings, &mut citations, &mut seen_chunks, &mut proposals, &mut drafts, &mut exports, &hooks.sink, &mut results_emitted);
+                        if out_tool == "vault_search" && out_status == "ok" {
+                            if out_citations == 0 {
+                                empty_vault_searches += 1;
+                                transcript.push_str("\n\nNOTE: vault_search returned no relevant documents — do not call vault_search again with a rephrased query unless the goal changed; answer from the findings so far, or say plainly the vault has nothing on this.");
+                                if empty_vault_searches >= 2 {
+                                    vault_search_blocked = true;
+                                }
+                            } else {
+                                empty_vault_searches = 0;
+                            }
+                        }
                     }
                     if stopped == "budget" || stopped == "cancelled" {
                         break;
@@ -2939,6 +3083,95 @@ mod tests {
             .unwrap();
         assert_eq!(run.stopped, "budget");
         assert_eq!(run.trace.iter().filter(|t| t.tool == "vault_search").count(), 1);
+    }
+
+    // -- Direct-answer gate ------------------------------------------------
+
+    #[test]
+    fn direct_answer_gate() {
+        // The reported failure: a greeting must never reach retrieval.
+        assert!(is_direct_answer("say hi to me in punjabi", false, false));
+        assert!(is_direct_answer("hi", false, false));
+        assert!(is_direct_answer("Sat Sri Akal", false, false));
+        assert!(is_direct_answer("good morning", false, false));
+        assert!(is_direct_answer("thanks!", false, false));
+        assert!(is_direct_answer("what is the capital of France?", false, false));
+        assert!(is_direct_answer("what does section 144 say?", false, false));
+        // Greetings stay direct even with Web on; general questions do not.
+        assert!(is_direct_answer("hi", false, true));
+        assert!(!is_direct_answer(
+            "what is the capital of France?",
+            false, true
+        ));
+        // Anything that asks for document work goes through the loop.
+        assert!(!is_direct_answer("summarize the GST Council PDF", false, false));
+        assert!(!is_direct_answer("find my lease", false, false));
+        assert!(!is_direct_answer("draft a notice", false, false));
+        assert!(!is_direct_answer("help me draft a notice", false, false));
+        assert!(!is_direct_answer(
+            "search the vault for tenancy cases",
+            false, false
+        ));
+        assert!(!is_direct_answer(
+            "what does my lease say about the deposit?",
+            false, false
+        ));
+        // A referenced document is never a direct turn.
+        assert!(!is_direct_answer("hi", true, false));
+        // Word-boundary care: "already" must not trip "read".
+        assert!(is_direct_answer("I already told you, thanks", false, false));
+        // Pasted text is not conversation.
+        assert!(!is_direct_answer(&"x".repeat(1001), false, false));
+        assert!(!is_direct_answer("", false, false));
+    }
+
+    #[tokio::test]
+    async fn empty_vault_search_is_capped_after_two() {
+        // The model would rephrase and search forever on a question
+        // the vault cannot answer; after two consecutive empty
+        // results the third search is refused at execution and the
+        // run still finishes with its own final answer.
+        let agent = agent_with(vec![
+            "{\"tool\": \"vault_search\", \"args\": {\"query\": \"q1\"}}",
+            "{\"tool\": \"vault_search\", \"args\": {\"query\": \"q2\"}}",
+            "{\"tool\": \"vault_search\", \"args\": {\"query\": \"q3\"}}",
+            "{\"final\": \"Done.\"}",
+        ]);
+        let run = agent
+            .run("unanswerable goal", &[], ToolRunContext::default(), RunBudget::default())
+            .await
+            .unwrap();
+        assert_eq!(run.stopped, "finished");
+        assert_eq!(run.final_report, "Done.");
+        let ok_searches: Vec<&ToolTraceEntry> = run
+            .trace
+            .iter()
+            .filter(|t| t.tool == "vault_search" && t.status == "ok")
+            .collect();
+        assert_eq!(ok_searches.len(), 2, "only two empty searches execute");
+        let blocked: Vec<&ToolTraceEntry> = run
+            .trace
+            .iter()
+            .filter(|t| t.tool == "vault_search" && t.status == "error")
+            .collect();
+        assert_eq!(blocked.len(), 1);
+        assert!(
+            blocked[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("already returned no relevant documents"),
+            "{:?}",
+            blocked[0].error
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_direct_returns_plain_text_without_tools() {
+        let agent = agent_with(vec![]);
+        let (text, tokens) = agent.answer_direct("hi").await.unwrap();
+        assert_eq!(text, "Vault findings [doc:0].");
+        assert!(tokens > 0);
     }
 
     #[tokio::test]

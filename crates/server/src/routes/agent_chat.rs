@@ -883,6 +883,10 @@ struct Prepared {
     thread_id: String,
     user_message: String,
     goal: String,
+    /// Whether the user referenced specific documents (refDocIds)
+    /// in this turn — a referenced document is never a
+    /// direct-answer turn (see `is_direct_answer`).
+    has_doc_refs: bool,
     scope_docs: Option<Vec<String>>,
     /// The turn's Workspace (request or thread), for the draft
     /// seam's grounding scope.
@@ -1168,6 +1172,7 @@ fn prepare_turn(
 
     // The user's message is persisted BEFORE the run, so a crash
     // mid-turn never loses what they asked.
+    let has_doc_refs = !ref_ids.is_empty();
     state
         .agent_chats
         .append(&user.email, &thread.id, ChatMessage::user(&message, ref_ids))
@@ -1208,6 +1213,7 @@ fn prepare_turn(
         thread_id: thread.id,
         user_message: message,
         goal,
+        has_doc_refs,
         scope_docs,
         matter_id,
         scope_names,
@@ -1338,7 +1344,7 @@ async fn execute_turn(
         }))
     };
     let hooks = legal_rag_rag::ToolRunHooks {
-        sink,
+        sink: sink.clone(),
         edit_proposer: Some(Arc::new(ChatEditProposer {
             state: state.clone(),
             user: user.clone(),
@@ -1406,11 +1412,45 @@ async fn execute_turn(
     };
     let scope = legal_rag_rag::usage::new_scope();
     let goal = prep.goal.clone();
-    let result = legal_rag_rag::usage::scope_usage(scope.clone(), async {
-        state.tool_agent.run_hooked(&goal, &[], ctx, prep.budget, hooks).await
-    })
-    .await;
-    let tokens = scope.lock().map(|t| t.total()).unwrap_or(0);
+    // Direct-answer gate: greetings, small talk, and general
+    // questions skip the tool loop entirely — one model call, no
+    // vault search, no token burn on rephrased retrieval. The
+    // prepared goal (recent transcript + the message) rides along
+    // so a follow-up still has its context. A failed direct call
+    // falls back to the full loop below instead of failing the turn.
+    let mut direct_tokens: u64 = 0;
+    let mut direct_run: Option<legal_rag_rag::ToolRun> = None;
+    if legal_rag_rag::is_direct_answer(&prep.user_message, prep.has_doc_refs, prep.web) {
+        if let Ok((text, dtokens)) = state.tool_agent.answer_direct(&goal).await {
+            if let Some(sink) = &sink {
+                sink(legal_rag_rag::ToolLoopEvent::Delta { text: text.clone() });
+            }
+            direct_tokens = dtokens;
+            direct_run = Some(legal_rag_rag::ToolRun {
+                goal: goal.clone(),
+                trace: Vec::new(),
+                final_report: text,
+                citations: Vec::new(),
+                stopped: "finished".to_string(),
+                tokens_estimate: dtokens,
+                plan: Vec::new(),
+                proposals: Vec::new(),
+                drafts: Vec::new(),
+                exports: Vec::new(),
+                thinking: Vec::new(),
+            });
+        }
+    }
+    let result = match direct_run {
+        Some(run) => Ok(run),
+        None => {
+            legal_rag_rag::usage::scope_usage(scope.clone(), async {
+                state.tool_agent.run_hooked(&goal, &[], ctx, prep.budget, hooks).await
+            })
+            .await
+        }
+    };
+    let tokens = scope.lock().map(|t| t.total()).unwrap_or(0) + direct_tokens;
     match result {
         Ok(run) => {
             let calls = run
