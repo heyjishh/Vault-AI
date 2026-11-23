@@ -797,6 +797,19 @@ fn map_loop_event(ev: legal_rag_rag::ToolLoopEvent) -> Option<AgentChatEvent> {
 // One chat turn
 // ---------------------------------------------------------------------------
 
+/// Deserialize a list field that may arrive as explicit `null` as an
+/// empty list. `#[serde(default)]` alone only covers an *absent*
+/// field; a present `null` still fails with "invalid type: null,
+/// expected a sequence". The composer sends `matter_ids: null` when
+/// no Workspace is checked, and that must mean whole-vault, not a 400.
+fn de_null_as_empty<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt: Option<Vec<String>> = Option::deserialize(d)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 pub struct ChatRequest {
     pub message: String,
@@ -811,11 +824,11 @@ pub struct ChatRequest {
     /// when given). The FIRST selected Workspace is the filing
     /// Workspace — new/edited documents file there, never into
     /// several Workspaces at once.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_as_empty")]
     pub matter_ids: Vec<String>,
     /// Documents the user referenced with the message; confined to
     /// the turn's scope and visibility, like any tool input.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_as_empty")]
     pub doc_ids: Vec<String>,
     /// Refinement terms (Piece 13), threaded into the turn's tool
     /// context (Piece 87): retrieval legs pool them exactly as the
@@ -1881,6 +1894,21 @@ mod tests {
         );
         let body: ChatRequest = serde_json::from_str(r#"{"message":"hi"}"#).unwrap();
         assert!(body.refine_terms.is_none());
+        assert!(body.doc_ids.is_empty());
+    }
+
+    #[test]
+    fn chat_request_accepts_null_matter_ids_as_empty() {
+        // The composer sends `matter_ids: null` when no Workspace is
+        // checked; that must mean whole-vault, not a 400 ("invalid
+        // type: null, expected a sequence").
+        let body: ChatRequest =
+            serde_json::from_str(r#"{"message":"hi","matter_ids":null}"#).unwrap();
+        assert!(body.matter_ids.is_empty());
+        let body: ChatRequest =
+            serde_json::from_str(r#"{"message":"hi","matter_ids":["m-1"],"doc_ids":null}"#)
+                .unwrap();
+        assert_eq!(body.matter_ids, vec!["m-1".to_string()]);
         assert!(body.doc_ids.is_empty());
     }
 
