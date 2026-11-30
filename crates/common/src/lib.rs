@@ -249,11 +249,13 @@ impl Config {
             llm: LlmConfig {
                 url: env_or("LEGAL_RAG_LLM_URL", "http://localhost:11434/v1/chat/completions"),
                 api_key: env_opt("LEGAL_RAG_LLM_API_KEY"),
-                // Bedrock's default model is gpt-oss-120b; the
-                // OpenAI-compatible path keeps its old default.
+                // Live LLM defaults to Cloudflare (openai). gpt-oss is
+                // BATCH-ONLY: it is never called directly (on-demand quota
+                // is 0 and direct calls 429). The Bedrock Batch driver is
+                // the only path that invokes it; see bedrock_batch.rs.
                 model: {
                     let provider =
-                        LlmProvider::from_env_str(&env_or("LEGAL_RAG_LLM_PROVIDER", "bedrock"));
+                        LlmProvider::from_env_str(&env_or("LEGAL_RAG_LLM_PROVIDER", "openai"));
                     let default_model = if provider == LlmProvider::Bedrock {
                         BEDROCK_GPT_OSS_120B_MODEL_ID
                     } else {
@@ -261,7 +263,7 @@ impl Config {
                     };
                     env_or("LEGAL_RAG_LLM_MODEL", default_model)
                 },
-                provider: LlmProvider::from_env_str(&env_or("LEGAL_RAG_LLM_PROVIDER", "bedrock")),
+                provider: LlmProvider::from_env_str(&env_or("LEGAL_RAG_LLM_PROVIDER", "openai")),
                 region: env_opt("LEGAL_RAG_AWS_REGION"),
                 reasoning_effort: env_opt("LEGAL_RAG_LLM_REASONING_EFFORT"),
             },
