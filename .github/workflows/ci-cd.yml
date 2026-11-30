@@ -1,0 +1,68 @@
+name: CI/CD
+
+# Build + test on every push and PR. Deploy to the AWS boxes on push to
+# main only (frontend dist to the micro, Rust backend to the backend box).
+# Deploy needs the OIDC role ARN in the repo variable AWS_DEPLOY_ROLE_ARN
+# (see scripts/ci/README.md). No long-lived AWS keys anywhere.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+  FRONTEND_INSTANCE_ID: i-013449c22485f1e01
+  S3_DEPLOY_BUCKET: indian-tribunal-judgments-lex-149
+  S3_DIST_KEY: _bootstrap/jv-deploy/jv-dist.tar.gz
+
+jobs:
+  frontend:
+    name: Frontend build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          if-no-files-found: error
+
+  backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  deploy:
+    name: Deploy to AWS
+    needs: [frontend, backend]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Deploy backend + frontend
+        run: ./scripts/ci/deploy.sh
