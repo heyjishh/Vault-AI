@@ -530,10 +530,10 @@ export default function InteractPage({ matterId, go }: { matterId?: string; go?:
             {matterDetail.data && (
               <div className="px-2.5 py-2.5">
                 <p className="flex items-center gap-2 text-[12px] font-medium text-stone-600 dark:text-stone-300">
-                  <FolderOpen size={14} /> Folders ({matterDetail.data.folders.length})
+                  <FolderOpen size={14} /> Folders ({matterDetail.data.folders?.length ?? 0})
                 </p>
                 {matterDetail.data.folders
-                  .filter((folder) => folder.name.toLowerCase().includes(fileSearch.trim().toLowerCase()))
+                  ?.filter((folder) => folder.name.toLowerCase().includes(fileSearch.trim().toLowerCase()))
                   .map((folder) => (
                     <div key={folder.id} className="mt-1 flex items-center gap-2 rounded-lex px-2 py-2 text-[13px] text-stone-600 dark:text-stone-300">
                       <FolderOpen size={14} className="text-amber-500" />

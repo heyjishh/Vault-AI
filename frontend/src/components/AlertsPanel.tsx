@@ -78,11 +78,11 @@ export default function AlertsPanel({ matterId }: { matterId: string }) {
       <div className="mt-6">
         {list.isLoading ? (
           <Spinner label="Loading watches…" />
-        ) : !list.data || list.data.watches.length === 0 ? (
+        ) : !list.data || (list.data.watches?.length ?? 0) === 0 ? (
           <EmptyState title="No watches yet" />
         ) : (
           <div className="flex flex-col gap-4">
-            {list.data.watches.map((w) => (
+            {list.data.watches?.map((w) => (
               <WatchCard key={w.id} watch={w} matterId={matterId} onChanged={invalidate} />
             ))}
           </div>
