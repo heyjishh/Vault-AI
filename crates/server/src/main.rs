@@ -38,9 +38,65 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env().expect("invalid configuration");
     info!("starting legal-rag-server");
 
+    // System DB (RDS PostgreSQL): required. Fail fast when
+    // DATABASE_URL is unset or the database is unreachable — the
+    // server must not boot against a missing system DB. Apply
+    // migrations/001_system_db.sql (via the migrate-json-to-pg
+    // binary) before the first boot against a fresh database.
+    let database_url = legal_rag_server::db::database_url_from_env()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let (db_writer, _db_writer_join) = legal_rag_server::db::spawn_writer(&database_url)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let legal_rag_server::db::LoadedState {
+        users: pg_users,
+        threads: pg_threads,
+        runs: pg_runs,
+        activity: pg_activity,
+        matters: pg_matters,
+        documents: pg_documents,
+        doc_status: pg_doc_status,
+        settings: pg_settings,
+        prompts: pg_prompts,
+        stars: pg_stars,
+        spaces: pg_spaces,
+        annotations: pg_annotations,
+        subscriptions: pg_subscriptions,
+        usage: pg_usage,
+        payments: pg_payments,
+        billing_settings: pg_billing_settings,
+        edits: pg_edits,
+        rules: pg_rules,
+        last_run: pg_last_run,
+        entities: pg_entities,
+        relations: pg_relations,
+        citator: pg_citator,
+        citator_v2: pg_citator_v2,
+    } = legal_rag_server::db::load_all(&db_writer)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    info!("system DB connected; state loaded from Postgres");
+
     // Auth: local user store + JWT; OIDC (Auth0-compatible) when configured.
     // Keep a concrete handle for persistence snapshots.
     let user_store = Arc::new(InMemoryUserStore::new());
+    user_store.restore(pg_users);
+    // Users write through to Postgres on every mutation (the auth
+    // crate cannot depend on the server's writer, so it emits events).
+    {
+        let hook_writer = db_writer.clone();
+        user_store.set_persist_hook(Arc::new(move |event| {
+            let write = match &event {
+                legal_rag_auth::UserPersistEvent::Upsert(u) => {
+                    legal_rag_server::db_sql::upsert_user(u)
+                }
+                legal_rag_auth::UserPersistEvent::Delete(id) => {
+                    legal_rag_server::db_sql::delete_user(id)
+                }
+            };
+            hook_writer.enqueue(write);
+        }));
+    }
     let auth = Arc::new(AuthService::new(user_store.clone(), &config));
     let oidc = match &config.oidc {
         Some(oidc_config) => match OidcClient::discover(
@@ -76,9 +132,11 @@ async fn main() -> anyhow::Result<()> {
 
     // Admin customization settings load before providers: they can
     // override the embedding model (boot-applied) and the LLM model.
-    let settings = std::sync::Arc::new(legal_rag_server::settings::SettingsStore::load(
-        legal_rag_rag::persist::data_dir().join("settings.json"),
-    ));
+    // System state lives in Postgres now; the JSON file is only the
+    // migration source.
+    let settings = std::sync::Arc::new(legal_rag_server::settings::SettingsStore::new());
+    settings.restore(pg_settings);
+    settings.attach_db(db_writer.clone());
     let boot_settings = settings.get();
     let boot_embedding_model = boot_settings
         .embedding_model
@@ -274,6 +332,17 @@ async fn main() -> anyhow::Result<()> {
         config.chunk_size,
         config.chunk_overlap,
     ));
+    // Chunk manifest: record per-chunk progress in Postgres — the
+    // done-docs resume record for full-corpus chunking. Best-effort
+    // only: the hook enqueues fire-and-forget writes on the system-DB
+    // writer; chunking never waits on it and never fails for it.
+    {
+        let hook_writer = db_writer.clone();
+        let model = boot_embedding_model.clone();
+        rag.set_manifest_hook(Arc::new(move |event| {
+            hook_writer.enqueue(legal_rag_server::db_sql::manifest_write(&event, &model));
+        }));
+    }
     let rag_for_query = rag.clone();
     // Reranker (precision pass over candidates). Default decision layer is
     // the local cross-encoder service (LEGAL_RAG_RERANKER=local +
@@ -354,7 +423,24 @@ async fn main() -> anyhow::Result<()> {
 
     // ---- Persistence: load snapshots, then save periodically + on shutdown.
     let data_dir = legal_rag_rag::persist::data_dir();
-    restore_snapshots(&data_dir, mem_store.as_ref(), &store, &graph_store, &rag, &rag.treatments(), &user_store).await;
+    // Rag-side state restores from Postgres (loaded at boot above);
+    // the chunk snapshot still comes from chunks.json — vectors stay
+    // out of the system DB (SereneDB / the in-memory fallback own
+    // them). The Piece 75 sweep + hollow report run inside
+    // restore_snapshots, after the registry is restored.
+    {
+        let n_entities = pg_entities.len();
+        let n_relations = pg_relations.len();
+        graph_store.restore(pg_entities, pg_relations);
+        let n_docs = pg_documents.len();
+        rag.restore_documents(pg_documents, pg_doc_status);
+        let n_citator = pg_citator.len();
+        rag.treatments().restore(pg_citator);
+        let n_v2 = pg_citator_v2.len();
+        rag.v2_treatments().restore(pg_citator_v2);
+        info!(entities = n_entities, relations = n_relations, documents = n_docs, citator = n_citator, citator_v2 = n_v2, "restored rag state from Postgres");
+    }
+    restore_snapshots(&data_dir, mem_store.as_ref(), &store, &rag).await;
 
     let snapshot_handles = SnapshotHandles {
         data_dir: data_dir.clone(),
@@ -365,6 +451,7 @@ async fn main() -> anyhow::Result<()> {
         treatments: rag.treatments(),
         v2_treatments: rag.v2_treatments(),
         user_store: user_store.clone(),
+        db_writer: Some(db_writer.clone()),
     };
     // Periodic saver every 5 minutes (also covers crash-durability between saves).
     let saver_handles = snapshot_handles.clone();
@@ -378,22 +465,23 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let billing = std::sync::Arc::new(
-        legal_rag_server::billing::BillingStore::load(data_dir.join("billing.json")),
-    );
+    let billing = std::sync::Arc::new(legal_rag_server::billing::BillingStore::new());
+    billing.restore(pg_subscriptions, pg_usage, pg_payments, pg_billing_settings);
+    billing.attach_db(db_writer.clone());
+    billing.seed_from_env();
     tracing::info!(provider = %billing.settings().provider, "billing ready");
-    let activity = std::sync::Arc::new(
-        legal_rag_server::activity::ActivityStore::load(data_dir.join("activity.json")),
-    );
-    let golden = std::sync::Arc::new(
-        legal_rag_server::golden::GoldenStore::load(data_dir.join("golden.json")),
-    );
+    let activity = std::sync::Arc::new(legal_rag_server::activity::ActivityStore::new());
+    activity.restore(pg_activity);
+    activity.attach_db(db_writer.clone());
+    let golden = std::sync::Arc::new(legal_rag_server::golden::GoldenStore::new());
+    golden.restore(pg_rules, pg_last_run);
+    golden.attach_db(db_writer.clone());
     let feedback = std::sync::Arc::new(
         legal_rag_server::feedback::FeedbackStore::load(data_dir.join("feedback.json")),
     );
-    let prompts = std::sync::Arc::new(
-        legal_rag_server::prompts::PromptStore::load(data_dir.join("prompts.json")),
-    );
+    let prompts = std::sync::Arc::new(legal_rag_server::prompts::PromptStore::new());
+    prompts.restore(pg_prompts, pg_stars);
+    prompts.attach_db(db_writer.clone());
     let templates = std::sync::Arc::new(
         legal_rag_server::templates::TemplateStore::load(data_dir.join("templates.json")),
     );
@@ -403,27 +491,29 @@ async fn main() -> anyhow::Result<()> {
     let alerts = std::sync::Arc::new(
         legal_rag_server::alerts::AlertStore::load(data_dir.join("alerts.json")),
     );
-    let runs = std::sync::Arc::new(
-        legal_rag_server::runs::RunStore::load(data_dir.join("agent_runs.json")),
-    );
-    let edits = std::sync::Arc::new(
-        legal_rag_server::edits::EditStore::load(data_dir.join("document_edits.json")),
-    );
-    let agent_chats = std::sync::Arc::new(
-        legal_rag_server::agent_chat::ChatStore::load(data_dir.join("agent_chats.json")),
-    );
+    let runs = std::sync::Arc::new(legal_rag_server::runs::RunStore::new());
+    runs.restore(pg_runs);
+    runs.attach_db(db_writer.clone());
+    let edits = std::sync::Arc::new(legal_rag_server::edits::EditStore::new());
+    edits.restore(pg_edits);
+    edits.attach_db(db_writer.clone());
+    let agent_chats = std::sync::Arc::new(legal_rag_server::agent_chat::ChatStore::new());
+    agent_chats.restore(pg_threads);
+    agent_chats.attach_db(db_writer.clone());
     let exports = std::sync::Arc::new(
         legal_rag_server::exports::ExportStore::load(data_dir.join("exports.json")),
     );
     let annotations = std::sync::Arc::new(
-        legal_rag_server::annotations::AnnotationStore::load(data_dir.join("annotations.json")),
+        legal_rag_server::annotations::AnnotationStore::new(),
     );
-    let matters = std::sync::Arc::new(legal_rag_server::matters::MatterStore::load(
-        data_dir.join("matters.json"),
-    ));
-    let spaces = std::sync::Arc::new(legal_rag_server::spaces::SpaceStore::load(
-        data_dir.join("spaces.json"),
-    ));
+    annotations.restore(pg_annotations);
+    annotations.attach_db(db_writer.clone());
+    let matters = std::sync::Arc::new(legal_rag_server::matters::MatterStore::new());
+    matters.restore(pg_matters);
+    matters.attach_db(db_writer.clone());
+    let spaces = std::sync::Arc::new(legal_rag_server::spaces::SpaceStore::new());
+    spaces.restore(pg_spaces);
+    spaces.attach_db(db_writer.clone());
     // Confidential-vault providers: dedicated (local) endpoints when
     // configured, never wrapped in the shared semantic cache — private
     // text must not land in shared caches.
@@ -584,6 +674,9 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = snapshot_handles.save_all().await {
         tracing::warn!(error = %e, "final snapshot failed");
     }
+    // Drain the system-DB writer so the final snapshot + any
+    // in-flight write-throughs land before the process exits.
+    db_writer.flush().await;
     Ok(())
 }
 
@@ -620,6 +713,11 @@ struct SnapshotHandles {
     treatments: Arc<legal_rag_rag::TreatmentStore>,
     v2_treatments: Arc<legal_rag_rag::citator_v2::V2EdgeStore>,
     user_store: Arc<InMemoryUserStore>,
+    /// System-DB writer. When present, the 5-minute snapshot
+    /// replaces the rag-side tables in Postgres instead of writing
+    /// JSON files (users write through on mutation and need no
+    /// snapshot). `None` keeps the legacy JSON snapshot path.
+    db_writer: Option<legal_rag_server::db::DbWriterHandle>,
 }
 
 impl SnapshotHandles {
@@ -692,39 +790,53 @@ impl SnapshotHandles {
             let merged = self.merge_with_disk(store.snapshot());
             persist::save_json(&self.data_dir, "chunks.json", &merged)?;
         }
-        let (entities, relations) = self.graph_store.snapshot();
-        persist::save_json(
-            &self.data_dir,
-            "graph.json",
-            &serde_json::json!({ "entities": entities, "relations": relations }),
-        )?;
-        let (documents, status) = self.rag.snapshot_documents();
-        persist::save_json(
-            &self.data_dir,
-            "documents.json",
-            &serde_json::json!({ "documents": documents, "status": status }),
-        )?;
-        persist::save_json(&self.data_dir, "citator.json", &self.treatments.snapshot())?;
-        persist::save_json(
-            &self.data_dir,
-            "citator_v2.json",
-            &self.v2_treatments.snapshot(),
-        )?;
-        persist::save_json(&self.data_dir, "users.json", &self.user_store.snapshot())?;
+        if let Some(db) = &self.db_writer {
+            // Postgres path: replace the rag-side tables wholesale
+            // (same 5-minute cadence as the old JSON snapshot).
+            // Server-side stores and users write through on mutation.
+            let (entities, relations) = self.graph_store.snapshot();
+            db.enqueue(legal_rag_server::db_sql::snapshot_graph(&entities, &relations));
+            let (documents, status) = self.rag.snapshot_documents();
+            db.enqueue(legal_rag_server::db_sql::snapshot_documents(&documents, &status));
+            db.enqueue(legal_rag_server::db_sql::snapshot_citator(&self.treatments.snapshot()));
+            db.enqueue(legal_rag_server::db_sql::snapshot_citator_v2(
+                &self.v2_treatments.snapshot(),
+            ));
+        } else {
+            let (entities, relations) = self.graph_store.snapshot();
+            persist::save_json(
+                &self.data_dir,
+                "graph.json",
+                &serde_json::json!({ "entities": entities, "relations": relations }),
+            )?;
+            let (documents, status) = self.rag.snapshot_documents();
+            persist::save_json(
+                &self.data_dir,
+                "documents.json",
+                &serde_json::json!({ "documents": documents, "status": status }),
+            )?;
+            persist::save_json(&self.data_dir, "citator.json", &self.treatments.snapshot())?;
+            persist::save_json(
+                &self.data_dir,
+                "citator_v2.json",
+                &self.v2_treatments.snapshot(),
+            )?;
+            persist::save_json(&self.data_dir, "users.json", &self.user_store.snapshot())?;
+        }
         tracing::info!(dir = %self.data_dir.display(), "snapshot saved");
         Ok(())
     }
 }
 
-/// Load any existing snapshots into the fresh in-memory stores.
+/// Load the chunk snapshot into the vector store. Rag-side system
+/// state (graph, document registry, citator, users) restores from
+/// Postgres in `main` — only the chunk snapshot still comes from
+/// disk, because vectors stay out of the system DB.
 async fn restore_snapshots(
     data_dir: &std::path::Path,
     mem_store: Option<&Arc<InMemoryVectorStore>>,
     store: &Arc<dyn VectorStore>,
-    graph_store: &Arc<InMemoryGraphStore>,
     rag: &Arc<RagAnything>,
-    treatments: &Arc<legal_rag_rag::TreatmentStore>,
-    user_store: &Arc<InMemoryUserStore>,
 ) {
     use legal_rag_rag::persist;
     match persist::load_json::<Vec<legal_rag_rag::ChunkRecord>>(data_dir, "chunks.json") {
@@ -748,68 +860,13 @@ async fn restore_snapshots(
         Ok(None) => {}
         Err(e) => tracing::warn!(error = %e, "chunk snapshot load failed"),
     }
-    match persist::load_json::<serde_json::Value>(data_dir, "graph.json") {
-        Ok(Some(v)) => {
-            let entities: Vec<legal_rag_rag::graph::Entity> =
-                serde_json::from_value(v.get("entities").cloned().unwrap_or_default())
-                    .unwrap_or_default();
-            let relations: Vec<legal_rag_rag::graph::Relation> =
-                serde_json::from_value(v.get("relations").cloned().unwrap_or_default())
-                    .unwrap_or_default();
-            info!(entities = entities.len(), relations = relations.len(), "restored graph snapshot");
-            graph_store.restore(entities, relations);
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "graph snapshot load failed"),
-    }
-    match persist::load_json::<serde_json::Value>(data_dir, "documents.json") {
-        Ok(Some(v)) => {
-            let documents = serde_json::from_value(
-                v.get("documents").cloned().unwrap_or_default(),
-            )
-            .unwrap_or_default();
-            let status = serde_json::from_value(v.get("status").cloned().unwrap_or_default())
-                .unwrap_or_default();
-            rag.restore_documents(documents, status);
-            info!("restored document registry snapshot");
-            // Piece 75: no ingest is running yet in this process, so
-            // any upload still marked processing was orphaned by the
-            // previous process dying mid-upload — mark it failed
-            // instead of leaving it "processing" forever.
-            let swept = rag.sweep_interrupted_uploads();
-            if swept > 0 {
-                info!(swept, "marked interrupted uploads as failed (server restarted mid-upload)");
-            }
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "document snapshot load failed"),
-    }
-    match persist::load_json::<Vec<legal_rag_rag::TreatmentEdge>>(data_dir, "citator.json") {
-        Ok(Some(edges)) => {
-            info!(edges = edges.len(), "restored citator snapshot");
-            treatments.restore(edges);
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "citator snapshot load failed"),
-    }
-    match persist::load_json::<Vec<legal_rag_rag::citator_v2::StoredV2Edge>>(
-        data_dir,
-        "citator_v2.json",
-    ) {
-        Ok(Some(edges)) => {
-            info!(edges = edges.len(), "restored citator V2 snapshot");
-            rag.v2_treatments().restore(edges);
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "citator V2 snapshot load failed"),
-    }
-    match persist::load_json::<Vec<legal_rag_auth::UserSnapshot>>(data_dir, "users.json") {
-        Ok(Some(users)) => {
-            info!(users = users.len(), "restored user snapshot");
-            user_store.restore(users);
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "user snapshot load failed"),
+    // Piece 75: no ingest is running yet in this process, so any
+    // upload still marked processing was orphaned by the previous
+    // process dying mid-upload — mark it failed instead of leaving
+    // it "processing" forever.
+    let swept = rag.sweep_interrupted_uploads();
+    if swept > 0 {
+        info!(swept, "marked interrupted uploads as failed (server restarted mid-upload)");
     }
     // Corpus durability (Piece 20): with registry and store both
     // restored, name every registered document the store holds no
