@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { RotateCcw, X } from 'lucide-react'
+import { demoMode } from '../api/demo'
 
 /**
  * Shared staged upload/indexing progress (Piece 10, extracted in
@@ -216,13 +217,13 @@ export function UploadProgressList({
                 {u.status === 'queued' && <span className="text-stone-400 dark:text-stone-500">Queued{elapsed}</span>}
                 {u.status === 'uploading' && (
                   <span className="text-stone-500 dark:text-stone-400">
-                    Uploading…{u.progress != null ? ` ${Math.round(u.progress * 100)}%` : ''}{elapsed}
+                    {demoMode ? 'Simulating upload…' : `Uploading…${u.progress != null ? ` ${Math.round(u.progress * 100)}%` : ''}`}{elapsed}
                   </span>
                 )}
-                {u.status === 'indexing' && <span className="text-stone-500 dark:text-stone-400">Indexing…{elapsed}</span>}
-                {u.status === 'sealing' && <span className="text-stone-500 dark:text-stone-400">Sealing…{elapsed}</span>}
+                {u.status === 'indexing' && <span className="text-stone-500 dark:text-stone-400">{demoMode ? 'Simulating indexing…' : 'Indexing…'}{elapsed}</span>}
+                {u.status === 'sealing' && <span className="text-stone-500 dark:text-stone-400">{demoMode ? 'Simulating vault update…' : 'Sealing…'}{elapsed}</span>}
                 {u.status === 'ready' && (
-                  <span className="text-emerald-700">Ready{u.note ? ` · ${u.note}` : ''}</span>
+                  <span className="text-emerald-700">{demoMode ? 'Demo only · not saved' : `Ready${u.note ? ` · ${u.note}` : ''}`}</span>
                 )}
                 {u.status === 'failed' && (
                   <span className="text-[#a02c2c]">Failed: {u.error}</span>

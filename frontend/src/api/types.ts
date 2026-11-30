@@ -128,6 +128,12 @@ export interface PrivateDocMeta {
 }
 
 /** A matter workspace (mirrors crates/server/src/matters.rs). */
+export interface MatterFolder {
+  id: string
+  name: string
+  created_at: string
+}
+
 export interface Matter {
   id: string
   title: string
@@ -136,6 +142,7 @@ export interface Matter {
   status: string // Active | On hold | Closed
   notes: string
   document_ids: string[]
+  folders: MatterFolder[]
   is_default: boolean
   /** Owning Space id; absent/null = no space boundary. */
   space_id?: string | null

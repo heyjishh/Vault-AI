@@ -3,6 +3,7 @@ import {
   LayoutDashboard, Users, FolderOpen, Settings2, LogOut, ArrowLeft, IndianRupee, Activity, Target, Palette, BadgeCheck,
 } from 'lucide-react'
 import type { Me } from './api'
+import { adminDemoMode } from './demo'
 import { BrandMark, DualToneBackdrop, ThemeToggle } from './ui'
 import OverviewPage from './pages/OverviewPage'
 import UsersPage from './pages/UsersPage'
@@ -47,6 +48,12 @@ export default function Shell({ user, onLogout }: { user: Me; onLogout: () => vo
             </div>
           </div>
           <div className="mt-3 h-[2px] w-[44px] bg-bronze" />
+          {adminDemoMode && (
+            <div role="status" title="Backend operations are simulated. Changes are temporary and will not be saved." className="mt-3 inline-flex flex-col rounded-lex border border-amber-500/30 bg-amber-50/80 px-2.5 py-1.5 text-[10px] dark:bg-amber-950/30">
+              <span className="font-semibold tracking-[0.12em] text-amber-800 dark:text-amber-300">DEMO MODE</span>
+              <span className="text-amber-700 dark:text-amber-200/80">Simulated · not saved</span>
+            </div>
+          )}
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">

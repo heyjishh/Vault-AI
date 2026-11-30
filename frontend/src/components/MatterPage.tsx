@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Check, FileText, FolderUp, ListChecks, Paperclip, Trash2, X } from 'lucide-react'
 import { dashboardApi, mattersApi, vaultApi } from '../api/client'
+import { demoMode } from '../api/demo'
 import { useSession } from '../stores/session'
 import { useAuth } from '../stores/auth'
 import { ConfirmDialog, DateChips, dateInRange, EmptyState, Pager, Spinner, StatCard, usePagination, type DateRange } from './ui'
@@ -434,7 +435,9 @@ function Documents({ matterId }: { matterId: string }) {
             : await vaultApi.uploadText(p.title, 'pasted.txt', p.text, matterRef.current)
           patchAddItem(item.key, { status: 'ready', progress: 1, note: `${r.chunks} chunks indexed` })
           invalidate()
-          toast('success', `Filed — ${r.chunks} chunks indexed`)
+          toast('success', demoMode
+            ? 'Workspace upload simulated. Sample data is temporary; the file was not processed or saved.'
+            : `Filed — ${r.chunks} chunks indexed`)
         } catch (e) {
           patchAddItem(item.key, { status: 'failed', error: (e as Error).message })
         }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BadgeIndianRupee, Check, CreditCard, ExternalLink, Loader2 } from 'lucide-react'
 import { billingApi, type MyBilling, type Plan } from '../api/client'
+import { demoMode } from '../api/demo'
 import { useSession } from '../stores/session'
 import { EmptyState, Pager, Spinner, usePagination } from './ui'
 
@@ -77,7 +78,9 @@ export default function PlansPage() {
     mutationFn: (paymentId: string) => billingApi.completeMock(paymentId),
     onSuccess: () => {
       setPendingMock(null)
-      toast('success', 'Test payment complete — your plan is active.')
+      toast('success', demoMode
+        ? 'Demo checkout simulated; no payment was made and the plan was not changed.'
+        : 'Test payment complete — your plan is active.')
       queryClient.invalidateQueries({ queryKey: ['billing-me'] })
     },
     onError: (e) => toast('error', (e as Error).message),

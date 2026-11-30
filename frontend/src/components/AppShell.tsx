@@ -3,12 +3,13 @@ import { useQuery } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   MessageSquare, FlaskConical, Bot, FolderOpen, Network, LogOut, LayoutDashboard,
-  PenSquare, Trash2, CreditCard, FileSearch, PenLine, Briefcase, Lock, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug,
+  PenSquare, Trash2, CreditCard, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu,
 } from 'lucide-react'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { useMatter } from '../stores/matter'
 import { dashboardApi, mattersApi, publicSettingsApi } from '../api/client'
+import { demoMode } from '../api/demo'
 import { BrandMark, ConfirmDialog, DualToneBackdrop, ThemeToggle } from './ui'
 import AssistantPage from './AssistantPage'
 import ResearchPage from './ResearchPage'
@@ -46,13 +47,14 @@ const NAV: { id: View; label: string; icon: React.ElementType }[] = [
   { id: 'vault', label: 'Vault', icon: FolderOpen },
   { id: 'connectors', label: 'Connectors', icon: Plug },
   { id: 'search', label: 'Search documents', icon: Search },
-  { id: 'private', label: 'Private Vault', icon: Lock },
   { id: 'graph', label: 'Knowledge Graph', icon: Network },
   { id: 'plans', label: 'Plans & Billing', icon: CreditCard },
 ]
 
 export default function AppShell() {
   const [view, setView] = useState<View>('dashboard')
+  const [vaultSection, setVaultSection] = useState<'vault' | 'private'>('vault')
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [chatNonce, setChatNonce] = useState(0)
   const [openMatterId, setOpenMatterId] = useState<string | null>(null)
   const currentMatterId = useMatter((s) => s.currentMatterId)
@@ -104,6 +106,7 @@ export default function AppShell() {
   }, [brand.product_name, brand.tagline])
 
   function openMatter(id: string) {
+    setMobileNavOpen(false)
     setOpenMatterId(id)
     setCurrentMatter(id)
     setView('matter')
@@ -117,15 +120,28 @@ export default function AppShell() {
   const { data: dash } = useQuery({ queryKey: ['dashboard'], queryFn: dashboardApi.me, refetchInterval: 60_000 })
 
   function newChat() {
+    setMobileNavOpen(false)
     setView('assistant')
     setChatNonce((n) => n + 1)
   }
 
   function reAsk(q: string) {
+    setMobileNavOpen(false)
     setView('assistant')
     setChatNonce((n) => n + 1)
     // Let the fresh Assistant mount, then hand it the question.
     setTimeout(() => ask(q), 60)
+  }
+
+  function navigate(nextView: string) {
+    setActiveTabId(null)
+    if (nextView === 'private') {
+      setVaultSection('private')
+      setView('vault')
+      return
+    }
+    if (nextView === 'vault') setVaultSection('vault')
+    setView(nextView as View)
   }
 
   useEffect(() => {
@@ -144,8 +160,18 @@ export default function AppShell() {
       {/* Piece 36: one glow layer fixed behind the whole app, over the
           page wash — the taste-skill page's background system. */}
       <DualToneBackdrop fixed />
+      {mobileNavOpen && (
+        <button
+          type="button"
+          aria-label="Close navigation"
+          onClick={() => setMobileNavOpen(false)}
+          className="fixed inset-0 z-20 bg-ink/35 backdrop-blur-[1px] md:hidden"
+        />
+      )}
       {/* Sidebar — transparent over the wash, hairline right border */}
-      <aside className="sidebar-raise relative z-10 w-64 flex-shrink-0 border-r border-stone-200 dark:border-white/10 flex flex-col">
+      <aside className={`sidebar-raise fixed inset-y-0 left-0 z-30 flex w-64 flex-shrink-0 flex-col border-r border-stone-200 transition-transform dark:border-white/10 md:relative md:z-10 md:translate-x-0 ${
+        mobileNavOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
+      }`}>
         <div className="px-5 py-4 border-b border-stone-200 dark:border-white/10">
           <div className="flex items-center gap-3">
             <BrandMark size={36} />
@@ -155,6 +181,12 @@ export default function AppShell() {
             </div>
           </div>
           <div className="mt-3 h-[2px] w-[44px] bg-bronze" />
+          {demoMode && (
+            <div role="status" title="Backend operations are simulated. Changes are temporary and will not be saved." className="mt-3 inline-flex flex-col rounded-lex border border-amber-500/30 bg-amber-50/80 px-2.5 py-1.5 text-[10px] dark:bg-amber-950/30">
+              <span className="font-semibold tracking-[0.12em] text-amber-800 dark:text-amber-300">DEMO MODE</span>
+              <span className="text-amber-700 dark:text-amber-200/80">Backend simulated · not saved</span>
+            </div>
+          )}
         </div>
 
         <div className="px-3 pt-4">
@@ -196,9 +228,14 @@ export default function AppShell() {
           {NAV.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
-              onClick={() => { setActiveTabId(null); setView(id) }}
+              onClick={() => {
+                setMobileNavOpen(false)
+                setActiveTabId(null)
+                if (id === 'vault') setVaultSection('vault')
+                setView(id)
+              }}
               className={`w-full flex items-center gap-3 rounded-lex px-3 py-2 text-[14px] transition-colors active:scale-[.98] ${
-                view === id || (id === 'matters' && view === 'matter')
+                view === id || (id === 'matters' && view === 'matter') || (id === 'vault' && view === 'private')
                   ? 'bg-stone-100 dark:bg-[#122419] text-ink dark:text-[#f4f2ee] font-medium shadow-[inset_2px_0_0_var(--bronze)]'
                   : 'text-stone-600 dark:text-stone-300 hover:bg-stone-100/70 dark:hover:bg-white/5 hover:text-ink'
               }`}
@@ -234,7 +271,7 @@ export default function AppShell() {
             ) : (
               <button
                 key={t.id}
-                onClick={() => { setActiveTabId(t.id); setView('tab') }}
+                onClick={() => { setMobileNavOpen(false); setActiveTabId(t.id); setView('tab') }}
                 className={`w-full flex items-center gap-3 rounded-lex px-3 py-2 text-[14px] transition-colors active:scale-[.98] ${
                   view === 'tab' && activeTabId === t.id
                     ? 'bg-stone-100 dark:bg-[#122419] text-ink dark:text-[#f4f2ee] font-medium shadow-[inset_2px_0_0_var(--bronze)]'
@@ -340,7 +377,15 @@ export default function AppShell() {
       </aside>
 
       {/* Main */}
-      <main className="flex-1 min-w-0 overflow-y-auto relative z-10">
+      <main className="relative z-10 min-w-0 flex-1 overflow-y-auto pt-12 md:pt-0">
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(true)}
+          aria-label="Open navigation"
+          className="fixed left-3 top-2 z-20 rounded-lex border border-stone-200 bg-white/95 p-2 text-stone-600 shadow-sm dark:border-white/10 dark:bg-[#0a1a12] dark:text-stone-300 md:hidden"
+        >
+          <Menu size={17} />
+        </button>
         <ErrorBoundary>
           <AnimatePresence mode="wait">
             <motion.div
@@ -350,31 +395,66 @@ export default function AppShell() {
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.22, ease: 'easeOut' }}
             >
-              {view === 'dashboard' && <DashboardPage go={setView} openMatter={openMatter} />}
+              {view === 'dashboard' && <DashboardPage go={(v) => navigate(v)} openMatter={openMatter} />}
               {view === 'matters' && <MattersPage open={openMatter} />}
               {view === 'matter' && openMatterId && (
-                <MatterPage matterId={openMatterId} back={() => setView('matters')} go={(v) => setView(v as View)} />
+                <MatterPage matterId={openMatterId} back={() => setView('matters')} go={navigate} />
               )}
               {view === 'assistant' && (
                 <AssistantPage
                   key={chatNonce}
-                  go={(v) => { setActiveTabId(null); setView(v as View) }}
+                  go={navigate}
                 />
               )}
               {view === 'interact' && (
-                <InteractPage matterId={effectiveMatterId ?? undefined} go={(v) => { setActiveTabId(null); setView(v as View) }} />
+                <InteractPage matterId={effectiveMatterId ?? undefined} go={navigate} />
               )}
-              {view === 'draft' && <DraftPage go={(v) => { setActiveTabId(null); setView(v as View) }} />}
-              {view === 'research' && <ResearchPage go={(v) => { setActiveTabId(null); setView(v as View) }} />}
-              {view === 'agents' && <AgentsPage go={(v) => { setActiveTabId(null); setView(v as View) }} />}
+              {view === 'draft' && <DraftPage go={navigate} />}
+              {view === 'research' && <ResearchPage go={navigate} />}
+              {view === 'agents' && <AgentsPage go={navigate} />}
               {/* Piece 89: the old standalone chat route aliases to the one-box Agents page (merged, not removed). */}
-              {view === 'agentchat' && <AgentsPage go={(v) => { setActiveTabId(null); setView(v as View) }} />}
-              {view === 'prompts' && <PromptsPage go={(v) => { setActiveTabId(null); setView(v as View) }} />}
-              {view === 'templates' && <TemplatesPage go={(v) => { setActiveTabId(null); setView(v as View) }} />}
+              {view === 'agentchat' && <AgentsPage go={navigate} />}
+              {view === 'prompts' && <PromptsPage go={navigate} />}
+              {view === 'templates' && <TemplatesPage go={navigate} />}
               {view === 'connectors' && <ConnectorsPage />}
-              {view === 'vault' && <VaultPage />}
-              {view === 'search' && <SearchPage go={(v) => { setActiveTabId(null); setView(v) }} />}
-              {view === 'private' && <PrivateVaultPage />}
+              {view === 'vault' && (
+                <>
+                  <div className="px-6 pt-5">
+                    <div
+                      role="tablist"
+                      aria-label="Vault sections"
+                      className="inline-flex max-w-full flex-wrap gap-1 rounded-lex-lg border border-stone-200 bg-white/80 p-1 dark:border-white/10 dark:bg-[#0a1a12]"
+                    >
+                      {([
+                        { id: 'vault', label: 'Vault' },
+                        { id: 'private', label: 'Private Vault' },
+                      ] as const).map(({ id, label }) => (
+                        <button
+                          key={id}
+                          id={`vault-tab-${id}`}
+                          type="button"
+                          role="tab"
+                          aria-selected={vaultSection === id}
+                          onClick={() => setVaultSection(id)}
+                          className={`min-h-9 rounded-lex px-4 text-[13px] font-medium transition-colors ${
+                            vaultSection === id
+                              ? 'bg-emerald-800 text-white shadow-sm dark:bg-emerald-700'
+                              : 'text-stone-600 hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-white/5'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div role="tabpanel" aria-labelledby={`vault-tab-${vaultSection}`}>
+                    {vaultSection === 'vault'
+                      ? <VaultPage go={navigate} />
+                      : <PrivateVaultPage go={navigate} />}
+                  </div>
+                </>
+              )}
+              {view === 'search' && <SearchPage go={navigate} />}
               {view === 'tab' && activeTab && <CustomTabPage tab={activeTab} />}
               {view === 'graph' && <GraphPage />}
               {view === 'plans' && <PlansPage />}
@@ -384,7 +464,7 @@ export default function AppShell() {
       </main>
       <ClausePet
         view={view}
-        go={(v) => { setActiveTabId(null); setView(v as View) }}
+        go={navigate}
         askQuestion={reAsk}
         startNewChat={newChat}
       />

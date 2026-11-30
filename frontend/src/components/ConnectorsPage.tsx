@@ -2,8 +2,10 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Download, Plug, RefreshCw, Search, Unplug } from 'lucide-react'
 import { connectorsApi, type ConnectorStatus, type RemoteFile } from '../api/client'
+import { demoMode } from '../api/demo'
 import { useSession } from '../stores/session'
 import { Spinner } from './ui'
+import CloudProviderLogo from './CloudProviderLogo'
 
 /** Piece 70: the Connectors hub — connect Google Drive, OneDrive
  *  or Dropbox once, then browse and import documents straight
@@ -17,8 +19,9 @@ export default function ConnectorsPage() {
         <Plug size={24} /> Connectors
       </h1>
       <p className="text-stone-500 dark:text-stone-400 mt-1.5 text-[15px] max-w-2xl">
-        Connected to everything that matters. Link a document source once, then import files
-        straight into your Vault — indexed and citable like any upload.
+        {demoMode
+          ? 'Sample connector statuses and file lists are shown. External accounts are not connected and files are not accessed.'
+          : 'Connected to everything that matters. Link a document source once, then import files straight into your Vault — indexed and citable like any upload.'}
       </p>
       {isLoading && <Spinner label="Loading connectors…" />}
       <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3 mt-6">
@@ -32,6 +35,14 @@ function ConnectorCard({ c }: { c: ConnectorStatus }) {
   const qc = useQueryClient()
   const toast = useSession((s) => s.toast)
   const [connecting, setConnecting] = useState(false)
+  const isCloudProvider = c.id === 'google' || c.id === 'microsoft' || c.id === 'dropbox'
+  const connectionStatus = c.connected
+    ? 'Connected'
+    : isCloudProvider && c.note
+      ? 'Unavailable'
+      : c.note
+        ? 'Partner'
+        : 'Not connected'
 
   const disconnectMut = useMutation({
     mutationFn: () => connectorsApi.disconnect(c.id),
@@ -57,16 +68,16 @@ function ConnectorCard({ c }: { c: ConnectorStatus }) {
   return (
     <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4 flex flex-col">
       <div className="flex items-center gap-3">
-        <span className="w-9 h-9 rounded-lex bg-ink text-ivory flex items-center justify-center font-display text-[15px] shrink-0">
-          {c.name.charAt(0)}
-        </span>
+        {isCloudProvider
+          ? <CloudProviderLogo providerId={c.id} className="h-9 w-9" />
+          : <span className="w-9 h-9 rounded-lex bg-ink text-ivory flex items-center justify-center font-display text-[15px] shrink-0">{c.name.charAt(0)}</span>}
         <p className="font-display text-[17px]">{c.name}</p>
         <span className={`ml-auto text-[11px] font-medium rounded-full px-2 py-0.5 ${
           c.connected
             ? 'bg-[#e6f4ea] text-[#2f6b2f] dark:bg-[#12351c] dark:text-[#9fd3a8]'
             : 'bg-stone-100 dark:bg-white/10 text-stone-500 dark:text-stone-400'
         }`}>
-          {c.connected ? 'Connected' : c.note ? 'Partner' : 'Not connected'}
+          {connectionStatus}
         </span>
       </div>
       <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-2 leading-relaxed flex-1">
@@ -124,7 +135,9 @@ function FileBrowser({ provider }: { provider: string }) {
       const r = await connectorsApi.importFile(provider, f)
       qc.invalidateQueries({ queryKey: ['docs'] })
       qc.invalidateQueries({ queryKey: ['dashboard'] })
-      toast('success', `Imported “${f.name}” into the Vault (${r.chunks} chunks indexed).`)
+      toast('success', demoMode
+        ? `Demo import simulated for “${f.name}”; no external file was accessed or saved.`
+        : `Imported “${f.name}” into the Vault (${r.chunks} chunks indexed).`)
     } catch (e) {
       toast('error', e instanceof Error ? e.message : 'Import failed.')
     } finally {

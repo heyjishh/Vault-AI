@@ -10,4 +10,6 @@ export default function App() {
   useEffect(() => { hydrate() }, [hydrate])
 
   return authed ? <AppShell /> : <AuthPage />
+
+
 }

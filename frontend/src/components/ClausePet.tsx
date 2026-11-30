@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { EyeOff, MessageSquare, RotateCcw } from 'lucide-react'
+import { demoMode } from '../api/demo'
 import { useSession } from '../stores/session'
 
 /**
@@ -227,10 +228,16 @@ const PAGES: Record<string, PageInfo> = {
   private: {
     name: 'Private Vault',
     mood: 'sleepy',
-    greet: 'Shh — Private Vault. Encrypted at rest; only you hold the key.',
+    greet: demoMode
+      ? 'Demo Private Vault — password and encryption controls are simulated; no file is encrypted or stored.'
+      : 'Shh — Private Vault. Encrypted at rest; only you hold the key.',
     tips: [
-      'Private documents never enter the shared corpus, the graph, or anyone else’s answers.',
-      'Lock the vault and even I can’t peek — a locked vault is an explicit “no”.',
+      demoMode
+        ? 'Demo records are temporary samples; no private document is encrypted or stored.'
+        : 'Private documents never enter the shared corpus, the graph, or anyone else’s answers.',
+      demoMode
+        ? 'Unlock and lock actions only change temporary demo state.'
+        : 'Lock the vault and even I can’t peek — a locked vault is an explicit “no”.',
     ],
     actions: [{ label: 'Back to the Vault', kind: 'go', view: 'vault' }],
   },

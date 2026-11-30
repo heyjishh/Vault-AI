@@ -5,6 +5,7 @@ import path from 'path'
 // Admin console is served from /admin by the Rust server.
 export default defineConfig({
   base: '/admin/',
+  envDir: path.resolve(__dirname, '..'),
   plugins: [react()],
   resolve: {
     alias: { '@': path.resolve(__dirname, './src') },

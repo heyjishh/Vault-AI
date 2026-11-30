@@ -274,10 +274,6 @@ export default function AssistantPage({ matterId: fixedMatterId, go }: { matterI
       {empty ? (
         <div className="pt-16">
           <motion.div initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}>
-            <div className="flex justify-center"><AssistantAvatar size={84} /></div>
-            <p className="text-center text-[13px] font-medium text-stone-400 dark:text-stone-500 mt-5">
-              Clause · your legal research companion
-            </p>
             <h1 className="font-display text-[2.7rem] leading-[1.12] tracking-tight text-center mt-3">
               What would you like<br />to <em className="italic">research</em> today?
             </h1>
