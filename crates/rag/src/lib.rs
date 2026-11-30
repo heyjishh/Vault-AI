@@ -76,6 +76,11 @@ pub use citator::{
 pub use config::RagAnythingConfig;
 pub use content::{ContentBlock, ModalItem, PageInterval};
 pub use embeddings::{Embeddings, MockEmbeddings, OpenAiEmbeddings};
+pub use bedrock::{BedrockLlm, ReasoningEffort, BEDROCK_DEFAULT_MODEL};
+pub use bedrock_batch::{
+    apply_batch_results, build_batch_jobs, build_input_jsonl, parse_output_jsonl, BatchApplyReport,
+    BatchClient, BatchJobKind, BatchLlmJob, BatchOutput, BatchRunReport,
+};
 pub use graph::{Entity, GraphStore, InMemoryGraphStore, Relation};
 pub use llm::{DynamicLlm, LlmClient, MockLlm, OpenAiLlm};
 pub use manifest::{ManifestEvent, ManifestHook};
