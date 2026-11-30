@@ -316,6 +316,17 @@ live**, what is **built but unverified**, and what is **roadmap**.
   three kinds (diff / content preview / delete warning). The
   Agents page gains a "Create a file" suggestion chip.
 
+### Fixed
+- **Agent stops burning a run's budget searching the vault for greetings (24 Nov 2026).**
+  A greeting ("say hi to me in punjabi") ran 12 vault searches and ~55,383
+  tokens. Greetings, small-talk, and general questions now skip the tool loop
+  via a deterministic classifier and get one direct model call with zero vault
+  searches; after 2 consecutive empty vault_search results further searches
+  are refused at execution, with a system-prompt backstop. Verified: rag
+  suite 284/284, server 87/87, and live on :3001 — the greeting answered
+  with 0 tool calls and 183 tokens, while a document search still runs
+  vault_search. Pushed to GitHub 30 Nov 2026; deploy pending.
+
 ### Changed
 - **The Agents page is now THE one agent box (7 Nov 2026,
   Piece 89).** The page JISHAN screenshotted carried three
