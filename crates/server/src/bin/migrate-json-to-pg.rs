@@ -75,7 +75,9 @@ async fn run(
 ) -> Result<(), String> {
     let (mut client, connection) = tokio_postgres::connect(database_url, tokio_postgres::NoTls)
         .await
-        .map_err(|e| format!("cannot connect to {database_url}: {e}"))?;
+        // Never print the raw URL: it carries the database password.
+        // The redacted form keeps host/database for debugging.
+        .map_err(|e| format!("cannot connect to {}: {e}", db::redact_database_url(database_url)))?;
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             eprintln!("system-db connection ended: {e}");
