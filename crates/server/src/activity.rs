@@ -94,6 +94,9 @@ pub fn excerpt(s: &str, n: usize) -> String {
 pub struct ActivityStore {
     events: RwLock<Vec<ActivityEvent>>,
     path: PathBuf,
+    /// Postgres writer (RDS). Attached by main.rs; when present,
+    /// mutations write through to Postgres and `save()` is a no-op.
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 impl ActivityStore {
@@ -102,10 +105,44 @@ impl ActivityStore {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self { events: RwLock::new(events), path }
+        Self {
+            events: RwLock::new(events),
+            path,
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            events: RwLock::new(Vec::new()),
+            path: PathBuf::new(),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with rows loaded from Postgres.
+    pub fn restore(&self, events: Vec<ActivityEvent>) {
+        *self.events.write().unwrap() = events;
+    }
+
+    /// Attach the Postgres writer; after this, every mutation is
+    /// written through and `save()` stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    fn persist(&self, write: crate::db::DbWrite) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(write);
+        }
     }
 
     fn save(&self) {
+        if self.db.get().is_some() || self.path.as_os_str().is_empty() {
+            return;
+        }
         if let Ok(events) = self.events.read() {
             if let Ok(bytes) = serde_json::to_vec(&*events) {
                 let tmp = self.path.with_extension("json.tmp");
@@ -117,10 +154,20 @@ impl ActivityStore {
     }
 
     pub fn record(&self, event: ActivityEvent) {
+        let dropped: Vec<String>;
         {
             let mut events = self.events.write().unwrap();
-            events.insert(0, event);
+            events.insert(0, event.clone());
+            dropped = events
+                .iter()
+                .skip(MAX_EVENTS)
+                .map(|e| e.id.clone())
+                .collect();
             events.truncate(MAX_EVENTS);
+        }
+        self.persist(crate::db_sql::insert_event(&event));
+        if !dropped.is_empty() {
+            self.persist(crate::db_sql::delete_events(&dropped));
         }
         self.save();
     }
@@ -182,13 +229,19 @@ impl ActivityStore {
     /// other user's entries are preserved. Idempotent: a second call
     /// removes nothing.
     pub fn remove_for_user(&self, user_id: &str) -> usize {
-        let removed = {
+        let removed_ids: Vec<String> = {
             let mut events = self.events.write().unwrap();
-            let before = events.len();
+            let ids: Vec<String> = events
+                .iter()
+                .filter(|e| e.user_id == user_id && e.kind != Self::PURGE_KIND)
+                .map(|e| e.id.clone())
+                .collect();
             events.retain(|e| e.user_id != user_id || e.kind == Self::PURGE_KIND);
-            before - events.len()
+            ids
         };
+        let removed = removed_ids.len();
         if removed > 0 {
+            self.persist(crate::db_sql::delete_events(&removed_ids));
             self.save();
         }
         removed
@@ -206,15 +259,23 @@ impl ActivityStore {
     /// only this history store. Returns how many entries were removed.
     /// Idempotent: a second call removes nothing.
     pub fn remove_for_matter(&self, matter_id: &str) -> usize {
-        let removed = {
+        let removed_ids: Vec<String> = {
             let mut events = self.events.write().unwrap();
-            let before = events.len();
+            let ids: Vec<String> = events
+                .iter()
+                .filter(|e| {
+                    e.matter_id.as_deref() == Some(matter_id) && e.kind != Self::PURGE_KIND
+                })
+                .map(|e| e.id.clone())
+                .collect();
             events.retain(|e| {
                 e.matter_id.as_deref() != Some(matter_id) || e.kind == Self::PURGE_KIND
             });
-            before - events.len()
+            ids
         };
+        let removed = removed_ids.len();
         if removed > 0 {
+            self.persist(crate::db_sql::delete_events(&removed_ids));
             self.save();
         }
         removed
@@ -232,17 +293,27 @@ impl ActivityStore {
         }
         let ids: std::collections::HashSet<&str> =
             event_ids.iter().map(String::as_str).collect();
-        let removed = {
+        let removed_ids: Vec<String> = {
             let mut events = self.events.write().unwrap();
-            let before = events.len();
+            let gone: Vec<String> = events
+                .iter()
+                .filter(|e| {
+                    ids.contains(e.id.as_str())
+                        && e.user_id == user_id
+                        && e.kind != Self::PURGE_KIND
+                })
+                .map(|e| e.id.clone())
+                .collect();
             events.retain(|e| {
                 !(ids.contains(e.id.as_str())
                     && e.user_id == user_id
                     && e.kind != Self::PURGE_KIND)
             });
-            before - events.len()
+            gone
         };
+        let removed = removed_ids.len();
         if removed > 0 {
+            self.persist(crate::db_sql::delete_events(&removed_ids));
             self.save();
         }
         removed
@@ -263,6 +334,7 @@ impl ActivityStore {
             before - events.len()
         };
         if removed > 0 {
+            self.persist(crate::db_sql::delete_events(&[event_id.to_string()]));
             self.save();
             true
         } else {

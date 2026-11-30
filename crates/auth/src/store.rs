@@ -42,16 +42,72 @@ pub trait UserStore: Send + Sync {
     fn set_role(&self, id: &str, role: &str) -> Result<Option<User>>;
 }
 
+/// What the server persists to Postgres when a user changes.
+/// The auth crate cannot depend on the server crate (which owns the
+/// Postgres writer), so it emits events and the server converts them
+/// to SQL. No hook set = in-memory only (tests / no-DB mode).
+#[derive(Debug, Clone)]
+pub enum UserPersistEvent {
+    Upsert(UserSnapshot),
+    Delete(String),
+}
+
 /// Thread-safe in-memory user store (development / tests).
-#[derive(Debug, Default)]
 pub struct InMemoryUserStore {
     by_id: RwLock<HashMap<String, User>>,
     by_email: RwLock<HashMap<String, String>>,
+    persist_hook: RwLock<Option<std::sync::Arc<dyn Fn(UserPersistEvent) + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for InMemoryUserStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryUserStore")
+            .field("by_id", &self.by_id.read().map(|m| m.len()))
+            .field("by_email", &self.by_email.read().map(|m| m.len()))
+            .field("persist_hook", &self.persist_hook.read().map(|h| h.is_some()))
+            .finish()
+    }
+}
+
+impl Default for InMemoryUserStore {
+    fn default() -> Self {
+        Self {
+            by_id: RwLock::new(HashMap::new()),
+            by_email: RwLock::new(HashMap::new()),
+            persist_hook: RwLock::new(None),
+        }
+    }
 }
 
 impl InMemoryUserStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Install the persist hook (called by the server after it
+    /// attaches the Postgres writer). Every later mutation emits
+    /// its event to the hook.
+    pub fn set_persist_hook(
+        &self,
+        hook: std::sync::Arc<dyn Fn(UserPersistEvent) + Send + Sync>,
+    ) {
+        *self.persist_hook.write().expect("lock poisoned") = Some(hook);
+    }
+
+    fn emit(&self, event: UserPersistEvent) {
+        if let Some(hook) = self.persist_hook.read().expect("lock poisoned").as_ref() {
+            hook(event);
+        }
+    }
+
+    fn snapshot_of(user: &User) -> UserSnapshot {
+        UserSnapshot {
+            id: user.id.clone(),
+            email: user.email.clone(),
+            password_hash: user.password_hash.clone(),
+            created_at: user.created_at,
+            role: user.role.clone(),
+        }
     }
 
     /// Snapshot all users *including* password hashes for disk persistence.
@@ -123,6 +179,7 @@ impl UserStore for InMemoryUserStore {
         };
         by_email.insert(email, user.id.clone());
         self.by_id.write().expect("lock poisoned").insert(user.id.clone(), user.clone());
+        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&user)));
         Ok(user)
     }
 
@@ -159,6 +216,7 @@ impl UserStore for InMemoryUserStore {
             .write()
             .expect("lock poisoned")
             .remove(&user.email);
+        self.emit(UserPersistEvent::Delete(id.to_string()));
         Ok(true)
     }
 
@@ -172,7 +230,10 @@ impl UserStore for InMemoryUserStore {
             None => return Ok(None),
         };
         user.role = role.to_string();
-        Ok(Some(user.clone()))
+        let out = user.clone();
+        drop(by_id);
+        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&out)));
+        Ok(Some(out))
     }
 }
 

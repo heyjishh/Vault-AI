@@ -82,6 +82,9 @@ struct RunData {
 pub struct RunStore {
     data: RwLock<RunData>,
     path: PathBuf,
+    /// Postgres writer (RDS). Attached by main.rs; when present,
+    /// mutations write through to Postgres and `save()` is a no-op.
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 /// Map an engine's stopped string onto a history status.
@@ -113,10 +116,41 @@ impl RunStore {
         Self {
             data: RwLock::new(data),
             path,
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            data: RwLock::new(RunData::default()),
+            path: PathBuf::new(),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with rows loaded from Postgres.
+    pub fn restore(&self, runs: Vec<RunRecord>) {
+        self.data.write().unwrap().runs = runs;
+    }
+
+    /// Attach the Postgres writer; after this, every mutation is
+    /// written through and `save()` stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    fn persist(&self, write: crate::db::DbWrite) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(write);
         }
     }
 
     fn save(&self) {
+        if self.db.get().is_some() || self.path.as_os_str().is_empty() {
+            return;
+        }
         if let Ok(data) = self.data.read() {
             if let Ok(bytes) = serde_json::to_vec(&*data) {
                 let tmp = self.path.with_extension("json.tmp");
@@ -173,13 +207,21 @@ impl RunStore {
             trace,
             created_at: Utc::now(),
         };
+        let drained: Vec<String>;
         {
             let mut data = self.data.write().unwrap();
             data.runs.push(record.clone());
             if data.runs.len() > RUNS_CAP {
                 let excess = data.runs.len() - RUNS_CAP;
+                drained = data.runs.iter().take(excess).map(|r| r.id.clone()).collect();
                 data.runs.drain(0..excess);
+            } else {
+                drained = Vec::new();
             }
+        }
+        self.persist(crate::db_sql::upsert_run(&record));
+        if !drained.is_empty() {
+            self.persist(crate::db_sql::delete_runs(&drained));
         }
         self.save();
         record

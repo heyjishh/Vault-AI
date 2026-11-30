@@ -184,6 +184,9 @@ pub struct ChatStore {
     /// the cancel endpoint sets it, the tool loop reads it
     /// between steps.
     cancels: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    /// Postgres writer (RDS). Attached by main.rs; when present,
+    /// mutations write through to Postgres and `save()` is a no-op.
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 fn cap_text(s: &str) -> String {
@@ -213,10 +216,42 @@ impl ChatStore {
             data: RwLock::new(data),
             path,
             cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            data: RwLock::new(ChatData::default()),
+            path: PathBuf::new(),
+            cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with rows loaded from Postgres.
+    pub fn restore(&self, threads: Vec<ChatThread>) {
+        self.data.write().unwrap().threads = threads;
+    }
+
+    /// Attach the Postgres writer; after this, every mutation is
+    /// written through and `save()` stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    fn persist(&self, write: crate::db::DbWrite) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(write);
         }
     }
 
     fn save(&self) {
+        if self.db.get().is_some() || self.path.as_os_str().is_empty() {
+            return;
+        }
         if let Ok(data) = self.data.read() {
             if let Ok(bytes) = serde_json::to_vec(&*data) {
                 let tmp = self.path.with_extension("json.tmp");
@@ -242,13 +277,26 @@ impl ChatStore {
             created_at: now,
             updated_at: now,
         };
+        let drained: Vec<String>;
         {
             let mut data = self.data.write().unwrap();
             data.threads.push(thread.clone());
             if data.threads.len() > THREADS_CAP {
                 let excess = data.threads.len() - THREADS_CAP;
+                drained = data
+                    .threads
+                    .iter()
+                    .take(excess)
+                    .map(|t| t.id.clone())
+                    .collect();
                 data.threads.drain(0..excess);
+            } else {
+                drained = Vec::new();
             }
+        }
+        self.persist(crate::db_sql::upsert_thread(&thread));
+        for id in &drained {
+            self.persist(crate::db_sql::delete_thread(id));
         }
         self.save();
         thread
@@ -270,6 +318,7 @@ impl ChatStore {
         t.updated_at = Utc::now();
         let out = t.clone();
         drop(data);
+        self.persist(crate::db_sql::upsert_thread(&out));
         self.save();
         Some(out)
     }
@@ -295,6 +344,7 @@ impl ChatStore {
         t.updated_at = Utc::now();
         let out = t.clone();
         drop(data);
+        self.persist(crate::db_sql::upsert_thread(&out));
         self.save();
         Some(out)
     }
@@ -319,6 +369,7 @@ impl ChatStore {
         t.updated_at = Utc::now();
         let out = t.clone();
         drop(data);
+        self.persist(crate::db_sql::upsert_thread(&out));
         self.save();
         Some(out)
     }
@@ -335,6 +386,7 @@ impl ChatStore {
         t.updated_at = Utc::now();
         let out = t.clone();
         drop(data);
+        self.persist(crate::db_sql::upsert_thread(&out));
         self.save();
         Some(out)
     }
@@ -359,6 +411,7 @@ impl ChatStore {
         t.updated_at = Utc::now();
         let out = t.clone();
         drop(data);
+        self.persist(crate::db_sql::upsert_thread(&out));
         self.save();
         Some(out)
     }
@@ -393,12 +446,25 @@ impl ChatStore {
             created_at: now,
             updated_at: now,
         };
+        let drained: Vec<String>;
         data.threads.push(forked.clone());
         if data.threads.len() > THREADS_CAP {
             let excess = data.threads.len() - THREADS_CAP;
+            drained = data
+                .threads
+                .iter()
+                .take(excess)
+                .map(|t| t.id.clone())
+                .collect();
             data.threads.drain(0..excess);
+        } else {
+            drained = Vec::new();
         }
         drop(data);
+        self.persist(crate::db_sql::upsert_thread(&forked));
+        for id in &drained {
+            self.persist(crate::db_sql::delete_thread(id));
+        }
         self.save();
         Some(forked)
     }

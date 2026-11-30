@@ -62,6 +62,10 @@ impl Space {
 pub struct SpaceStore {
     spaces: RwLock<Vec<Space>>,
     path: PathBuf,
+    /// Postgres writer (RDS). Attached by main.rs; when present,
+    /// `save()` replaces the whole table in Postgres instead of
+    /// writing the JSON file (the store is tiny).
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 impl SpaceStore {
@@ -73,10 +77,52 @@ impl SpaceStore {
         Self {
             spaces: RwLock::new(spaces),
             path,
+            db: std::sync::OnceLock::new(),
         }
     }
 
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            spaces: RwLock::new(Vec::new()),
+            path: PathBuf::new(),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with rows loaded from Postgres.
+    pub fn restore(&self, spaces: Vec<Space>) {
+        *self.spaces.write().unwrap() = spaces;
+    }
+
+    /// Attach the Postgres writer; after this, `save()` writes
+    /// through to Postgres and stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    /// Whole-table replace (one transaction): DELETE + INSERTs.
+    fn persist_all(&self) -> crate::db::DbWrite {
+        let mut writes = vec![crate::db::DbWrite::sql("DELETE FROM spaces", vec![])];
+        writes.extend(
+            self.spaces
+                .read()
+                .unwrap()
+                .iter()
+                .map(crate::db_sql::upsert_space),
+        );
+        crate::db::DbWrite::Batch(writes)
+    }
+
     fn save(&self) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(self.persist_all());
+            return;
+        }
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
         if let Ok(spaces) = self.spaces.read() {
             if let Ok(bytes) = serde_json::to_vec(&*spaces) {
                 let tmp = self.path.with_extension("json.tmp");

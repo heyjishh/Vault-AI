@@ -166,6 +166,9 @@ struct BillingData {
 pub struct BillingStore {
     data: RwLock<BillingData>,
     path: PathBuf,
+    /// Postgres writer (RDS). Attached by main.rs; when present,
+    /// mutations write through to Postgres and `save()` is a no-op.
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 impl BillingStore {
@@ -173,29 +176,91 @@ impl BillingStore {
     /// on first boot: `LEGAL_RAG_PAYMENT_PROVIDER`, `LEGAL_RAG_YOUPI_URL`,
     /// `LEGAL_RAG_YOUPI_MERCHANT_ID`, `LEGAL_RAG_YOUPI_WEBHOOK_SECRET`.
     pub fn load(path: PathBuf) -> Self {
-        let mut data: BillingData = std::fs::read(&path)
+        let data: BillingData = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        if data.settings.provider == "mock"
-            && data.settings.youpi_base_url.is_empty()
-            && std::env::var("LEGAL_RAG_YOUPI_URL").is_ok()
-        {
-            data.settings.provider =
-                std::env::var("LEGAL_RAG_PAYMENT_PROVIDER").unwrap_or_else(|_| "youpi".into());
-            data.settings.youpi_base_url =
-                std::env::var("LEGAL_RAG_YOUPI_URL").unwrap_or_default();
-            data.settings.youpi_merchant_id =
-                std::env::var("LEGAL_RAG_YOUPI_MERCHANT_ID").unwrap_or_default();
-            data.settings.youpi_webhook_secret =
-                std::env::var("LEGAL_RAG_YOUPI_WEBHOOK_SECRET").unwrap_or_default();
-        }
-        let store = Self { data: RwLock::new(data), path };
+        let store = Self {
+            data: RwLock::new(data),
+            path,
+            db: std::sync::OnceLock::new(),
+        };
+        store.seed_from_env();
         store.save();
         store
     }
 
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            data: RwLock::new(BillingData::default()),
+            path: PathBuf::new(),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with rows loaded from Postgres.
+    pub fn restore(
+        &self,
+        subscriptions: std::collections::HashMap<String, Subscription>,
+        usage: std::collections::HashMap<String, UsagePeriod>,
+        payments: Vec<Payment>,
+        settings: PaymentSettings,
+    ) {
+        let mut data = self.data.write().unwrap();
+        data.subscriptions = subscriptions;
+        data.usage = usage;
+        data.payments = payments;
+        data.settings = settings;
+    }
+
+    /// Attach the Postgres writer; after this, every mutation is
+    /// written through and `save()` stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    fn persist(&self, write: crate::db::DbWrite) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(write);
+        }
+    }
+
+    /// Seed payment settings from env when still on the mock
+    /// defaults (same rule `load` always applied). Persists only
+    /// when something actually changed.
+    pub fn seed_from_env(&self) {
+        let changed = {
+            let mut data = self.data.write().unwrap();
+            if data.settings.provider == "mock"
+                && data.settings.youpi_base_url.is_empty()
+                && std::env::var("LEGAL_RAG_YOUPI_URL").is_ok()
+            {
+                data.settings.provider =
+                    std::env::var("LEGAL_RAG_PAYMENT_PROVIDER").unwrap_or_else(|_| "youpi".into());
+                data.settings.youpi_base_url =
+                    std::env::var("LEGAL_RAG_YOUPI_URL").unwrap_or_default();
+                data.settings.youpi_merchant_id =
+                    std::env::var("LEGAL_RAG_YOUPI_MERCHANT_ID").unwrap_or_default();
+                data.settings.youpi_webhook_secret =
+                    std::env::var("LEGAL_RAG_YOUPI_WEBHOOK_SECRET").unwrap_or_default();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let settings = self.settings();
+            self.persist(crate::db_sql::upsert_billing_settings(&settings));
+            self.save();
+        }
+    }
+
     fn save(&self) {
+        if self.db.get().is_some() || self.path.as_os_str().is_empty() {
+            return;
+        }
         if let Ok(data) = self.data.read() {
             if let Ok(bytes) = serde_json::to_vec_pretty(&*data) {
                 let tmp = self.path.with_extension("json.tmp");
@@ -255,7 +320,7 @@ impl BillingStore {
         if totals.total() == 0 {
             return;
         }
-        {
+        let updated = {
             let mut data = self.data.write().unwrap();
             let sub = self.effective_subscription(&data, user_id);
             let entry = data.usage.entry(user_id.to_string()).or_insert(UsagePeriod {
@@ -266,7 +331,9 @@ impl BillingStore {
                 *entry = UsagePeriod { period_start: sub.period_start, ..Default::default() };
             }
             entry.add(totals);
-        }
+            entry.clone()
+        };
+        self.persist(crate::db_sql::upsert_usage(user_id, &updated));
         self.save();
     }
 
@@ -293,6 +360,7 @@ impl BillingStore {
             let mut data = self.data.write().unwrap();
             data.payments.push(payment.clone());
         }
+        self.persist(crate::db_sql::upsert_payment(&payment));
         self.save();
         payment
     }
@@ -312,24 +380,38 @@ impl BillingStore {
     }
 
     pub fn set_provider_session(&self, id: &str, provider_payment_id: &str, checkout_url: &str) {
-        {
+        let updated = {
             let mut data = self.data.write().unwrap();
-            if let Some(p) = data.payments.iter_mut().find(|p| p.id == id) {
-                p.provider_payment_id = Some(provider_payment_id.to_string());
-                p.checkout_url = Some(checkout_url.to_string());
+            match data.payments.iter_mut().find(|p| p.id == id) {
+                Some(p) => {
+                    p.provider_payment_id = Some(provider_payment_id.to_string());
+                    p.checkout_url = Some(checkout_url.to_string());
+                    Some(p.clone())
+                }
+                None => None,
             }
+        };
+        if let Some(p) = updated {
+            self.persist(crate::db_sql::upsert_payment(&p));
         }
         self.save();
     }
 
     pub fn set_payment_status(&self, id: &str, status: &str) {
-        {
+        let updated = {
             let mut data = self.data.write().unwrap();
-            if let Some(p) = data.payments.iter_mut().find(|p| p.id == id) {
-                if p.status != "success" {
-                    p.status = status.to_string();
+            match data.payments.iter_mut().find(|p| p.id == id) {
+                Some(p) => {
+                    if p.status != "success" {
+                        p.status = status.to_string();
+                    }
+                    Some(p.clone())
                 }
+                None => None,
             }
+        };
+        if let Some(p) = updated {
+            self.persist(crate::db_sql::upsert_payment(&p));
         }
         self.save();
     }
@@ -381,6 +463,16 @@ impl BillingStore {
             );
             Some(payment)
         };
+        if let Some(p) = &updated {
+            self.persist(crate::db_sql::upsert_payment(p));
+            let data = self.data.read().unwrap();
+            if let Some(s) = data.subscriptions.get(&p.user_id) {
+                self.persist(crate::db_sql::upsert_subscription(s));
+            }
+            if let Some(u) = data.usage.get(&p.user_id) {
+                self.persist(crate::db_sql::upsert_usage(&p.user_id, u));
+            }
+        }
         self.save();
         updated
     }
@@ -406,10 +498,12 @@ impl BillingStore {
     }
 
     pub fn update_settings(&self, settings: PaymentSettings) {
+        let settings = settings.clone();
         {
             let mut data = self.data.write().unwrap();
-            data.settings = settings;
+            data.settings = settings.clone();
         }
+        self.persist(crate::db_sql::upsert_billing_settings(&settings));
         self.save();
     }
 
@@ -625,10 +719,7 @@ mod tests {
     use super::*;
 
     fn store() -> BillingStore {
-        BillingStore {
-            data: RwLock::new(BillingData::default()),
-            path: PathBuf::from("/dev/null"),
-        }
+        BillingStore::new()
     }
 
     #[test]

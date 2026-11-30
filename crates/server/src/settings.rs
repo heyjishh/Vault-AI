@@ -121,6 +121,10 @@ pub const QUERY_MODES: [&str; 6] = ["naive", "local", "global", "hybrid", "mix",
 pub struct SettingsStore {
     path: PathBuf,
     inner: RwLock<Settings>,
+    /// Postgres writer (RDS). Attached by main.rs; when present,
+    /// `update()` writes through to Postgres and stops touching
+    /// the JSON file.
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 impl SettingsStore {
@@ -133,7 +137,44 @@ impl SettingsStore {
         if settings.prompts.ask.is_none() && settings.system_prompt.is_some() {
             settings.prompts.ask = settings.system_prompt.take();
         }
-        Self { path, inner: RwLock::new(settings) }
+        Self {
+            path,
+            inner: RwLock::new(settings),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            path: PathBuf::new(),
+            inner: RwLock::new(Settings::default()),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with the row loaded from Postgres.
+    pub fn restore(&self, settings: Settings) {
+        let mut settings = settings;
+        // Migrate the legacy single system prompt into the Ask slot
+        // (same rule `load` applies to the JSON file).
+        if settings.prompts.ask.is_none() && settings.system_prompt.is_some() {
+            settings.prompts.ask = settings.system_prompt.take();
+        }
+        *self.inner.write().unwrap() = settings;
+    }
+
+    /// Attach the Postgres writer; after this, `update()` writes
+    /// through to Postgres and stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    fn persist(&self, write: crate::db::DbWrite) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(write);
+        }
     }
 
     pub fn get(&self) -> Settings {
@@ -161,10 +202,15 @@ impl SettingsStore {
                 _ => {}
             }
         }
-        let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+        if self.db.get().is_some() {
+            // Postgres path: write through, no JSON file.
+            self.persist(crate::db_sql::upsert_settings(&settings));
+        } else {
+            let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+            let tmp = self.path.with_extension("json.tmp");
+            std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+        }
         *self.inner.write().unwrap() = settings.clone();
         Ok(settings)
     }

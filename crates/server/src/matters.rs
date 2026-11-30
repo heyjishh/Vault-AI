@@ -45,6 +45,10 @@ fn default_status() -> String {
 pub struct MatterStore {
     matters: RwLock<Vec<Matter>>,
     path: PathBuf,
+    /// Postgres writer (RDS). Attached by main.rs; when present,
+    /// `save()` replaces the whole table in Postgres instead of
+    /// writing the JSON file (the store is tiny — a handful of rows).
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 impl MatterStore {
@@ -56,10 +60,52 @@ impl MatterStore {
         Self {
             matters: RwLock::new(matters),
             path,
+            db: std::sync::OnceLock::new(),
         }
     }
 
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            matters: RwLock::new(Vec::new()),
+            path: PathBuf::new(),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with rows loaded from Postgres.
+    pub fn restore(&self, matters: Vec<Matter>) {
+        *self.matters.write().unwrap() = matters;
+    }
+
+    /// Attach the Postgres writer; after this, `save()` writes
+    /// through to Postgres and stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    /// Whole-table replace (one transaction): DELETE + INSERTs.
+    fn persist_all(&self) -> crate::db::DbWrite {
+        let mut writes = vec![crate::db::DbWrite::sql("DELETE FROM matters", vec![])];
+        writes.extend(
+            self.matters
+                .read()
+                .unwrap()
+                .iter()
+                .map(crate::db_sql::upsert_matter),
+        );
+        crate::db::DbWrite::Batch(writes)
+    }
+
     fn save(&self) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(self.persist_all());
+            return;
+        }
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
         if let Ok(matters) = self.matters.read() {
             if let Ok(bytes) = serde_json::to_vec(&*matters) {
                 let tmp = self.path.with_extension("json.tmp");

@@ -101,6 +101,9 @@ struct EditData {
 pub struct EditStore {
     data: RwLock<EditData>,
     path: PathBuf,
+    /// Postgres writer (RDS). Attached by main.rs; when present,
+    /// mutations write through to Postgres and `save()` is a no-op.
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 fn cap_text(s: &str) -> String {
@@ -120,10 +123,41 @@ impl EditStore {
         Self {
             data: RwLock::new(data),
             path,
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            data: RwLock::new(EditData::default()),
+            path: PathBuf::new(),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with rows loaded from Postgres.
+    pub fn restore(&self, edits: Vec<EditRecord>) {
+        self.data.write().unwrap().edits = edits;
+    }
+
+    /// Attach the Postgres writer; after this, every mutation is
+    /// written through and `save()` stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    fn persist(&self, write: crate::db::DbWrite) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(write);
         }
     }
 
     fn save(&self) {
+        if self.db.get().is_some() || self.path.as_os_str().is_empty() {
+            return;
+        }
         if let Ok(data) = self.data.read() {
             if let Ok(bytes) = serde_json::to_vec(&*data) {
                 let tmp = self.path.with_extension("json.tmp");
@@ -218,13 +252,26 @@ impl EditStore {
             version: None,
             receipt: None,
         };
+        let drained: Vec<String>;
         {
             let mut data = self.data.write().unwrap();
             data.edits.push(record.clone());
             if data.edits.len() > EDITS_CAP {
                 let excess = data.edits.len() - EDITS_CAP;
+                drained = data
+                    .edits
+                    .iter()
+                    .take(excess)
+                    .map(|e| e.id.clone())
+                    .collect();
                 data.edits.drain(0..excess);
+            } else {
+                drained = Vec::new();
             }
+        }
+        self.persist(crate::db_sql::upsert_edit(&record));
+        for id in &drained {
+            self.persist(crate::db_sql::delete_edit(id));
         }
         self.save();
         record
@@ -283,13 +330,26 @@ impl EditStore {
             version: None,
             receipt: None,
         };
+        let drained: Vec<String>;
         {
             let mut data = self.data.write().unwrap();
             data.edits.push(record.clone());
             if data.edits.len() > EDITS_CAP {
                 let excess = data.edits.len() - EDITS_CAP;
+                drained = data
+                    .edits
+                    .iter()
+                    .take(excess)
+                    .map(|e| e.id.clone())
+                    .collect();
                 data.edits.drain(0..excess);
+            } else {
+                drained = Vec::new();
             }
+        }
+        self.persist(crate::db_sql::upsert_edit(&record));
+        for id in &drained {
+            self.persist(crate::db_sql::delete_edit(id));
         }
         self.save();
         record
@@ -301,7 +361,9 @@ impl EditStore {
         let mut data = self.data.write().unwrap();
         if let Some(e) = data.edits.iter_mut().find(|e| e.id == id) {
             e.run_id = Some(run_id.to_string());
+            let out = e.clone();
             drop(data);
+            self.persist(crate::db_sql::upsert_edit(&out));
             self.save();
         }
     }
@@ -433,6 +495,7 @@ impl EditStore {
         e.edited_text = String::new();
         let out = e.clone();
         drop(data);
+        self.persist(crate::db_sql::upsert_edit(&out));
         self.save();
         Some(out)
     }
@@ -465,6 +528,7 @@ impl EditStore {
         e.edited_text = String::new();
         let out = e.clone();
         drop(data);
+        self.persist(crate::db_sql::upsert_edit(&out));
         self.save();
         Some(out)
     }

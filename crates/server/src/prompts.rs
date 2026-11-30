@@ -54,6 +54,10 @@ struct PromptData {
 pub struct PromptStore {
     data: RwLock<PromptData>,
     path: PathBuf,
+    /// Postgres writer (RDS). Attached by main.rs; when present,
+    /// `save()` replaces the whole prompts/stars state in Postgres
+    /// instead of writing the JSON file (the store is small).
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 /// The curated collection. Fixed ids keep stars stable across boots.
@@ -108,10 +112,65 @@ impl PromptStore {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self { data: RwLock::new(data), path }
+        Self {
+            data: RwLock::new(data),
+            path,
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            data: RwLock::new(PromptData::default()),
+            path: PathBuf::new(),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with rows loaded from Postgres.
+    pub fn restore(
+        &self,
+        prompts: Vec<Prompt>,
+        stars: HashMap<String, Vec<String>>,
+    ) {
+        let mut data = self.data.write().unwrap();
+        data.prompts = prompts;
+        data.stars = stars;
+    }
+
+    /// Attach the Postgres writer; after this, `save()` writes
+    /// through to Postgres and stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    /// Whole-state replace (one transaction): DELETE + INSERTs for
+    /// both the prompts table and the stars table.
+    fn persist_all(&self) -> crate::db::DbWrite {
+        let mut writes = vec![
+            crate::db::DbWrite::sql("DELETE FROM prompt_stars", vec![]),
+            crate::db::DbWrite::sql("DELETE FROM prompts", vec![]),
+        ];
+        let data = self.data.read().unwrap();
+        writes.extend(data.prompts.iter().map(crate::db_sql::upsert_prompt));
+        for (user, ids) in &data.stars {
+            for id in ids {
+                writes.push(crate::db_sql::insert_star(user, id));
+            }
+        }
+        crate::db::DbWrite::Batch(writes)
     }
 
     fn save(&self) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(self.persist_all());
+            return;
+        }
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
         if let Ok(data) = self.data.read() {
             if let Ok(bytes) = serde_json::to_vec_pretty(&*data) {
                 let tmp = self.path.with_extension("json.tmp");

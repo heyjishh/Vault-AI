@@ -15,4 +15,4 @@ pub use extractor::{AdminUser, AuthUser};
 pub use jwt::{Claims, TokenPair};
 pub use oidc::OidcClient;
 pub use service::AuthService;
-pub use store::{InMemoryUserStore, User, UserSnapshot, UserStore, ROLE_ADMIN, ROLE_USER};
+pub use store::{InMemoryUserStore, User, UserPersistEvent, UserSnapshot, UserStore, ROLE_ADMIN, ROLE_USER};

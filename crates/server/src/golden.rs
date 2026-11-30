@@ -50,6 +50,10 @@ struct GoldenData {
 pub struct GoldenStore {
     data: RwLock<GoldenData>,
     path: PathBuf,
+    /// Postgres writer (RDS). Attached by main.rs; when present,
+    /// `save()` replaces the whole ruleset in Postgres instead of
+    /// writing the JSON file (the store is tiny).
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 impl GoldenStore {
@@ -58,10 +62,59 @@ impl GoldenStore {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self { data: RwLock::new(data), path }
+        Self {
+            data: RwLock::new(data),
+            path,
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            data: RwLock::new(GoldenData::default()),
+            path: PathBuf::new(),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with rows loaded from Postgres.
+    pub fn restore(&self, rules: Vec<GoldenRule>, last_run: Option<RunSummary>) {
+        let mut data = self.data.write().unwrap();
+        data.rules = rules;
+        data.last_run = last_run;
+    }
+
+    /// Attach the Postgres writer; after this, `save()` writes
+    /// through to Postgres and stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    /// Whole-state replace (one transaction): DELETE + INSERTs for
+    /// the rules table and the last-run meta row.
+    fn persist_all(&self) -> crate::db::DbWrite {
+        let mut writes = vec![
+            crate::db::DbWrite::sql("DELETE FROM golden_meta", vec![]),
+            crate::db::DbWrite::sql("DELETE FROM golden_rules", vec![]),
+        ];
+        let data = self.data.read().unwrap();
+        writes.extend(data.rules.iter().map(crate::db_sql::upsert_rule));
+        if let Some(summary) = &data.last_run {
+            writes.push(crate::db_sql::upsert_last_run(summary));
+        }
+        crate::db::DbWrite::Batch(writes)
     }
 
     fn save(&self) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(self.persist_all());
+            return;
+        }
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
         if let Ok(data) = self.data.read() {
             if let Ok(bytes) = serde_json::to_vec_pretty(&*data) {
                 let tmp = self.path.with_extension("json.tmp");
