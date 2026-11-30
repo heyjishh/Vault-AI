@@ -7,13 +7,13 @@ use std::env;
 use std::sync::Arc;
 
 use legal_rag_auth::{AuthService, InMemoryUserStore, OidcClient};
-use legal_rag_common::Config;
+use legal_rag_common::{Config, LlmProvider};
 use legal_rag_ingest::IngestService;
 use legal_rag_rag::{
-    query_service_for, CachedEmbeddings, CachedLlm, Embeddings, GraphStore, InMemoryGraphStore,
-    HnswParams, HnswVectorStore, InMemoryVectorStore, LlmClient, MockEmbeddings, MockLlm,
-    NoopWebSearch, OpenAiEmbeddings, OpenAiLlm, RagAnything, RagAnythingConfig, S3VectorsConfig,
-    S3VectorsStore, SemanticCache, SereneDbVectorStore,
+    query_service_for, BedrockLlm, CachedEmbeddings, CachedLlm, Embeddings, GraphStore,
+    InMemoryGraphStore, HnswParams, HnswVectorStore, InMemoryVectorStore, LlmClient, MockEmbeddings,
+    MockLlm, NoopWebSearch, OpenAiEmbeddings, OpenAiLlm, RagAnything, RagAnythingConfig,
+    ReasoningEffort, S3VectorsConfig, S3VectorsStore, SemanticCache, SereneDbVectorStore,
     StealthWebSearch, VectorStore, WebSearch,
 };
 use legal_rag_server::{durability, routes, AppState};
@@ -169,18 +169,48 @@ async fn main() -> anyhow::Result<()> {
                 None,
             )
         } else {
-            let base = OpenAiLlm::new(
-                &config.llm.url,
-                config.llm.api_key.as_deref(),
-                &boot_llm_model,
-            )
-            // Generous cap: some providers default to tiny limits that
-            // truncate JSON graph-extraction output mid-string.
-            .with_max_tokens(2000);
-            let dyn_llm = Arc::new(legal_rag_rag::DynamicLlm::new(
-                Arc::new(base),
+            // Provider switch (LEGAL_RAG_LLM_PROVIDER): Bedrock
+            // gpt-oss-120b replaces the Cloudflare Workers AI Llama
+            // endpoint as the pipeline LLM; the OpenAI-compatible path
+            // is unchanged. Embeddings stay on the local bge-m3
+            // sidecar either way.
+            let region = config
+                .llm
+                .region
+                .clone()
+                .unwrap_or_else(|| "ap-south-1".to_string());
+            let reasoning = ReasoningEffort::from_env_str(
+                config
+                    .llm
+                    .reasoning_effort
+                    .as_deref()
+                    .unwrap_or("medium"),
+            );
+            let base: Arc<dyn LlmClient> = match config.llm.provider {
+                LlmProvider::Bedrock => {
+                    info!(region = %region, model = %boot_llm_model, "using Bedrock LLM");
+                    Arc::new(
+                        BedrockLlm::new(&region, &boot_llm_model)
+                            .with_reasoning_effort(reasoning)
+                            .with_max_tokens(2000),
+                    )
+                }
+                LlmProvider::OpenAi => Arc::new(
+                    OpenAiLlm::new(
+                        &config.llm.url,
+                        config.llm.api_key.as_deref(),
+                        &boot_llm_model,
+                    )
+                    .with_max_tokens(2000),
+                ),
+            };
+            let dyn_llm = Arc::new(legal_rag_rag::DynamicLlm::new_with_provider(
+                base,
+                config.llm.provider,
                 Some(&config.llm.url),
                 config.llm.api_key.as_deref(),
+                &region,
+                reasoning,
                 &boot_llm_model,
             ));
             (dyn_llm.clone() as Arc<dyn LlmClient>, Some(dyn_llm))

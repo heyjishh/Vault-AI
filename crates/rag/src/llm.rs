@@ -1,8 +1,10 @@
 //! LLM clients: OpenAI-compatible chat completions + mock.
 
 use async_trait::async_trait;
-use legal_rag_common::{Error, Result};
+use legal_rag_common::{Error, LlmProvider, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::bedrock::{BedrockLlm, ReasoningEffort};
 
 /// Callback receiving generated text chunks during streaming.
 pub type ChunkSink<'a> = dyn FnMut(&str) + Send + 'a;
@@ -25,6 +27,17 @@ pub trait LlmClient: Send + Sync {
             sink(&full);
         }
         Ok(full)
+    }
+
+    /// Completion that asks the provider to return a JSON object
+    /// (structured output, e.g. `response_format: json_object` on
+    /// providers that support it). Default: plain `complete()` —
+    /// providers without a JSON mode just answer the prompt, and the
+    /// callers' tolerant JSON parse handles the rest. The graph
+    /// extractor uses this so Bedrock can enforce a JSON object for
+    /// the entity/relation schema.
+    async fn complete_json(&self, system: &str, user: &str) -> Result<String> {
+        self.complete(system, user).await
     }
 }
 
@@ -191,19 +204,78 @@ where
 }
 
 #[derive(Serialize)]
-struct ChatMessage<'a> {
+pub(crate) struct ChatMessage<'a> {
     role: &'a str,
     content: &'a str,
 }
 
 #[derive(Serialize)]
-struct ChatRequest<'a> {
+pub(crate) struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
     temperature: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     stream: bool,
+    /// Reasoning effort for reasoning models (`low` | `medium` |
+    /// `high`). gpt-oss bills reasoning as output tokens; ingest
+    /// batch calls use `low`. Omitted for providers that don't use it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_effort: Option<String>,
+    /// Structured-output request, e.g. `{"type": "json_object"}`.
+    /// Omitted unless the client asked for JSON mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) response_format: Option<serde_json::Value>,
+}
+
+impl<'a> ChatRequest<'a> {
+    pub(crate) fn new(
+        model: &'a str,
+        system: &'a str,
+        user: &'a str,
+        temperature: f32,
+        max_tokens: Option<u32>,
+        stream: bool,
+    ) -> Self {
+        Self {
+            model,
+            messages: vec![
+                ChatMessage { role: "system", content: system },
+                ChatMessage { role: "user", content: user },
+            ],
+            temperature,
+            max_tokens,
+            stream,
+            reasoning_effort: None,
+            response_format: None,
+        }
+    }
+}
+
+/// One chat-completions response: shared by the OpenAI-compatible
+/// client and the Bedrock client (same wire shape).
+#[derive(Deserialize)]
+pub(crate) struct ChatResponse {
+    choices: Vec<ChatChoice>,
+    usage: Option<ChatUsage>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+struct ChatUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+}
+
+#[derive(Deserialize)]
+struct ChatChoice {
+    message: ChatMessageContent,
+}
+
+#[derive(Deserialize)]
+struct ChatMessageContent {
+    content: Option<String>,
 }
 
 /// OpenAI-compatible `/chat/completions` endpoint (OpenAI, Azure, Ollama,
@@ -235,45 +307,15 @@ impl OpenAiLlm {
     }
 }
 
-#[derive(Deserialize)]
-struct ChatResponse {
-    choices: Vec<ChatChoice>,
-    usage: Option<ChatUsage>,
-}
-
-#[derive(Deserialize, Clone, Copy)]
-struct ChatUsage {
-    #[serde(default)]
-    prompt_tokens: u64,
-    #[serde(default)]
-    completion_tokens: u64,
-}
-
-#[derive(Deserialize)]
-struct ChatChoice {
-    message: ChatMessageContent,
-}
-
-#[derive(Deserialize)]
-struct ChatMessageContent {
-    content: Option<String>,
-}
-
 #[async_trait]
 impl LlmClient for OpenAiLlm {
     async fn complete(&self, system: &str, user: &str) -> Result<String> {
         let est_prompt = crate::usage::estimate_tokens(system) + crate::usage::estimate_tokens(user);
         retry_upstream(|| async {
-            let mut req = self.client.post(&self.url).json(&ChatRequest {
-                model: &self.model,
-                messages: vec![
-                    ChatMessage { role: "system", content: system },
-                    ChatMessage { role: "user", content: user },
-                ],
-                temperature: 0.1,
-                max_tokens: self.max_tokens,
-                stream: false,
-            });
+            let mut req = self
+                .client
+                .post(&self.url)
+                .json(&ChatRequest::new(&self.model, system, user, 0.1, self.max_tokens, false));
             if let Some(key) = &self.api_key {
                 req = req.bearer_auth(key);
             }
@@ -286,28 +328,7 @@ impl LlmClient for OpenAiLlm {
                 .json()
                 .await
                 .map_err(|e| Error::Upstream(format!("bad llm response: {e}")))?;
-            let usage = resp.usage;
-            let content = resp
-                .choices
-                .into_iter()
-                .next()
-                .and_then(|c| c.message.content)
-                .ok_or_else(|| Error::Upstream("llm returned no content".into()))?;
-            // A provider failure page delivered as HTTP 200 content
-            // is a failure, not a completion (see is_failure_output):
-            // never meter it, cache it, or serve it as an answer.
-            if is_failure_output(&content) {
-                return Err(failure_output_error());
-            }
-            // Metering: provider-reported usage wins; estimate otherwise.
-            match usage {
-                Some(u) => crate::usage::record_llm(u.prompt_tokens, u.completion_tokens),
-                None => crate::usage::record_llm(
-                    est_prompt,
-                    crate::usage::estimate_tokens(&content),
-                ),
-            }
-            Ok(content)
+            handle_chat_response(resp, est_prompt)
         })
         .await
     }
@@ -321,19 +342,11 @@ impl LlmClient for OpenAiLlm {
         user: &str,
         sink: &mut ChunkSink<'_>,
     ) -> Result<String> {
-        use futures::StreamExt as _;
-
         let est_prompt = crate::usage::estimate_tokens(system) + crate::usage::estimate_tokens(user);
-        let mut req = self.client.post(&self.url).json(&ChatRequest {
-            model: &self.model,
-            messages: vec![
-                ChatMessage { role: "system", content: system },
-                ChatMessage { role: "user", content: user },
-            ],
-            temperature: 0.1,
-            max_tokens: self.max_tokens,
-            stream: true,
-        });
+        let mut req = self
+            .client
+            .post(&self.url)
+            .json(&ChatRequest::new(&self.model, system, user, 0.1, self.max_tokens, true));
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
@@ -343,39 +356,74 @@ impl LlmClient for OpenAiLlm {
             .map_err(|e| Error::Upstream(format!("llm stream request failed: {e}")))?
             .error_for_status()
             .map_err(|e| Error::Upstream(format!("llm stream request failed: {e}")))?;
+        read_sse_chat_stream(resp, est_prompt, sink).await
+    }
+}
 
-        let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
-        let mut full = String::new();
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk
-                .map_err(|e| Error::Upstream(format!("llm stream read failed: {e}")))?;
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
-            // SSE events are newline-delimited; process complete lines only.
-            while let Some(nl) = buffer.find('\n') {
-                let line: String = buffer.drain(..=nl).collect();
-                let line = line.trim();
-                let Some(payload) = line.strip_prefix("data:") else { continue };
-                let payload = payload.trim();
-                if payload == "[DONE]" {
-                    crate::usage::record_llm(est_prompt, crate::usage::estimate_tokens(&full));
-                    return finish_stream(full);
-                }
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else { continue };
-                if let Some(delta) = v
-                    .pointer("/choices/0/delta/content")
-                    .and_then(|c| c.as_str())
-                {
-                    if !delta.is_empty() {
-                        full.push_str(delta);
-                        sink(delta);
-                    }
+/// Shared chat-completions response handling for the OpenAI-compatible
+/// clients (plain OpenAI + Bedrock): a provider failure page delivered
+/// as HTTP 200 content is a failure, not a completion (see
+/// [`is_failure_output`]) — never meter it, cache it, or serve it as
+/// an answer. Metering: provider-reported usage wins; estimate otherwise.
+pub(crate) fn handle_chat_response(resp: ChatResponse, est_prompt: u64) -> Result<String> {
+    let usage = resp.usage;
+    let content = resp
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.message.content)
+        .ok_or_else(|| Error::Upstream("llm returned no content".into()))?;
+    if is_failure_output(&content) {
+        return Err(failure_output_error());
+    }
+    match usage {
+        Some(u) => crate::usage::record_llm(u.prompt_tokens, u.completion_tokens),
+        None => crate::usage::record_llm(est_prompt, crate::usage::estimate_tokens(&content)),
+    }
+    Ok(content)
+}
+
+/// Drain an SSE chat-completions stream (`data: {...}` lines ending in
+/// `data: [DONE]`), forwarding each content delta to `sink` as it
+/// arrives. Shared by the OpenAI-compatible clients; the Bedrock
+/// client signs the same shape of request and reads the same stream.
+pub(crate) async fn read_sse_chat_stream(
+    resp: reqwest::Response,
+    est_prompt: u64,
+    sink: &mut ChunkSink<'_>,
+) -> Result<String> {
+    use futures::StreamExt as _;
+
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut full = String::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| Error::Upstream(format!("llm stream read failed: {e}")))?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        // SSE events are newline-delimited; process complete lines only.
+        while let Some(nl) = buffer.find('\n') {
+            let line: String = buffer.drain(..=nl).collect();
+            let line = line.trim();
+            let Some(payload) = line.strip_prefix("data:") else { continue };
+            let payload = payload.trim();
+            if payload == "[DONE]" {
+                crate::usage::record_llm(est_prompt, crate::usage::estimate_tokens(&full));
+                return finish_stream(full);
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else { continue };
+            if let Some(delta) = v
+                .pointer("/choices/0/delta/content")
+                .and_then(|c| c.as_str())
+            {
+                if !delta.is_empty() {
+                    full.push_str(delta);
+                    sink(delta);
                 }
             }
         }
-        crate::usage::record_llm(est_prompt, crate::usage::estimate_tokens(&full));
-        finish_stream(full)
     }
+    crate::usage::record_llm(est_prompt, crate::usage::estimate_tokens(&full));
+    finish_stream(full)
 }
 
 fn finish_stream(full: String) -> Result<String> {
@@ -393,12 +441,20 @@ fn finish_stream(full: String) -> Result<String> {
 /// Fixed-response mock for tests and offline development.
 /// An LLM client whose model can be swapped at runtime (admin
 /// customization): delegates to the current inner client; `set_model`
-/// rebuilds an `OpenAiLlm` against the same endpoint/key with a new model
-/// id. In mock mode (no endpoint) swapping is refused.
+/// rebuilds the client for the configured provider — an `OpenAiLlm`
+/// against the same endpoint/key, or a `BedrockLlm` for the region —
+/// with a new model id. In mock mode (no endpoint) swapping is refused
+/// for the OpenAI-compatible path.
 pub struct DynamicLlm {
     inner: std::sync::RwLock<std::sync::Arc<dyn LlmClient>>,
     endpoint: Option<(String, Option<String>)>,
     model: std::sync::RwLock<String>,
+    /// Backend the inner client speaks (OpenAI-compatible or Bedrock).
+    provider: LlmProvider,
+    /// AWS region for the Bedrock backend.
+    region: String,
+    /// Reasoning effort for Bedrock reasoning models.
+    reasoning_effort: ReasoningEffort,
 }
 
 impl DynamicLlm {
@@ -408,10 +464,33 @@ impl DynamicLlm {
         api_key: Option<&str>,
         model: &str,
     ) -> Self {
+        Self::new_with_provider(
+            inner,
+            LlmProvider::OpenAi,
+            url,
+            api_key,
+            "ap-south-1",
+            ReasoningEffort::Medium,
+            model,
+        )
+    }
+
+    pub fn new_with_provider(
+        inner: std::sync::Arc<dyn LlmClient>,
+        provider: LlmProvider,
+        url: Option<&str>,
+        api_key: Option<&str>,
+        region: &str,
+        reasoning_effort: ReasoningEffort,
+        model: &str,
+    ) -> Self {
         Self {
             inner: std::sync::RwLock::new(inner),
             endpoint: url.map(|u| (u.to_string(), api_key.map(str::to_string))),
             model: std::sync::RwLock::new(model.to_string()),
+            provider,
+            region: region.to_string(),
+            reasoning_effort,
         }
     }
 
@@ -420,11 +499,24 @@ impl DynamicLlm {
     }
 
     pub fn set_model(&self, model: &str) -> Result<()> {
-        let (url, key) = self.endpoint.clone().ok_or_else(|| {
-            Error::BadRequest("model swapping is unavailable with the mock LLM".to_string())
-        })?;
-        let client = OpenAiLlm::new(&url, key.as_deref(), model).with_max_tokens(2000);
-        *self.inner.write().unwrap() = std::sync::Arc::new(client);
+        let client: std::sync::Arc<dyn LlmClient> = match self.provider {
+            LlmProvider::Bedrock => std::sync::Arc::new(
+                BedrockLlm::new(&self.region, model)
+                    .with_reasoning_effort(self.reasoning_effort)
+                    .with_max_tokens(2000),
+            ),
+            LlmProvider::OpenAi => {
+                let (url, key) = self.endpoint.clone().ok_or_else(|| {
+                    Error::BadRequest(
+                        "model swapping is unavailable with the mock LLM".to_string(),
+                    )
+                })?;
+                std::sync::Arc::new(
+                    OpenAiLlm::new(&url, key.as_deref(), model).with_max_tokens(2000),
+                )
+            }
+        };
+        *self.inner.write().unwrap() = client;
         *self.model.write().unwrap() = model.to_string();
         Ok(())
     }
@@ -435,6 +527,12 @@ impl LlmClient for DynamicLlm {
     async fn complete(&self, system: &str, user: &str) -> Result<String> {
         let inner = self.inner.read().unwrap().clone();
         inner.complete(system, user).await
+    }
+
+    async fn complete_json(&self, system: &str, user: &str) -> Result<String> {
+        // Delegate so a Bedrock inner keeps its structured-output mode.
+        let inner = self.inner.read().unwrap().clone();
+        inner.complete_json(system, user).await
     }
 
     async fn complete_stream(
@@ -687,5 +785,96 @@ mod tests {
         assert!(!llm
             .completion_called
             .load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn chat_request_omits_optional_fields_by_default() {
+        let req = ChatRequest::new("m", "sys", "user", 0.1, Some(2000), false);
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["model"], "m");
+        assert_eq!(v["stream"], false);
+        assert_eq!(v["max_tokens"], 2000);
+        assert!(v.get("reasoning_effort").is_none());
+        assert!(v.get("response_format").is_none());
+        // System first, user second — the wire order providers expect.
+        assert_eq!(v["messages"][0]["role"], "system");
+        assert_eq!(v["messages"][1]["role"], "user");
+    }
+
+    #[test]
+    fn chat_request_carries_reasoning_effort_and_json_mode_when_set() {
+        let mut req = ChatRequest::new("openai.gpt-oss-120b-1:0", "sys", "user", 0.1, None, false);
+        req.reasoning_effort = Some("low".to_string());
+        req.response_format = Some(serde_json::json!({"type": "json_object"}));
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["reasoning_effort"], "low");
+        assert_eq!(v["response_format"]["type"], "json_object");
+        assert!(v.get("max_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn complete_json_defaults_to_plain_complete() {
+        // Providers without a JSON mode (OpenAI-compatible path, mock)
+        // answer through complete(); the trait default must not change
+        // what the callers receive.
+        let llm = MockLlm::new(r#"{"entities":[],"relations":[]}"#);
+        let out = llm.complete_json("sys", "user").await.unwrap();
+        assert_eq!(out, r#"{"entities":[],"relations":[]}"#);
+    }
+
+    #[test]
+    fn handle_chat_response_rejects_failure_pages_and_meters_usage() {
+        let resp = ChatResponse {
+            choices: vec![ChatChoice {
+                message: ChatMessageContent {
+                    content: Some("The royalty is Rs 310 per tonne.".to_string()),
+                },
+            }],
+            usage: Some(ChatUsage { prompt_tokens: 10, completion_tokens: 8 }),
+        };
+        let out = handle_chat_response(resp, 99).unwrap();
+        assert_eq!(out, "The royalty is Rs 310 per tonne.");
+
+        let failure = ChatResponse {
+            choices: vec![ChatChoice {
+                message: ChatMessageContent {
+                    content: Some("Sorry, something went wrong. Please try your request again.".to_string()),
+                },
+            }],
+            usage: None,
+        };
+        assert!(handle_chat_response(failure, 99).is_err());
+
+        let empty = ChatResponse { choices: vec![], usage: None };
+        assert!(handle_chat_response(empty, 99).is_err());
+    }
+
+    #[test]
+    fn dynamic_llm_rebuilds_a_bedrock_client_on_model_swap() {
+        // Provider-aware set_model: with the Bedrock provider, swapping
+        // the model rebuilds a BedrockLlm (no network — credentials
+        // resolve lazily, so construction never calls AWS).
+        let inner: std::sync::Arc<dyn LlmClient> =
+            std::sync::Arc::new(MockLlm::new("mock"));
+        let dyn_llm = DynamicLlm::new_with_provider(
+            inner,
+            LlmProvider::Bedrock,
+            None,
+            None,
+            "ap-south-1",
+            ReasoningEffort::Low,
+            "openai.gpt-oss-120b-1:0",
+        );
+        assert_eq!(dyn_llm.model(), "openai.gpt-oss-120b-1:0");
+        dyn_llm.set_model("openai.gpt-oss-20b-1:0").unwrap();
+        assert_eq!(dyn_llm.model(), "openai.gpt-oss-20b-1:0");
+    }
+
+    #[test]
+    fn dynamic_llm_openai_swap_still_needs_an_endpoint() {
+        let inner: std::sync::Arc<dyn LlmClient> =
+            std::sync::Arc::new(MockLlm::new("mock"));
+        let dyn_llm = DynamicLlm::new(inner, None, None, "llama3.1");
+        assert!(dyn_llm.set_model("other").is_err());
     }
 }

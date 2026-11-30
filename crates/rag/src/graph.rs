@@ -194,7 +194,7 @@ impl GraphStore for InMemoryGraphStore {
 }
 
 #[derive(Deserialize)]
-struct Extraction {
+pub(crate) struct Extraction {
     #[serde(default)]
     entities: Vec<RawEntity>,
     #[serde(default)]
@@ -247,7 +247,7 @@ where
 
 /// Best-effort parse of LLM extraction JSON: tolerant parse first, then
 /// truncation repair (cut at the last complete element, close brackets).
-fn parse_extraction(raw: &str) -> Option<Extraction> {
+pub(crate) fn parse_extraction(raw: &str) -> Option<Extraction> {
     if let Some(e) = parse_llm_json::<Extraction>(raw) {
         return Some(e);
     }
@@ -286,14 +286,59 @@ pub(crate) fn repair_escapes(s: &str) -> String {
     out
 }
 
+/// The extraction prompt for one chunk, factored out of
+/// [`extract_graph_elements`] so the Bedrock batch driver can submit
+/// the exact same prompt without calling the LLM. Returns
+/// (system, user).
+pub(crate) fn build_extraction_prompt(chunk: &ChunkRecord) -> (&'static str, String) {
+    (
+        EXTRACTION_SYSTEM,
+        format!("Extract entities and relations from this legal text:\n\n{}", chunk.text),
+    )
+}
+
+/// Map a parsed extraction onto store rows for one chunk, factored out
+/// of [`extract_graph_elements`] so the Bedrock batch driver can apply
+/// batch outputs through the same mapping.
+pub(crate) fn extraction_to_elements(
+    parsed: Extraction,
+    chunk_id: &str,
+) -> (Vec<Entity>, Vec<Relation>) {
+    let entities = parsed
+        .entities
+        .into_iter()
+        .map(|e| Entity {
+            name: e.name,
+            kind: if e.kind.is_empty() { "unknown".into() } else { e.kind },
+            description: e.description,
+            chunk_ids: vec![chunk_id.to_string()],
+        })
+        .collect();
+    let relations = parsed
+        .relations
+        .into_iter()
+        .filter(|r| !r.from.trim().is_empty() && !r.to.trim().is_empty())
+        .map(|r| Relation {
+            from: r.from,
+            to: r.to,
+            description: r.description,
+            chunk_ids: vec![chunk_id.to_string()],
+        })
+        .collect();
+    (entities, relations)
+}
+
 /// Extract entities/relations for one chunk via the LLM. Best-effort: parse
 /// failures yield empty vecs rather than failing indexing.
 pub async fn extract_graph_elements(
     llm: &dyn LlmClient,
     chunk: &ChunkRecord,
 ) -> (Vec<Entity>, Vec<Relation>) {
-    let user = format!("Extract entities and relations from this legal text:\n\n{}", chunk.text);
-    let raw = match llm.complete(EXTRACTION_SYSTEM, &user).await {
+    let (system, user) = build_extraction_prompt(chunk);
+    // Structured output where the provider supports it (Bedrock
+    // requests a JSON object); other providers fall back to the plain
+    // completion via the trait default, unchanged.
+    let raw = match llm.complete_json(system, &user).await {
         Ok(r) => r,
         Err(e) => {
             warn!(error = %e, "graph extraction llm call failed");
@@ -307,28 +352,7 @@ pub async fn extract_graph_elements(
             return (Vec::new(), Vec::new());
         }
     };
-    let entities = parsed
-        .entities
-        .into_iter()
-        .map(|e| Entity {
-            name: e.name,
-            kind: if e.kind.is_empty() { "unknown".into() } else { e.kind },
-            description: e.description,
-            chunk_ids: vec![chunk.id.clone()],
-        })
-        .collect();
-    let relations = parsed
-        .relations
-        .into_iter()
-        .filter(|r| !r.from.trim().is_empty() && !r.to.trim().is_empty())
-        .map(|r| Relation {
-            from: r.from,
-            to: r.to,
-            description: r.description,
-            chunk_ids: vec![chunk.id.clone()],
-        })
-        .collect();
-    (entities, relations)
+    extraction_to_elements(parsed, &chunk.id)
 }
 
 #[cfg(test)]
@@ -386,6 +410,34 @@ mod tests {
         assert_eq!(entities.len(), 1);
         assert_eq!(relations.len(), 1);
         assert_eq!(entities[0].chunk_ids, vec!["c1".to_string()]);
+    }
+
+    #[test]
+    fn extraction_prompt_builder_and_mapping_are_the_live_path() {
+        // The batch driver must submit the exact prompt the live path
+        // sends and apply the same mapping to the parsed output.
+        let chunk = ChunkRecord {
+            id: "c9".into(),
+            doc_id: "d1".into(),
+            ordinal: 3,
+            text: "Acme pays Beta.".into(),
+            embedding: vec![],
+            metadata: Default::default(),
+        };
+        let (system, user) = build_extraction_prompt(&chunk);
+        assert!(system.contains("JSON object"));
+        assert!(user.contains("Acme pays Beta."));
+        let parsed = parse_extraction(
+            r#"{"entities":[{"name":"Acme","kind":"","description":"buyer"}],"relations":[{"from":"Acme","to":"Beta","description":"pays"},{"from":"","to":"Beta","description":"dropped"}]}"#,
+        )
+        .unwrap();
+        let (entities, relations) = extraction_to_elements(parsed, "c9");
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0].kind, "unknown");
+        assert_eq!(entities[0].chunk_ids, vec!["c9".to_string()]);
+        // The relation with an empty `from` is dropped, like the live path.
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].from, "Acme");
     }
 
     #[tokio::test]
