@@ -1,0 +1,12 @@
+[package]
+name = "citator-v2"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic citator engine (V2): appellate-chain resolution, forum ladders, jurisdiction-aware governing-authority selection. No LLM, no network, no embeddings."
+license = "Apache-2.0"
+
+[lib]
+name = "citator_v2"
+path = "src/lib.rs"
+
+[dev-dependencies]

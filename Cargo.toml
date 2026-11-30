@@ -5,6 +5,7 @@ members = [
     "crates/auth",
     "crates/ingest",
     "crates/rag",
+    "crates/citator-v2",
     "crates/server",
 ]
 

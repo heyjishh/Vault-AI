@@ -497,9 +497,9 @@ citation audit, in both blocking and streaming paths).
 
 ### 5.y Citator V2 — appellate chains, ladders, governing authority (27 Oct 2026)
 
-V2 is built as a **standalone crate** (`~/workspace/citator-v2/`, own git
-repo, zero dependencies, deterministic only) and wired into the RAG as a
-path dependency behind a kill switch that **defaults to V1 behavior**
+V2 is built as a **vendored crate** (`crates/citator-v2/`, in-repo since
+30 Nov 2026 so a fresh clone builds standalone, zero dependencies,
+deterministic only) and wired into the RAG as a path dependency behind a kill switch that **defaults to V1 behavior**
 (`LEGAL_RAG_CITATOR_V2=1` enables; unset means V1 exactly). V1's
 detection, store, and resolution are untouched when the switch is off.
 

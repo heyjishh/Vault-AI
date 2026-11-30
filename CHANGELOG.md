@@ -14,6 +14,9 @@ live**, what is **built but unverified**, and what is **roadmap**.
 
 ## [Unreleased]
 
+### Fixed
+- **citator-v2 vendored into the repo (30 Nov 2026).** `crates/rag` depended on `citator-v2` via a path outside the repo (`../../../citator-v2`), so a fresh GitHub clone could not build (`failed to load manifest for workspace member .../crates/rag`) — this blocked the AWS backend deploy. The crate is now vendored at `crates/citator-v2/` (from `~/workspace/citator-v2`, commit f1019a9) and wired as an in-repo path dependency and workspace member. Verified: `cargo metadata --no-deps` resolves and `cargo check -p citator-v2` passes on a tree with no sibling present.
+
 ### Added
 - **Prompts + Templates pills, Web, and Thinking mode in Agent chat (12 Nov 2026, Piece 98).**
   Three additions, all in the one-box Agent composer. (1) The composer
