@@ -17,6 +17,7 @@ pub mod tools;
 pub mod edits;
 pub mod audit;
 pub mod batch;
+pub mod bedrock;
 pub mod bm25;
 pub mod cache;
 pub mod config;

@@ -219,11 +219,11 @@ pub(crate) struct ChatRequest<'a> {
     /// `high`). gpt-oss bills reasoning as output tokens; ingest
     /// batch calls use `low`. Omitted for providers that don't use it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<String>,
+    pub(crate) reasoning_effort: Option<String>,
     /// Structured-output request, e.g. `{"type": "json_object"}`.
     /// Omitted unless the client asked for JSON mode.
     #[serde(skip_serializing_if = "Option::is_none")]
-    response_format: Option<serde_json::Value>,
+    pub(crate) response_format: Option<serde_json::Value>,
 }
 
 impl<'a> ChatRequest<'a> {
