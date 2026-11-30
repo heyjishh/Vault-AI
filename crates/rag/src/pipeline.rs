@@ -1452,6 +1452,33 @@ pub struct AugmentItem {
     pub questions: Vec<String>,
 }
 
+/// The augmentation system prompt: keywords + questions per chunk.
+const AUGMENT_SYSTEM: &str = "You generate search augmentation for a legal document index. \
+For EACH numbered chunk return keywords (5-8 exact legal terms, section numbers, \
+synonyms, and Hindi equivalents of the 2-3 most important terms) and questions \
+(2-3 natural questions the chunk answers, phrased the way a lawyer or litigant \
+would ask, at least one in Hinglish/Hindi if the chunk is Indian law). \
+Reply with ONLY a JSON array, one object per chunk in order: \
+[{\"keywords\": [\"...\"], \"questions\": [\"...\"]}]";
+
+/// The augmentation prompt for a document's chunks, factored out of
+/// [`augment_chunks`] so the Bedrock batch driver can submit the exact
+/// same prompt without calling the LLM. Returns (system, user).
+pub(crate) fn build_augment_prompt(
+    title: Option<&str>,
+    records: &[ChunkRecord],
+) -> (&'static str, String) {
+    let mut user = format!(
+        "Document: {}\n\nChunks:\n",
+        title.unwrap_or("(untitled)")
+    );
+    for (i, r) in records.iter().enumerate() {
+        let excerpt: String = r.text.chars().take(600).collect();
+        user.push_str(&format!("[{i}] {excerpt}\n\n"));
+    }
+    (AUGMENT_SYSTEM, user)
+}
+
 /// Generate keywords + questions for every chunk in ONE batched LLM
 /// call (per document). Returns None on any failure — augmentation is
 /// an enhancement, never a reason to fail an ingest.
@@ -1463,27 +1490,8 @@ pub async fn augment_chunks(
     if records.is_empty() {
         return Some(Vec::new());
     }
-    let mut user = format!(
-        "Document: {}\n\nChunks:\n",
-        title.unwrap_or("(untitled)")
-    );
-    for (i, r) in records.iter().enumerate() {
-        let excerpt: String = r.text.chars().take(600).collect();
-        user.push_str(&format!("[{i}] {excerpt}\n\n"));
-    }
-    let raw = llm
-        .complete(
-            "You generate search augmentation for a legal document index. \
-             For EACH numbered chunk return keywords (5-8 exact legal terms, section numbers, \
-             synonyms, and Hindi equivalents of the 2-3 most important terms) and questions \
-             (2-3 natural questions the chunk answers, phrased the way a lawyer or litigant \
-             would ask, at least one in Hinglish/Hindi if the chunk is Indian law). \
-             Reply with ONLY a JSON array, one object per chunk in order: \
-             [{\"keywords\": [\"...\"], \"questions\": [\"...\"]}]",
-            &user,
-        )
-        .await
-        .ok()?;
+    let (system, user) = build_augment_prompt(title, records);
+    let raw = llm.complete(system, &user).await.ok()?;
     crate::graph::parse_llm_json::<Vec<AugmentItem>>(&raw)
 }
 
@@ -2186,5 +2194,58 @@ mod tests {
             .await
             .unwrap();
         assert!(report.chunks > 0);
+    }
+
+    #[test]
+    fn augment_prompt_builder_matches_the_live_call() {
+        // The batch driver must submit the exact prompt the live path
+        // sends: same system text, same per-chunk excerpts (600 chars),
+        // same numbering.
+        let records = vec![
+            ChunkRecord {
+                id: "c0".into(),
+                doc_id: "d1".into(),
+                ordinal: 0,
+                text: "Section 86 saves other laws.".into(),
+                embedding: vec![],
+                metadata: HashMap::new(),
+            },
+            ChunkRecord {
+                id: "c1".into(),
+                doc_id: "d1".into(),
+                ordinal: 1,
+                text: "The royalty is Rs 310 per tonne.".into(),
+                embedding: vec![],
+                metadata: HashMap::new(),
+            },
+        ];
+        let (system, user) = build_augment_prompt(Some("IT Act notes"), &records);
+        assert!(system.contains("JSON array"));
+        assert!(user.contains("Document: IT Act notes"));
+        assert!(user.contains("[0] Section 86 saves other laws."));
+        assert!(user.contains("[1] The royalty is Rs 310 per tonne."));
+        // Untitled documents keep the placeholder.
+        let (_, untitled) = build_augment_prompt(None, &records);
+        assert!(untitled.contains("Document: (untitled)"));
+    }
+
+    #[tokio::test]
+    async fn augment_chunks_still_works_after_the_prompt_refactor() {
+        let llm = MockLlm::new(
+            r#"[{"keywords":["section 86"],"questions":["What does section 86 save?"]},{"keywords":["royalty"],"questions":["What is the royalty?"]}]"#,
+        );
+        let records = vec![ChunkRecord {
+            id: "c0".into(),
+            doc_id: "d1".into(),
+            ordinal: 0,
+            text: "Section 86 saves other laws.".into(),
+            embedding: vec![],
+            metadata: HashMap::new(),
+        }];
+        let items = augment_chunks(&llm, Some("t"), &records).await.unwrap();
+        // The mock returns two items; the function returns the parsed
+        // array as-is (the live path indexes it by chunk position).
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].keywords, vec!["section 86"]);
     }
 }
