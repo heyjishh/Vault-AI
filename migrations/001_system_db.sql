@@ -300,3 +300,22 @@ CREATE TABLE IF NOT EXISTS golden_meta (
     key   TEXT PRIMARY KEY,
     value JSONB NOT NULL
 );
+
+-- Chunk manifest: the done-docs resume record for full-corpus
+-- chunking. One row per (document, chunk). The ingest path writes
+-- pending -> processing -> done/failed as it chunks, but the writes
+-- are BEST-EFFORT and never gate chunking: a missing table or a
+-- failed write must not fail a chunk. A doc counts as done when
+-- every one of its rows is 'done' (see db::manifest_done_doc_ids);
+-- a doc with no rows (e.g. textless/modal-only) is not done here.
+CREATE TABLE IF NOT EXISTS chunk_manifest (
+    doc_id      TEXT NOT NULL,
+    chunk_index INT NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'done', 'failed')),
+    started_at  TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    error       TEXT,
+    model       TEXT,
+    PRIMARY KEY (doc_id, chunk_index)
+);
+CREATE INDEX IF NOT EXISTS idx_chunk_manifest_doc ON chunk_manifest (doc_id, status);

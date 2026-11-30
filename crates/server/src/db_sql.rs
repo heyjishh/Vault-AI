@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use legal_rag_auth::UserSnapshot;
 use legal_rag_rag::{
     citator::TreatmentKind, citator_v2::StoredV2Edge, citator_v2::StoredV2Kind, graph::Entity,
-    graph::Relation, DocStatus, DocStatusRecord, DocumentInfo, TreatmentEdge,
+    graph::Relation, DocStatus, DocStatusRecord, DocumentInfo, ManifestEvent, TreatmentEdge,
 };
 
 use crate::activity::ActivityEvent;
@@ -515,6 +515,10 @@ pub fn upsert_edit(e: &EditRecord) -> DbWrite {
     )
 }
 
+pub fn delete_edit(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM document_edits WHERE id = $1", vec![p_text(id)])
+}
+
 // ----------------------------------------------------------------- golden ---
 
 pub fn upsert_rule(r: &GoldenRule) -> DbWrite {
@@ -694,6 +698,62 @@ pub fn snapshot_citator_v2(edges: &[StoredV2Edge]) -> DbWrite {
     DbWrite::Batch(writes)
 }
 
+// ------------------------------------------------------- chunk manifest ---
+//
+// The done-docs resume record. Every builder is an idempotent upsert
+// (`ON CONFLICT ... DO UPDATE`), so a re-ingest restarts a chunk's
+// lifecycle cleanly and a retried event is harmless. Timestamps come
+// from the database clock (`now()`). These writes are BEST-EFFORT:
+// the server's manifest hook only enqueues them on the writer, and
+// the pipeline never waits for them — a missing table or a failed
+// write is logged + counted by the writer, never raised to chunking.
+
+/// One manifest row upsert for any lifecycle event. `model` is the
+/// embedding model id (filled by the server hook, not the pipeline).
+pub fn manifest_write(event: &ManifestEvent, model: &str) -> DbWrite {
+    let error = match event {
+        ManifestEvent::Failed { error, .. } => Some(error.clone()),
+        _ => None,
+    };
+    // pending (re)starts the clock; processing keeps the pending
+    // start; done/failed close the row out.
+    let sql = match event {
+        ManifestEvent::Pending { .. } => {
+            "INSERT INTO chunk_manifest (doc_id, chunk_index, status, started_at, finished_at, error, model) \
+             VALUES ($1, $2, 'pending', now(), NULL, NULL, $3) \
+             ON CONFLICT (doc_id, chunk_index) DO UPDATE SET status = 'pending', started_at = now(), \
+             finished_at = NULL, error = NULL, model = EXCLUDED.model"
+        }
+        ManifestEvent::Processing { .. } => {
+            "INSERT INTO chunk_manifest (doc_id, chunk_index, status, started_at, finished_at, error, model) \
+             VALUES ($1, $2, 'processing', now(), NULL, NULL, $3) \
+             ON CONFLICT (doc_id, chunk_index) DO UPDATE SET status = 'processing', \
+             started_at = COALESCE(chunk_manifest.started_at, now()), model = EXCLUDED.model"
+        }
+        ManifestEvent::Done { .. } => {
+            "INSERT INTO chunk_manifest (doc_id, chunk_index, status, started_at, finished_at, error, model) \
+             VALUES ($1, $2, 'done', now(), now(), NULL, $3) \
+             ON CONFLICT (doc_id, chunk_index) DO UPDATE SET status = 'done', finished_at = now(), \
+             error = NULL, model = EXCLUDED.model"
+        }
+        ManifestEvent::Failed { .. } => {
+            "INSERT INTO chunk_manifest (doc_id, chunk_index, status, started_at, finished_at, error, model) \
+             VALUES ($1, $2, 'failed', now(), now(), $4, $3) \
+             ON CONFLICT (doc_id, chunk_index) DO UPDATE SET status = 'failed', finished_at = now(), \
+             error = EXCLUDED.error, model = EXCLUDED.model"
+        }
+    };
+    let mut params = vec![
+        p_text(event.doc_id()),
+        DbParam::int(event.chunk_index() as i64),
+        p_text(model),
+    ];
+    if let Some(e) = error {
+        params.push(p_text(&e));
+    }
+    DbWrite::sql(sql, params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,5 +852,42 @@ mod tests {
         assert_eq!(kind_str(TreatmentKind::Followed), "followed");
         assert_eq!(v2_kind_str(StoredV2Kind::Reversed), "reversed");
         assert_eq!(doc_status_str(DocStatus::Failed), "failed");
+    }
+
+    #[test]
+    fn manifest_write_covers_all_four_statuses_idempotently() {
+        let pending = manifest_write(
+            &ManifestEvent::Pending { doc_id: "d-1".into(), chunk_index: 2 },
+            "bge-m3",
+        );
+        assert!(sql_of(&pending).contains("INSERT INTO chunk_manifest"));
+        assert!(sql_of(&pending).contains("'pending'"));
+        assert!(sql_of(&pending).contains("ON CONFLICT (doc_id, chunk_index)"));
+        assert_eq!(params_of(&pending), 3);
+
+        let processing = manifest_write(
+            &ManifestEvent::Processing { doc_id: "d-1".into(), chunk_index: 2 },
+            "bge-m3",
+        );
+        assert!(sql_of(&processing).contains("'processing'"));
+        assert_eq!(params_of(&processing), 3);
+
+        let done = manifest_write(
+            &ManifestEvent::Done { doc_id: "d-1".into(), chunk_index: 2 },
+            "bge-m3",
+        );
+        assert!(sql_of(&done).contains("'done'"));
+        assert_eq!(params_of(&done), 3);
+
+        let failed = manifest_write(
+            &ManifestEvent::Failed {
+                doc_id: "d-1".into(),
+                chunk_index: 2,
+                error: "boom".into(),
+            },
+            "bge-m3",
+        );
+        assert!(sql_of(&failed).contains("'failed'"));
+        assert_eq!(params_of(&failed), 4);
     }
 }

@@ -209,6 +209,11 @@ pub struct RagAnything {
     /// Citator V2 edges from full-text ingest detection (shared with
     /// the query service). Separate from V1's store by design.
     v2_treatments: Arc<crate::citator_v2::V2EdgeStore>,
+    /// Optional chunk-manifest hook (installed by the server when a
+    /// system DB is configured). Best-effort only: a missing hook
+    /// means nothing happens, and a failing hook can never fail a
+    /// chunk — see [`Self::emit_manifest`].
+    manifest_hook: RwLock<Option<crate::manifest::ManifestHook>>,
 }
 
 impl RagAnything {
@@ -267,6 +272,40 @@ impl RagAnything {
             documents: RwLock::new(HashMap::new()),
             treatments: Arc::new(crate::citator::TreatmentStore::new()),
             v2_treatments: Arc::new(crate::citator_v2::V2EdgeStore::new()),
+            manifest_hook: RwLock::new(None),
+        }
+    }
+
+    /// Install the chunk-manifest hook. The hook is called once per
+    /// text chunk as it moves pending -> processing -> done/failed.
+    /// It must be infallible and non-blocking (enqueue only); the
+    /// pipeline also guards the call so a panicking hook is logged
+    /// and swallowed, never propagated into chunking.
+    pub fn set_manifest_hook(&self, hook: crate::manifest::ManifestHook) {
+        *self.manifest_hook.write().expect("lock poisoned") = Some(hook);
+    }
+
+    /// Emit one manifest event to the installed hook, if any. Never
+    /// fails, never blocks, never panics.
+    fn emit_manifest(&self, event: crate::manifest::ManifestEvent) {
+        let hook = match self.manifest_hook.read().expect("lock poisoned").clone() {
+            Some(h) => h,
+            None => return,
+        };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(event))).is_err() {
+            warn!("chunk-manifest hook panicked; event dropped (chunking unaffected)");
+        }
+    }
+
+    /// Emit the same event for every chunk ordinal in `ordinals`.
+    fn emit_manifest_all(
+        &self,
+        doc_id: &str,
+        ordinals: &[usize],
+        mk: impl Fn(String, i32) -> crate::manifest::ManifestEvent,
+    ) {
+        for &ordinal in ordinals {
+            self.emit_manifest(mk(doc_id.to_string(), ordinal as i32));
         }
     }
 
@@ -786,11 +825,42 @@ impl RagAnything {
         let mut chunk_count = 0usize;
         if !text_content.trim().is_empty() {
             let chunks = self.chunker.chunk(doc_id, &text_content);
+            let ordinals: Vec<usize> = chunks.iter().map(|c| c.ordinal).collect();
+            // Manifest (best-effort): the chunk set is now known.
+            self.emit_manifest_all(doc_id, &ordinals, |d, i| {
+                crate::manifest::ManifestEvent::Pending { doc_id: d, chunk_index: i }
+            });
             let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
-            let vectors = self.embeddings.embed(&texts).await?;
+            let vectors = match self.embeddings.embed(&texts).await {
+                Ok(v) => v,
+                Err(e) => {
+                    // Manifest: every chunk failed to embed.
+                    let msg = e.to_string();
+                    self.emit_manifest_all(doc_id, &ordinals, |d, i| {
+                        crate::manifest::ManifestEvent::Failed {
+                            doc_id: d,
+                            chunk_index: i,
+                            error: msg.clone(),
+                        }
+                    });
+                    return Err(e.into());
+                }
+            };
             if vectors.len() != chunks.len() {
                 warn!(doc_id = %doc_id, "embedding count mismatch, skipping text insert");
+                // Manifest: nothing was indexed for these chunks.
+                self.emit_manifest_all(doc_id, &ordinals, |d, i| {
+                    crate::manifest::ManifestEvent::Failed {
+                        doc_id: d,
+                        chunk_index: i,
+                        error: "embedding count mismatch".to_string(),
+                    }
+                });
             } else {
+                // Manifest: embeddings are in; indexing is underway.
+                self.emit_manifest_all(doc_id, &ordinals, |d, i| {
+                    crate::manifest::ManifestEvent::Processing { doc_id: d, chunk_index: i }
+                });
                 let mut records: Vec<ChunkRecord> = chunks
                     .iter()
                     .zip(vectors)
@@ -966,7 +1036,26 @@ impl RagAnything {
                 let mut all_records = records.clone();
                 all_records.extend(child_records);
                 all_records.extend(aux_records);
-                self.store.upsert(all_records).await?;
+                match self.store.upsert(all_records).await {
+                    Ok(()) => {
+                        // Manifest: the chunks are indexed.
+                        self.emit_manifest_all(doc_id, &ordinals, |d, i| {
+                            crate::manifest::ManifestEvent::Done { doc_id: d, chunk_index: i }
+                        });
+                    }
+                    Err(e) => {
+                        // Manifest: the upsert failed; nothing indexed.
+                        let msg = e.to_string();
+                        self.emit_manifest_all(doc_id, &ordinals, |d, i| {
+                            crate::manifest::ManifestEvent::Failed {
+                                doc_id: d,
+                                chunk_index: i,
+                                error: msg.clone(),
+                            }
+                        });
+                        return Err(e.into());
+                    }
+                }
                 // Display title for the citator self-edge guard (same
                 // fallback the registry insert below uses).
                 let ingest_source_title =

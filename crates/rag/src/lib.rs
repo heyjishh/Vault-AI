@@ -26,6 +26,7 @@ pub mod embeddings;
 pub mod graph;
 pub mod hnsw;
 pub mod llm;
+pub mod manifest;
 pub mod ocr;
 pub mod parser;
 pub mod persist;
@@ -75,6 +76,7 @@ pub use content::{ContentBlock, ModalItem, PageInterval};
 pub use embeddings::{Embeddings, MockEmbeddings, OpenAiEmbeddings};
 pub use graph::{Entity, GraphStore, InMemoryGraphStore, Relation};
 pub use llm::{DynamicLlm, LlmClient, MockLlm, OpenAiLlm};
+pub use manifest::{ManifestEvent, ManifestHook};
 pub use ocr::{CommandOcr, OcrEngine};
 pub use pipeline::{
     DocMeta, DocStatus, DocStatusRecord, DocumentInfo, ExtractedChunk, ProcessReport, RagAnything,

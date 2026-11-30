@@ -978,3 +978,50 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
     );
     Ok(out)
 }
+
+// ---------------------------------------------------------------------------
+// Chunk manifest — resume reads
+// ---------------------------------------------------------------------------
+
+/// Doc ids whose every manifest row is `done`: the resume record for
+/// full-corpus chunking. A doc counts as done only when all of its
+/// chunks are done; a doc with any pending/processing/failed row — or
+/// with no rows at all (e.g. textless/modal-only) — is NOT done and
+/// is a candidate for (re)submission. The chunking driver queries
+/// this to skip docs that are already done.
+pub async fn manifest_done_doc_ids(handle: &DbWriterHandle) -> Result<Vec<String>, String> {
+    let rows = handle
+        .query(
+            "SELECT doc_id FROM chunk_manifest GROUP BY doc_id HAVING bool_and(status = 'done')",
+            vec![],
+        )
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(row.try_get(0).map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// Per-chunk status of one document, for resume/diagnostics:
+/// `(chunk_index, status, error)`, ordered by chunk.
+pub async fn manifest_doc_status(
+    handle: &DbWriterHandle,
+    doc_id: &str,
+) -> Result<Vec<(i32, String, Option<String>)>, String> {
+    let rows = handle
+        .query(
+            "SELECT chunk_index, status, error FROM chunk_manifest WHERE doc_id = $1 ORDER BY chunk_index",
+            vec![DbParam::text(doc_id)],
+        )
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push((
+            row.try_get(0).map_err(|e| e.to_string())?,
+            row.try_get(1).map_err(|e| e.to_string())?,
+            row.try_get(2).map_err(|e| e.to_string())?,
+        ));
+    }
+    Ok(out)
+}
