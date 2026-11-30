@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { ArrowUp, Briefcase, CalendarClock, Copy, FileSearch, FolderUp, ListTree, Lock, RotateCcw, ScanSearch, ShieldAlert, Upload } from 'lucide-react'
-import { createApi, interactStream, privateVaultApi, vaultApi, type InteractDocumentResult, type InteractResponse, type InteractSource } from '../api/client'
+import { ArrowUp, Bot, Briefcase, CalendarClock, ChevronDown, Copy, FileSearch, FileText, FolderOpen, FolderPlus, ListTree, Lock, RotateCcw, ScanSearch, ShieldAlert, Sparkles, Upload, X } from 'lucide-react'
+import { createApi, interactStream, mattersApi, privateVaultApi, vaultApi, type InteractDocumentResult, type InteractResponse, type InteractSource } from '../api/client'
 import type { Citation } from '../api/types'
 import { useSession } from '../stores/session'
 import { RefineControls, useRefine } from './RefineControls'
@@ -11,7 +11,6 @@ import { ComposerLibraryButtons, promptInsert } from './PromptPicker'
 import AssistantAvatar from './AssistantAvatar'
 import { SourceModal, citeMarkdownComponents, linkifyCitations } from './SourceModal'
 import { ResponseDownload, exportCitations } from './ResponseDownload'
-import { EmptyState } from './ui'
 import {
   UploadProgressList, UPLOAD_ACCEPT, UPLOAD_FORMATS_HINT, MAX_BATCH_FILES, MAX_BATCH_FOLDERS,
   applyBatchCaps, batchLabelFor, filesFromDataTransfer,
@@ -99,11 +98,16 @@ export default function InteractPage({ matterId, go }: { matterId?: string; go?:
   const restore = useSession((s) => s.restore)
   const consumeRestore = useSession((s) => s.consumeRestore)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [fileSearch, setFileSearch] = useState('')
   // Brief-wide working set (Piece 9): in brief scope the default
   // selection is every document filed in the brief, up to the cap.
   const [briefWide, setBriefWide] = useState(true)
   // Piece 16: which sources Interact reads from.
   const [source, setSource] = useState<InteractSource>('vault')
+  const [sourceMenuOpen, setSourceMenuOpen] = useState(false)
+  const [newFolderOpen, setNewFolderOpen] = useState(false)
+  const [newFolderName, setNewFolderName] = useState('')
+  const [creatingFolder, setCreatingFolder] = useState(false)
   const [turns, setTurns] = useState<ITurn[]>([])
   const [sourceModal, setSourceModal] = useState<Citation | null>(null)
   const { data: vaultStatus } = useQuery({ queryKey: ['private-vault-status'], queryFn: privateVaultApi.status })
@@ -151,6 +155,11 @@ export default function InteractPage({ matterId, go }: { matterId?: string; go?:
     queryFn: () => vaultApi.listInMatter(effectiveMatterId!),
     enabled: !!effectiveMatterId,
   })
+  const matterDetail = useQuery({
+    queryKey: ['matter', effectiveMatterId],
+    queryFn: () => mattersApi.get(effectiveMatterId!),
+    enabled: !!effectiveMatterId,
+  })
 
   // Brief-wide derivation: whenever the shown brief (or its document
   // list) changes, the working set re-derives to the brief's first
@@ -161,7 +170,7 @@ export default function InteractPage({ matterId, go }: { matterId?: string; go?:
   const appliedWideKey = useRef<string | null>(null)
   useEffect(() => {
     // Entering a (new) brief scope resets to the brief-wide default.
-    setBriefWide(true)
+    setBriefWide(false)
     appliedWideKey.current = null
   }, [effectiveMatterId])
   const briefWideKey = effectiveMatterId && docs.data
@@ -331,7 +340,6 @@ export default function InteractPage({ matterId, go }: { matterId?: string; go?:
   selectedRef.current = selectedIds
   matterRef.current = effectiveMatterId
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const folderInputRef = useRef<HTMLInputElement>(null)
 
   const setUploads = (next: UploadItem[]) => {
     uploadsRef.current = next
@@ -405,120 +413,168 @@ export default function InteractPage({ matterId, go }: { matterId?: string; go?:
     addFiles(await filesFromDataTransfer(e.dataTransfer))
   }
 
+  const createMatterFolder = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const name = newFolderName.trim()
+    if (!effectiveMatterId || !name || creatingFolder) return
+    setCreatingFolder(true)
+    try {
+      await mattersApi.createFolder(effectiveMatterId, name)
+      await qc.invalidateQueries({ queryKey: ['matter', effectiveMatterId] })
+      await qc.invalidateQueries({ queryKey: ['matters'] })
+      setNewFolderName('')
+      setNewFolderOpen(false)
+      toast('success', `Folder “${name}” created`)
+    } catch (e) {
+      toast('error', (e as Error).message)
+    } finally {
+      setCreatingFolder(false)
+    }
+  }
+
   return (
     <div
-      className={`w-full px-6 py-8 ${dragging ? 'outline-dashed outline-2 outline-stone-400 outline-offset-[-8px]' : ''}`}
+      className={`w-full min-h-full px-4 py-5 ${dragging ? 'outline-dashed outline-2 outline-[#2ad06f] outline-offset-[-8px]' : ''}`}
       onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
       onDragLeave={() => setDragging(false)}
       onDrop={onDrop}
     >
-      <h1 className="font-display text-[2rem] tracking-tight">Intelligence</h1>
-      <p className="text-stone-500 dark:text-stone-400 mt-1.5 text-[15px]">
-        Chat with your documents the way Knowledge chats with the vault — but Intelligence reads only what you point it at:
-        this workspace's documents, your Confidential Vault, or both. Never the web, never system data.
-      </p>
+      <header className="mb-5">
+        <h1 className="font-display text-[2rem] tracking-tight flex items-center gap-2">
+          <Sparkles size={25} className="text-[#21c063]" />
+          Intelligence
+        </h1>
+        <p className="text-stone-500 dark:text-stone-400 mt-1 text-[14px]">
+          Ask questions and get insights from the documents you choose — workspace, Confidential Vault, or both.
+        </p>
+      </header>
 
-      {/* ---- Piece 16: source selector ---- */}
-      <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-6 py-5 mt-6">
-        <span className="text-[13px] text-stone-500 dark:text-stone-400 font-medium">Sources</span>
-        <div className="grid sm:grid-cols-3 gap-2.5 mt-3">
-          {SOURCES.map((s) => (
-            <button
-              key={s.id}
-              onClick={() => setSource(s.id)}
-              className={`rounded-lex border px-3.5 py-3 text-left transition-colors ${
-                source === s.id ? 'border-ink bg-stone-50 dark:bg-white/5' : 'border-stone-200 dark:border-white/10 hover:border-stone-300'
-              }`}
-            >
-              <span className="flex items-center gap-1.5 text-[13.5px] font-medium">
-                {s.id === 'private' ? <Lock size={14} /> : s.id === 'both' ? <Briefcase size={14} /> : <FileSearch size={14} />}
-                {s.label}
-                {source === s.id && <span className="ml-auto text-[11px] font-medium text-stone-400 dark:text-stone-500">Active</span>}
-              </span>
-              <span className="block text-[11.5px] text-stone-400 dark:text-stone-500 leading-snug mt-1">{s.hint}</span>
-            </button>
-          ))}
-        </div>
-        {source === 'private' && (
-          <p className="text-[12.5px] text-stone-500 dark:text-stone-400 mt-3">
-            Private mode reads only your Confidential Vault — this workspace's documents are not used, and the
-            answer is never cached or written into history.
-          </p>
-        )}
-        {privateLocked && (
-          <div className="mt-3 rounded-lex border border-amber-600/25 bg-[#fdf6e3] px-4 py-3 text-[13px] text-[#7a5b12] flex items-center gap-3 flex-wrap">
-            <span>
-              Your Confidential Vault is locked — {source === 'private' ? 'Private' : 'Both'} needs it
-              unlocked. Unlock it, or switch the source to Vault.
-            </span>
-            {go && (
+      <div className="grid grid-cols-1 xl:grid-cols-[390px_minmax(0,1fr)] gap-3 min-h-[620px]">
+        <section className="min-w-0 min-h-[520px] rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] p-4 flex flex-col">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="flex items-center gap-2 text-[16px] font-semibold">
+              <FolderOpen size={20} className="text-amber-500" />
+              Browse Files
+            </h2>
+            <div className="flex items-center gap-2">
               <button
-                onClick={() => go('private')}
-                className="ml-auto font-medium underline underline-offset-2 whitespace-nowrap"
+                type="button"
+                onClick={() => { setNewFolderName(''); setNewFolderOpen(true) }}
+                disabled={!effectiveMatterId}
+                className="inline-flex items-center gap-1.5 rounded-lex border border-stone-300 dark:border-white/10 px-2.5 py-1.5 text-[12px] font-medium hover:bg-stone-100 dark:hover:bg-white/10 disabled:opacity-40"
               >
-                Open Private Vault
+                <FolderPlus size={13} /> New Folder
               </button>
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="btn-brand inline-flex items-center gap-1.5 rounded-lex px-2.5 py-1.5 text-[12px]"
+              >
+                <Upload size={13} /> Upload File
+              </button>
+            </div>
+          </div>
+
+          <div className="relative mt-4">
+            <ScanSearch size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
+            <input
+              type="text"
+              value={fileSearch}
+              onChange={(e) => setFileSearch(e.target.value)}
+              placeholder="Search files and folders..."
+              className="w-full rounded-lex border border-stone-200 dark:border-white/10 bg-stone-50 dark:bg-white/5 pl-9 pr-3 py-2.5 text-[13px] outline-none focus:border-[#21c063]"
+            />
+          </div>
+
+          {effectiveMatterId && docs.data && (
+            <div className="mt-3 rounded-lex border border-stone-200 dark:border-white/10 bg-stone-50 dark:bg-white/5 px-3 py-2.5">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={briefWide}
+                  onChange={(e) => {
+                    const checked = e.target.checked
+                    setBriefWide(checked)
+
+                    if (checked) {
+                  appliedWideKey.current = null
+                    } else {
+                  appliedWideKey.current = briefWideKey
+                    setSelectedIds([])
+                   }
+             }}
+                  className="accent-[#21c063] mt-0.5"
+                />
+                <span className="min-w-0">
+                  <span className="text-[13px] font-medium">All documents in this workspace ({docs.data.length})</span>
+                  {docs.data.length > MAX_INTERACT_DOCS && (
+                    <span className="block text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                      Only the first {MAX_INTERACT_DOCS} of {docs.data.length} can be analysed at once.
+                    </span>
+                  )}
+                  <span className="block text-[11px] text-stone-400 dark:text-stone-500 mt-0.5">
+                    {briefWide ? 'Untick a file below to narrow the selection.' : 'Select to include the whole workspace.'}
+                  </span>
+                </span>
+              </label>
+            </div>
+          )}
+
+          <div className="mt-4 flex items-center justify-between text-[12px]">
+            <span className="flex items-center gap-2 font-medium text-stone-600 dark:text-stone-300">
+              <FileText size={15} /> My Documents ({docs.data?.length ?? 0})
+            </span>
+            <span className="text-stone-400 dark:text-stone-500">{selectedIds.length}/{MAX_INTERACT_DOCS} selected</span>
+          </div>
+
+          <div className="mt-2 flex-1 min-h-[150px] overflow-y-auto border-y border-stone-200 dark:border-white/10 divide-y divide-stone-100 dark:divide-white/10">
+            {matterDetail.data && (
+              <div className="px-2.5 py-2.5">
+                <p className="flex items-center gap-2 text-[12px] font-medium text-stone-600 dark:text-stone-300">
+                  <FolderOpen size={14} /> Folders ({matterDetail.data.folders.length})
+                </p>
+                {matterDetail.data.folders
+                  .filter((folder) => folder.name.toLowerCase().includes(fileSearch.trim().toLowerCase()))
+                  .map((folder) => (
+                    <div key={folder.id} className="mt-1 flex items-center gap-2 rounded-lex px-2 py-2 text-[13px] text-stone-600 dark:text-stone-300">
+                      <FolderOpen size={14} className="text-amber-500" />
+                      <span className="truncate">{folder.name}</span>
+                    </div>
+                  ))}
+              </div>
+            )}
+            {(docs.data ?? [])
+              .filter((d) => d.title.toLowerCase().includes(fileSearch.trim().toLowerCase()))
+              .map((d) => (
+                <label key={d.id} className="flex items-center gap-3 px-2.5 py-3 cursor-pointer hover:bg-stone-50 dark:hover:bg-white/5">
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.includes(d.id)}
+                    onChange={() => toggleDoc(d.id)}
+                    className="accent-[#21c063]"
+                  />
+                  <FileText size={15} className="shrink-0 text-stone-400" />
+                  <span className="text-[13px] flex-1 min-w-0 truncate">{d.title}</span>
+                  <span className="text-[11px] text-stone-400 dark:text-stone-500 whitespace-nowrap">{d.chunks} chunks</span>
+                </label>
+              ))}
+            {!effectiveMatterId && (
+              <p className="px-3 py-3 text-[13px] text-stone-500 dark:text-stone-400">
+                No workspace is active — choose one in the “Working in” switcher.
+              </p>
+            )}
+            {effectiveMatterId && docs.isPending && (
+              <p className="px-3 py-3 text-[13px] text-stone-400">Loading documents…</p>
+            )}
+            {docs.data && docs.data.length === 0 && (
+              <p className="px-3 py-3 text-[13px] text-stone-500 dark:text-stone-400">
+                No documents in this workspace yet. Upload files or add them from the workspace page.
+              </p>
+            )}
+            {docs.data && docs.data.length > 0 && docs.data.filter((d) => d.title.toLowerCase().includes(fileSearch.trim().toLowerCase())).length === 0 && (
+              <p className="px-3 py-3 text-[13px] text-stone-500 dark:text-stone-400">No matching files.</p>
             )}
           </div>
-        )}
-      </div>
 
-      {source !== 'private' && (
-      <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-6 py-5 mt-5">
-        <div className="flex items-baseline justify-between gap-3 flex-wrap">
-          <span className="text-[13px] text-stone-500 dark:text-stone-400 font-medium">
-            Documents — {selectedIds.length} selected (max {MAX_INTERACT_DOCS})
-            {effectiveMatterId && briefWide ? ' · all of this workspace' : ''}
-          </span>
-        </div>
-        {effectiveMatterId && docs.data && (
-          <div className="mt-3 rounded-lex border border-stone-200 dark:border-white/10 bg-stone-50 dark:bg-white/5 px-3 py-2.5">
-            <label className="flex items-start gap-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={briefWide}
-                onChange={(e) => {
-                  setBriefWide(e.target.checked)
-                  if (e.target.checked) appliedWideKey.current = null
-                }}
-                className="accent-stone-800 mt-0.5"
-              />
-              <span>
-                <span className="text-[13.5px] font-medium">
-                  All documents in this workspace ({docs.data.length})
-                </span>
-                {docs.data.length > MAX_INTERACT_DOCS && (
-                  <span className="block text-[12px] text-amber-700 mt-0.5">
-                    Intelligence covers the first {MAX_INTERACT_DOCS} of {docs.data.length} —{' '}
-                    {docs.data.length - MAX_INTERACT_DOCS} document
-                    {docs.data.length - MAX_INTERACT_DOCS === 1 ? ' is' : 's are'} not covered.
-                  </span>
-                )}
-                <span className="block text-[12px] text-stone-400 dark:text-stone-500 mt-0.5">
-                  {briefWide
-                    ? 'Intelligence works across the whole workspace. Untick any document below to narrow the set manually.'
-                    : 'Manual selection — tick this to return to the whole workspace.'}
-                </span>
-              </span>
-            </label>
-          </div>
-        )}
-        <div className="flex items-center gap-2 mt-4 flex-wrap">
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lex border border-stone-300 dark:border-white/10 px-3 py-1.5 text-[13px] font-medium hover:bg-stone-100 dark:hover:bg-white/10"
-          >
-            <Upload size={14} /> Upload files
-          </button>
-          <button
-            onClick={() => folderInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lex border border-stone-300 dark:border-white/10 px-3 py-1.5 text-[13px] font-medium hover:bg-stone-100 dark:hover:bg-white/10"
-          >
-            <FolderUp size={14} /> Upload folder
-          </button>
-          <span className="text-[12.5px] text-stone-400 dark:text-stone-500">
-            or drop files/folders anywhere here — up to {MAX_BATCH_FILES} files and {MAX_BATCH_FOLDERS} folders per batch; uploads file into this workspace and are selected automatically · {UPLOAD_FORMATS_HINT}
-          </span>
           <input
             ref={fileInputRef}
             type="file"
@@ -531,162 +587,269 @@ export default function InteractPage({ matterId, go }: { matterId?: string; go?:
               addFiles(files)
             }}
           />
-          <input
-            ref={folderInputRef}
-            type="file"
-            accept={UPLOAD_ACCEPT}
-            className="hidden"
-            {...({ webkitdirectory: '' } as Record<string, string>)}
-            onChange={(e) => {
-              const files = Array.from(e.target.files ?? []).map((file) => ({
-                file,
-                relPath: file.webkitRelativePath || '',
-              }))
-              e.target.value = ''
-              addFiles(files)
-            }}
-          />
-        </div>
-        {uploads.length > 0 && (
-          <UploadProgressList
-            headerLabel={batchLabel ?? undefined}
-            items={uploads.map((u) => ({
-              key: u.key,
-              name: u.relPath || u.file.name,
-              status: u.status,
-              progress: u.progress,
-              error: u.error,
-              note: u.note,
-              startedAt: u.startedAt,
-            }))}
-            onClear={() => { setUploads([]); setBatchLabel(null) }}
-            onRetry={(key) => {
-              patchUpload(key, { status: 'queued', error: undefined, progress: null })
-              void processQueue()
-            }}
-            onDismiss={(key) => setUploads(uploadsRef.current.filter((u) => u.key !== key))}
-          />
-        )}
-        <div className="mt-2.5 max-h-64 overflow-y-auto rounded-lex border border-stone-200 dark:border-white/10 divide-y divide-stone-100 dark:divide-white/10">
-          {(docs.data ?? []).map((d) => (
-            <label key={d.id} className="flex items-center gap-3 px-3 py-2.5 cursor-pointer hover:bg-stone-50">
-              <input
-                type="checkbox"
-                checked={selectedIds.includes(d.id)}
-                onChange={() => toggleDoc(d.id)}
-                className="accent-stone-800"
+          {uploads.length > 0 && (
+            <div className="mt-3 max-h-40 overflow-y-auto">
+              <UploadProgressList
+                headerLabel={batchLabel ?? undefined}
+                items={uploads.map((u) => ({
+                  key: u.key,
+                  name: u.relPath || u.file.name,
+                  status: u.status,
+                  progress: u.progress,
+                  error: u.error,
+                  note: u.note,
+                  startedAt: u.startedAt,
+                }))}
+                onClear={() => { setUploads([]); setBatchLabel(null) }}
+                onRetry={(key) => {
+                  patchUpload(key, { status: 'queued', error: undefined, progress: null })
+                  void processQueue()
+                }}
+                onDismiss={(key) => setUploads(uploadsRef.current.filter((u) => u.key !== key))}
               />
-              <span className="text-[14px] flex-1">{d.title}</span>
-              <span className="text-[12px] text-stone-400 dark:text-stone-500">{d.chunks} chunks</span>
-            </label>
-          ))}
-          {!effectiveMatterId && (
-            <p className="px-3 py-2.5 text-[13.5px] text-stone-500 dark:text-stone-400">
-              No workspace is active yet — pick one in the “Working in” switcher.
-            </p>
+            </div>
           )}
-          {effectiveMatterId && docs.isPending && <p className="px-3 py-2.5 text-[13.5px] text-stone-400 dark:text-stone-500">Loading documents…</p>}
-          {docs.data && docs.data.length === 0 && (
-            <p className="px-3 py-2.5 text-[13.5px] text-stone-500 dark:text-stone-400">
-              No documents are filed in this workspace yet — upload above, or file documents from the workspace page.
-            </p>
-          )}
-        </div>
-      </div>
-      )}
+          <p className="mt-3 text-[10.5px] leading-relaxed text-stone-400 dark:text-stone-500">
+            Drop files or folders here to upload · up to {MAX_BATCH_FILES} files and {MAX_BATCH_FOLDERS} folders · {UPLOAD_FORMATS_HINT}
+          </p>
+        </section>
 
-      {/* ---- Thread (Ask-style) ---- */}
-      <div className="mt-8">
-        {turns.map((turn) => (
-          <TurnView
-            key={turn.id}
-            turn={turn}
-            onRetry={() => {
-              const fresh: ITurn = { ...turn, status: 'pending', error: null, output: '', startedAt: Date.now() }
-              setTurns((ts) => ts.map((t) => (t.id === turn.id ? fresh : t)))
-              void executeTurn(fresh)
-            }}
-            onCite={(c) => setSourceModal(c)}
-            retryDisabled={busy}
-          />
-        ))}
-      </div>
-
-      {/* ---- Document actions ---- */}
-      {source === 'private' ? (
-        <p className="text-[13px] text-stone-500 dark:text-stone-400 rounded-lex border border-stone-200 dark:border-white/10 bg-stone-50 dark:bg-white/5 px-4 py-3">
-          Actions need Vault documents — switch source to Vault or Both to summarise, build a chronology,
-          map clauses or run a risk review. In Both, actions apply to the vault documents only.
-        </p>
-      ) : (
-        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-          {ACTION_BUTTONS.map((a) => (
-            <button
-              key={a.id}
-              disabled={busy || !hasSelection}
-              onClick={() => startTurn(a.id, null, source, [...selectedIds])}
-              className="rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-3.5 py-3 text-left hover:border-ink disabled:opacity-40 transition-colors"
-            >
-              <a.icon size={16} className="text-stone-500 dark:text-stone-400" />
-              <p className="text-[13.5px] font-medium mt-1.5">{a.label}</p>
-              <p className="text-[11.5px] text-stone-400 dark:text-stone-500 leading-snug">{a.hint}</p>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {/* ---- Composer (Ask-style) ---- */}
-      <div className="running-border mt-5 rounded-lex-lg border border-stone-300 dark:border-white/10 bg-white dark:bg-[#0a1a12]">
-        <textarea
-          id="interact-input"
-          value={question}
-          onChange={(e) => setQuestion(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat() } }}
-          placeholder={
-            source === 'private'
-              ? 'Ask your Confidential Vault… e.g. What was the escrow amount?'
-              : 'Ask the documents… e.g. What is the notice period, and who can terminate?'
-          }
-          rows={3}
-          className="w-full resize-none px-4 pt-4 pb-2 text-[15px] outline-none placeholder:text-stone-400 bg-transparent rounded-t-lex-lg"
-        />
-        <div className="flex items-center justify-between px-3 pb-3">
-          <div className="flex items-center gap-2">
-            <ComposerLibraryButtons withTemplates onPick={promptInsert(question, setQuestion, 'interact-input')} />
-            <span className="inline-flex items-center gap-1.5 rounded-lex bg-ink text-ivory px-2.5 py-1 text-[12px]">
-              {source === 'private' ? <Lock size={13} /> : source === 'both' ? <Briefcase size={13} /> : <FileSearch size={13} />}
-              {SOURCES.find((s) => s.id === source)?.label}
-            </span>
-            <RefineControls ctl={refineCtl} disabled={!question.trim()} />
+        <section className="min-w-0 min-h-[520px] rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] p-4 flex flex-col">
+          <div className="flex items-center gap-3">
+            <Bot size={28} className="text-[#21c063]" />
+            <div>
+              <h2 className="text-[16px] font-semibold">Intelligence</h2>
+              <p className="text-[11px] text-stone-500 dark:text-stone-400">Ask questions, get insights, and work with your documents</p>
+            </div>
           </div>
-          <button
-            onClick={sendChat}
-            disabled={chatBlocked}
-            className="btn-brand w-8 h-8 rounded-lex text-ivory flex items-center justify-center disabled:opacity-40 transition-colors"
-            title="Send (Enter)"
-          >
-            <ArrowUp size={16} />
-          </button>
-        </div>
-        <div className="border-t border-stone-200 dark:border-white/10 bg-stone-100/60 dark:bg-white/5 px-3 py-2 flex rounded-b-lex-lg">
-          <span className="text-[11px] text-stone-400 dark:text-stone-500 self-center">
-            {source === 'private'
-              ? 'Private answers are never cached or saved to history'
-              : source === 'both'
-                ? 'Citations are labelled [doc:N] for documents and [private:N] for your Confidential Vault'
-                : 'Answers cite the selected documents as [doc:N]'}
-          </span>
-          <span className="ml-auto hidden sm:block text-[11px] text-stone-400 dark:text-stone-500 self-center">Enter to ask · Shift+Enter for a new line</span>
-        </div>
+          {privateLocked && (
+            <div className="mt-3 flex items-center gap-2 rounded-lex border border-amber-600/25 bg-[#fdf6e3] dark:bg-amber-950/30 px-3 py-2 text-[11px] text-[#7a5b12] dark:text-amber-200">
+              <Lock size={13} className="shrink-0" />
+              <span>Your Confidential Vault is locked — unlock it or switch the source to Vault.</span>
+              {go && <button onClick={() => go('private')} className="ml-auto font-semibold underline whitespace-nowrap">Open Private Vault</button>}
+            </div>
+          )}
+
+          <div className="flex-1 min-h-[180px] mt-3 overflow-y-auto">
+            {turns.length === 0 ? (
+              <div className="h-full min-h-[220px] flex flex-col items-center justify-center text-center px-4 py-8">
+                <div className="relative mb-5 flex items-center justify-center">
+                  <div className="absolute h-20 w-52 rounded-full border border-[#21c063]/25 rotate-[-8deg]" />
+                  <div className="absolute h-16 w-44 rounded-full border border-[#21c063]/30 rotate-[8deg]" />
+                  <div className="relative flex items-center gap-0 text-[#6ee7a4]">
+                    <FileText size={56} strokeWidth={1.4} className="drop-shadow-[0_0_16px_rgba(33,192,99,0.35)]" />
+                    <span className="-ml-3 -mb-5 rounded-xl border border-[#21c063]/50 bg-[#0a1a12] p-2 text-[#2ad06f]">
+                      <Bot size={27} strokeWidth={1.6} />
+                    </span>
+                  </div>
+                  <Sparkles size={14} className="absolute -left-7 top-2 text-amber-400" />
+                  <Sparkles size={12} className="absolute -right-7 bottom-1 text-[#21c063]" />
+                </div>
+                <h3 className="font-display text-[21px] leading-tight tracking-tight">
+                  {source === 'private' ? 'What would you like to ask your Confidential Vault?' : 'What would you like to ask your documents?'}
+                </h3>
+                <p className="mt-2 max-w-md text-[13px] text-stone-500 dark:text-stone-400">
+                  {source === 'private'
+                    ? 'Only your private documents are read — nothing from this workspace.'
+                    : hasSelection
+                      ? `${selectedIds.length} document${selectedIds.length === 1 ? '' : 's'} selected and ready to explore.`
+                      : 'Select documents on the left, or ask across your Confidential Vault.'}
+                </p>
+              </div>
+            ) : (
+              <div className="py-4">
+                {turns.map((turn) => (
+                  <TurnView
+                    key={turn.id}
+                    turn={turn}
+                    onRetry={() => {
+                      const fresh: ITurn = { ...turn, status: 'pending', error: null, output: '', startedAt: Date.now() }
+                      setTurns((ts) => ts.map((t) => (t.id === turn.id ? fresh : t)))
+                      void executeTurn(fresh)
+                    }}
+                    onCite={(c) => setSourceModal(c)}
+                    retryDisabled={busy}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {source === 'private' && (
+            <p className="mb-3 rounded-lex border border-stone-200 dark:border-white/10 bg-stone-50 dark:bg-white/5 px-3 py-2 text-[11px] text-stone-500 dark:text-stone-400">
+              Private answers are never cached or saved to history.
+            </p>
+          )}
+
+          <div className="relative running-border mt-2 rounded-lex-lg border border-stone-300 dark:border-white/10 bg-white dark:bg-[#0a1a12]">
+            <textarea
+              id="interact-input"
+              value={question}
+              onChange={(e) => {
+                setQuestion(e.target.value)
+                e.currentTarget.style.height = 'auto'
+                e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`
+              }}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat() } }}
+              placeholder={
+                source === 'private'
+                  ? 'Ask your Confidential Vault… e.g. What was the escrow amount?'
+                  : 'Ask a question or describe a task across your documents…'
+              }
+              rows={2}
+              style={{ minHeight: '64px', maxHeight: '600px', overflowY: 'auto' }}
+              className="w-full resize-none px-4 pt-3 pb-2 text-[14px] outline-none placeholder:text-stone-400 bg-transparent rounded-t-lex-lg"
+            />
+            <div className="flex items-center justify-between gap-2 px-3 pb-3">
+              <div className="flex items-center gap-2">
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setSourceMenuOpen((open) => !open)}
+                    aria-expanded={sourceMenuOpen}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 dark:border-white/10 px-2.5 py-1.5 text-[11px] text-stone-600 dark:text-stone-300 hover:border-stone-400"
+                  >
+                    {source === 'private' ? <Lock size={13} /> : source === 'both' ? <Briefcase size={13} /> : <FileSearch size={13} />}
+                    {SOURCES.find((s) => s.id === source)?.label}
+                    <ChevronDown size={12} />
+                  </button>
+                  {sourceMenuOpen && (
+                    <div className="absolute bottom-full left-0 z-20 mb-2 w-64 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] p-1.5 shadow-lex-md">
+                      {SOURCES.map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => { setSource(s.id); setSourceMenuOpen(false) }}
+                          className={`w-full rounded-lex px-2.5 py-2 text-left ${source === s.id ? 'bg-[#21c063]/10 text-ink dark:text-white' : 'hover:bg-stone-50 dark:hover:bg-white/5'}`}
+                        >
+                          <span className="flex items-center gap-2 text-[12px] font-medium">
+                            {s.id === 'private' ? <Lock size={13} /> : s.id === 'both' ? <Briefcase size={13} /> : <FileSearch size={13} />}
+                            {s.label}
+                            {source === s.id && <span className="ml-auto text-[10px] text-[#168447]">Active</span>}
+                          </span>
+                          <span className="block pl-5 text-[10px] text-stone-400 dark:text-stone-500">{s.hint}</span>
+                        </button>
+                      ))}
+                      {source === 'private' && (
+                        <p className="px-2.5 py-2 text-[10px] leading-relaxed text-stone-500 dark:text-stone-400">
+                          Workspace files are excluded, and private answers are not saved to history.
+                        </p>
+                      )}
+                      {privateLocked && (
+                        <div className="m-1 rounded-lex bg-[#fdf6e3] dark:bg-amber-950/30 px-2.5 py-2 text-[10px] text-[#7a5b12] dark:text-amber-200">
+                          <span>Your Confidential Vault is locked.</span>
+                          {go && <button onClick={() => go('private')} className="ml-1 font-semibold underline">Open Private Vault</button>}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <ComposerLibraryButtons withTemplates onPick={promptInsert(question, setQuestion, 'interact-input')} />
+                <RefineControls ctl={refineCtl} disabled={!question.trim()} />
+              </div>
+              <button
+                onClick={sendChat}
+                disabled={chatBlocked}
+                className="btn-brand inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[12px] disabled:opacity-40"
+                title="Send (Enter)"
+              >
+                Interact <ArrowUp size={15} />
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-5">
+            {source === 'private' ? (
+              <p className="text-[12px] text-stone-500 dark:text-stone-400">
+                Actions need workspace documents — switch to Vault or Both to run a document review.
+              </p>
+            ) : (
+              <>
+                <div className="flex items-center gap-2 text-[11px] text-stone-500 dark:text-stone-400">
+                  <span className="h-px flex-1 bg-stone-200 dark:bg-white/10" />
+                  <span className="inline-flex items-center gap-1.5">Prompts <ChevronDown size={12} /></span>
+                  <span className="h-px flex-1 bg-stone-200 dark:bg-white/10" />
+                </div>
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {ACTION_BUTTONS.map((a) => (
+                    <button
+                      key={a.id}
+                      disabled={busy || !hasSelection}
+                      onClick={() => startTurn(a.id, null, source, [...selectedIds])}
+                      title={a.hint}
+                      className="rounded-full border border-stone-200 dark:border-white/10 bg-stone-50 dark:bg-white/5 px-3 py-1.5 text-[11px] text-stone-600 dark:text-stone-300 hover:border-[#21c063] hover:text-[#168447] disabled:opacity-40"
+                    >
+                      {a.label}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        </section>
       </div>
 
-      {turns.length === 0 && source !== 'private' && !hasSelection && (
-        <div className="mt-5"><EmptyState title="Pick a document to begin" hint="Intelligence reads the documents themselves — not the whole corpus." /></div>
+      {newFolderOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          onClick={() => { if (!creatingFolder) setNewFolderOpen(false) }}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-folder-title"
+            onSubmit={createMatterFolder}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] p-5 shadow-lex-md"
+          >
+            <div className="flex items-center gap-2">
+              <FolderPlus size={18} className="text-[#21c063]" />
+              <h2 id="create-folder-title" className="font-display text-lg">Create a new folder</h2>
+              <button
+                type="button"
+                onClick={() => setNewFolderOpen(false)}
+                disabled={creatingFolder}
+                aria-label="Close dialog"
+                className="ml-auto rounded-lex p-1 text-stone-500 hover:bg-stone-100 dark:hover:bg-white/10 disabled:opacity-40"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <p className="mt-1 text-[12px] text-stone-500 dark:text-stone-400">
+              This folder will be created in {matterDetail.data?.title ?? 'the current workspace'}.
+            </p>
+            <label htmlFor="new-matter-folder-name" className="mt-4 block text-[12px] font-medium">
+              Folder name
+            </label>
+            <input
+              id="new-matter-folder-name"
+              autoFocus
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              placeholder="e.g. Contracts"
+              maxLength={100}
+              className="mt-1.5 w-full rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-white/5 px-3 py-2.5 text-[13px] outline-none focus:border-[#21c063]"
+            />
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNewFolderOpen(false)}
+                disabled={creatingFolder}
+                className="rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[12px] font-medium hover:bg-stone-50 dark:hover:bg-white/5 disabled:opacity-40"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creatingFolder || !newFolderName.trim()}
+                className="btn-brand rounded-lex px-3.5 py-2 text-[12px] disabled:opacity-40"
+              >
+                {creatingFolder ? 'Creating…' : 'Create Folder'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
-      {turns.length === 0 && source === 'private' && (
-        <div className="mt-5"><EmptyState title="Ask your Confidential Vault" hint="Only your private documents are read — nothing from this workspace, nothing cached, nothing saved to history." /></div>
-      )}
-
       {sourceModal && <SourceModal citation={sourceModal} onClose={() => setSourceModal(null)} go={go} />}
     </div>
   )

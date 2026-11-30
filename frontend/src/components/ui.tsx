@@ -57,7 +57,7 @@ export function ConfirmDialog({
      until the user types DELETE, so a permanent delete can never
      happen on a stray click. */
   const [typed, setTyped] = useState('')
-  const armed = typed.trim() === 'DELETE'
+  const armed = typed.trim().toUpperCase() === 'DELETE'
   return createPortal(
     <div
       className="fixed inset-0 z-[80] bg-ink/40 flex items-center justify-center p-4"

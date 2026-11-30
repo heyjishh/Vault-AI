@@ -1,4 +1,5 @@
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios'
+import { adminDemoMode, attachAdminDemoAdapter } from './demo'
 
 // Token keys intentionally match the user app so one login serves both interfaces.
 const ACCESS_KEY = 'jurisvault.access'
@@ -116,6 +117,7 @@ export interface GoldenRunResult {
 }
 
 export const api = axios.create({ baseURL: '/api/v1' })
+if (adminDemoMode) attachAdminDemoAdapter(api)
 
 api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   const t = tokens.access

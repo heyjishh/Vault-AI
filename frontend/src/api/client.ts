@@ -8,6 +8,9 @@ import type {
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
   AlertCheckResult, WatchView,
 } from './types'
+import {
+  attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
+} from './demo'
 
 const ACCESS_KEY = 'jurisvault.access'
 const REFRESH_KEY = 'jurisvault.refresh'
@@ -26,6 +29,7 @@ export const tokens = {
 }
 
 export const api = axios.create({ baseURL: '/api/v1' })
+if (demoMode) attachDemoAdapter(api)
 
 api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   const t = tokens.access
@@ -698,6 +702,17 @@ export const privateVaultApi = {
       throw new Error(err(e))
     }
   },
+  async importConnectorFile(provider: string, file: RemoteFile): Promise<PrivateDocMeta> {
+    try {
+      const r = await api.post<PrivateDocMeta>(`/private-vault/connectors/${provider}/import`, {
+        file_id: file.id,
+        name: file.name,
+        mime_type: file.mime_type ?? undefined,
+        size: file.size ?? undefined,
+      })
+      return unwrapStreamed(r.data)
+    } catch (e) { throw new Error(err(e)) }
+  },
   async remove(id: string): Promise<void> {
     try { await api.delete(`/private-vault/documents/${id}`) }
     catch (e) { throw new Error(err(e)) }
@@ -715,6 +730,12 @@ export const mattersApi = {
   },
   async get(id: string): Promise<MatterDetail> {
     const r = await api.get<MatterDetail>(`/matters/${id}`); return r.data
+  },
+  async createFolder(id: string, name: string): Promise<Matter> {
+    try {
+      const r = await api.post<Matter>(`/matters/${id}/folders`, { name })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
   },
   async update(id: string, patch: Partial<Pick<Matter, 'title' | 'client' | 'kind' | 'status' | 'notes'>> & { space_id?: string }): Promise<Matter> {
     try {
@@ -954,7 +975,8 @@ export const connectorsApi = {
   async importFile(provider: string, file: RemoteFile, matter_id?: string): Promise<{ doc_id: string | null; chunks: number }> {
     try {
       const r = await api.post<{ doc_id: string | null; chunks: number }>(`/connectors/${provider}/import`, {
-        file_id: file.id, name: file.name, mime_type: file.mime_type ?? undefined, matter_id,
+        file_id: file.id, name: file.name, mime_type: file.mime_type ?? undefined,
+        size: file.size ?? undefined, matter_id,
       })
       return r.data
     } catch (e) { throw new Error(err(e)) }
@@ -980,6 +1002,7 @@ export async function queryStream(
   handlers: StreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
+  if (demoMode) return simulateQueryStream(payload, handlers, signal)
   async function attempt(isRetry: boolean): Promise<void> {
     const res = await fetch('/api/v1/knowledge/query/stream', {
       method: 'POST',
@@ -1067,6 +1090,7 @@ export async function interactStream(
   handlers: InteractStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
+  if (demoMode) return simulateInteractStream(payload, handlers, signal)
   async function attempt(isRetry: boolean): Promise<void> {
     const res = await fetch('/api/v1/knowledge/interact/stream', {
       method: 'POST',
@@ -1161,6 +1185,7 @@ export async function agentChatStream(
   handlers: AgentChatStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
+  if (demoMode) return simulateAgentChatStream(payload, handlers, signal)
   async function attempt(isRetry: boolean): Promise<void> {
     const res = await fetch('/api/v1/agent/chat/stream', {
       method: 'POST',

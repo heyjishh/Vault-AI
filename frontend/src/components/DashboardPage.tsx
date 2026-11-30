@@ -7,7 +7,6 @@ import { dashboardApi, mattersApi, type ActivityEvent } from '../api/client'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import type { View } from './AppShell'
-import AssistantAvatar from './AssistantAvatar'
 import { ConfirmDialog, DateChips, dateInRange, EmptyState, Pager, Spinner, usePagination, type DateRange } from './ui'
 
 const KIND_META: Record<string, { label: string; icon: React.ElementType; view: View }> = {
@@ -286,99 +285,102 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
         {/* The avatar is centred against the text column — pinned
             to the top it left an odd empty well beneath it (JISHAN,
             1 Nov, Piece 67). */}
-        <div className="relative flex items-center gap-5">
-          <AssistantAvatar size={76} />
-          <div className="min-w-0 flex-1">
-            <div className="h-[2px] w-[44px] bg-bronze mb-3" />
-            <h1 className="font-display text-[30px] leading-tight tracking-tight">
-              {greeting()}, {firstName}! 👋
-            </h1>
-            <p className="text-stone-500 dark:text-stone-400 mt-1 text-[14.5px] max-w-2xl">
-              I'm <span className="font-semibold text-ink dark:text-[#f4f2ee]">Clause</span>, your intelligent legal research companion.
-            </p>
-            <p className="text-stone-500 dark:text-stone-400 mt-1.5 text-[14.5px] max-w-2xl">
-              From case laws and legal precedents to workspaces, documents, and your research vault — I'm here to help you find answers, uncover insights, and navigate complex legal questions with ease.
-            </p>
-            <p className="text-ink dark:text-[#f4f2ee] mt-2 text-[14.5px] font-medium max-w-2xl">
-              Every question deserves a well-researched answer. Every answer deserves a citation.
-            </p>
-            <form
-              className="running-border mt-4 flex items-center gap-2 rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] pl-4 pr-1.5 py-1.5 transition-colors"
-              onSubmit={(e) => { e.preventDefault(); askNow(heroQ) }}
-            >
-              <Sparkles size={15} className="text-stone-400 dark:text-stone-500 shrink-0" />
-              <input
-                value={heroQ}
-                onChange={(e) => setHeroQ(e.target.value)}
-                placeholder="Ask Clause anything…"
-                className="flex-1 min-w-0 bg-transparent outline-none text-[14.5px] placeholder:text-stone-400"
-              />
-              <button
-                type="submit"
-                disabled={!heroQ.trim()}
-                className="btn-brand w-8 h-8 rounded-lex text-ivory flex items-center justify-center disabled:opacity-40 transition-colors shrink-0"
-                title="Ask Clause"
-              >
-                <ArrowUp size={15} />
-              </button>
-            </form>
-            <div className="mt-3 flex flex-wrap gap-1.5">
-              {SUGGESTIONS.map((s) => (
-                <button
-                  key={s}
-                  onClick={() => askNow(s)}
-                  className="rounded-lex border border-stone-200 dark:border-white/10 bg-white/70 dark:bg-white/10 px-3 py-1.5 text-[12px] text-stone-500 dark:text-stone-400 hover:text-ink hover:border-stone-300 transition-colors"
-                >
-                  {s}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
+<div className="relative grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-6 items-start">
+  {/* Left: Clause greeting */}
+  <div className="min-w-0">
+    <div className="h-[2px] w-[44px] bg-bronze mb-3" />
+    <h1 className="font-display text-[30px] leading-tight tracking-tight">
+      {greeting()}, {firstName}! 👋
+    </h1>
+    <p className="text-stone-500 dark:text-stone-400 mt-1 text-[14.5px] max-w-2xl">
+      I'm <span className="font-semibold text-ink dark:text-[#f4f2ee]">Clause</span>, your intelligent legal research companion.
+    </p>
+    <p className="text-stone-500 dark:text-stone-400 mt-1.5 text-[14.5px] max-w-2xl">
+      From case laws and legal precedents to workspaces, documents, and your research vault — I'm here to help you find answers, uncover insights, and navigate complex legal questions with ease.
+    </p>
+    <p className="text-ink dark:text-[#f4f2ee] mt-2 text-[14.5px] font-medium max-w-2xl">
+      Every question deserves a well-researched answer. Every answer deserves a citation.
+    </p>
+    <form
+      className="running-border mt-4 flex items-center gap-2 rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] pl-4 pr-1.5 py-1.5 transition-colors"
+      onSubmit={(e) => { e.preventDefault(); askNow(heroQ) }}
+    >
+      <Sparkles size={15} className="text-stone-400 dark:text-stone-500 shrink-0" />
+      <input
+        value={heroQ}
+        onChange={(e) => setHeroQ(e.target.value)}
+        placeholder="Ask Clause anything…"
+        className="flex-1 min-w-0 bg-transparent outline-none text-[14.5px] placeholder:text-stone-400"
+      />
+      <button
+        type="submit"
+        disabled={!heroQ.trim()}
+        className="btn-brand w-8 h-8 rounded-lex text-ivory flex items-center justify-center disabled:opacity-40 transition-colors shrink-0"
+        title="Ask Clause"
+      >
+        <ArrowUp size={15} />
+      </button>
+    </form>
+    <div className="mt-3 flex flex-wrap gap-1.5">
+      {SUGGESTIONS.map((s) => (
+        <button
+          key={s}
+          onClick={() => askNow(s)}
+          className="rounded-lex border border-stone-200 dark:border-white/10 bg-white/70 dark:bg-white/10 px-3 py-1.5 text-[12px] text-stone-500 dark:text-stone-400 hover:text-ink hover:border-stone-300 transition-colors"
+        >
+          {s}
+        </button>
+      ))}
+    </div>
+  </div>
 
-      {/* ——— Subscription & activity ——— */}
-      <div className="grid lg:grid-cols-5 gap-4 mt-5">
-        <div className="lg:col-span-3 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-6 py-5 flex items-center gap-6">
-          <UsageRing pct={pct} />
-          <div className="min-w-0">
-            <p className="flex items-center gap-2">
-              <span className="text-[13px] text-stone-500 dark:text-stone-400 font-medium">Subscription</span>
-              <span className="text-[12px] text-stone-500 dark:text-stone-400">{d.plan_name}</span>
-            </p>
-            <p className="text-[26px] font-medium tabular-nums leading-tight mt-1.5">
-              {remaining.toLocaleString('en-IN')} <span className="text-[16px] font-normal text-stone-500 dark:text-stone-400">tokens left</span>
-            </p>
-            <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-0.5">
-              {d.tokens_used.toLocaleString('en-IN')} of {d.token_quota.toLocaleString('en-IN')} used · renews {fmtDate(d.period_end)}
-            </p>
-            <button
-              onClick={() => go('plans')}
-              className="btn-brand mt-3 inline-flex items-center gap-1.5 rounded-lex text-ivory px-4 py-2 text-[13px] font-medium transition-colors"
-            >
-              {isFree ? 'Upgrade your plan' : 'Manage subscription'} <ArrowRight size={13} />
-            </button>
-          </div>
-        </div>
-        <div className="lg:col-span-2 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-6 py-5">
-          <p className="text-[13px] text-stone-500 dark:text-stone-400 font-medium">This period with Clause</p>
-          <div className="grid grid-cols-2 gap-x-4 gap-y-4 mt-4">
-            {[
-              { n: d.counts.queries, label: 'questions answered' },
-              { n: d.counts.researches, label: 'research reports' },
-              { n: d.counts.drafts, label: 'drafts created' },
-              { n: d.counts.workflows, label: 'agent runs' },
-            ].map((s) => (
-              <div key={s.label}>
-                <p className="text-[24px] font-medium tabular-nums leading-none">{s.n}</p>
-                <p className="text-[12px] text-stone-500 dark:text-stone-400 mt-1">{s.label}</p>
-              </div>
-            ))}
-          </div>
-        </div>
+  {/* Right: Subscription and usage statistics */}
+  <div className="px-2 py-2">
+    <div className="flex items-center gap-5">
+      <UsageRing pct={pct} />
+      <div className="min-w-0">
+        <p className="flex flex-wrap items-center gap-2">
+          <span className="text-[13px] text-stone-500 dark:text-stone-400 font-medium">Subscription</span>
+          <span className="text-[12px] text-stone-500 dark:text-stone-400">{d.plan_name}</span>
+        </p>
+        <p className="text-[24px] font-medium tabular-nums leading-tight mt-1.5">
+          {remaining.toLocaleString('en-IN')} <span className="text-[14px] font-normal text-stone-500 dark:text-stone-400">tokens left</span>
+        </p>
+        <p className="text-[12px] text-stone-500 dark:text-stone-400 mt-0.5">
+          {d.tokens_used.toLocaleString('en-IN')} of {d.token_quota.toLocaleString('en-IN')} used · renews {fmtDate(d.period_end)}
+        </p>
       </div>
+    </div>
 
-      {/* ——— What would you like to do? ——— */}
+    <button
+      onClick={() => go('plans')}
+      className="btn-brand mt-3 inline-flex items-center gap-1.5 rounded-lex text-ivory px-4 py-2 text-[13px] font-medium transition-colors"
+    >
+      {isFree ? 'Upgrade your plan' : 'Manage subscription'} <ArrowRight size={13} />
+    </button>
+
+    <div className="grid grid-cols-4 gap-x-3 mt-5 pt-4">
+  {[
+    { n: d.counts.queries, first: 'questions', second: 'answered' },
+    { n: d.counts.researches, first: 'research', second: 'reports' },
+    { n: d.counts.drafts, first: 'drafts', second: 'created' },
+    { n: d.counts.workflows, first: 'agent', second: 'runs' },
+  ].map((s) => (
+    <div key={s.first} className="min-w-0">
+      <p className="text-[22px] font-medium tabular-nums leading-none">
+        {s.n}
+      </p>
+      <p className="text-[12px] text-stone-400 mt-1 leading-4">
+        <span className="block">{s.first}</span>
+        <span className="block">{s.second}</span>
+      </p>
+    </div>
+  ))}
+</div>
+  </div>
+</div>
+</div>
+    {/* ——— What would you like to do? ——— */}
       <h2 className="font-display text-xl mt-9 mb-3">What would you like to do?</h2>
       <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
         {ACTIONS.map((c) => (
@@ -400,7 +402,7 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
       {/* ——— Recent work + workspaces ——— */}
       <div className="grid lg:grid-cols-5 gap-6 mt-9">
         <div className="lg:col-span-3">
-          <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
+                <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
             <h2 className="font-display text-xl">Pick up where you left off</h2>
             <div className="flex items-center gap-2 flex-wrap">
               <DateChips value={range} onChange={(r) => { setRange(r); act.setPage(1) }} />
@@ -450,7 +452,7 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
                 onClick={() => setSelected((prev) => new Set([...prev, ...act.pageItems.map((e) => e.id)]))}
                 className="rounded-lex border border-stone-200 dark:border-white/10 px-2.5 py-1 text-[12px] text-stone-600 dark:text-stone-300 hover:text-ink hover:border-stone-300 transition-colors"
               >
-                Select this page
+                Select All
               </button>
               <button
                 onClick={() => setSelected(new Set())}
@@ -518,7 +520,10 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
             <EmptyState title="No workspaces yet" hint="Workspaces keep each matter's documents, memory, and history together." />
           ) : (
             <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-hidden">
-              {(matters.data ?? []).slice(0, 3).map((m) => (
+              {[...(matters.data ?? [])]
+               .sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }))
+               .slice(0, 3)
+               .map((m) => (
                 <button
                   key={m.id}
                   onClick={() => (openMatter ? openMatter(m.id) : go('matters'))}
@@ -537,7 +542,10 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
             <>
               <p className="text-[13px] text-stone-400 dark:text-stone-500 font-medium mt-6 mb-2">Latest in your vault</p>
               <div className="space-y-1">
-                {d.documents.slice(0, 4).map((doc) => (
+                {[...d.documents]
+                  .sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }))
+                  .slice(0, 4)
+                  .map((doc) => (
                   <button
                     key={doc.id}
                     onClick={() => go('interact')}

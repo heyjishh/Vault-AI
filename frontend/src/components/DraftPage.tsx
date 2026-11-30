@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
+import { demoMode } from '../api/demo'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Briefcase, Copy, Download, Lock, PenLine } from 'lucide-react'
@@ -74,8 +75,8 @@ export default function DraftPage({ matterId: fixedMatterId, go }: { matterId?: 
   const refineCtl = useRefine({ value: instructions, setValue: setInstructions, surface: 'draft' })
 
   const run = useMutation({
-    mutationFn: () => createApi.draft(kind, instructions.trim(), useCorpus, matterId, refineCtl.consumeTerms(), priv && privAvailable ? true : undefined, briefVault && matterId ? true : undefined),
-    onSuccess: (r) => { setResult(r); toast('success', 'Draft ready — review before use.') },
+  mutationFn: () => createApi.draft(kind, instructions.trim(), useCorpus, matterId, refineCtl.consumeTerms(), priv && privAvailable ? true : undefined, briefVault && matterId ? true : undefined),
+  onSuccess: (r) => { setResult(r); toast('success', demoMode ? 'Sample draft preview prepared; no AI inference was performed.' : 'Draft ready — review before use.') },
     onError: (e) => toast('error', (e as Error).message),
   })
 
@@ -121,8 +122,13 @@ export default function DraftPage({ matterId: fixedMatterId, go }: { matterId?: 
           <textarea
             id="draft-input"
             value={instructions}
-            onChange={(e) => setInstructions(e.target.value)}
+            onChange={(e) => {
+              setInstructions(e.target.value)
+              e.currentTarget.style.height = 'auto'
+              e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`
+            }}
             rows={5}
+            style={{ minHeight: '64px', maxHeight: '600px', overflowY: 'auto' }}
             placeholder={'Describe what you need. E.g. "Notice to a tenant at 14 MG Road, Bengaluru for 3 months’ unpaid rent of ₹45,000/month, demanding payment within 15 days and vacation on default."'}
             className="w-full resize-none px-4 pt-4 pb-2 text-[15px] leading-relaxed outline-none placeholder:text-stone-400 bg-transparent"
           />

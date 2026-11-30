@@ -38,7 +38,9 @@ export default function MattersPage({ open }: { open: (id: string) => void }) {
     if (spaceFilter === 'none') return !x.space_id
     if (spaceFilter !== 'all') return x.space_id === spaceFilter
     return true
-  })
+  }).sort((a, b) =>
+    a.title.localeCompare(b.title, undefined, { sensitivity: 'base' })
+  )
   const pagedMatters = usePagination(filteredMatters, 6)
   const spaceName = (id?: string | null) => (spaces ?? []).find((s) => s.id === id)?.name
 
