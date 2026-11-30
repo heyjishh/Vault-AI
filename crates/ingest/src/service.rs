@@ -52,16 +52,49 @@ impl IngestService {
 
     /// List object keys under a prefix (for batch ingestion).
     pub async fn list_s3_keys(&self, prefix_override: Option<&str>) -> Result<Vec<String>> {
-        let s3 = self.s3.as_ref().ok_or_else(|| Error::Config("S3 is not configured".into()))?;
+        self.list_s3_keys_in(prefix_override, None).await
+    }
+
+    /// List object keys under a prefix, optionally in another bucket.
+    /// `bucket_override` falls back to the configured bucket when
+    /// absent (or blank), so one call can address any corpus bucket
+    /// without restarting the server to switch the env bucket.
+    pub async fn list_s3_keys_in(
+        &self,
+        prefix_override: Option<&str>,
+        bucket_override: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let s3 = self.s3_in(bucket_override)?;
         let prefix = prefix_override.unwrap_or(&self.s3_prefix);
         s3.list_keys(prefix).await
     }
 
     /// Download one S3 object as raw bytes with its source URI.
     pub async fn download_s3_object(&self, key: &str) -> Result<(String, Vec<u8>)> {
-        let s3 = self.s3.as_ref().ok_or_else(|| Error::Config("S3 is not configured".into()))?;
+        self.download_s3_object_in(key, None).await
+    }
+
+    /// Download one S3 object, optionally from another bucket.
+    pub async fn download_s3_object_in(
+        &self,
+        key: &str,
+        bucket_override: Option<&str>,
+    ) -> Result<(String, Vec<u8>)> {
+        let s3 = self.s3_in(bucket_override)?;
         let bytes = s3.download(key).await?;
         Ok((format!("s3://{}/{}", s3.bucket(), key), bytes))
+    }
+
+    /// The S3 source for a call: the configured bucket, or a
+    /// same-client clone pointed at `bucket_override` when given.
+    fn s3_in(&self, bucket_override: Option<&str>) -> Result<std::borrow::Cow<'_, S3Source>> {
+        let s3 = self.s3.as_ref().ok_or_else(|| Error::Config("S3 is not configured".into()))?;
+        match bucket_override.filter(|b| !b.trim().is_empty()) {
+            Some(bucket) if bucket != s3.bucket() => {
+                Ok(std::borrow::Cow::Owned(s3.with_bucket(bucket)))
+            }
+            _ => Ok(std::borrow::Cow::Borrowed(s3)),
+        }
     }
 
     /// Ingest raw bytes as one document.

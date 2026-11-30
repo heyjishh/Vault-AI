@@ -465,6 +465,11 @@ pub async fn update_document_meta(
 #[derive(Deserialize)]
 pub struct IngestQuery {
     pub prefix: Option<String>,
+    /// Override LEGAL_RAG_S3_BUCKET for this call only; absent (or
+    /// blank) falls back to the configured bucket. Lets the
+    /// full-corpus driver address all four buckets per-call without
+    /// restarting prod to switch the env.
+    pub bucket: Option<String>,
 }
 
 /// Trigger an S3 ingestion run over the configured bucket/prefix.
@@ -480,12 +485,12 @@ pub async fn ingest_s3(
     if !state.ingest.s3_configured() {
         return Err(legal_rag_common::Error::Config("S3 is not configured".to_string()).into());
     }
-    let keys = state.ingest.list_s3_keys(q.prefix.as_deref()).await?;
+    let keys = state.ingest.list_s3_keys_in(q.prefix.as_deref(), q.bucket.as_deref()).await?;
     let supported = state.rag.config().supported_file_extensions.clone();
     let mut downloaded = Vec::new();
     let mut failed: Vec<FailedIngest> = Vec::new();
     for key in filter_supported_files(&keys, &supported) {
-        match state.ingest.download_s3_object(key).await {
+        match state.ingest.download_s3_object_in(key, q.bucket.as_deref()).await {
             Ok((_uri, bytes)) => downloaded.push((key.clone(), bytes)),
             Err(e) => {
                 tracing::warn!(key = %key, error = %e, "skipping object");

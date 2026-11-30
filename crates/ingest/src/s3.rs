@@ -58,6 +58,18 @@ impl S3Source {
         &self.bucket
     }
 
+    /// Same client/region/endpoint, pointed at a different bucket.
+    /// Lets one call address another bucket without reconnecting or
+    /// restarting (the ingest endpoint's `bucket` query param).
+    pub fn with_bucket(&self, bucket: &str) -> Self {
+        Self {
+            client: self.client.clone(),
+            bucket: bucket.to_string(),
+            region: self.region.clone(),
+            endpoint_url: self.endpoint_url.clone(),
+        }
+    }
+
     pub fn region(&self) -> &str {
         &self.region
     }
