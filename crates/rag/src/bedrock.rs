@@ -64,20 +64,22 @@ impl ReasoningEffort {
 }
 
 /// Lazily-resolved AWS credentials with expiry-aware refresh.
-struct CredentialCache {
+/// Shared with the batch driver, which signs control-plane calls with
+/// the same chain.
+pub(crate) struct CredentialCache {
     region: String,
     cached: RwLock<Option<Credentials>>,
 }
 
 impl CredentialCache {
-    fn new(region: &str) -> Self {
+    pub(crate) fn new(region: &str) -> Self {
         Self {
             region: region.to_string(),
             cached: RwLock::new(None),
         }
     }
 
-    async fn credentials(&self) -> Result<Credentials> {
+    pub(crate) async fn credentials(&self) -> Result<Credentials> {
         {
             let guard = self.cached.read().await;
             if let Some(c) = guard.as_ref() {
