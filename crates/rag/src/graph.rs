@@ -194,7 +194,7 @@ impl GraphStore for InMemoryGraphStore {
 }
 
 #[derive(Deserialize)]
-struct Extraction {
+pub(crate) struct Extraction {
     #[serde(default)]
     entities: Vec<RawEntity>,
     #[serde(default)]

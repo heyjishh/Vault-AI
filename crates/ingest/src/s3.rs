@@ -105,6 +105,20 @@ impl S3Source {
         Ok(keys)
     }
 
+    /// Upload one object fully from memory (used for Bedrock batch
+    /// input JSONL).
+    pub async fn put(&self, key: &str, body: Vec<u8>) -> Result<()> {
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(body.into())
+            .send()
+            .await
+            .map_err(|e| Error::Upstream(format!("s3 put failed for {key}: {e}")))?;
+        Ok(())
+    }
+
     /// Download one object fully into memory.
     pub async fn download(&self, key: &str) -> Result<Vec<u8>> {
         let resp = self
