@@ -253,7 +253,7 @@ impl Config {
                 // OpenAI-compatible path keeps its old default.
                 model: {
                     let provider =
-                        LlmProvider::from_env_str(&env_or("LEGAL_RAG_LLM_PROVIDER", "openai"));
+                        LlmProvider::from_env_str(&env_or("LEGAL_RAG_LLM_PROVIDER", "bedrock"));
                     let default_model = if provider == LlmProvider::Bedrock {
                         BEDROCK_GPT_OSS_120B_MODEL_ID
                     } else {
@@ -261,7 +261,7 @@ impl Config {
                     };
                     env_or("LEGAL_RAG_LLM_MODEL", default_model)
                 },
-                provider: LlmProvider::from_env_str(&env_or("LEGAL_RAG_LLM_PROVIDER", "openai")),
+                provider: LlmProvider::from_env_str(&env_or("LEGAL_RAG_LLM_PROVIDER", "bedrock")),
                 region: env_opt("LEGAL_RAG_AWS_REGION"),
                 reasoning_effort: env_opt("LEGAL_RAG_LLM_REASONING_EFFORT"),
             },
