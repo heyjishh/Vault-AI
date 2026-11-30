@@ -36,7 +36,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_chats_owner ON agent_chats (owner_email, up
 
 CREATE TABLE IF NOT EXISTS chat_messages (
     thread_id   TEXT NOT NULL REFERENCES agent_chats (id) ON DELETE CASCADE,
-    idx         INTEGER NOT NULL,
+    idx         BIGINT NOT NULL,
     role        TEXT NOT NULL,
     text        TEXT NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL,
@@ -113,7 +113,12 @@ CREATE TABLE IF NOT EXISTS documents (
 );
 
 CREATE TABLE IF NOT EXISTS document_status (
-    doc_id      TEXT PRIMARY KEY REFERENCES documents (id) ON DELETE CASCADE,
+    -- No FOREIGN KEY to documents(id): status rows legitimately
+    -- outlive the registry — a failed or interrupted upload never
+    -- enters the registry, yet its status row is the record of the
+    -- failure (Piece 75 sweep). An FK would reject those rows and
+    -- fail the whole 5-minute snapshot batch.
+    doc_id      TEXT PRIMARY KEY,
     file_name   TEXT NOT NULL,
     status      TEXT NOT NULL,
     error       TEXT,
@@ -310,7 +315,7 @@ CREATE TABLE IF NOT EXISTS golden_meta (
 -- a doc with no rows (e.g. textless/modal-only) is not done here.
 CREATE TABLE IF NOT EXISTS chunk_manifest (
     doc_id      TEXT NOT NULL,
-    chunk_index INT NOT NULL,
+    chunk_index BIGINT NOT NULL,
     status      TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'done', 'failed')),
     started_at  TIMESTAMPTZ,
     finished_at TIMESTAMPTZ,

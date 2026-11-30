@@ -179,7 +179,7 @@ pub fn delete_runs(ids: &[String]) -> DbWrite {
 pub fn insert_event(e: &ActivityEvent) -> DbWrite {
     DbWrite::sql(
         "INSERT INTO activity (id, user_id, user_email, kind, title, detail, matter_id, result_excerpt, payload, citations, tokens, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13) ON CONFLICT (id) DO NOTHING",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12) ON CONFLICT (id) DO NOTHING",
         vec![
             p_text(&e.id),
             p_text(&e.user_id),

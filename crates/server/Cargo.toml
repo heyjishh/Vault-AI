@@ -14,7 +14,7 @@ legal-rag-auth = { workspace = true }
 legal-rag-ingest = { workspace = true }
 legal-rag-rag = { workspace = true }
 tokio = { workspace = true }
-tokio-postgres = "0.7"
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 axum = { workspace = true }
 reqwest = { workspace = true }
 sha2 = "0.10"

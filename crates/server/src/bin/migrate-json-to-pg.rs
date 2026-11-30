@@ -112,7 +112,9 @@ async fn run(
         for w in &parsed.writes {
             db::execute(&mut client, w)
                 .await
-                .map_err(|e| format!("{}: write failed: {e}", parsed.table))?;
+                .map_err(|e| {
+                    format!("{}: write failed: {}", parsed.table, db::db_error_detail(&e))
+                })?;
             total_writes += 1;
         }
         total_rows += parsed.rows;

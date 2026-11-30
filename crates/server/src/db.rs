@@ -8,8 +8,9 @@
 //!   resolves offline. Only runtime-checked SQL is used — no
 //!   compile-time macros, so the code compiles with no live DB.
 //! * **No chrono/serde_json features on tokio-postgres** in this
-//!   lockfile: timestamps travel as `SystemTime`, JSON as text with
-//!   `::jsonb` casts in SQL. (Read back the same way: JSONB columns
+//!   lockfile: timestamps travel as `SystemTime`, JSON binds as
+//!   `serde_json::Value` (the `::jsonb` casts in SQL give the
+//!   placeholders their type). (Read back the same way: JSONB columns
 //!   are selected as `col::text`.)
 //! * **One connection, one writer task.** Every write goes through a
 //!   bounded mpsc channel, in order; reads (startup load, manifest
@@ -62,8 +63,11 @@ pub const SCHEMA_SQL: &str = include_str!("../../../migrations/001_system_db.sql
 // Parameters and writes
 // ---------------------------------------------------------------------------
 
-/// One bound parameter. JSON values are sent as text and cast to
-/// `::jsonb` in SQL; timestamps travel as `SystemTime`.
+/// One bound parameter. JSON values bind as `serde_json::Value`
+/// (postgres-types accepts Value for JSON/JSONB — a String does
+/// NOT: `&str` only accepts text-like types, so a String bound to
+/// a `::jsonb` placeholder fails `to_sql_checked`); timestamps
+/// travel as `SystemTime`.
 #[derive(Debug, Clone)]
 pub enum DbParam {
     Text(String),
@@ -121,11 +125,8 @@ impl DbParam {
             DbParam::Bool(v) => Box::new(*v),
             DbParam::Time(t) => Box::new(*t),
             DbParam::TimeOpt(t) => Box::new(*t),
-            DbParam::Json(v) => Box::new(serde_json::to_string(v).unwrap_or_default()),
-            DbParam::JsonOpt(v) => Box::new(
-                v.as_ref()
-                    .map(|x| serde_json::to_string(x).unwrap_or_default()),
-            ),
+            DbParam::Json(v) => Box::new(v.clone()),
+            DbParam::JsonOpt(v) => Box::new(v.clone()),
         }
     }
 }
@@ -320,6 +321,17 @@ async fn run_query(
     client.query(sql, &refs[..]).await
 }
 
+/// The server-side message behind a tokio-postgres error, when the
+/// server sent one. `Display` for these errors is terse (`db error`
+/// with no detail), so logs and the migration binary use this to
+/// name the actual failure (constraint, FK, type).
+pub fn db_error_detail(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(d) => format!("{} (code {:?})", d.message(), d.code()),
+        None => e.to_string(),
+    }
+}
+
 async fn writer_loop(
     mut client: Client,
     url: String,
@@ -334,13 +346,13 @@ async fn writer_loop(
                         stats.applied.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(e) => {
-                        warn!(error = %e, "system-db write failed; reconnecting and retrying once");
+                        warn!(error = %e, detail = %db_error_detail(&e), "system-db write failed; reconnecting and retrying once");
                         if client.is_closed() {
                             match reconnect(&url).await {
                                 Ok(c) => client = c,
                                 Err(e) => {
                                     stats.failed.fetch_add(1, Ordering::Relaxed);
-                                    warn!(error = %e, "system-db reconnect failed; write lost");
+                                    warn!(error = %e, detail = %db_error_detail(&e), "system-db reconnect failed; write lost");
                                     continue;
                                 }
                             }
@@ -350,12 +362,12 @@ async fn writer_loop(
                                 }
                                 Err(e) => {
                                     stats.failed.fetch_add(1, Ordering::Relaxed);
-                                    warn!(error = %e, "system-db write failed after reconnect; write lost");
+                                    warn!(error = %e, detail = %db_error_detail(&e), "system-db write failed after reconnect; write lost");
                                 }
                             }
                         } else {
                             stats.failed.fetch_add(1, Ordering::Relaxed);
-                            warn!(error = %e, "system-db write failed; write lost");
+                            warn!(error = %e, detail = %db_error_detail(&e), "system-db write failed; write lost");
                         }
                     }
                 }
@@ -1008,7 +1020,7 @@ pub async fn manifest_done_doc_ids(handle: &DbWriterHandle) -> Result<Vec<String
 pub async fn manifest_doc_status(
     handle: &DbWriterHandle,
     doc_id: &str,
-) -> Result<Vec<(i32, String, Option<String>)>, String> {
+) -> Result<Vec<(i64, String, Option<String>)>, String> {
     let rows = handle
         .query(
             "SELECT chunk_index, status, error FROM chunk_manifest WHERE doc_id = $1 ORDER BY chunk_index",
@@ -1024,4 +1036,89 @@ pub async fn manifest_doc_status(
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use legal_rag_rag::ManifestEvent;
+
+    /// Live-DB round-trip. Gated on TEST_DATABASE_URL (skipped when
+    /// unset) and requires the schema to be applied (see the
+    /// migrate-json-to-pg binary). Exercises the real writer:
+    /// enqueue -> flush -> load_all, plus the manifest resume reads.
+    /// Uses fresh ids per run so re-runs are independent.
+    #[tokio::test]
+    async fn live_round_trip_writer_load_and_manifest() {
+        let url = match std::env::var("TEST_DATABASE_URL") {
+            Ok(u) if !u.trim().is_empty() => u,
+            _ => {
+                eprintln!("skipping live DB test: TEST_DATABASE_URL is unset");
+                return;
+            }
+        };
+        let (handle, _join) = spawn_writer(&url).await.expect("spawn writer");
+        let stamp = legal_rag_common::new_id();
+        let user_id = format!("u-live-{stamp}");
+        let doc_done = format!("doc-live-done-{stamp}");
+        let doc_partial = format!("doc-live-partial-{stamp}");
+
+        // A user round-trips through the writer into load_all.
+        handle.enqueue(crate::db_sql::upsert_user(&UserSnapshot {
+            id: user_id.clone(),
+            email: format!("live-{stamp}@example.test"),
+            password_hash: "hash".to_string(),
+            created_at: Utc::now(),
+            role: "user".to_string(),
+        }));
+        // Manifest lifecycle for two docs: one fully done, one with
+        // a failed chunk (must NOT count as done).
+        for (doc, idx) in [(&doc_done, 0), (&doc_done, 1), (&doc_partial, 0)] {
+            handle.enqueue(crate::db_sql::manifest_write(
+                &ManifestEvent::Pending { doc_id: doc.clone(), chunk_index: idx },
+                "bge-m3",
+            ));
+        }
+        for (doc, idx) in [(&doc_done, 0), (&doc_done, 1), (&doc_partial, 0)] {
+            handle.enqueue(crate::db_sql::manifest_write(
+                &ManifestEvent::Processing { doc_id: doc.clone(), chunk_index: idx },
+                "bge-m3",
+            ));
+        }
+        handle.enqueue(crate::db_sql::manifest_write(
+            &ManifestEvent::Done { doc_id: doc_done.clone(), chunk_index: 0 },
+            "bge-m3",
+        ));
+        handle.enqueue(crate::db_sql::manifest_write(
+            &ManifestEvent::Done { doc_id: doc_done.clone(), chunk_index: 1 },
+            "bge-m3",
+        ));
+        handle.enqueue(crate::db_sql::manifest_write(
+            &ManifestEvent::Failed {
+                doc_id: doc_partial.clone(),
+                chunk_index: 0,
+                error: "boom".to_string(),
+            },
+            "bge-m3",
+        ));
+        handle.flush().await;
+
+        let done = manifest_done_doc_ids(&handle).await.expect("done docs");
+        assert!(done.contains(&doc_done), "fully-done doc must list as done");
+        assert!(!done.contains(&doc_partial), "doc with a failed chunk must not list as done");
+
+        let rows = manifest_doc_status(&handle, &doc_done).await.expect("doc status");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|(_, s, _)| s == "done"));
+        let rows = manifest_doc_status(&handle, &doc_partial).await.expect("doc status");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "failed");
+        assert_eq!(rows[0].2.as_deref(), Some("boom"));
+
+        let loaded = load_all(&handle).await.expect("load_all");
+        assert!(
+            loaded.users.iter().any(|u| u.id == user_id),
+            "written user must load back"
+        );
+    }
 }
