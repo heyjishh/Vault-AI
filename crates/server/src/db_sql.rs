@@ -1,0 +1,796 @@
+//! Pure SQL builders for the Postgres system DB.
+//!
+//! Every function returns a [`DbWrite`] (or a batch of them) built from
+//! the app's own structs — no DB access, no I/O, fully unit-testable.
+//! All upserts are idempotent (`ON CONFLICT ... DO UPDATE`), so the
+//! migration binary and the 5-minute snapshots can re-run safely.
+
+use sha2::{Digest, Sha256};
+
+use legal_rag_auth::UserSnapshot;
+use legal_rag_rag::{
+    citator::TreatmentKind, citator_v2::StoredV2Edge, citator_v2::StoredV2Kind, graph::Entity,
+    graph::Relation, DocStatus, DocStatusRecord, DocumentInfo, TreatmentEdge,
+};
+
+use crate::activity::ActivityEvent;
+use crate::agent_chat::{ChatMessage, ChatThread};
+use crate::annotations::AnnotationRecord;
+use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
+use crate::db::{DbParam, DbWrite};
+use crate::edits::EditRecord;
+use crate::golden::{GoldenRule, RunSummary};
+use crate::matters::Matter;
+use crate::prompts::Prompt;
+use crate::runs::RunRecord;
+use crate::settings::Settings;
+use crate::spaces::Space;
+
+/// Serialize an enum with serde (all the enums here are snake_case)
+/// and take the resulting string — the single source of truth for
+/// the text stored in `status`/`kind` columns.
+fn enum_str<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|j| j.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn p_text(s: &str) -> DbParam {
+    DbParam::text(s)
+}
+fn p_text_opt(s: &Option<String>) -> DbParam {
+    DbParam::text_opt(s.clone())
+}
+fn p_time(t: chrono::DateTime<chrono::Utc>) -> DbParam {
+    DbParam::time(t)
+}
+fn p_time_opt(t: Option<chrono::DateTime<chrono::Utc>>) -> DbParam {
+    DbParam::time_opt(t)
+}
+fn p_json<T: serde::Serialize>(v: &T) -> DbParam {
+    DbParam::json(v)
+}
+fn p_json_opt<T: serde::Serialize>(v: Option<&T>) -> DbParam {
+    DbParam::json_opt(v)
+}
+
+// ---------------------------------------------------------------- users ---
+
+pub fn upsert_user(u: &UserSnapshot) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO users (id, email, password_hash, created_at, role) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, password_hash = EXCLUDED.password_hash, \
+         created_at = EXCLUDED.created_at, role = EXCLUDED.role",
+        vec![
+            p_text(&u.id),
+            p_text(&u.email),
+            p_text(&u.password_hash),
+            p_time(u.created_at),
+            p_text(&u.role),
+        ],
+    )
+}
+
+pub fn delete_user(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM users WHERE id = $1", vec![p_text(id)])
+}
+
+// ----------------------------------------------------------- agent chats ---
+
+fn insert_message_sql(thread_id: &str, idx: i32, m: &ChatMessage) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO chat_messages (thread_id, idx, role, text, created_at, run_id, tokens, stopped, \
+         trace, citations, edit_ids, export_ids, doc_ids, thinking) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb)",
+        vec![
+            p_text(thread_id),
+            DbParam::int(idx as i64),
+            p_text(&m.role),
+            p_text(&m.text),
+            p_time(m.created_at),
+            p_text_opt(&m.run_id),
+            DbParam::int_u64(m.tokens),
+            p_text_opt(&m.stopped),
+            p_json(&m.trace),
+            p_json(&m.citations),
+            p_json(&m.edit_ids),
+            p_json(&m.export_ids),
+            p_json(&m.doc_ids),
+            p_json(&m.thinking),
+        ],
+    )
+}
+
+/// Upsert one thread row plus its messages (old messages for the
+/// thread are replaced — one transaction, so a thread is never
+/// half-written).
+pub fn upsert_thread(t: &ChatThread) -> DbWrite {
+    let mut writes = vec![DbWrite::sql(
+        "INSERT INTO agent_chats (id, owner_email, matter_id, matter_ids, title, events, profile, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7, $8, $9) \
+         ON CONFLICT (id) DO UPDATE SET owner_email = EXCLUDED.owner_email, matter_id = EXCLUDED.matter_id, \
+         matter_ids = EXCLUDED.matter_ids, title = EXCLUDED.title, events = EXCLUDED.events, \
+         profile = EXCLUDED.profile, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&t.id),
+            p_text(&t.owner_email),
+            p_text_opt(&t.matter_id),
+            p_json(&t.matter_ids),
+            p_text(&t.title),
+            p_json(&t.events),
+            p_text(&t.profile),
+            p_time(t.created_at),
+            p_time(t.updated_at),
+        ],
+    )];
+    writes.push(DbWrite::sql(
+        "DELETE FROM chat_messages WHERE thread_id = $1",
+        vec![p_text(&t.id)],
+    ));
+    for (i, m) in t.messages.iter().enumerate() {
+        writes.push(insert_message_sql(&t.id, i as i32, m));
+    }
+    DbWrite::Batch(writes)
+}
+
+pub fn delete_thread(id: &str) -> DbWrite {
+    // chat_messages cascade.
+    DbWrite::sql("DELETE FROM agent_chats WHERE id = $1", vec![p_text(id)])
+}
+
+// ------------------------------------------------------------ agent runs ---
+
+pub fn upsert_run(r: &RunRecord) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO agent_runs (id, owner_email, kind, name, input, status, steps, tokens, report, error, trace, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12) \
+         ON CONFLICT (id) DO UPDATE SET owner_email = EXCLUDED.owner_email, kind = EXCLUDED.kind, \
+         name = EXCLUDED.name, input = EXCLUDED.input, status = EXCLUDED.status, steps = EXCLUDED.steps, \
+         tokens = EXCLUDED.tokens, report = EXCLUDED.report, error = EXCLUDED.error, trace = EXCLUDED.trace, \
+         created_at = EXCLUDED.created_at",
+        vec![
+            p_text(&r.id),
+            p_text(&r.owner_email),
+            p_text(&r.kind),
+            p_text(&r.name),
+            p_text(&r.input),
+            p_text(&r.status),
+            DbParam::int_usize(r.steps),
+            DbParam::int_u64(r.tokens),
+            p_text(&r.report),
+            p_text_opt(&r.error),
+            p_json(&r.trace),
+            p_time(r.created_at),
+        ],
+    )
+}
+
+pub fn delete_runs(ids: &[String]) -> DbWrite {
+    DbWrite::Batch(
+        ids.iter()
+            .map(|id| DbWrite::sql("DELETE FROM agent_runs WHERE id = $1", vec![p_text(id)]))
+            .collect(),
+    )
+}
+
+// --------------------------------------------------------------- activity ---
+
+pub fn insert_event(e: &ActivityEvent) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO activity (id, user_id, user_email, kind, title, detail, matter_id, result_excerpt, payload, citations, tokens, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13) ON CONFLICT (id) DO NOTHING",
+        vec![
+            p_text(&e.id),
+            p_text(&e.user_id),
+            p_text(&e.user_email),
+            p_text(&e.kind),
+            p_text(&e.title),
+            p_text(&e.detail),
+            p_text_opt(&e.matter_id),
+            p_text(&e.result_excerpt),
+            p_json_opt(e.payload.as_ref()),
+            DbParam::int_usize(e.citations),
+            DbParam::int_u64(e.tokens),
+            p_time(e.created_at),
+        ],
+    )
+}
+
+pub fn delete_events(ids: &[String]) -> DbWrite {
+    DbWrite::Batch(
+        ids.iter()
+            .map(|id| DbWrite::sql("DELETE FROM activity WHERE id = $1", vec![p_text(id)]))
+            .collect(),
+    )
+}
+
+// ---------------------------------------------------------------- matters ---
+
+pub fn upsert_matter(m: &Matter) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO matters (id, title, client, kind, status, notes, document_ids, is_default, space_id, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12) \
+         ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, client = EXCLUDED.client, kind = EXCLUDED.kind, \
+         status = EXCLUDED.status, notes = EXCLUDED.notes, document_ids = EXCLUDED.document_ids, \
+         is_default = EXCLUDED.is_default, space_id = EXCLUDED.space_id, created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&m.id),
+            p_text(&m.title),
+            p_text(&m.client),
+            p_text(&m.kind),
+            p_text(&m.status),
+            p_text(&m.notes),
+            p_json(&m.document_ids),
+            DbParam::bool(m.is_default),
+            p_text_opt(&m.space_id),
+            p_text(&m.created_by),
+            p_time(m.created_at),
+            p_time(m.updated_at),
+        ],
+    )
+}
+
+pub fn delete_matter(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM matters WHERE id = $1", vec![p_text(id)])
+}
+
+// -------------------------------------------------------------- documents ---
+
+pub fn upsert_document(d: &DocumentInfo) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO documents (id, title, source_uri, chars, chunks, chunk_ids, ingested_at, meta, uploaded_by) \
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb, $9) \
+         ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, source_uri = EXCLUDED.source_uri, \
+         chars = EXCLUDED.chars, chunks = EXCLUDED.chunks, chunk_ids = EXCLUDED.chunk_ids, \
+         ingested_at = EXCLUDED.ingested_at, meta = EXCLUDED.meta, uploaded_by = EXCLUDED.uploaded_by",
+        vec![
+            p_text(&d.id),
+            p_text(&d.title),
+            p_text(&d.source_uri),
+            DbParam::int_usize(d.chars),
+            DbParam::int_usize(d.chunks),
+            p_json(&d.chunk_ids),
+            p_time(d.ingested_at),
+            p_json(&d.meta),
+            p_text_opt(&d.uploaded_by),
+        ],
+    )
+}
+
+pub fn doc_status_str(status: DocStatus) -> &'static str {
+    match status {
+        DocStatus::Pending => "pending",
+        DocStatus::Processing => "processing",
+        DocStatus::Ready => "ready",
+        DocStatus::Failed => "failed",
+    }
+}
+
+pub fn upsert_doc_status(r: &DocStatusRecord) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO document_status (doc_id, file_name, status, error, chunks, modal_items, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (doc_id) DO UPDATE SET file_name = EXCLUDED.file_name, status = EXCLUDED.status, \
+         error = EXCLUDED.error, chunks = EXCLUDED.chunks, modal_items = EXCLUDED.modal_items, \
+         updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&r.doc_id),
+            p_text(&r.file_name),
+            p_text(doc_status_str(r.status)),
+            p_text_opt(&r.error),
+            DbParam::int_usize(r.chunks),
+            DbParam::int_usize(r.modal_items),
+            p_time(r.updated_at),
+        ],
+    )
+}
+
+pub fn delete_document(id: &str) -> DbWrite {
+    // document_status cascades.
+    DbWrite::sql("DELETE FROM documents WHERE id = $1", vec![p_text(id)])
+}
+
+// --------------------------------------------------------------- settings ---
+
+pub fn upsert_settings(s: &Settings) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO settings (key, value) VALUES ('settings', $1::jsonb) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        vec![p_json(s)],
+    )
+}
+
+// ---------------------------------------------------------------- prompts ---
+
+pub fn upsert_prompt(p: &Prompt) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO prompts (id, title, body, category, owner_email, shared, suggested, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, body = EXCLUDED.body, category = EXCLUDED.category, \
+         owner_email = EXCLUDED.owner_email, shared = EXCLUDED.shared, suggested = EXCLUDED.suggested, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&p.id),
+            p_text(&p.title),
+            p_text(&p.body),
+            p_text(&p.category),
+            p_text_opt(&p.owner_email),
+            DbParam::bool(p.shared),
+            DbParam::bool(p.suggested),
+            p_time(p.created_at),
+            p_time(p.updated_at),
+        ],
+    )
+}
+
+pub fn delete_prompt(id: &str) -> DbWrite {
+    DbWrite::Batch(vec![
+        DbWrite::sql("DELETE FROM prompts WHERE id = $1", vec![p_text(id)]),
+        DbWrite::sql(
+            "DELETE FROM prompt_stars WHERE prompt_id = $1",
+            vec![p_text(id)],
+        ),
+    ])
+}
+
+pub fn insert_star(user_email: &str, prompt_id: &str) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO prompt_stars (user_email, prompt_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        vec![p_text(user_email), p_text(prompt_id)],
+    )
+}
+
+pub fn delete_star(user_email: &str, prompt_id: &str) -> DbWrite {
+    DbWrite::sql(
+        "DELETE FROM prompt_stars WHERE user_email = $1 AND prompt_id = $2",
+        vec![p_text(user_email), p_text(prompt_id)],
+    )
+}
+
+// ----------------------------------------------------------------- spaces ---
+
+pub fn upsert_space(s: &Space) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO spaces (id, name, owner_id, members, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6) \
+         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, owner_id = EXCLUDED.owner_id, \
+         members = EXCLUDED.members, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&s.id),
+            p_text(&s.name),
+            p_text(&s.owner_id),
+            p_json(&s.members),
+            p_time(s.created_at),
+            p_time(s.updated_at),
+        ],
+    )
+}
+
+pub fn delete_space(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM spaces WHERE id = $1", vec![p_text(id)])
+}
+
+// ------------------------------------------------------------ annotations ---
+
+pub fn upsert_annotation(a: &AnnotationRecord) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO annotations (id, question, answer, citations, qvec, scope_doc_ids, corpus_fp, source, created_by, created_at, enabled) \
+         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11) \
+         ON CONFLICT (id) DO UPDATE SET question = EXCLUDED.question, answer = EXCLUDED.answer, \
+         citations = EXCLUDED.citations, qvec = EXCLUDED.qvec, scope_doc_ids = EXCLUDED.scope_doc_ids, \
+         corpus_fp = EXCLUDED.corpus_fp, source = EXCLUDED.source, created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, enabled = EXCLUDED.enabled",
+        vec![
+            p_text(&a.id),
+            p_text(&a.question),
+            p_text(&a.answer),
+            p_json(&a.citations),
+            p_json(&a.qvec),
+            p_json_opt(a.scope_doc_ids.as_ref()),
+            p_text(&a.corpus_fp),
+            p_text(&a.source),
+            p_text(&a.created_by),
+            p_time(a.created_at),
+            DbParam::bool(a.enabled),
+        ],
+    )
+}
+
+pub fn delete_annotation(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM annotations WHERE id = $1", vec![p_text(id)])
+}
+
+// ---------------------------------------------------------------- billing ---
+
+pub fn upsert_subscription(s: &Subscription) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO billing_subscriptions (user_id, plan_id, status, period_start, period_end, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (user_id) DO UPDATE SET plan_id = EXCLUDED.plan_id, status = EXCLUDED.status, \
+         period_start = EXCLUDED.period_start, period_end = EXCLUDED.period_end, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&s.user_id),
+            p_text(&s.plan_id),
+            p_text(&s.status),
+            p_time(s.period_start),
+            p_time(s.period_end),
+            p_time(s.updated_at),
+        ],
+    )
+}
+
+pub fn upsert_usage(user_id: &str, u: &UsagePeriod) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO billing_usage (user_id, period_start, llm_prompt_tokens, llm_completion_tokens, embedding_tokens) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (user_id) DO UPDATE SET period_start = EXCLUDED.period_start, \
+         llm_prompt_tokens = EXCLUDED.llm_prompt_tokens, llm_completion_tokens = EXCLUDED.llm_completion_tokens, \
+         embedding_tokens = EXCLUDED.embedding_tokens",
+        vec![
+            p_text(user_id),
+            p_time(u.period_start),
+            DbParam::int_u64(u.llm_prompt_tokens),
+            DbParam::int_u64(u.llm_completion_tokens),
+            DbParam::int_u64(u.embedding_tokens),
+        ],
+    )
+}
+
+pub fn upsert_payment(p: &Payment) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO billing_payments (id, order_id, user_id, user_email, plan_id, amount_inr, provider, provider_payment_id, checkout_url, status, utr, created_at, completed_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+         ON CONFLICT (id) DO UPDATE SET order_id = EXCLUDED.order_id, user_id = EXCLUDED.user_id, \
+         user_email = EXCLUDED.user_email, plan_id = EXCLUDED.plan_id, amount_inr = EXCLUDED.amount_inr, \
+         provider = EXCLUDED.provider, provider_payment_id = EXCLUDED.provider_payment_id, \
+         checkout_url = EXCLUDED.checkout_url, status = EXCLUDED.status, utr = EXCLUDED.utr, \
+         created_at = EXCLUDED.created_at, completed_at = EXCLUDED.completed_at",
+        vec![
+            p_text(&p.id),
+            p_text(&p.order_id),
+            p_text(&p.user_id),
+            p_text(&p.user_email),
+            p_text(&p.plan_id),
+            DbParam::int_u64(p.amount_inr),
+            p_text(&p.provider),
+            p_text_opt(&p.provider_payment_id),
+            p_text_opt(&p.checkout_url),
+            p_text(&p.status),
+            p_text_opt(&p.utr),
+            p_time(p.created_at),
+            p_time_opt(p.completed_at),
+        ],
+    )
+}
+
+pub fn upsert_billing_settings(s: &PaymentSettings) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO billing_settings (key, value) VALUES ('settings', $1::jsonb) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        vec![p_json(s)],
+    )
+}
+
+// ------------------------------------------------------------------ edits ---
+
+pub fn upsert_edit(e: &EditRecord) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO document_edits (id, owner_email, owner_id, source, kind, matter_id, chunk_count, format, doc_id, root_doc_id, doc_title, instruction, status, edited_text, text_hash, diff, run_id, created_at, decided_at, approver, result_doc_id, version, receipt) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18, $19, $20, $21, $22, $23) \
+         ON CONFLICT (id) DO UPDATE SET owner_email = EXCLUDED.owner_email, owner_id = EXCLUDED.owner_id, \
+         source = EXCLUDED.source, kind = EXCLUDED.kind, matter_id = EXCLUDED.matter_id, \
+         chunk_count = EXCLUDED.chunk_count, format = EXCLUDED.format, doc_id = EXCLUDED.doc_id, \
+         root_doc_id = EXCLUDED.root_doc_id, doc_title = EXCLUDED.doc_title, instruction = EXCLUDED.instruction, \
+         status = EXCLUDED.status, edited_text = EXCLUDED.edited_text, text_hash = EXCLUDED.text_hash, \
+         diff = EXCLUDED.diff, run_id = EXCLUDED.run_id, created_at = EXCLUDED.created_at, \
+         decided_at = EXCLUDED.decided_at, approver = EXCLUDED.approver, result_doc_id = EXCLUDED.result_doc_id, \
+         version = EXCLUDED.version, receipt = EXCLUDED.receipt",
+        vec![
+            p_text(&e.id),
+            p_text(&e.owner_email),
+            p_text(&e.owner_id),
+            p_text(&e.source),
+            p_text(&e.kind),
+            p_text_opt(&e.matter_id),
+            DbParam::int_usize(e.chunk_count),
+            p_text_opt(&e.format),
+            p_text(&e.doc_id),
+            p_text(&e.root_doc_id),
+            p_text(&e.doc_title),
+            p_text(&e.instruction),
+            p_text(&e.status),
+            p_text(&e.edited_text),
+            p_text(&e.text_hash),
+            p_json(&e.diff),
+            p_text_opt(&e.run_id),
+            p_time(e.created_at),
+            p_time_opt(e.decided_at),
+            p_text_opt(&e.approver),
+            p_text_opt(&e.result_doc_id),
+            DbParam::IntOpt(e.version.map(|v| v as i64)),
+            p_text_opt(&e.receipt),
+        ],
+    )
+}
+
+// ----------------------------------------------------------------- golden ---
+
+pub fn upsert_rule(r: &GoldenRule) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO golden_rules (id, question, expected_terms, expected_sources, notes, source, created_at, last_result) \
+         VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7, $8::jsonb) \
+         ON CONFLICT (id) DO UPDATE SET question = EXCLUDED.question, expected_terms = EXCLUDED.expected_terms, \
+         expected_sources = EXCLUDED.expected_sources, notes = EXCLUDED.notes, source = EXCLUDED.source, \
+         created_at = EXCLUDED.created_at, last_result = EXCLUDED.last_result",
+        vec![
+            p_text(&r.id),
+            p_text(&r.question),
+            p_json(&r.expected_terms),
+            p_json(&r.expected_sources),
+            p_text(&r.notes),
+            p_text(&r.source),
+            p_time(r.created_at),
+            p_json_opt(r.last_result.as_ref()),
+        ],
+    )
+}
+
+pub fn delete_rule(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM golden_rules WHERE id = $1", vec![p_text(id)])
+}
+
+pub fn upsert_last_run(s: &RunSummary) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO golden_meta (key, value) VALUES ('last_run', $1::jsonb) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        vec![p_json(s)],
+    )
+}
+
+// ------------------------------------------------------------------ graph ---
+
+pub fn upsert_entity(e: &Entity) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO graph_entities (name, kind, description, chunk_ids) VALUES ($1, $2, $3, $4::jsonb) \
+         ON CONFLICT (name) DO UPDATE SET kind = EXCLUDED.kind, description = EXCLUDED.description, \
+         chunk_ids = EXCLUDED.chunk_ids",
+        vec![
+            p_text(&e.name),
+            p_text(&e.kind),
+            p_text(&e.description),
+            p_json(&e.chunk_ids),
+        ],
+    )
+}
+
+/// Surrogate id for a relation: hex sha256 of "from|to|description".
+/// Deterministic, so identical relations dedupe and distinct ones
+/// (same pair, different description) coexist.
+pub fn relation_id(from: &str, to: &str, description: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(from.as_bytes());
+    h.update(b"|");
+    h.update(to.as_bytes());
+    h.update(b"|");
+    h.update(description.as_bytes());
+    hex_encode(&h.finalize())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn upsert_relation(r: &Relation) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO graph_relations (id, from_name, to_name, description, chunk_ids) VALUES ($1, $2, $3, $4, $5::jsonb) \
+         ON CONFLICT (id) DO UPDATE SET from_name = EXCLUDED.from_name, to_name = EXCLUDED.to_name, \
+         description = EXCLUDED.description, chunk_ids = EXCLUDED.chunk_ids",
+        vec![
+            p_text(&relation_id(&r.from, &r.to, &r.description)),
+            p_text(&r.from),
+            p_text(&r.to),
+            p_text(&r.description),
+            p_json(&r.chunk_ids),
+        ],
+    )
+}
+
+// --------------------------------------------------------------- citators ---
+
+pub fn upsert_citator_edge(e: &TreatmentEdge) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO citator_edges (target, kind, source_doc_id, source_chunk_id, source_title, passage) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (target, kind, source_doc_id, source_chunk_id) DO UPDATE SET \
+         source_title = EXCLUDED.source_title, passage = EXCLUDED.passage",
+        vec![
+            p_text(&e.target),
+            p_text(&enum_str(&e.kind)),
+            p_text(&e.source_doc_id),
+            p_text(&e.source_chunk_id),
+            p_text_opt(&e.source_title),
+            p_text(&e.passage),
+        ],
+    )
+}
+
+pub fn upsert_citator_v2_edge(e: &StoredV2Edge) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO citator_v2_edges (target_name, target_doc_id, kind, source_doc_id, source_chunk_id, source_title, passage, linkage) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (target_name, kind, source_doc_id, source_chunk_id) DO UPDATE SET \
+         target_doc_id = EXCLUDED.target_doc_id, source_title = EXCLUDED.source_title, \
+         passage = EXCLUDED.passage, linkage = EXCLUDED.linkage",
+        vec![
+            p_text(&e.target_name),
+            p_text_opt(&e.target_doc_id),
+            p_text(&enum_str(&e.kind)),
+            p_text(&e.source_doc_id),
+            p_text(&e.source_chunk_id),
+            p_text_opt(&e.source_title),
+            p_text(&e.passage),
+            p_text_opt(&e.linkage),
+        ],
+    )
+}
+
+pub fn kind_str(k: TreatmentKind) -> String {
+    enum_str(&k)
+}
+
+pub fn v2_kind_str(k: StoredV2Kind) -> String {
+    enum_str(&k)
+}
+
+// ------------------------------------------------- whole-table snapshots ---
+//
+// The 5-minute snapshot (same cadence as the old JSON snapshot) replaces
+// a table atomically: DELETE + INSERTs in one transaction. Used for the
+// rag-internal stores (graph, documents, citators), whose mutations
+// happen deep inside the pipeline rather than at a store seam.
+
+pub fn snapshot_graph(entities: &[Entity], relations: &[Relation]) -> DbWrite {
+    let mut writes = vec![
+        DbWrite::sql("DELETE FROM graph_relations", vec![]),
+        DbWrite::sql("DELETE FROM graph_entities", vec![]),
+    ];
+    writes.extend(entities.iter().map(upsert_entity));
+    writes.extend(relations.iter().map(upsert_relation));
+    DbWrite::Batch(writes)
+}
+
+pub fn snapshot_documents(
+    documents: &std::collections::HashMap<String, DocumentInfo>,
+    status: &std::collections::HashMap<String, DocStatusRecord>,
+) -> DbWrite {
+    let mut writes = vec![
+        DbWrite::sql("DELETE FROM document_status", vec![]),
+        DbWrite::sql("DELETE FROM documents", vec![]),
+    ];
+    let mut docs: Vec<&DocumentInfo> = documents.values().collect();
+    docs.sort_by(|a, b| a.id.cmp(&b.id));
+    writes.extend(docs.iter().map(|d| upsert_document(d)));
+    let mut recs: Vec<&DocStatusRecord> = status.values().collect();
+    recs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+    writes.extend(recs.iter().map(|r| upsert_doc_status(r)));
+    DbWrite::Batch(writes)
+}
+
+pub fn snapshot_citator(edges: &[TreatmentEdge]) -> DbWrite {
+    let mut writes = vec![DbWrite::sql("DELETE FROM citator_edges", vec![])];
+    writes.extend(edges.iter().map(upsert_citator_edge));
+    DbWrite::Batch(writes)
+}
+
+pub fn snapshot_citator_v2(edges: &[StoredV2Edge]) -> DbWrite {
+    let mut writes = vec![DbWrite::sql("DELETE FROM citator_v2_edges", vec![])];
+    writes.extend(edges.iter().map(upsert_citator_v2_edge));
+    DbWrite::Batch(writes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn ts() -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap()
+    }
+
+    fn sql_of(w: &DbWrite) -> &str {
+        match w {
+            DbWrite::Sql { sql, .. } => sql,
+            DbWrite::Batch(_) => panic!("expected a single statement"),
+        }
+    }
+
+    fn params_of(w: &DbWrite) -> usize {
+        match w {
+            DbWrite::Sql { params, .. } => params.len(),
+            DbWrite::Batch(_) => panic!("expected a single statement"),
+        }
+    }
+
+    #[test]
+    fn user_upsert_is_idempotent_and_covers_password_hash() {
+        let u = UserSnapshot {
+            id: "u-1".into(),
+            email: "a@x.test".into(),
+            password_hash: "$argon2id$v=19$abc".into(),
+            created_at: ts(),
+            role: "admin".into(),
+        };
+        let w = upsert_user(&u);
+        assert!(sql_of(&w).contains("ON CONFLICT (id) DO UPDATE"));
+        assert!(sql_of(&w).contains("password_hash"));
+        assert_eq!(params_of(&w), 5);
+    }
+
+    #[test]
+    fn thread_upsert_writes_messages_as_indexed_rows() {
+        let t = ChatThread {
+            id: "t-1".into(),
+            owner_email: "a@x.test".into(),
+            matter_id: Some("m-1".into()),
+            matter_ids: vec!["m-1".into()],
+            title: "hello".into(),
+            messages: vec![ChatMessage::user("hi", vec!["doc-1".into()])],
+            events: vec![],
+            profile: "full".into(),
+            created_at: ts(),
+            updated_at: ts(),
+        };
+        let w = upsert_thread(&t);
+        let DbWrite::Batch(parts) = w else {
+            panic!("thread upsert must be a batch");
+        };
+        // 1 thread row + 1 message delete + 1 message insert.
+        assert_eq!(parts.len(), 3);
+        assert!(sql_of(&parts[0]).contains("INSERT INTO agent_chats"));
+        assert!(sql_of(&parts[1]).contains("DELETE FROM chat_messages"));
+        assert!(sql_of(&parts[2]).contains("INSERT INTO chat_messages"));
+        assert_eq!(params_of(&parts[2]), 14);
+    }
+
+    #[test]
+    fn relation_id_is_stable_and_distinguishes_descriptions() {
+        let a = relation_id("A", "B", "owes");
+        let b = relation_id("A", "B", "owes");
+        let c = relation_id("A", "B", "paid");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn snapshot_graph_replaces_both_tables_atomically() {
+        let w = snapshot_graph(
+            &[Entity {
+                name: "E".into(),
+                kind: "court".into(),
+                description: "d".into(),
+                chunk_ids: vec![],
+            }],
+            &[],
+        );
+        let DbWrite::Batch(parts) = w else {
+            panic!("snapshot must be a batch");
+        };
+        assert!(sql_of(&parts[0]).contains("DELETE FROM graph_relations"));
+        assert!(sql_of(&parts[1]).contains("DELETE FROM graph_entities"));
+        assert_eq!(parts.len(), 3);
+    }
+
+    #[test]
+    fn enum_strings_match_the_json_forms() {
+        assert_eq!(kind_str(TreatmentKind::Followed), "followed");
+        assert_eq!(v2_kind_str(StoredV2Kind::Reversed), "reversed");
+        assert_eq!(doc_status_str(DocStatus::Failed), "failed");
+    }
+}

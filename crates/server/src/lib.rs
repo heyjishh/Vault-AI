@@ -8,6 +8,9 @@
 pub mod activity;
 pub mod agent_chat;
 pub mod alerts;
+pub mod db;
+pub mod db_migrate;
+pub mod db_sql;
 pub mod runs;
 pub mod edits;
 pub mod exports;
