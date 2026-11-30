@@ -582,6 +582,26 @@ fn parse_date_in_text(text: &str) -> Option<SimpleDate> {
     None
 }
 
+/// Snap a byte index in `s` forward to the next char boundary (at most
+/// `s.len()`). Window ends computed as `pos + N` can land inside a
+/// multi-byte character, and slicing there panics.
+fn snap_forward(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Snap a byte index in `s` backward to the previous char boundary.
+fn snap_back(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Scan a judgment header for a decision date. Prefers a date near
 /// "decided on" / "pronounced on" / "delivered on" wording (this
 /// judgment's date); falls back to the first plausible date in the
@@ -590,7 +610,7 @@ fn scan_header_date(header: &str) -> Option<SimpleDate> {
     let lower = header.to_lowercase();
     for kw in ["decided on", "pronounced on", "delivered on", "date of judgment", "date of decision"] {
         if let Some(pos) = lower.find(kw) {
-            let end = (pos + 80).min(lower.len());
+            let end = snap_forward(&lower, pos + 80);
             if let Some(d) = parse_date_in_text(&lower[pos..end]) {
                 return Some(d);
             }
@@ -604,7 +624,7 @@ fn scan_header_date(header: &str) -> Option<SimpleDate> {
         let year_str = d.year.to_string();
         if let Some(rel) = lower[search_from..].find(&year_str) {
             let abs = search_from + rel;
-            let ctx_start = abs.saturating_sub(40);
+            let ctx_start = snap_back(&lower, abs.saturating_sub(40));
             if lower[ctx_start..abs].contains("impugned") {
                 search_from = abs + year_str.len();
                 continue;
@@ -1614,6 +1634,42 @@ mod tests {
             "IN THE SUPREME COURT OF INDIA\nAppeal against the impugned judgment dated 12 January 2020.\nDecided on 15 March 2023.",
         );
         assert_eq!(m.date, Some(SimpleDate::new(2023, 3, 15)));
+    }
+
+    /// Regression: the "decided on" window end (`pos + 80`) can land
+    /// inside a multi-byte character, and slicing there panicked the
+    /// ingest task ("end byte index 273 is not a char boundary; it is
+    /// inside '…'"). Here "decided on" is at byte 0, so the window
+    /// ends at byte 80 — inside the ellipsis at bytes 78..81. The
+    /// window must snap to a char boundary and the date still parse.
+    #[test]
+    fn scan_header_date_survives_multibyte_at_window_edge() {
+        // "decided on 24.08.2017" is 21 bytes; +57 x's = 78; the
+        // ellipsis occupies bytes 78..81, so end = 80 is inside it.
+        let header = format!("decided on 24.08.2017{}… tail", "x".repeat(57));
+        assert_eq!(header.as_bytes()[78..81], *"…".as_bytes());
+        let d = scan_header_date(&header).expect("date must parse");
+        assert_eq!(d, SimpleDate::new(2017, 8, 24));
+    }
+
+    /// Regression: the impugned look-back (`abs - 40`) can likewise
+    /// land inside a multi-byte character. Here the first date's year
+    /// starts at byte 42, so the look-back starts at byte 2 — inside
+    /// the ellipsis at bytes 0..3. The look-back must snap to a char
+    /// boundary, the impugned date must still be skipped, and the
+    /// later real date returned.
+    #[test]
+    fn scan_header_date_impugned_context_survives_multibyte() {
+        // "…" (3 bytes) + 9 x's = 12; "impugned judgment dated " is
+        // 24 bytes (→ 36); "24.08." is 6 bytes, so "2017" starts at
+        // byte 42 and the look-back starts at byte 2.
+        let header = format!(
+            "{}impugned judgment dated 24.08.2017 and later 01.01.2020",
+            format!("…{}", "x".repeat(9))
+        );
+        assert_eq!(header.as_bytes()[0..3], *"…".as_bytes());
+        let d = scan_header_date(&header).expect("later date must parse");
+        assert_eq!(d, SimpleDate::new(2020, 1, 1));
     }
 
     #[test]

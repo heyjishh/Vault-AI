@@ -416,6 +416,30 @@ pub fn database_url_from_env() -> Result<String, String> {
         })
 }
 
+/// Redact the password out of a Postgres connection URL for logs and
+/// error messages: `postgres://user:password@host:5432/db` becomes
+/// `postgres://user:***@host:5432/db`. Host, port, database and query
+/// string are kept, so the hint stays useful for debugging, but the
+/// password can never reach a log line. Input that cannot be parsed
+/// as a URL (no `://`) is replaced wholesale — a keyword/value-style
+/// string could carry `password=...`, so none of it is ever printed.
+/// A URL without userinfo, or a user without a password, has nothing
+/// to hide and is returned unchanged.
+pub fn redact_database_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<redacted-database-url>".to_string();
+    };
+    // Userinfo is everything before the LAST '@' — a password may
+    // itself contain '@'.
+    let Some((userinfo, hostpart)) = rest.rsplit_once('@') else {
+        return url.to_string();
+    };
+    match userinfo.split_once(':') {
+        Some((user, _password)) => format!("{scheme}://{user}:***@{hostpart}"),
+        None => url.to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Row decoding helpers
 // ---------------------------------------------------------------------------
@@ -1042,6 +1066,46 @@ pub async fn manifest_doc_status(
 mod tests {
     use super::*;
     use legal_rag_rag::ManifestEvent;
+
+    /// The password must never survive redaction: the migrate
+    /// binary's connect error used to print the full DATABASE_URL.
+    #[test]
+    fn redact_database_url_hides_password_keeps_hint() {
+        let url = "postgres://jv_admin:s3cret-pw@jurisvault-db.example.ap-south-1.rds.amazonaws.com:5432/jurisvault";
+        let redacted = redact_database_url(url);
+        assert!(!redacted.contains("s3cret-pw"), "password leaked: {redacted}");
+        assert_eq!(
+            redacted,
+            "postgres://jv_admin:***@jurisvault-db.example.ap-south-1.rds.amazonaws.com:5432/jurisvault"
+        );
+    }
+
+    #[test]
+    fn redact_database_url_leaves_passwordless_urls_alone() {
+        assert_eq!(
+            redact_database_url("postgres://jv_admin@db.internal:5432/jurisvault"),
+            "postgres://jv_admin@db.internal:5432/jurisvault"
+        );
+        assert_eq!(
+            redact_database_url("postgres://db.internal:5432/jurisvault"),
+            "postgres://db.internal:5432/jurisvault"
+        );
+    }
+
+    #[test]
+    fn redact_database_url_hides_unparseable_input_entirely() {
+        // Keyword/value form can carry password=... — never print it.
+        let redacted = redact_database_url("host=db.internal password=s3cret-pw dbname=jv");
+        assert!(!redacted.contains("s3cret-pw"), "password leaked: {redacted}");
+        assert_eq!(redacted, "<redacted-database-url>");
+    }
+
+    #[test]
+    fn redact_database_url_handles_at_sign_in_password() {
+        let redacted = redact_database_url("postgres://u:p@ss@db.internal:5432/jv");
+        assert!(!redacted.contains("p@ss"), "password leaked: {redacted}");
+        assert_eq!(redacted, "postgres://u:***@db.internal:5432/jv");
+    }
 
     /// Live-DB round-trip. Gated on TEST_DATABASE_URL (skipped when
     /// unset) and requires the schema to be applied (see the
