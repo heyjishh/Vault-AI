@@ -1,0 +1,71 @@
+name: Bench embed backends
+
+# Manual benchmark of the bge-m3 embedding backends (pytorch vs
+# onnx-trt / onnx-cuda / onnx-int8) on the production T4 box.
+# Dispatch-only: never runs on push. Reuses the deploy OIDC role +
+# SSM pattern from ci-cd.yml / scripts/ci/deploy.sh. The bench runs
+# as a separate process on the box and never touches the live
+# jv-embed service or prod.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+  S3_BENCH_KEY: _bootstrap/jv-bench/bench-report.json
+  S3_BENCH_BUCKET: indian-tribunal-judgments-lex-149
+
+jobs:
+  bench:
+    name: Embedding backend bench (T4)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Run bench on backend box via SSM
+        run: |
+          set -euo pipefail
+          # Same SSM pattern as scripts/ci/deploy.sh (poll up to
+          # 30 min instead of the ~100s waiter budget), plus an
+          # executionTimeout so the box-side command is not killed
+          # early, and the full stdout is printed either way.
+          cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && bash tools/embed/run_bench.sh'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["2700"]}))')"
+          cmd_id="$(aws ssm send-command \
+            --instance-ids "$BACKEND_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "$cmd_json" \
+            --comment "jv bench embed backends $GITHUB_SHA" \
+            --query "Command.CommandId" --output text)"
+          echo "→ SSM command $cmd_id on $BACKEND_INSTANCE_ID"
+          status="" waited=0
+          while [ "$waited" -lt 2700 ]; do
+            status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
+            case "$status" in
+              Success|Failed|Cancelled|TimedOut|Cancelling) break ;;
+            esac
+            sleep 15
+            waited=$((waited + 15))
+          done
+          echo "→ SSM status: $status"
+          echo "=== bench stdout ==="
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
+          echo "=== bench stderr ==="
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
+          if [ "$status" != "Success" ]; then
+            echo "✗ bench SSM command failed"
+            exit 1
+          fi
+      - name: Fetch bench report from S3
+        run: |
+          set -euo pipefail
+          aws s3 cp "s3://$S3_BENCH_BUCKET/$S3_BENCH_KEY" bench-report.json
+          echo "=== bench-report.json ==="
+          cat bench-report.json
