@@ -2397,6 +2397,7 @@ dependencies = [
  "futures",
  "legal-rag-common",
  "legal-rag-ingest",
+ "lopdf",
  "pdf-extract",
  "reqwest",
  "serde",

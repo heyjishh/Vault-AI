@@ -143,6 +143,60 @@ impl PdfParser {
     }
 }
 
+/// Per-page text layer for a PDF, hardened against extractor failure.
+///
+/// `pdf_extract` 0.7 panics on some real-world PDFs (observed in the
+/// pilot: `FromUtf16Error { kind: LoneSurrogate }` from a broken
+/// ToUnicode map, and a "bad length" panic) — inside `spawn_blocking`
+/// that surfaced as "parser task failed" and the document was lost
+/// even though its pages render fine. Extraction therefore runs
+/// under `catch_unwind`; on panic or error the parser falls back to
+/// OCR-only mode: one empty text layer per page (page count from
+/// lopdf), so the per-page Surya fallback below reads the document
+/// from its rendered pages instead of dropping it.
+fn pdf_page_texts(file_name: &str, bytes: &[u8]) -> Result<Vec<String>> {
+    let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem(bytes)
+    }));
+    let extracted = match extracted {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(e)) => Err(format!("{e}")),
+        Err(_) => Err("extractor panicked".to_string()),
+    };
+    let page_count = lopdf::Document::load_mem(bytes)
+        .ok()
+        .map(|doc| doc.get_pages().len());
+    page_texts_from_extraction(file_name, extracted, page_count)
+}
+
+/// Pure decision behind [`pdf_page_texts`]: a successful extraction
+/// splits on the form-feed page separator; a failed one degrades to
+/// empty per-page layers (OCR-only) when the page count is known,
+/// and stays a hard extraction error when it is not.
+fn page_texts_from_extraction(
+    file_name: &str,
+    extracted: std::result::Result<String, String>,
+    page_count: Option<usize>,
+) -> Result<Vec<String>> {
+    match extracted {
+        Ok(text) => Ok(text.split('\u{c}').map(str::to_string).collect()),
+        Err(e) => match page_count {
+            Some(n) if n > 0 => {
+                tracing::warn!(
+                    file = %file_name,
+                    error = %e,
+                    pages = n,
+                    "pdf text extraction failed; falling back to OCR-only page reads"
+                );
+                Ok(vec![String::new(); n])
+            }
+            _ => Err(Error::BadRequest(format!(
+                "pdf extraction failed for {file_name}: {e}"
+            ))),
+        },
+    }
+}
+
 impl DocumentParser for PdfParser {
     fn name(&self) -> &'static str {
         "pdf"
@@ -153,9 +207,7 @@ impl DocumentParser for PdfParser {
     }
 
     fn parse(&self, file_name: &str, bytes: &[u8]) -> Result<Vec<ContentBlock>> {
-        let text = pdf_extract::extract_text_from_mem(bytes)
-            .map_err(|e| Error::BadRequest(format!("pdf extraction failed for {file_name}: {e}")))?;
-        let raw_pages: Vec<&str> = text.split('\u{c}').collect();
+        let raw_pages = pdf_page_texts(file_name, bytes)?;
         let ocr = CommandOcr::from_command("surya", &self.ocr_primary_cmd);
 
         let mut blocks = Vec::new();
@@ -1015,6 +1067,33 @@ mod tests {
         stream[0x1C..0x20].copy_from_slice(&fc_max.to_le_bytes());
         let out = doc_stream_text(&stream);
         assert!(out.contains("quick brown fox"), "fib extraction: {out}");
+    }
+
+    #[test]
+    fn pdf_extraction_failure_falls_back_to_ocr_only_pages() {
+        // Successful extraction splits on the page separator.
+        let pages =
+            page_texts_from_extraction("a.pdf", Ok("one\u{c}two".to_string()), Some(2)).unwrap();
+        assert_eq!(pages, vec!["one".to_string(), "two".to_string()]);
+        // Failed extraction with a known page count degrades to
+        // empty layers the OCR fallback will read from renders.
+        let pages = page_texts_from_extraction(
+            "a.pdf",
+            Err("extractor panicked".to_string()),
+            Some(3),
+        )
+        .unwrap();
+        assert_eq!(pages, vec![String::new(), String::new(), String::new()]);
+        // Failed extraction with no page count stays a hard error.
+        let err = page_texts_from_extraction("a.pdf", Err("boom".to_string()), None).unwrap_err();
+        assert!(err.to_string().contains("pdf extraction failed"), "{err}");
+        let err = page_texts_from_extraction("a.pdf", Err("boom".to_string()), Some(0))
+            .unwrap_err();
+        assert!(err.to_string().contains("pdf extraction failed"), "{err}");
+        // Garbage bytes: no extraction, no page count, hard error —
+        // never a panic out of the parser.
+        let err = pdf_page_texts("a.pdf", b"not a pdf at all").unwrap_err();
+        assert!(err.to_string().contains("pdf extraction failed"), "{err}");
     }
 
     #[test]
