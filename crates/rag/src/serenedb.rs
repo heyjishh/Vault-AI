@@ -27,7 +27,14 @@ use crate::vector_store::{ChunkRecord, ScoredChunk, VectorStore};
 
 /// Escape a string for interpolation into a SQL literal.
 fn esc(s: &str) -> String {
-    s.replace('\'', "''")
+    // PostgreSQL text cannot carry NUL or most C0 controls; PDF text
+    // layers do contain them (broken ToUnicode maps), and one such
+    // chunk made the whole insert fail with "error encoding message
+    // to server", dropping the document. Strip them at this boundary.
+    s.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+        .collect::<String>()
+        .replace('\'', "''")
 }
 
 /// Format an embedding as a SereneDB vector literal: `[0.1,0.2,...]`.
@@ -495,6 +502,11 @@ impl VectorStore for SereneDbVectorStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esc_strips_nul_and_controls_but_keeps_whitespace() {
+        assert_eq!(esc("a\0b\u{1}c\td\ne\rf'g"), "abc\td\ne\rf''g");
+    }
 
     #[test]
     fn ddl_matches_documented_syntax() {

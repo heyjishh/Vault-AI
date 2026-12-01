@@ -110,7 +110,18 @@ pub fn render_page_png(
     page_1based: u32,
     dpi: u32,
 ) -> Result<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("legal-rag-ocr-{}", std::process::id()));
+    // Unique dir per call: ingest parses documents in parallel, and a
+    // per-process shared dir (fixed page.pdf/pg.png names, removed on
+    // completion) lets concurrent renders overwrite and delete each
+    // other's files mid-flight — the pilot's scanned documents all
+    // surfaced as "no extractable text" under parallel ingest while
+    // the same render+OCR succeeded standalone.
+    static RENDER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = RENDER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "legal-rag-ocr-{}-{seq}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).map_err(|e| {
         legal_rag_common::Error::BadRequest(format!("tmpdir create failed: {e}"))
     })?;
