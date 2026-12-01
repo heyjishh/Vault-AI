@@ -354,13 +354,19 @@ pub struct HnswVectorStore {
     params: HnswParams,
     inner: RwLock<Inner>,
     persist_path: Option<PathBuf>,
+    version: std::sync::atomic::AtomicU64,
 }
 
 impl HnswVectorStore {
     /// Open (or create) a store. When `persist_path` is set and the
     /// file exists, records are loaded and the graph rebuilt.
     pub fn open(persist_path: Option<PathBuf>, params: HnswParams) -> Result<Self> {
-        let store = Self { params, inner: RwLock::new(Inner::new()), persist_path };
+        let store = Self {
+            params,
+            inner: RwLock::new(Inner::new()),
+            persist_path,
+            version: std::sync::atomic::AtomicU64::new(0),
+        };
         if let Some(path) = &store.persist_path {
             if path.exists() {
                 let bytes = std::fs::read(path).map_err(|e| {
@@ -384,7 +390,12 @@ impl HnswVectorStore {
 
     /// In-memory only (tests, benches).
     pub fn in_memory(params: HnswParams) -> Self {
-        Self { params, inner: RwLock::new(Inner::new()), persist_path: None }
+        Self {
+            params,
+            inner: RwLock::new(Inner::new()),
+            persist_path: None,
+            version: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     fn persist(&self, inner: &Inner) -> Result<()> {
@@ -417,6 +428,7 @@ impl HnswVectorStore {
 #[async_trait]
 impl VectorStore for HnswVectorStore {
     async fn upsert(&self, records: Vec<ChunkRecord>) -> Result<()> {
+        let changed = !records.is_empty();
         let mut inner = self.inner.write().expect("lock poisoned");
         for rec in records {
             let v = normalize(&rec.embedding);
@@ -424,7 +436,15 @@ impl VectorStore for HnswVectorStore {
             inner.records.insert(id.clone(), rec);
             inner.insert(&self.params, &id, &v);
         }
-        self.persist(&inner)
+        let out = self.persist(&inner);
+        if out.is_ok() && changed {
+            self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        out
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn search(&self, query: &[f32], top_k: usize) -> Result<Vec<ScoredChunk>> {
@@ -468,6 +488,9 @@ impl VectorStore for HnswVectorStore {
             inner.vecs.remove(id);
         }
         self.persist(&inner)?;
+        if n > 0 {
+            self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(n)
     }
 

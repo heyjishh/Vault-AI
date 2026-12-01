@@ -479,6 +479,10 @@ pub struct HitView {
 #[derive(Debug, Clone, Serialize)]
 pub struct HitStage {
     pub name: String,
+    /// Wall-clock milliseconds this stage took (the hit test runs
+    /// stages serially, so stage times sum to the report latency —
+    /// the diagnostic that pinpointed the 2026-12-02 BM25 rebuild).
+    pub ms: u64,
     pub hits: Vec<HitView>,
 }
 
@@ -616,7 +620,10 @@ pub struct QueryService {
     annotation_threshold: f32,
     /// BM25 keyword index, rebuilt lazily when the corpus fingerprint
     /// changes: (fingerprint, index).
-    bm25: std::sync::RwLock<Option<(String, Arc<Bm25Engine>)>>,
+    bm25: std::sync::RwLock<Option<(u64, Arc<Bm25Engine>)>>,
+    /// True while a background BM25 rebuild is running (stale-while-
+    /// revalidate: queries never wait for a rebuild).
+    bm25_rebuilding: std::sync::atomic::AtomicBool,
     /// Retrieval-tier results cache (Spice pattern): replays a
     /// `retrieve()` result under stale-while-revalidate semantics.
     retrieval_cache: Arc<crate::retrieval_cache::RetrievalCache>,
@@ -674,6 +681,7 @@ impl QueryService {
                 .unwrap_or(0.95)
                 .clamp(0.85, 0.999),
             bm25: std::sync::RwLock::new(None),
+            bm25_rebuilding: std::sync::atomic::AtomicBool::new(false),
             source_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -726,6 +734,7 @@ impl QueryService {
             snippet: h.record.text.chars().take(240).collect(),
             is_child: parent_id(&h.record).is_some(),
         };
+        let t0 = std::time::Instant::now();
         let qvec = self.embeddings.embed(&[question.to_string()]).await?.remove(0);
         let wide = (top_k * 4).clamp(top_k, 200);
         let raw = self.store.search(&qvec, wide).await?;
@@ -734,11 +743,12 @@ impl QueryService {
         vec_hits.truncate(top_k);
         let mut stages = vec![HitStage {
             name: "vector".to_string(),
+            ms: t0.elapsed().as_millis() as u64,
             hits: vec_hits.iter().map(&view).collect(),
         }];
         // BM25 stage on its own (records fetched for display + fusion).
-        let fp = self.corpus_fingerprint().await;
-        let kw = match self.bm25_index(&fp).await {
+        let t_bm25 = std::time::Instant::now();
+        let kw = match self.bm25_index().await {
             Some(idx) if !idx.is_empty() => idx.search(question, top_k),
             _ => Vec::new(),
         };
@@ -752,6 +762,7 @@ impl QueryService {
             kw_records.iter().map(|r| (r.id.as_str(), r)).collect();
         stages.push(HitStage {
             name: "bm25".to_string(),
+            ms: t_bm25.elapsed().as_millis() as u64,
             hits: kw
                 .iter()
                 .filter_map(|(id, score)| {
@@ -768,6 +779,7 @@ impl QueryService {
         });
         // Fused pool (exactly what production retrieval builds), then
         // the reranker's verdict on it.
+        let t_fuse = std::time::Instant::now();
         let vec_ids: HashSet<&str> = vec_hits.iter().map(|h| h.record.id.as_str()).collect();
         let extra: Vec<ChunkRecord> = kw_records
             .iter()
@@ -784,20 +796,25 @@ impl QueryService {
         let fused = self.apply_metadata_boost(question, fused);
         stages.push(HitStage {
             name: "fused".to_string(),
+            ms: t_fuse.elapsed().as_millis() as u64,
             hits: fused.iter().map(&view).collect(),
         });
         if self.reranker.is_some() {
+            let t_rerank = std::time::Instant::now();
             let ranked = self.maybe_rerank(question, fused.clone(), top_k).await?;
             stages.push(HitStage {
                 name: "reranked".to_string(),
+                ms: t_rerank.elapsed().as_millis() as u64,
                 hits: ranked.iter().map(&view).collect(),
             });
+            let t_late = std::time::Instant::now();
             let blended = self.apply_late_interaction(question, ranked).await;
             let ranked_ids: Vec<&str> =
                 stages.last().unwrap().hits.iter().map(|h| h.chunk_id.as_str()).collect();
             if blended.iter().map(|h| h.record.id.as_str()).collect::<Vec<_>>() != ranked_ids {
                 stages.push(HitStage {
                     name: "late-interaction".to_string(),
+                    ms: t_late.elapsed().as_millis() as u64,
                     hits: blended.iter().map(&view).collect(),
                 });
             }
@@ -909,13 +926,14 @@ impl QueryService {
     /// delete, or re-embed changes it, which (a) invalidates every
     /// semantic-cache scope key and (b) triggers a BM25 index rebuild.
     async fn corpus_fingerprint(&self) -> String {
-        match self.store.chunk_ids().await {
-            Ok(mut ids) => {
-                ids.sort_unstable();
-                hash_key(&[&ids.join(",")])
-            }
-            Err(_) => "unknown".to_string(),
-        }
+        // O(1) version string. This used to enumerate every chunk id
+        // from the store, sort, join and hash — per query. During
+        // ingest the fingerprint changed constantly, so the BM25
+        // index (keyed by it) rebuilt from a full-corpus fetch on
+        // nearly every query: the 2026-12-02 28s retrieval latency.
+        // The store's monotonic mutation counter carries the same
+        // invalidation semantics at zero cost.
+        format!("v{}", self.store.version())
     }
 
     /// Scope key for the semantic answer cache: two questions may only
@@ -957,15 +975,38 @@ impl QueryService {
     }
 
     /// The current BM25 index, rebuilt when the corpus has changed.
-    async fn bm25_index(&self, corpus_fp: &str) -> Option<Arc<Bm25Engine>> {
+    /// The BM25 index for the current corpus version, stale-while-
+    /// revalidate: a cached index is served immediately even when the
+    /// corpus has moved on, and a single background rebuild catches
+    /// it up (coalescing ingest bursts). Only the cold path (no index
+    /// yet) builds synchronously. Rebuilding inline per query was
+    /// the 2026-12-02 latency defect — during ingest the corpus
+    /// version changes constantly, and a rebuild costs a full-corpus
+    /// fetch.
+    async fn bm25_index(&self) -> Option<Arc<Bm25Engine>> {
+        let version = self.store.version();
         {
             let guard = self.bm25.read().unwrap();
-            if let Some((fp, idx)) = guard.as_ref() {
-                if fp == corpus_fp {
-                    return Some(idx.clone());
+            if let Some((built_version, idx)) = guard.as_ref() {
+                let idx = idx.clone();
+                let stale = *built_version != version;
+                drop(guard);
+                if stale {
+                    self.spawn_bm25_rebuild();
                 }
+                return Some(idx);
             }
         }
+        // Cold path: no index yet — build once, synchronously.
+        let idx = self.build_bm25(version).await?;
+        Some(idx)
+    }
+
+    /// Fetch the corpus and build a fresh BM25 index, labelled with
+    /// the store version read before the fetch (so a mutation during
+    /// the fetch correctly leaves the index stale for one more
+    /// rebuild rather than mislabelled fresh).
+    async fn build_bm25(&self, version: u64) -> Option<Arc<Bm25Engine>> {
         let chunks = self.store.all_chunks().await.ok()?;
         // Keyword search runs over the same match units as vector search:
         // child chunks + un-split parents, never context-only parents.
@@ -983,8 +1024,43 @@ impl QueryService {
             })
             .collect();
         let idx = Arc::new(Bm25Engine::build(&searchable));
-        *self.bm25.write().unwrap() = Some((corpus_fp.to_string(), idx.clone()));
+        *self.bm25.write().unwrap() = Some((version, idx.clone()));
         Some(idx)
+    }
+
+    /// Start the background BM25 rebuild if none is running. The
+    /// rebuild loops until the index matches the store version,
+    /// pausing briefly between passes so an ingest burst coalesces
+    /// into one rebuild instead of one per document.
+    fn spawn_bm25_rebuild(&self) {
+        use std::sync::atomic::Ordering;
+        if self.bm25_rebuilding.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = self.weak_self.read().expect("lock poisoned").clone();
+        let Some(weak) = weak else {
+            self.bm25_rebuilding.store(false, Ordering::SeqCst);
+            return;
+        };
+        tokio::spawn(async move {
+            loop {
+                let Some(svc) = weak.upgrade() else { break };
+                let version = svc.store.version();
+                let built = svc.build_bm25(version).await;
+                if built.is_none() || svc.store.version() == version {
+                    svc.bm25_rebuilding.store(false, Ordering::SeqCst);
+                    break;
+                }
+                drop(svc);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+    }
+
+    /// Build the BM25 index ahead of the first query (server boot
+    /// warm-up), so no user query pays the cold build.
+    pub async fn warm_bm25(&self) {
+        let _ = self.bm25_index().await;
     }
 
     /// Replace the research prompts at runtime (admin customization):
@@ -1735,6 +1811,7 @@ impl QueryService {
         ctx: &CitatorContext,
         opts: &AskOptions,
     ) -> Result<(String, String, Vec<Citation>, Option<String>, Vec<String>, Option<String>)> {
+        let t_prep = std::time::Instant::now();
         let top_k = top_k.clamp(1, 50);
 
         if mode == QueryMode::Bypass {
@@ -1778,9 +1855,12 @@ impl QueryService {
         } else {
             top_k
         };
+        let expand_ms = t_prep.elapsed().as_millis() as u64;
+        let t_retrieve = std::time::Instant::now();
         let (mut hits, mut graph_context) = self
             .retrieve_expanded(question, mode, fetch_k, scope.as_ref(), &expansions)
             .await?;
+        let retrieve_ms = t_retrieve.elapsed().as_millis() as u64;
         let mut scope_note = None;
         // Citator scope follows retrieval scope exactly: a fallback to
         // the full vault widens treatment evidence with it (the answer
@@ -1827,7 +1907,9 @@ impl QueryService {
             }
         }
         let hits = self.apply_metadata_boost(question, hits);
+        let t_rerank = std::time::Instant::now();
         let hits = self.maybe_rerank(question, hits, top_k).await?;
+        let rerank_ms = t_rerank.elapsed().as_millis() as u64;
         // ColBERT late interaction (when configured): token-level
         // MaxSim blend over the reranker's verdict.
         let hits = self.apply_late_interaction(question, hits).await;
@@ -1836,6 +1918,14 @@ impl QueryService {
         // LLM now gets each hit's parent — the whole section — as
         // context, and citations point at the parent.
         let hits = self.expand_parents(hits).await;
+        info!(
+            expand_ms,
+            retrieve_ms,
+            rerank_ms,
+            total_ms = t_prep.elapsed().as_millis() as u64,
+            hits = hits.len(),
+            "prepare_context timings"
+        );
 
         let mut context_parts = Vec::new();
         if !graph_context.is_empty() {
@@ -3007,8 +3097,7 @@ impl QueryService {
         if std::env::var("LEGAL_RAG_BM25").map(|v| v == "0").unwrap_or(false) {
             return Ok(vec_hits);
         }
-        let fp = self.corpus_fingerprint().await;
-        let Some(index) = self.bm25_index(&fp).await else {
+        let Some(index) = self.bm25_index().await else {
             return Ok(vec_hits);
         };
         if index.is_empty() {

@@ -59,6 +59,15 @@ pub trait VectorStore: Send + Sync {
     /// separate column may return records with an empty `embedding` —
     /// consumers (BM25 index, fingerprints) must not rely on it.
     async fn all_chunks(&self) -> Result<Vec<ChunkRecord>>;
+    /// Monotonic corpus version: bumped on every mutation (upsert,
+    /// remove_doc). This is the O(1) corpus fingerprint — the query
+    /// path must never enumerate chunk ids or records to detect
+    /// corpus change (that enumeration was the 2026-12-02 query
+    /// latency defect: a full-corpus fetch + BM25 rebuild per query
+    /// during ingest).
+    fn version(&self) -> u64 {
+        0
+    }
 }
 
 pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -76,6 +85,7 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
 #[derive(Debug, Default)]
 pub struct InMemoryVectorStore {
     records: RwLock<Vec<ChunkRecord>>,
+    version: std::sync::atomic::AtomicU64,
 }
 
 impl InMemoryVectorStore {
@@ -91,6 +101,7 @@ impl InMemoryVectorStore {
     /// Restore records from a disk snapshot.
     pub fn restore(&self, records: Vec<ChunkRecord>) {
         *self.records.write().expect("lock poisoned") = records;
+        self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -98,6 +109,7 @@ impl InMemoryVectorStore {
 impl VectorStore for InMemoryVectorStore {
     async fn upsert(&self, records: Vec<ChunkRecord>) -> Result<()> {
         let mut guard = self.records.write().expect("lock poisoned");
+        let changed = !records.is_empty();
         for record in records {
             if let Some(existing) = guard.iter_mut().find(|r| r.id == record.id) {
                 *existing = record;
@@ -105,7 +117,14 @@ impl VectorStore for InMemoryVectorStore {
                 guard.push(record);
             }
         }
+        if changed {
+            self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(())
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn search(&self, query: &[f32], top_k: usize) -> Result<Vec<ScoredChunk>> {
@@ -138,7 +157,11 @@ impl VectorStore for InMemoryVectorStore {
         let mut guard = self.records.write().expect("lock poisoned");
         let before = guard.len();
         guard.retain(|r| r.doc_id != doc_id);
-        Ok(before - guard.len())
+        let removed = before - guard.len();
+        if removed > 0 {
+            self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(removed)
     }
 
     async fn chunks_of_doc(&self, doc_id: &str) -> Result<Vec<ChunkRecord>> {

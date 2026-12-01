@@ -139,6 +139,7 @@ pub struct SereneDbVectorStore {
     client: tokio_postgres::Client,
     table: String,
     dims: usize,
+    version: std::sync::atomic::AtomicU64,
 }
 
 impl SereneDbVectorStore {
@@ -155,7 +156,12 @@ impl SereneDbVectorStore {
                 warn!(error = %e, "serenedb connection closed");
             }
         });
-        let store = Self { client, table: table.to_string(), dims };
+        let store = Self {
+            client,
+            table: table.to_string(),
+            dims,
+            version: std::sync::atomic::AtomicU64::new(0),
+        };
         store.ensure_schema(dims).await?;
         info!(url = %mask_url(url), table = %table, "connected to serenedb");
         Ok(store)
@@ -254,7 +260,14 @@ impl VectorStore for SereneDbVectorStore {
                 legal_rag_common::Error::BadRequest(format!("serenedb insert failed: {e}"))
             })?;
         }
+        if !plan.batches.is_empty() {
+            self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(())
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn search(&self, query: &[f32], top_k: usize) -> Result<Vec<ScoredChunk>> {
@@ -363,6 +376,9 @@ impl VectorStore for SereneDbVectorStore {
         let n = self.client.execute(&sql, &[]).await.map_err(|e| {
             legal_rag_common::Error::BadRequest(format!("serenedb delete failed: {e}"))
         })?;
+        if n > 0 {
+            self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(n as usize)
     }
 

@@ -492,10 +492,12 @@ mod tests {
             stages: vec![
                 HitStage {
                     name: "vector".into(),
+                    ms: 0,
                     hits: vec![view("Indian Penal Code"), view("Indian Contract Act")],
                 },
                 HitStage {
                     name: "fused".into(),
+                    ms: 0,
                     hits: vec![view("Indian Contract Act"), view("Code of Civil Procedure")],
                 },
             ],

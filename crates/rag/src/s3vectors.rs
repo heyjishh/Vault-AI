@@ -249,13 +249,19 @@ pub struct S3VectorsStore {
     cfg: S3VectorsConfig,
     dims: usize,
     http: reqwest::Client,
+    version: std::sync::atomic::AtomicU64,
 }
 
 impl S3VectorsStore {
     /// Connect and ensure the bucket + index exist (idempotent —
     /// conflicts are treated as success).
     pub async fn connect(cfg: S3VectorsConfig, dims: usize) -> Result<Self> {
-        let store = Self { cfg, dims, http: reqwest::Client::new() };
+        let store = Self {
+            cfg,
+            dims,
+            http: reqwest::Client::new(),
+            version: std::sync::atomic::AtomicU64::new(0),
+        };
         store
             .call_allow_conflict("CreateVectorBucket", json!({ "vectorBucketName": store.cfg.bucket }))
             .await?;
@@ -380,7 +386,14 @@ impl VectorStore for S3VectorsStore {
             body["vectors"] = json!(vectors);
             self.call("PutVectors", body).await?;
         }
+        if !records.is_empty() {
+            self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(())
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn search(&self, query: &[f32], top_k: usize) -> Result<Vec<ScoredChunk>> {
@@ -469,6 +482,9 @@ impl VectorStore for S3VectorsStore {
             let mut body = self.base();
             body["keys"] = json!(chunk);
             self.call("DeleteVectors", body).await?;
+        }
+        if n > 0 {
+            self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(n)
     }

@@ -448,6 +448,12 @@ async fn main() -> anyhow::Result<()> {
     query.set_v2_edge_store(rag.v2_treatments());
     // Let the retrieval cache spawn background revalidation tasks.
     query.bind_self(&query);
+    // Warm the BM25 index in the background so no user query pays
+    // the cold full-corpus build (rebuilds after that are async).
+    {
+        let query = query.clone();
+        tokio::spawn(async move { query.warm_bm25().await });
+    }
     // ColBERT late interaction (optional, Tier-2): LEGAL_RAG_COLBERT_URL
     // points at the MaxSim sidecar (tools/colbert). Unset = stage off;
     // sidecar failures degrade to the reranker's order.
