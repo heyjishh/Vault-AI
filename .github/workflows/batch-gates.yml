@@ -1,0 +1,140 @@
+name: Batch Gates (Phase B)
+
+# Phase B validation gates for the approved 120b-everywhere Batch
+# plan. Manual dispatch only. Runs tools/batch_gates/run_gates.sh on
+# the backend box via SSM (same OIDC role as deploy), then fetches
+# the gate report from S3 and uploads it as a workflow artifact.
+# Gate Batch spend is capped by sample size (<= ~$5 expected).
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "probe | export | submit | collect | all"
+        required: true
+        default: "all"
+        type: choice
+        options: [probe, export, submit, collect, all]
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+  REPORT_BUCKET: indian-tribunal-judgments-lex-149
+
+jobs:
+  gates:
+    name: Run batch gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Run gates on backend box
+        env:
+          PHASE: ${{ inputs.phase }}
+        run: |
+          set -uo pipefail
+          RUN_ID="gates-${GITHUB_RUN_ID}"
+          echo "RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+
+          ssm_run() {
+            local comment="$1" phase="$2" budget="$3"
+            local cmd_json
+            cmd_json="$(printf '%s\n' \
+              "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && GATES_RUN_ID=$RUN_ID GATES_OUT=/home/hatch/jv-gates-$RUN_ID ./tools/batch_gates/run_gates.sh $phase'" \
+              | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["7200"]}))')"
+            local cmd_id
+            cmd_id="$(aws ssm send-command \
+              --instance-ids "$BACKEND_INSTANCE_ID" \
+              --document-name "AWS-RunShellScript" \
+              --parameters "$cmd_json" \
+              --comment "$comment" \
+              --query "Command.CommandId" --output text)"
+            echo "→ SSM $cmd_id ($comment)"
+            local status="" waited=0
+            while [ "$waited" -lt "$budget" ]; do
+              status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
+              case "$status" in
+                Success|Failed|Cancelled|TimedOut|Cancelling) break ;;
+              esac
+              sleep 20
+              waited=$((waited + 20))
+            done
+            echo "→ SSM status: $status"
+            aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
+            if [ "$status" != "Success" ]; then
+              aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
+              return 1
+            fi
+            return 0
+          }
+
+          case "$PHASE" in
+            probe) ssm_run "batch gates probe" probe 1800 ;;
+            export) ssm_run "batch gates export" export 1800 ;;
+            submit) ssm_run "batch gates submit" submit 1800 ;;
+            collect) ssm_run "batch gates collect" collect 1800 ;;
+            all)
+              ssm_run "batch gates probe" probe 1800 || exit 1
+              ssm_run "batch gates export" export 1800 || exit 1
+              ssm_run "batch gates submit" submit 1800 || exit 1
+              # collect exits 3 while Bedrock jobs are still running;
+              # the SSM command itself succeeds (run_gates exits with
+              # the binary's code... collect=3 surfaces as SSM Failed
+              # with PENDING in stdout). Loop until the report lands.
+              for i in $(seq 1 10); do
+                if ssm_run "batch gates collect ($i)" collect 1800; then
+                  echo "collect complete"
+                  break
+                fi
+                if aws s3 ls "s3://$REPORT_BUCKET/_bootstrap/jv-gates/$RUN_ID/report.json" >/dev/null 2>&1; then
+                  echo "report present"
+                  break
+                fi
+                echo "jobs still running; waiting 180s (attempt $i)"
+                sleep 180
+              done
+              ;;
+          esac
+      - name: Fetch golden set
+        if: inputs.phase == 'all' || inputs.phase == 'export'
+        run: |
+          set -e
+          mkdir -p gates-report
+          aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/golden/golden_records.jsonl" gates-report/golden_records.jsonl
+          aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/golden/baseline_outputs.jsonl" gates-report/baseline_outputs.jsonl
+          wc -l gates-report/golden_records.jsonl gates-report/baseline_outputs.jsonl
+      - name: Fetch gate report
+        if: inputs.phase == 'all' || inputs.phase == 'collect'
+        run: |
+          set -e
+          mkdir -p gates-report
+          for f in report.json samples.json g1_outputs.jsonl g6_outputs.jsonl g5q_outputs.jsonl g7_outputs.jsonl; do
+            aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/$RUN_ID/$f" "gates-report/$f" || echo "missing $f"
+          done
+          python3 - <<'PY'
+          import json
+          r = json.load(open("gates-report/report.json"))
+          print("gate_spend_usd:", r["gate_spend_usd"])
+          print("G1 overall:", json.dumps(r["g1_quality_overall"], indent=1)[:1200])
+          print("G2 completeness:", json.dumps(r["g2_completeness"], indent=1)[:800])
+          print("G3 tokens nonsc_low:", json.dumps(r["g3_tokens"]["nonsc_low"], indent=1))
+          print("G3 projection total:", r["g3_tokens"]["projection"]["total_cost_usd"])
+          print("G3 spot:", json.dumps(r["g3_tokens"]["spot_equivalent"], indent=1)[:600])
+          print("G4 strip:", json.dumps(r["g4_strip"], indent=1))
+          print("G5 ablation:", json.dumps(r["g5_ablation"], indent=1)[:1500])
+          print("G7 group8:", json.dumps(r["g7_group8"], indent=1)[:800])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export'
+        with:
+          name: batch-gates-report
+          path: gates-report/
+          if-no-files-found: warn
