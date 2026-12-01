@@ -64,6 +64,10 @@ jobs:
             exit 1
           fi
       - name: Fetch bench report from S3
+        # Non-fatal: the SSM step already printed the full report
+        # JSON between markers; S3 is the durable copy when the
+        # box-side staging succeeded.
+        continue-on-error: true
         run: |
           set -euo pipefail
           aws s3 cp "s3://$S3_BENCH_BUCKET/$S3_BENCH_KEY" bench-report.json

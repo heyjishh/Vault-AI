@@ -34,7 +34,9 @@ echo "→ installing bench dependencies"
 # tensorrt-cu12 with the CUDA-13 ORT and the TRT EP failed to load.
 "$VENV/bin/pip" install -q \
   torch sentence-transformers transformers \
-  "onnxruntime-gpu==1.32.0" onnx "tensorrt-cu13==10.16.1.11"
+  "onnxruntime-gpu==1.32.0" onnx "tensorrt-cu13==10.16.1.11" \
+  nvidia-cudnn-cu13 nvidia-curand-cu13 nvidia-cublas-cu13 \
+  nvidia-cuda-runtime-cu13 nvidia-cufft-cu13
 
 # ORT's TRT/CUDA EPs dlopen libnvinfer/libcurand/etc. from the pip
 # NVIDIA payloads; put every nvidia lib dir + tensorrt_libs on the
@@ -44,17 +46,48 @@ NV_LIBS="$(ls -d "$SITE_PACKAGES"/nvidia/*/lib 2>/dev/null | paste -sd: -)"
 export LD_LIBRARY_PATH="$SITE_PACKAGES/tensorrt_libs:$NV_LIBS:${LD_LIBRARY_PATH:-}"
 echo "→ LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
 
-echo "→ EP preflight (fail fast if TRT/CUDA EPs cannot load)"
+echo "→ EP preflight (create real sessions; get_available_providers lies)"
 "$VENV/bin/python" - <<'PYEOF'
+import glob, os, subprocess, sys
+
+import numpy as np
+import onnx
 import onnxruntime as ort
-providers = ort.get_available_providers()
-print("available providers:", providers)
-missing = [p for p in ("TensorrtExecutionProvider", "CUDAExecutionProvider") if p not in providers]
-if missing:
-    import subprocess, glob, os
-    for lib in glob.glob(os.path.join(os.path.dirname(ort.__file__), "capi", "libonnxruntime_providers_*.so")):
+from onnx import TensorProto, helper
+
+print("available providers:", ort.get_available_providers())
+# Tiny identity-ish model: session creation forces the EP shared
+# libraries to actually load (get_available_providers only lists
+# compiled-in EPs and passed while libcurand was missing).
+node = helper.make_node("Relu", ["x"], ["y"])
+graph = helper.make_graph(
+    [node],
+    "preflight",
+    [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+    [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+)
+model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 14)])
+path = "/tmp/ep-preflight.onnx"
+onnx.save(model, path)
+
+failed = []
+for ep in ("TensorrtExecutionProvider", "CUDAExecutionProvider"):
+    try:
+        sess = ort.InferenceSession(path, providers=[ep, "CPUExecutionProvider"])
+        active = sess.get_providers()
+        out = sess.run(None, {"x": np.ones((1, 4), dtype=np.float32)})[0]
+        ok = active[0] == ep and out.shape == (1, 4)
+        print(f"{ep}: active={active} run_ok={ok}")
+        if not ok:
+            failed.append(ep)
+    except Exception as e:
+        print(f"{ep}: FAILED to create/run session: {e}")
+        failed.append(ep)
+if failed:
+    for lib in sorted(glob.glob(os.path.join(os.path.dirname(ort.__file__), "capi", "libonnxruntime_providers_*.so"))):
+        print(f"--- ldd {lib} ---")
         print(subprocess.run(["ldd", lib], capture_output=True, text=True).stdout)
-    raise SystemExit(f"EP preflight FAILED, missing: {missing}")
+    sys.exit(f"EP preflight FAILED: {failed}")
 print("EP preflight OK")
 PYEOF
 
@@ -69,8 +102,15 @@ set -e
 echo "→ bench exit code: $BENCH_EXIT"
 
 echo "→ staging report to S3"
-aws s3 cp "$BENCH_HOME/bench-report.json" \
-  "s3://indian-tribunal-judgments-lex-149/_bootstrap/jv-bench/bench-report.json" \
-  || echo "⚠ S3 staging failed; report is in the SSM output above"
+AWS_BIN="$(command -v aws || true)"
+[ -z "$AWS_BIN" ] && [ -x /usr/local/bin/aws ] && AWS_BIN=/usr/local/bin/aws
+[ -z "$AWS_BIN" ] && [ -x /usr/bin/aws ] && AWS_BIN=/usr/bin/aws
+if [ -n "$AWS_BIN" ]; then
+  "$AWS_BIN" s3 cp "$BENCH_HOME/bench-report.json" \
+    "s3://indian-tribunal-judgments-lex-149/_bootstrap/jv-bench/bench-report.json" \
+    || echo "⚠ S3 staging failed; report is in the SSM output above"
+else
+  echo "⚠ aws CLI not found on box; report is in the SSM output above"
+fi
 echo "✓ bench complete"
 exit $BENCH_EXIT
