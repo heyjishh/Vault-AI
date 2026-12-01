@@ -39,15 +39,46 @@ print(f"model ready: dims={DIM} on {HOST}:{PORT}", flush=True)
 _lock = threading.Lock()
 
 
+MAX_TEXTS = int(os.environ.get("EMBED_BATCH_MAX_TEXTS", "256"))
+MAX_CHARS = int(os.environ.get("EMBED_BATCH_MAX_CHARS", "131072"))
+
+
 def embed(texts):
+    # Length-sorted, token-budget-packed forwards: one GPU forward per
+    # pack (up to MAX_TEXTS texts / MAX_CHARS chars) instead of fixed
+    # 16-text batches. Sorting keeps padding near zero on mixed-length
+    # chunk streams; the char budget bounds activation memory on the
+    # 16GB T4 regardless of text length. Order is restored before
+    # returning. Measured 2026-12-01: batch 16 gave ~108 chunks/s at
+    # 1200-char chunks; packed forwards are the T4 saturation knob.
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    out = [None] * len(texts)
     with _lock:
-        vecs = model.encode(
-            texts,
-            normalize_embeddings=True,
-            batch_size=16,
-            show_progress_bar=False,
-        )
-    return [[float(x) for x in v] for v in vecs]
+        pack = []
+        pack_chars = 0
+
+        def flush():
+            if not pack:
+                return
+            vecs = model.encode(
+                [texts[i] for i in pack],
+                normalize_embeddings=True,
+                batch_size=len(pack),
+                show_progress_bar=False,
+            )
+            for i, v in zip(pack, vecs):
+                out[i] = [float(x) for x in v]
+            pack.clear()
+
+        for i in order:
+            n = len(texts[i])
+            if pack and (len(pack) >= MAX_TEXTS or pack_chars + n > MAX_CHARS):
+                flush()
+                pack_chars = 0
+            pack.append(i)
+            pack_chars += n
+        flush()
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):

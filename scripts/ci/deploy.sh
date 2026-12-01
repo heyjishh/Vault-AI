@@ -22,9 +22,19 @@ ssm_run() {
     --comment "$comment" \
     --query "Command.CommandId" --output text)"
   echo "→ SSM command $cmd_id on $instance_id ($comment)"
-  aws ssm wait command-executed --command-id "$cmd_id" --instance-id "$instance_id"
-  local status
-  status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$instance_id" --query "Status" --output text)"
+  # Poll instead of `aws ssm wait command-executed`: the waiter's
+  # default budget (~100s) is far shorter than a backend release
+  # build on the box (~10 min), which failed the first real deploy
+  # while the SSM command itself was still running fine.
+  local status="" waited=0
+  while [ "$waited" -lt 1800 ]; do
+    status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$instance_id" --query "Status" --output text 2>/dev/null || echo Pending)"
+    case "$status" in
+      Success|Failed|Cancelled|TimedOut|Cancelling) break ;;
+    esac
+    sleep 15
+    waited=$((waited + 15))
+  done
   echo "→ SSM status: $status"
   if [ "$status" != "Success" ]; then
     echo "✗ Deploy step failed on $instance_id ($comment)"
