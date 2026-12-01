@@ -8,8 +8,21 @@ PHASE="${1:?phase required}"
 cd /home/hatch/workspace/legal-rag
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# Source the running prod's environment (DATABASE_URL, SERENEDB_URL,
-# LEGAL_RAG_* batch config live in the launch env, not in .env).
+# Source config env. Preferred: the running prod's environ (launch
+# overrides). Fallback when prod is down/restarting: .env (the server
+# loads it via dotenvy; holds DATABASE_URL) + the deploy script's
+# carried-forward overrides file. The gates need PG + SereneDB +
+# embeddings + Batch config — none of which require the prod process.
+source_kv() { # file with KEY=value lines (dotenv / overrides shape)
+  [ -f "$1" ] || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      DATABASE_URL=*|SERENEDB_URL=*|LEGAL_RAG_*|AWS_*)
+        export "${line%%=*}=${line#*=}" ;;
+    esac
+  done < "$1"
+}
+ENV_SOURCES=""
 PROD_PID="$(ss -ltnp 2>/dev/null | sed -n 's/^.*:3000 .*pid=\([0-9][0-9]*\)).*$/\1/p' | head -1)"
 if [ -n "$PROD_PID" ] && [ -r "/proc/$PROD_PID/environ" ]; then
   while IFS= read -r -d '' kv; do
@@ -17,14 +30,27 @@ if [ -n "$PROD_PID" ] && [ -r "/proc/$PROD_PID/environ" ]; then
       DATABASE_URL=*|SERENEDB_URL=*|LEGAL_RAG_*|AWS_*) export "$kv" ;;
     esac
   done < "/proc/$PROD_PID/environ"
-  echo "→ sourced prod env from PID $PROD_PID"
-else
-  echo "✗ prod process on :3000 not found; cannot source env" >&2
-  exit 1
+  ENV_SOURCES="prod-environ(PID $PROD_PID)"
 fi
-: "${DATABASE_URL:?DATABASE_URL missing from prod env}"
-: "${SERENEDB_URL:?SERENEDB_URL missing from prod env}"
-: "${LEGAL_RAG_BATCH_ROLE_ARN:?LEGAL_RAG_BATCH_ROLE_ARN missing from prod env}"
+if [ -z "${DATABASE_URL:-}" ] || [ -z "${SERENEDB_URL:-}" ] || [ -z "${LEGAL_RAG_BATCH_ROLE_ARN:-}" ]; then
+  source_kv ./.env && ENV_SOURCES="$ENV_SOURCES .env"
+  source_kv /tmp/jv-prod-overrides.env && ENV_SOURCES="$ENV_SOURCES overrides"
+fi
+echo "→ env sources:$ENV_SOURCES"
+: "${DATABASE_URL:?DATABASE_URL missing from all env sources}"
+: "${SERENEDB_URL:?SERENEDB_URL missing from all env sources}"
+: "${LEGAL_RAG_BATCH_ROLE_ARN:?LEGAL_RAG_BATCH_ROLE_ARN missing from all env sources}"
+
+if [ "$PHASE" = "diag" ]; then
+  echo "--- listeners ---"; ss -ltnp 2>/dev/null | grep -E ':3000|:8083|:8081|:7890' || echo "none of 3000/8083/8081/7890 listening"
+  echo "--- processes ---"; ps aux | grep -E 'legal-rag|embed|rerank|serene' | grep -v grep | head -12
+  echo "--- memory ---"; free -m | head -3
+  echo "--- server.log tail ---"; tail -30 server.log 2>/dev/null || echo "no server.log in cwd"
+  echo "--- embed health ---"; curl -s -m 5 http://127.0.0.1:8083/health || echo "embed unreachable"
+  echo; echo "--- rerank health ---"; curl -s -m 5 http://127.0.0.1:8081/health || echo "rerank unreachable"
+  echo
+  exit 0
+fi
 
 export GATES_OUT="${GATES_OUT:-/home/hatch/jv-gates}"
 export GATES_RUN_ID="${GATES_RUN_ID:-$(date +%s)}"

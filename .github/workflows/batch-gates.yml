@@ -10,11 +10,11 @@ on:
   workflow_dispatch:
     inputs:
       phase:
-        description: "probe | export | submit | collect | all"
+        description: "diag | probe | export | submit | collect | all"
         required: true
         default: "all"
         type: choice
-        options: [probe, export, submit, collect, all]
+        options: [diag, probe, export, submit, collect, all]
 
 permissions:
   contents: read
@@ -77,6 +77,7 @@ jobs:
           }
 
           case "$PHASE" in
+            diag) ssm_run "batch gates diag" diag 600 ;;
             probe) ssm_run "batch gates probe" probe 1800 ;;
             export) ssm_run "batch gates export" export 1800 ;;
             submit) ssm_run "batch gates submit" submit 1800 ;;
