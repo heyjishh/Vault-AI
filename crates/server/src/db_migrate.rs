@@ -476,7 +476,14 @@ mod tests {
     #[test]
     fn parses_the_real_data_dir() {
         // The data dir lives at the workspace root, not in this crate.
+        // It is gitignored runtime data: present on the dev VM and the
+        // backend box, absent on a fresh CI checkout. Validate it
+        // strictly when present; skip (loudly) when it is not there.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !dir.is_dir() {
+            eprintln!("skipping parses_the_real_data_dir: {} not present", dir.display());
+            return;
+        }
         let mut total_rows = 0usize;
         let mut total_unmapped = 0usize;
         for (file, parse) in MIGRATION_FILES {
