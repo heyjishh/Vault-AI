@@ -359,6 +359,13 @@ def main():
     total_mib = torch.cuda.get_device_properties(0).total_memory // (1024 * 1024)
     report["vram_total_mib"] = int(total_mib)
     report["vram_free_start_mib"] = int(free_mib)
+    try:
+        with open("/proc/meminfo") as f:
+            mem = {line.split(":")[0]: int(line.split()[1]) // 1024 for line in f if ":" in line}
+        report["ram_total_mib"] = mem.get("MemTotal")
+        report["ram_available_start_mib"] = mem.get("MemAvailable")
+    except Exception:
+        pass
     max_texts, max_chars, adjusted = adapt_pack_budget(free_mib)
     report["pack_budget"] = {
         "max_texts": max_texts,
@@ -386,6 +393,50 @@ def main():
         return 0
 
     import bge_m3_embeddings_sidecar as sc
+
+    # Export phase: build every ONNX graph in its own subprocess
+    # BEFORE any backend loads. Exporting inside the bench process
+    # (model + tracer + proto in RAM, next to the prod stack) got
+    # the first bench run OOM-killed mid-fp16-export; subprocesses
+    # free all export memory between graphs.
+    report["exports"] = {}
+    # Clear wreckage from the first bench run (OOM-killed during the
+    # fp16 export, before atomic-rename exports existed): a partial
+    # fp16 graph would otherwise be mistaken for a complete one.
+    # The fp32 graph from that run completed cleanly and is kept.
+    onnx_dir = sc.ONNX_DIR
+    for stale in ("model-fp16.onnx", "model-fp16.onnx.tmp", "model.onnx.tmp", "model-int8.onnx.tmp"):
+        p = os.path.join(onnx_dir, stale)
+        if os.path.exists(p):
+            os.remove(p)
+            print(f"removed stale export artifact: {p}", flush=True)
+    wanted = [b.strip() for b in args.backends.split(",") if b.strip()]
+    for backend in ("onnx-trt", "onnx-cuda", "onnx-int8"):
+        if backend not in wanted:
+            continue
+        print(f"=== export: {backend} ===", flush=True)
+        t0 = time.time()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import bge_m3_embeddings_sidecar as sc; "
+                f"print(sc.ensure_onnx_graph({backend!r}))",
+            ],
+            cwd=HERE,
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        entry = {"seconds": round(time.time() - t0, 1), "exit": proc.returncode}
+        if proc.returncode == 0:
+            entry["graph"] = proc.stdout.strip().splitlines()[-1]
+            print(f"export {backend}: {entry['graph']} in {entry['seconds']}s", flush=True)
+        else:
+            entry["error"] = (proc.stderr or proc.stdout)[-2000:]
+            print(f"export {backend} FAILED:\n{entry['error']}", flush=True)
+        report["exports"][backend] = entry
+        _write_report(report, args.out)
 
     print("generating corpora ...", flush=True)
     throughput_texts = make_throughput_corpus(2000)
@@ -426,15 +477,22 @@ def main():
             except Exception:
                 pass
             time.sleep(3)
+        # Incremental write: a later OOM-kill must not lose the
+        # backends already measured.
+        _write_report(report, args.out)
 
     _emit(report, args.out)
     return 0 if "pytorch" in report["backends"] and "error" not in report["backends"]["pytorch"] else 1
 
 
-def _emit(report, out_path):
+def _write_report(report, out_path):
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w") as f:
         json.dump(report, f, indent=2)
+
+
+def _emit(report, out_path):
+    _write_report(report, out_path)
     print("\n=== human summary ===")
     for name, r in report.get("backends", {}).items():
         if "error" in r:

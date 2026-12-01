@@ -213,18 +213,25 @@ def _export_onnx(path, dtype):
         opset_version=14,
         do_constant_folding=True,
     )
+    # Export to a temp name and rename atomically: ensure_onnx_graph
+    # treats existence as completeness, so a killed export must not
+    # leave a truncated graph behind. External tensor files are
+    # written alongside with fixed names and are overwritten on
+    # re-export; only the graph file swap needs atomicity.
+    tmp_path = path + ".tmp"
     try:
         torch.onnx.export(
             _Wrap(base),
             (enc["input_ids"], enc["attention_mask"]),
-            path,
+            tmp_path,
             dynamo=False,
             **kwargs,
         )
     except TypeError:
         torch.onnx.export(
-            _Wrap(base), (enc["input_ids"], enc["attention_mask"]), path, **kwargs
+            _Wrap(base), (enc["input_ids"], enc["attention_mask"]), tmp_path, **kwargs
         )
+    os.replace(tmp_path, path)
     del base
     gc.collect()
     print(f"ONNX export done in {time.time() - t0:.1f}s", flush=True)
