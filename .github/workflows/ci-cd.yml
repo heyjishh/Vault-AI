@@ -64,6 +64,13 @@ jobs:
     needs: [frontend, backend]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Serialize deploys: overlapping pushes must never restart prod
+    # concurrently — 2026-12-02 two overlapping restarts loaded two
+    # server processes at once and OOM-killed the box (4 kills,
+    # 502 flapping). Queue, never cancel: every main push deploys.
+    concurrency:
+      group: jv-deploy
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: aws-actions/configure-aws-credentials@v4
