@@ -51,6 +51,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # pdf_password tests shell out to tools/pdf_decrypt_sidecar.py,
+      # which needs pypdf (+ cryptography for AES-256). The vendored
+      # pylibs dir is gitignored (installed by restore-stack.sh on the
+      # boxes), so CI installs the system packages the helper falls
+      # back to.
+      - run: pip install pypdf cryptography
       - run: cargo test --locked
 
   deploy:
