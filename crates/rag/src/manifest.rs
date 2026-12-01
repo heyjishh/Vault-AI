@@ -28,6 +28,9 @@ pub enum ManifestEvent {
     Done { doc_id: String, chunk_index: i32 },
     /// The chunk could not be indexed (embedding/upsert failed).
     Failed { doc_id: String, chunk_index: i32, error: String },
+    /// The document was deleted; its manifest rows must be removed
+    /// so no orphan resume records survive the cascading delete.
+    Deleted { doc_id: String },
 }
 
 impl ManifestEvent {
@@ -36,7 +39,8 @@ impl ManifestEvent {
             ManifestEvent::Pending { doc_id, .. }
             | ManifestEvent::Processing { doc_id, .. }
             | ManifestEvent::Done { doc_id, .. }
-            | ManifestEvent::Failed { doc_id, .. } => doc_id,
+            | ManifestEvent::Failed { doc_id, .. }
+            | ManifestEvent::Deleted { doc_id } => doc_id,
         }
     }
 
@@ -46,6 +50,7 @@ impl ManifestEvent {
             | ManifestEvent::Processing { chunk_index, .. }
             | ManifestEvent::Done { chunk_index, .. }
             | ManifestEvent::Failed { chunk_index, .. } => *chunk_index,
+            ManifestEvent::Deleted { .. } => -1,
         }
     }
 
@@ -56,6 +61,7 @@ impl ManifestEvent {
             ManifestEvent::Processing { .. } => "processing",
             ManifestEvent::Done { .. } => "done",
             ManifestEvent::Failed { .. } => "failed",
+            ManifestEvent::Deleted { .. } => "deleted",
         }
     }
 }
@@ -87,5 +93,9 @@ mod tests {
                 .status(),
             "failed"
         );
+        let deleted = ManifestEvent::Deleted { doc_id: "d".into() };
+        assert_eq!(deleted.status(), "deleted");
+        assert_eq!(deleted.doc_id(), "d");
+        assert_eq!(deleted.chunk_index(), -1);
     }
 }

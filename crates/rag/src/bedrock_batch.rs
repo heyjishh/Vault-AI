@@ -693,9 +693,20 @@ pub async fn apply_batch_results(
     outputs: &[BatchOutput],
 ) -> Result<BatchApplyReport> {
     let mut report = BatchApplyReport::default();
-    let by_id: std::collections::HashMap<&str, &BatchOutput> =
-        outputs.iter().map(|o| (o.record_id.as_str(), o)).collect();
+    // Data-integrity guard: 100-record padding is marked with
+    // PAD_RECORD_PREFIX and must never create stored chunks,
+    // vectors, or graph records. run_batch already drops pad
+    // outputs; this apply-side filter keeps the invariant local to
+    // the code that writes graph and chunk records.
+    let by_id: std::collections::HashMap<&str, &BatchOutput> = outputs
+        .iter()
+        .filter(|o| !o.record_id.starts_with(PAD_RECORD_PREFIX))
+        .map(|o| (o.record_id.as_str(), o))
+        .collect();
     for job in jobs {
+        if job.record_id.starts_with(PAD_RECORD_PREFIX) {
+            continue;
+        }
         let Some(output) = by_id.get(job.record_id.as_str()) else {
             warn!(record_id = %job.record_id, "batch output missing for job");
             match job.kind {
@@ -1033,5 +1044,41 @@ mod tests {
         assert_eq!(report.graph_applied_chunks, 0);
         assert_eq!(report.graph_failed_chunks, 2);
         assert_eq!(graph.entity_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn apply_discards_padding_outputs() {
+        let graph = InMemoryGraphStore::new();
+        let mut records = test_chunks();
+        let jobs = build_batch_jobs("d1", Some("t"), &records);
+        let outputs = vec![
+            BatchOutput {
+                record_id: format!("{PAD_RECORD_PREFIX}0"),
+                text: Some(
+                    r#"{"entities":[{"name":"PadEntity","kind":"party","description":"filler"}],"relations":[]}"#
+                        .to_string(),
+                ),
+                error: None,
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+            BatchOutput {
+                record_id: "doc-d1-chunk-0-graph".into(),
+                text: Some(
+                    r#"{"entities":[{"name":"Acme","kind":"party","description":"buyer"}],"relations":[]}"#
+                        .to_string(),
+                ),
+                error: None,
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+        ];
+        let report = apply_batch_results(&graph, &mut records, &jobs, &outputs)
+            .await
+            .unwrap();
+        // Only the real graph record applies; the pad output is inert.
+        assert_eq!(report.graph_applied_chunks, 1);
+        assert_eq!(report.entities, 1);
+        assert_eq!(graph.entity_count().await, 1);
     }
 }

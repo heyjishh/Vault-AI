@@ -711,6 +711,15 @@ pub fn snapshot_citator_v2(edges: &[StoredV2Edge]) -> DbWrite {
 /// One manifest row upsert for any lifecycle event. `model` is the
 /// embedding model id (filled by the server hook, not the pipeline).
 pub fn manifest_write(event: &ManifestEvent, model: &str) -> DbWrite {
+    // Cascading delete: a deleted document's manifest rows go with
+    // it, so the resume record never claims orphaned chunks are
+    // already ingested.
+    if let ManifestEvent::Deleted { doc_id } = event {
+        return DbWrite::sql(
+            "DELETE FROM chunk_manifest WHERE doc_id = $1",
+            vec![p_text(doc_id)],
+        );
+    }
     let error = match event {
         ManifestEvent::Failed { error, .. } => Some(error.clone()),
         _ => None,
@@ -742,6 +751,7 @@ pub fn manifest_write(event: &ManifestEvent, model: &str) -> DbWrite {
              ON CONFLICT (doc_id, chunk_index) DO UPDATE SET status = 'failed', finished_at = now(), \
              error = EXCLUDED.error, model = EXCLUDED.model"
         }
+        ManifestEvent::Deleted { .. } => unreachable!("deleted events return early above"),
     };
     let mut params = vec![
         p_text(event.doc_id()),
@@ -889,5 +899,15 @@ mod tests {
         );
         assert!(sql_of(&failed).contains("'failed'"));
         assert_eq!(params_of(&failed), 4);
+    }
+
+    #[test]
+    fn manifest_deleted_event_removes_all_rows_for_the_document() {
+        let w = manifest_write(
+            &ManifestEvent::Deleted { doc_id: "d-1".into() },
+            "bge-m3",
+        );
+        assert!(sql_of(&w).contains("DELETE FROM chunk_manifest WHERE doc_id = $1"));
+        assert_eq!(params_of(&w), 1);
     }
 }

@@ -1454,6 +1454,12 @@ impl RagAnything {
             self.treatments.remove_chunks(&chunk_ids);
             self.v2_treatments.remove_chunks(&chunk_ids);
         }
+        // The manifest is the done-docs resume record: deleting the
+        // document must delete its rows too, or a later resume would
+        // treat orphaned chunks as already ingested.
+        self.emit_manifest(crate::manifest::ManifestEvent::Deleted {
+            doc_id: doc_id.to_string(),
+        });
         self.doc_status.write().expect("lock poisoned").remove(doc_id);
         self.documents.write().expect("lock poisoned").remove(doc_id);
         Ok(removed)
