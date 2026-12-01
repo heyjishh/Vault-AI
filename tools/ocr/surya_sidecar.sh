@@ -27,6 +27,13 @@ LLAMA_BIN="$HOME/workspace/tools/llama.cpp/llama-b11751/llama-server"
 if [ -z "${LLAMA_CPP_BINARY:-}" ] && [ -x "$LLAMA_BIN" ]; then
   export LLAMA_CPP_BINARY="$LLAMA_BIN"
 fi
+# Surya's auto backend selection prefers vLLM on CUDA hosts, which
+# requires Docker and fails on this deployment. When the llama.cpp
+# backend binary is wired, select it explicitly.
+if [ -n "${LLAMA_CPP_BINARY:-}" ] && [ -x "${LLAMA_CPP_BINARY:-}" ]; then
+  export SURYA_INFERENCE_BACKEND="${SURYA_INFERENCE_BACKEND:-llamacpp}"
+fi
+mkdir -p "$HOME/.cache/datalab" 2>/dev/null || true
 
 SNAP="$(ls -d "$HOME"/.cache/huggingface/hub/models--datalab-to--surya-ocr-2-gguf/snapshots/*/ 2>/dev/null | head -n 1)"
 if [ -n "$SNAP" ]; then
