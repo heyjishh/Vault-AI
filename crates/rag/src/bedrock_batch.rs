@@ -389,6 +389,18 @@ pub struct BatchClient {
     s3: S3Source,
 }
 
+/// Build a Bedrock control-plane URL. Callers pass paths with a
+/// leading slash ("/model-invocation-job"); the slash between host
+/// and path must survive — dropping it yields
+/// "...amazonaws.commodel-invocation-job", which never resolves.
+fn control_plane_url_for(region: &str, path: &str) -> String {
+    format!(
+        "https://bedrock.{}.amazonaws.com/{}",
+        region,
+        path.trim_start_matches('/')
+    )
+}
+
 impl BatchClient {
     pub fn new(config: &BedrockBatchConfig, s3: S3Source) -> Result<Self> {
         let role_arn = config.role_arn.clone().ok_or_else(|| {
@@ -426,11 +438,7 @@ impl BatchClient {
     }
 
     fn control_plane_url(&self, path: &str) -> String {
-        format!(
-            "https://bedrock.{}.amazonaws.com{}",
-            self.region,
-            path.trim_start_matches('/')
-        )
+        control_plane_url_for(&self.region, path)
     }
 
     /// Sign + send a control-plane request, returning the parsed JSON
@@ -742,6 +750,21 @@ mod tests {
         // The augment job carries the same prompt the live path sends.
         assert!(jobs[0].user.contains("[0] Acme pays Beta."));
         assert!(jobs[1].user.contains("Acme pays Beta."));
+    }
+
+    #[test]
+    fn control_plane_url_keeps_slash_between_host_and_path() {
+        // Regression: trim_start_matches('/') without re-adding the slash
+        // produced "...amazonaws.commodel-invocation-job", which can
+        // never reach Bedrock. Callers pass "/model-invocation-job".
+        assert_eq!(
+            control_plane_url_for("ap-south-1", "/model-invocation-job"),
+            "https://bedrock.ap-south-1.amazonaws.com/model-invocation-job"
+        );
+        assert_eq!(
+            control_plane_url_for("ap-south-1", "model-invocation-job/abc"),
+            "https://bedrock.ap-south-1.amazonaws.com/model-invocation-job/abc"
+        );
     }
 
     #[test]
