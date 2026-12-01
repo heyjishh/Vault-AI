@@ -156,11 +156,17 @@ impl HttpReranker {
         // Reranking is a precision pass, never a gate: if the service is
         // slow (cold model, loaded CPU), the caller falls back to the
         // retrieval order. Cap the wait so a query never stalls on it.
+        // 2026-12-02: the sidecar took 26s per call (CPU-bound under
+        // ingest load) and dominated query latency — the cap is now
+        // 4s by default and env values are clamped to 10s max, because
+        // a rerank slower than that costs more user time than the
+        // ranking precision is worth.
         let timeout_ms = std::env::var("LEGAL_RAG_RERANK_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(12_000);
+            .unwrap_or(4_000)
+            .min(10_000);
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_millis(timeout_ms))
             .build()

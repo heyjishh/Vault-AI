@@ -67,6 +67,38 @@ if systemctl list-unit-files jv-embed.service >/dev/null 2>&1; then
   fi
 fi
 
+# --- restart the reranker sidecar when its code changed ----------------
+# Same change-gate as jv-embed. The reranker degrades gracefully
+# (retrieval order) when down, so a restart failure warns instead of
+# aborting — but it must be visible, never silent.
+for RERANK_UNIT in jv-rerank rerank bge-reranker; do
+  if systemctl list-unit-files "$RERANK_UNIT.service" >/dev/null 2>&1; then
+    if git diff --quiet 'HEAD@{1}' HEAD -- tools/rerank/bge_reranker_sidecar.py 2>/dev/null; then
+      echo "→ Reranker sidecar unchanged; leaving $RERANK_UNIT running"
+    else
+      echo "→ Reranker sidecar changed; restarting $RERANK_UNIT"
+      if sudo -n systemctl restart "$RERANK_UNIT" 2>/dev/null || systemctl --user restart "$RERANK_UNIT" 2>/dev/null; then
+        RERANK_OK=""
+        for _ in $(seq 1 60); do
+          if curl -fs "http://127.0.0.1:8081/health" >/dev/null 2>&1; then
+            RERANK_OK=1
+            break
+          fi
+          sleep 2
+        done
+        if [ -n "$RERANK_OK" ]; then
+          echo "→ Reranker sidecar healthy: $(curl -fs http://127.0.0.1:8081/health)"
+        else
+          echo "⚠ reranker sidecar did not become healthy after restart (queries degrade to retrieval order)"
+        fi
+      else
+        echo "⚠ could not restart $RERANK_UNIT (no sudo / no user unit); old reranker code still serving — restart it manually"
+      fi
+    fi
+    break
+  fi
+done
+
 # --- restart prod --------------------------------------------------------
 if [ -n "$OLD_PID" ]; then
   echo "→ Stopping prod PID $OLD_PID"

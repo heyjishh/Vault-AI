@@ -83,10 +83,19 @@ from sentence_transformers import CrossEncoder  # noqa: E402
 
 import torch  # noqa: E402
 
-MODEL = CrossEncoder(MODEL_NAME)
+# Device is explicit, never implicit: 2026-12-02 the sidecar served
+# 26s reranks because the model ran CPU-bound under ingest load.
+# RERANK_DEVICE=cuda|cpu overrides; default is cuda when available.
+DEVICE = os.environ.get("RERANK_DEVICE", "").strip().lower() or (
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+MODEL = CrossEncoder(MODEL_NAME, device=DEVICE)
+if DEVICE == "cuda":
+    MODEL.model.half()
 MODEL.eval()
 print(
-    f"rerank service ready on {HOST}:{PORT} "
+    f"rerank service ready on {HOST}:{PORT} device={DEVICE} "
+    f"dtype={'fp16' if DEVICE == 'cuda' else 'fp32'} "
     f"(token_cache={'on' if CACHE_ENABLED else 'off'})",
     flush=True,
 )
@@ -163,6 +172,7 @@ def _score_cached_pairs(pairs_with_tokens):
                 features[key] = torch.tensor(
                     [p.get(key, [fill] * len(p.get("input_ids", []))) + [fill] * (max_len - len(p.get("input_ids", []))) for p in batch],
                     dtype=torch.long,
+                    device=DEVICE,
                 )
             for p in batch:  # scalar (non-tensor) keys, e.g. modality
                 for key, value in p.items():
@@ -233,9 +243,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send_json(200, {"ok": True, "model": MODEL_NAME, "token_cache": cache_stats()})
+            self._send_json(200, {"ok": True, "model": MODEL_NAME, "device": DEVICE, "token_cache": cache_stats()})
         elif self.path == "/stats":
-            self._send_json(200, {"model": MODEL_NAME, "token_cache": cache_stats()})
+            self._send_json(200, {"model": MODEL_NAME, "device": DEVICE, "token_cache": cache_stats()})
         else:
             self._send_json(404, {"error": "not found"})
 
