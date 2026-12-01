@@ -65,7 +65,11 @@ echo "→ Prod PID $NEW_PID"
 # --- verify ---------------------------------------------------------------
 echo "→ Waiting for /health"
 HEALTHY=""
-for _ in $(seq 1 60); do
+# 180 x 5s = 15 min: prod startup loads state from Postgres and
+# rebuilds in-memory indexes; measured ~6-7 min at pilot scale
+# (194 docs / 21k graph entities, 2026-12-01) and it grows with
+# the corpus. The old 300s window nearly failed a good deploy.
+for _ in $(seq 1 180); do
   if curl -fs "http://127.0.0.1:3000/health" >/dev/null 2>&1; then
     HEALTHY=1
     break
