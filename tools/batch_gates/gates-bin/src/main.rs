@@ -2022,7 +2022,7 @@ async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
             if text_chars < 100 {
                 sampled_no_text += 1;
             }
-            let e = fam_sampled.entry(family.clone()).or_insert((0, 0));
+            let e = fam_sampled.entry(fam.clone()).or_insert((0, 0));
             e.0 += 1;
             if text_chars < 100 {
                 e.1 += 1;
