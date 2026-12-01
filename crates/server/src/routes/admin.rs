@@ -88,6 +88,68 @@ pub async fn backfill_citator_v2(
     })))
 }
 
+#[derive(Deserialize)]
+pub struct CorpusDeleteRequest {
+    pub confirm: String,
+}
+
+/// Permanently delete ONE corpus document (S3 batch ingest) through
+/// the full retrieval stack: document record, chunks/vectors,
+/// graph chunks, treatments, chunk-manifest rows and any brief
+/// filings. Corpus documents are deliberately absent from Vault
+/// routes; this admin-only route is the corpus-removal operation
+/// the Vault delete route points to. Requires the typed DELETE
+/// confirmation used by the other permanent-delete surfaces.
+pub async fn delete_corpus_document(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Path(id): Path<String>,
+    Json(body): Json<CorpusDeleteRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.confirm != "DELETE" {
+        return Err(legal_rag_common::Error::BadRequest(
+            "type DELETE to confirm corpus document deletion".into(),
+        )
+        .into());
+    }
+    let doc = state
+        .rag
+        .doc_info(&id)
+        .filter(|d| d.is_corpus())
+        .ok_or_else(|| legal_rag_common::Error::NotFound(format!("document {id}")))?;
+    let chunks_before = doc.chunks;
+    let chunk_ids_before = doc.chunk_ids.len();
+    let source_uri = doc.source_uri.clone();
+    let title = doc.title.clone();
+    let chunks_removed = state.rag.remove_document(&id).await?;
+    let filings_removed = state.matters.unfile_document_everywhere(&id);
+    let receipt = serde_json::json!({
+        "document_id": id,
+        "title": title,
+        "source_uri": source_uri,
+        "chunks_before": chunks_before,
+        "chunk_ids_before": chunk_ids_before,
+        "chunks_removed": chunks_removed,
+        "brief_filings_removed": filings_removed,
+    });
+    state.activity.record(crate::activity::ActivityEvent::new(
+        &admin.id,
+        &admin.email,
+        crate::activity::ActivityStore::PURGE_KIND,
+        "Deleted corpus document",
+        "admin corpus delete",
+        &format!(
+            "{} · {} chunks removed · {} workspace filings removed",
+            receipt["document_id"].as_str().unwrap_or_default(),
+            chunks_removed,
+            filings_removed
+        ),
+        0,
+        0,
+    ));
+    Ok(Json(receipt))
+}
+
 fn find_user(state: &AppState, id: &str) -> Result<User, ApiError> {
     state
         .auth
