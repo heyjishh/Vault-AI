@@ -63,10 +63,34 @@ jobs:
             echo "✗ bench SSM command failed"
             exit 1
           fi
+      - name: Fetch bench report from box via SSM
+        # SSM truncates long stdout (~24k chars), which cut the
+        # report markers out of run 4's log. A dedicated cat of
+        # the report file stays far under the truncation limit.
+        if: always()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cmd_json="$(printf '%s\n' "su hatch -c 'cat /home/hatch/workspace/embed-bench/bench-report.json'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["120"]}))')"
+          cmd_id="$(aws ssm send-command \
+            --instance-ids "$BACKEND_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "$cmd_json" \
+            --comment "jv bench report fetch $GITHUB_SHA" \
+            --query "Command.CommandId" --output text)"
+          for i in $(seq 1 20); do
+            status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
+            case "$status" in
+              Success|Failed|Cancelled|TimedOut|Cancelling) break ;;
+            esac
+            sleep 5
+          done
+          echo "=== bench-report.json (from box) ==="
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
       - name: Fetch bench report from S3
-        # Non-fatal: the SSM step already printed the full report
-        # JSON between markers; S3 is the durable copy when the
-        # box-side staging succeeded.
+        # Non-fatal: S3 is the durable copy when the box-side
+        # staging succeeded (the box has no aws CLI on PATH under
+        # su hatch, so this usually no-ops).
         continue-on-error: true
         run: |
           set -euo pipefail

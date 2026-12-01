@@ -300,11 +300,25 @@ class OnnxEncoder:
                         "trt_engine_cache_enable": True,
                         "trt_engine_cache_path": cache_dir,
                         "trt_max_workspace_size": TRT_WORKSPACE_BYTES,
+                        # Level 3 (not the default 5): the level-5
+                        # tactic search OOM-killed the bench process
+                        # next to the prod stack on the 16 GiB box.
+                        "trt_builder_optimization_level": int(
+                            os.environ.get("EMBED_TRT_BUILDER_LEVEL", "3")
+                        ),
                         "trt_profile_min_shapes": "input_ids:1x1,attention_mask:1x1",
                         "trt_profile_opt_shapes": "input_ids:128x384,attention_mask:128x384",
+                        # EMBED_TRT_PROFILE_MAX ("256x640") lets the
+                        # bench shrink the build envelope; the
+                        # production default covers the full pack
+                        # shape. Shapes outside the profile get a
+                        # second cached engine on first sight.
                         "trt_profile_max_shapes": (
-                            f"input_ids:{MAX_TEXTS}x{MAX_LENGTH},"
-                            f"attention_mask:{MAX_TEXTS}x{MAX_LENGTH}"
+                            lambda p: f"input_ids:{p},attention_mask:{p}"
+                        )(
+                            os.environ.get(
+                                "EMBED_TRT_PROFILE_MAX", f"{MAX_TEXTS}x{MAX_LENGTH}"
+                            )
                         ),
                     },
                 ),

@@ -325,15 +325,57 @@ def bench_backend(name, sc, corpora, budget, reference_vecs):
     return result, reference_vecs
 
 
+def run_one_backend(name, fragment_path, ref_path, budget):
+    """Single-backend mode: runs in its own process so an OOM-kill
+    (TensorRT engine build ate the bench process in run 4) cannot
+    take the other backends' measurements with it. Corpora are
+    seeded, so regeneration here matches the parent exactly."""
+    import numpy as np
+
+    import bge_m3_embeddings_sidecar as sc
+
+    throughput_texts = make_throughput_corpus(2000)
+    fidelity_texts = throughput_texts[:200]
+    recall_corpus, questions, planted_pos = make_recall_corpus(5000, 50)
+    corpora = (throughput_texts, fidelity_texts, recall_corpus, questions, planted_pos)
+    reference_vecs = None
+    if ref_path and os.path.exists(ref_path):
+        reference_vecs = np.load(ref_path)
+    result, reference_vecs = bench_backend(name, sc, corpora, budget, reference_vecs)
+    if name == "pytorch" and ref_path:
+        np.save(ref_path, reference_vecs)
+    os.makedirs(os.path.dirname(fragment_path), exist_ok=True)
+    with open(fragment_path, "w") as f:
+        json.dump(result, f, indent=2)
+    print(
+        f"{name}: {result['chunks_per_s']} chunks/s, "
+        f"cosine mean {result['cosine_mean']} min {result['cosine_min']}, "
+        f"recall@5 {result['recall_at_5']}, peak VRAM {result['peak_vram_used_mib']} MiB",
+        flush=True,
+    )
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.expanduser("~/workspace/embed-bench/bench-report.json"))
     ap.add_argument(
         "--backends",
-        default="pytorch,onnx-trt,onnx-cuda,onnx-int8",
-        help="comma-separated backend list",
+        default="pytorch,onnx-cuda,onnx-int8,onnx-trt",
+        help="comma-separated backend list (onnx-trt last: its "
+        "engine build is the most memory-hungry)",
     )
+    ap.add_argument("--one-backend", default=None, help="run a single backend (subprocess mode)")
+    ap.add_argument("--fragment", default=None, help="fragment JSON path for --one-backend")
+    ap.add_argument("--ref", default=None, help="reference vectors .npy path")
+    ap.add_argument("--max-texts", type=int, default=256)
+    ap.add_argument("--max-chars", type=int, default=131072)
     args = ap.parse_args()
+
+    if args.one_backend:
+        return run_one_backend(
+            args.one_backend, args.fragment, args.ref, (args.max_texts, args.max_chars)
+        )
 
     import torch
 
@@ -373,9 +415,10 @@ def main():
         "adjusted_for_free_vram": adjusted,
     }
     # Keep the TRT workspace inside the free-VRAM envelope; the
-    # sidecar reads this at import time.
+    # sidecar reads this at import time. 1 GiB cap: run 4's engine
+    # build was OOM-killed at a 2 GiB workspace next to prod.
     os.environ["EMBED_TRT_WORKSPACE_BYTES"] = str(
-        min(2 * 1024 * 1024 * 1024, int(free_mib) * 1024 * 1024 // 3)
+        min(1024 * 1024 * 1024, int(free_mib) * 1024 * 1024 // 4)
     )
     print(
         f"GPU {report['gpu']}: free VRAM {free_mib} MiB of {total_mib} MiB; "
@@ -429,6 +472,24 @@ def main():
             timeout=900,
         )
         entry = {"seconds": round(time.time() - t0, 1), "exit": proc.returncode}
+        if proc.returncode != 0:
+            # One retry: a kill here is usually transient host-RAM
+            # pressure from the prod stack, not a broken export.
+            print(f"export {backend}: exit {proc.returncode}, retrying once", flush=True)
+            t0 = time.time()
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import bge_m3_embeddings_sidecar as sc; "
+                    f"print(sc.ensure_onnx_graph({backend!r}))",
+                ],
+                cwd=HERE,
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+            entry = {"seconds": round(time.time() - t0, 1), "exit": proc.returncode, "retried": True}
         if proc.returncode == 0:
             entry["graph"] = proc.stdout.strip().splitlines()[-1]
             print(f"export {backend}: {entry['graph']} in {entry['seconds']}s", flush=True)
@@ -451,35 +512,62 @@ def main():
         "planted_pairs": len(planted_pos),
     }
 
-    reference_vecs = None
+    # Each backend runs in its own subprocess: run 4's in-process
+    # loop lost onnx-cuda/onnx-int8 when the TensorRT engine build
+    # OOM-killed the bench process. Reference vectors travel via a
+    # .npy file written by the pytorch subprocess.
+    out_dir = os.path.dirname(os.path.abspath(args.out))
+    ref_path = os.path.join(out_dir, "reference-vecs.npy")
     for name in [b.strip() for b in args.backends.split(",") if b.strip()]:
         print(f"=== backend: {name} ===", flush=True)
+        fragment = os.path.join(out_dir, f"fragment-{name}.json")
+        if os.path.exists(fragment):
+            os.remove(fragment)
+        t0 = time.time()
         try:
-            result, reference_vecs = bench_backend(
-                name, sc, corpora, (max_texts, max_chars), reference_vecs
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.abspath(__file__),
+                    "--one-backend",
+                    name,
+                    "--fragment",
+                    fragment,
+                    "--ref",
+                    ref_path,
+                    "--max-texts",
+                    str(max_texts),
+                    "--max-chars",
+                    str(max_chars),
+                ],
+                cwd=HERE,
+                capture_output=True,
+                text=True,
+                timeout=1800,
             )
-            report["backends"][name] = result
-            print(
-                f"{name}: {result['chunks_per_s']} chunks/s, "
-                f"cosine mean {result['cosine_mean']} min {result['cosine_min']}, "
-                f"recall@5 {result['recall_at_5']}, peak VRAM {result['peak_vram_used_mib']} MiB",
-                flush=True,
-            )
-        except Exception as e:
-            import traceback
-
-            traceback.print_exc()
-            report["backends"][name] = {"backend": name, "error": f"{type(e).__name__}: {e}"}
-            print(f"{name}: FAILED — {e}", flush=True)
-            gc.collect()
-            try:
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
-            time.sleep(3)
-        # Incremental write: a later OOM-kill must not lose the
+            sys.stdout.write(proc.stdout[-3000:])
+            if proc.returncode == 0 and os.path.exists(fragment):
+                with open(fragment) as f:
+                    report["backends"][name] = json.load(f)
+            else:
+                report["backends"][name] = {
+                    "backend": name,
+                    "error": f"subprocess exit {proc.returncode} after "
+                    f"{round(time.time() - t0)}s",
+                    "stderr_tail": (proc.stderr or "")[-2000:],
+                }
+                print(f"{name}: FAILED — subprocess exit {proc.returncode}", flush=True)
+                print((proc.stderr or "")[-2000:], flush=True)
+        except subprocess.TimeoutExpired:
+            report["backends"][name] = {
+                "backend": name,
+                "error": "subprocess timeout (1800s)",
+            }
+            print(f"{name}: FAILED — timeout", flush=True)
+        # Incremental write: a later failure must not lose the
         # backends already measured.
         _write_report(report, args.out)
+        time.sleep(3)
 
     _emit(report, args.out)
     return 0 if "pytorch" in report["backends"] and "error" not in report["backends"]["pytorch"] else 1
