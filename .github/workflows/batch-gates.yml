@@ -10,11 +10,11 @@ on:
   workflow_dispatch:
     inputs:
       phase:
-        description: "diag | probe | export | submit | collect | all"
+        description: "diag | probe | export | submit | collect | ocr | all"
         required: true
         default: "all"
         type: choice
-        options: [diag, probe, export, submit, collect, all]
+        options: [diag, probe, export, submit, collect, ocr, all]
 
 permissions:
   contents: read
@@ -82,6 +82,10 @@ jobs:
             export) ssm_run "batch gates export" export 1800 ;;
             submit) ssm_run "batch gates submit" submit 1800 ;;
             collect) ssm_run "batch gates collect" collect 1800 ;;
+            ocr)
+              ssm_run "ocr prep" ocr-prep 2700 || exit 1
+              ssm_run "ocr bench" ocr-bench 5400 || exit 1
+              ;;
             all)
               ssm_run "batch gates probe" probe 1800 || exit 1
               ssm_run "batch gates export" export 1800 || exit 1
@@ -104,6 +108,20 @@ jobs:
               done
               ;;
           esac
+      - name: Fetch OCR report
+        if: inputs.phase == 'ocr' || inputs.phase == 'all'
+        run: |
+          set -e
+          mkdir -p gates-report
+          aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/ocr/report.json" gates-report/ocr_report.json || echo "no ocr report yet"
+          python3 - <<'PY'
+          import json, os
+          if os.path.exists("gates-report/ocr_report.json"):
+              r = json.load(open("gates-report/ocr_report.json"))
+              print("best_pages_per_sec:", r["best_pages_per_sec"])
+              print("triage_share:", r["triage_share"], "jaccard:", r["triage_vs_surya_token_jaccard_mean"])
+              print("corpus:", json.dumps(r["corpus"], indent=1))
+          PY
       - name: Fetch golden set
         if: inputs.phase == 'all' || inputs.phase == 'export'
         run: |
@@ -134,7 +152,7 @@ jobs:
           print("G7 group8:", json.dumps(r["g7_group8"], indent=1)[:800])
           PY
       - uses: actions/upload-artifact@v4
-        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export'
+        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr'
         with:
           name: batch-gates-report
           path: gates-report/

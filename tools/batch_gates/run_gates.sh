@@ -52,6 +52,15 @@ if [ "$PHASE" = "diag" ]; then
   exit 0
 fi
 
+# OCR phases need poppler + tesseract; install if missing (tolerant:
+# the bench reports tesseract_available=false rather than failing).
+case "$PHASE" in
+  ocr-prep|ocr-bench)
+    command -v pdftoppm >/dev/null 2>&1 || sudo -n apt-get install -y -qq poppler-utils >/dev/null 2>&1 || echo "⚠ poppler-utils unavailable"
+    command -v tesseract >/dev/null 2>&1 || sudo -n apt-get install -y -qq tesseract-ocr >/dev/null 2>&1 || echo "⚠ tesseract unavailable (triage arm will report not-measured)"
+    ;;
+esac
+
 export GATES_OUT="${GATES_OUT:-/home/hatch/jv-gates}"
 export GATES_RUN_ID="${GATES_RUN_ID:-$(date +%s)}"
 mkdir -p "$GATES_OUT"

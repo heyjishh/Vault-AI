@@ -1634,6 +1634,73 @@ async fn cmd_collect(out_dir: &Path) -> Result<i32> {
     // ---- G5 ablation ----
     let g5 = run_ablation(&cfg, &corpus).await?;
 
+    // ---- Cost caps (JISHAN 2026-12-02): inference ≤ $6,700, all-in ≤ $8,500 ----
+    // OCR line: measured by the OCR bench arm when its report exists
+    // in S3; otherwise the $925 planning figure, flagged as such.
+    let (ocr_usd, ocr_source) = {
+        let s3cfg = cfg.s3.clone().expect("s3 configured");
+        let s3 = S3Source::connect(&s3cfg.bucket, &s3cfg.region).await?;
+        match s3.with_bucket(REPORT_BUCKET).download("_bootstrap/jv-gates/ocr/report.json").await {
+            Ok(bytes) => {
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                (
+                    v.get("corpus_ocr_usd_with_triage").and_then(|x| x.as_f64()).unwrap_or(925.0),
+                    "measured (OCR bench arm, with Tesseract triage)",
+                )
+            }
+            Err(_) => (925.0, "planning figure (OCR bench arm not yet run)"),
+        }
+    };
+    let caps = {
+        let (inf_cap, allin_cap) = (6700.0f64, 8500.0f64);
+        let embed_usd = 116.0;
+        let buffer_usd = 786.0;
+        let spot_mid = spot["rates"]["usd_4.25_per_hour"]["corpus_usd"].as_f64().unwrap_or(0.0);
+        let g8_cost = g7_report["projected_batch_usd_group8"].as_f64().unwrap_or(0.0);
+        let verdict = |inference: f64| {
+            let allin = inference + ocr_usd + embed_usd + buffer_usd;
+            serde_json::json!({
+                "inference_usd": inference,
+                "inference_cap": inf_cap,
+                "inference_pass": inference <= inf_cap,
+                "inference_overage": (inference - inf_cap).max(0.0),
+                "allin_usd": allin,
+                "allin_cap": allin_cap,
+                "allin_pass": allin <= allin_cap,
+                "allin_overage": (allin - allin_cap).max(0.0),
+                "pass": inference <= inf_cap && allin <= allin_cap,
+            })
+        };
+        // Output-token ceiling that fits the inference cap at the
+        // measured record count + input tokens (Bedrock pricing).
+        let out_ceiling = if total_records > 0.0 {
+            (inf_cap / total_records * 1e6 - nonsc_tokens.in_mean * PRICE_IN) / PRICE_OUT
+        } else {
+            0.0
+        };
+        let mut envelopes = serde_json::Map::new();
+        for (fam, _) in CORPUS_CHUNKS {
+            let fam_records = projection[fam]["llm_records"].as_f64().unwrap_or(0.0);
+            let fam_cost = projection[fam]["cost_usd"].as_f64().unwrap_or(0.0);
+            envelopes.insert(fam.to_string(), serde_json::json!({
+                "records": fam_records,
+                "record_share": if total_records > 0.0 { fam_records / total_records } else { 0.0 },
+                "envelope_usd": if total_records > 0.0 { inf_cap * fam_records / total_records } else { 0.0 },
+                "projected_bedrock_usd": fam_cost,
+            }));
+        }
+        serde_json::json!({
+            "caps": {"inference_usd": inf_cap, "allin_usd": allin_cap},
+            "components": {"ocr_usd": ocr_usd, "ocr_source": ocr_source, "embed_spot_usd": embed_usd, "buffer_usd": buffer_usd},
+            "bedrock_route": verdict(total_cost),
+            "spot_route_mid_4_25": verdict(spot_mid),
+            "group8_bedrock_route": verdict(g8_cost),
+            "output_token_ceiling_for_cap_bedrock": out_ceiling,
+            "measured_out_mean": nonsc_tokens.out_mean,
+            "family_envelopes": envelopes,
+        })
+    };
+
     let gate_spend = g1_tokens.cost_usd + g6_tokens.cost_usd + g5q_tokens.cost_usd + g7_tokens.cost_usd;
     let report = serde_json::json!({
         "run_id": state.run_id,
@@ -1666,6 +1733,7 @@ async fn cmd_collect(out_dir: &Path) -> Result<i32> {
         },
         "g7_group8": g7_report,
         "dedupe": dedupe,
+        "cost_caps": caps,
     });
 
     std::fs::write(out_dir.join("report.json"), serde_json::to_string_pretty(&report).unwrap())
@@ -1795,6 +1863,461 @@ async fn cmd_export(out_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// OCR bench arm: Surya batched throughput + Tesseract triage share
+// ---------------------------------------------------------------------------
+
+fn run_cmd(cmd: &str, args: &[&str], envs: &[(String, String)]) -> Result<(bool, String, String)> {
+    let mut c = std::process::Command::new(cmd);
+    c.args(args);
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let out = c
+        .output()
+        .map_err(|e| Error::Other(anyhow::anyhow!("spawn {cmd}: {e}")))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    ))
+}
+
+fn unique_dir(base: &Path, tag: &str) -> Result<PathBuf> {
+    // Unique temp dir per render (29788b8 behaviour): never reuse a
+    // shared path across parallel renders.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = base.join(format!("{tag}-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| Error::Other(anyhow::anyhow!("mkdir {dir:?}: {e}")))?;
+    Ok(dir)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct OcrDoc {
+    key: String,
+    bucket: String,
+    family: String,
+    pages: usize,
+    text_chars: usize,
+    page_images: Vec<String>,
+}
+
+async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
+    let cfg = Config::from_env()?;
+    let s3cfg = cfg.s3.clone().expect("s3 configured");
+    let s3 = S3Source::connect(&s3cfg.bucket, &s3cfg.region).await?;
+
+    // Pilot queue keys (bounded prefixes) from S3 enum staging.
+    let enum_s3 = s3.with_bucket(REPORT_BUCKET);
+    let mut queue: Vec<(String, String)> = Vec::new(); // (bucket, key)
+    for qname in ["jv_ingest_queue_tribunals.json", "jv_ingest_queue_hc.json", "jv_ingest_queue_sc.json", "jv_ingest_queue_lexagent.json"] {
+        let Ok(bytes) = enum_s3.download(&format!("_bootstrap/jv-enum/{qname}")).await else {
+            println!("queue {qname}: not found, skipping");
+            continue;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let entries = v.as_array().cloned().unwrap_or_default();
+        for e in entries {
+            let bucket = e.get("bucket").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let key = e.get("key").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if !bucket.is_empty() && !key.is_empty() {
+                queue.push((bucket, key));
+            }
+        }
+        println!("queue {qname}: cumulative {} entries", queue.len());
+    }
+    if queue.is_empty() {
+        return err("no pilot queue entries found under _bootstrap/jv-enum/");
+    }
+
+    // Ingested source URIs from PG.
+    let pg = connect_pg(&env_req("DATABASE_URL")?).await?;
+    let drows = pg
+        .query("SELECT source_uri FROM documents WHERE source_uri LIKE 's3://%'", &[])
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("documents source_uri: {e}")))?;
+    let mut ingested: HashSet<String> = HashSet::new();
+    for r in drows {
+        ingested.insert(r.get::<_, String>(0));
+    }
+
+    // OCR-share sample: deterministic stride over the queue.
+    let ocr_root = out_dir.join("ocr");
+    std::fs::create_dir_all(&ocr_root).map_err(|e| Error::Other(anyhow::anyhow!("mkdir ocr: {e}")))?;
+    let stride = (queue.len() / 240).max(1);
+    let mut sample: Vec<(String, String)> = queue.iter().step_by(stride).take(240).cloned().collect();
+    // Missing docs first (pilot failures — the OCR-routed set).
+    let mut missing: Vec<(String, String)> = queue
+        .iter()
+        .filter(|(b, k)| !ingested.contains(&format!("s3://{b}/{k}")))
+        .take(120)
+        .cloned()
+        .collect();
+    sample.append(&mut missing);
+
+    let mut docs: Vec<OcrDoc> = Vec::new();
+    let (mut sampled, mut sampled_no_text) = (0usize, 0usize);
+    for (bucket, key) in &sample {
+        let is_missing = !ingested.contains(&format!("s3://{bucket}/{key}"));
+        let fam = if bucket.contains("supreme-court") {
+            "SC"
+        } else if bucket.contains("high-court") {
+            "HC"
+        } else if bucket.contains("lexagent") {
+            "Acts"
+        } else {
+            "Trib"
+        }
+        .to_string();
+        let Ok(pdf) = s3.with_bucket(bucket).download(key).await else { continue };
+        if pdf.len() < 5 || &pdf[..4] != b"%PDF" {
+            continue;
+        }
+        let work = unique_dir(&ocr_root, "prep")?;
+        let pdf_path = work.join("doc.pdf");
+        std::fs::write(&pdf_path, &pdf).map_err(|e| Error::Other(anyhow::anyhow!("write pdf: {e}")))?;
+        let (ok, txt, _) = run_cmd("pdftotext", &[pdf_path.to_str().unwrap_or(""), "-"], &[])?;
+        let text_chars = if ok { txt.chars().filter(|c| !c.is_whitespace()).count() } else { 0 };
+        let (_, info, _) = run_cmd("pdfinfo", &[pdf_path.to_str().unwrap_or("")], &[])?;
+        let pages: usize = info
+            .lines()
+            .find_map(|l| l.strip_prefix("Pages:").and_then(|v| v.trim().parse().ok()))
+            .unwrap_or(0);
+        if !is_missing {
+            sampled += 1;
+            if text_chars < 100 {
+                sampled_no_text += 1;
+            }
+        }
+        // OCR candidate: ~zero text layer. Render up to 12 pages.
+        if text_chars < 100 && pages > 0 && docs.len() < 40 {
+            let render_dir = unique_dir(&ocr_root, "render")?;
+            let prefix = render_dir.join("p");
+            let (rok, _, rerr) = run_cmd(
+                "pdftoppm",
+                &["-png", "-r", "200", "-l", "12", pdf_path.to_str().unwrap_or(""), prefix.to_str().unwrap_or("")],
+                &[],
+            )?;
+            if !rok {
+                println!("render failed for {key}: {}", rerr.chars().take(200).collect::<String>());
+                continue;
+            }
+            let mut imgs: Vec<String> = std::fs::read_dir(&render_dir)
+                .map_err(|e| Error::Other(anyhow::anyhow!("readdir render: {e}")))?
+                .filter_map(|e| e.ok().map(|e| e.path().to_string_lossy().to_string()))
+                .filter(|p| p.ends_with(".png"))
+                .collect();
+            imgs.sort();
+            if !imgs.is_empty() {
+                docs.push(OcrDoc {
+                    key: key.clone(),
+                    bucket: bucket.clone(),
+                    family: fam,
+                    pages,
+                    text_chars,
+                    page_images: imgs,
+                });
+            }
+        }
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    let manifest = serde_json::json!({
+        "sampled_docs": sampled,
+        "sampled_no_text": sampled_no_text,
+        "ocr_share_estimate": if sampled > 0 { sampled_no_text as f64 / sampled as f64 } else { 0.0 },
+        "ocr_docs": docs,
+    });
+    std::fs::write(ocr_root.join("ocr_manifest.json"), serde_json::to_string_pretty(&manifest).unwrap())
+        .map_err(|e| Error::Other(anyhow::anyhow!("write ocr manifest: {e}")))?;
+    println!(
+        "OCR_PREP sampled={sampled} no_text={sampled_no_text} ocr_docs={} pages_rendered={}",
+        docs.len(),
+        docs.iter().map(|d| d.page_images.len()).sum::<usize>()
+    );
+    Ok(())
+}
+
+fn surya_env(parallel: usize) -> Vec<(String, String)> {
+    // Mirror tools/ocr/surya_sidecar.sh env wiring.
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/hatch".to_string());
+    let mut envs: Vec<(String, String)> = vec![
+        ("HF_HUB_OFFLINE".into(), "1".into()),
+        ("NO_PROXY".into(), "localhost,127.0.0.1".into()),
+        ("no_proxy".into(), "localhost,127.0.0.1".into()),
+        ("SURYA_INFERENCE_TIMEOUT_SECONDS".into(), "3600".into()),
+        ("SURYA_INFERENCE_PARALLEL".into(), parallel.to_string()),
+        ("http_proxy".into(), String::new()),
+        ("https_proxy".into(), String::new()),
+        ("HTTP_PROXY".into(), String::new()),
+        ("HTTPS_PROXY".into(), String::new()),
+    ];
+    let llama = format!("{home}/workspace/tools/llama.cpp/llama-b11751/llama-server");
+    let llama_alt = format!("{home}/workspace/tools/llama.cpp/llama-b12903/llama-server");
+    for cand in [llama, llama_alt] {
+        if Path::new(&cand).exists() {
+            envs.push(("LLAMA_CPP_BINARY".into(), cand));
+            envs.push(("SURYA_INFERENCE_BACKEND".into(), "llamacpp".into()));
+            break;
+        }
+    }
+    let snap_root = format!("{home}/.cache/huggingface/hub/models--datalab-to--surya-ocr-2-gguf/snapshots");
+    if let Ok(rd) = std::fs::read_dir(&snap_root) {
+        for e in rd.flatten() {
+            let gguf = e.path().join("surya-2.gguf");
+            let mmproj = e.path().join("surya-2-mmproj.gguf");
+            if gguf.exists() {
+                envs.push(("SURYA_GGUF_LOCAL_MODEL_PATH".into(), gguf.to_string_lossy().to_string()));
+            }
+            if mmproj.exists() {
+                envs.push(("SURYA_GGUF_LOCAL_MMPROJ_PATH".into(), mmproj.to_string_lossy().to_string()));
+            }
+        }
+    }
+    let bench_bin = format!("{home}/workspace/ocr-bench/bench-env/bin");
+    if Path::new(&bench_bin).exists() {
+        let path = std::env::var("PATH").unwrap_or_default();
+        envs.push(("PATH".into(), format!("{bench_bin}:{path}")));
+    }
+    envs
+}
+
+fn vram_used_mib() -> u64 {
+    let Ok((ok, out, _)) = run_cmd("nvidia-smi", &["--query-gpu=memory.used", "--format=csv,noheader,nounits"], &[]) else {
+        return 0;
+    };
+    if !ok {
+        return 0;
+    }
+    out.trim().lines().next().and_then(|l| l.trim().parse().ok()).unwrap_or(0)
+}
+
+fn surya_text(results_json: &Path) -> String {
+    let Ok(bytes) = std::fs::read(results_json) else { return String::new() };
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let mut out = String::new();
+    if let Some(obj) = v.as_object() {
+        for (_, pages) in obj {
+            let pages = pages.as_array().cloned().unwrap_or_else(|| vec![pages.clone()]);
+            for page in pages {
+                if let Some(blocks) = page.get("blocks").and_then(|b| b.as_array()) {
+                    for b in blocks {
+                        let raw = b.get("html").and_then(|h| h.as_str()).unwrap_or("");
+                        let mut text = String::new();
+                        let mut in_tag = false;
+                        for c in raw.chars() {
+                            match c {
+                                '<' => in_tag = true,
+                                '>' => in_tag = false,
+                                _ if !in_tag => text.push(c),
+                                _ => {}
+                            }
+                        }
+                        out.push_str(text.trim());
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
+    let cfg = Config::from_env()?;
+    let ocr_root = out_dir.join("ocr");
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(ocr_root.join("ocr_manifest.json"))
+            .map_err(|e| Error::Other(anyhow::anyhow!("read ocr manifest (run ocr-prep first): {e}")))?,
+    )
+    .map_err(|e| Error::Other(anyhow::anyhow!("parse ocr manifest: {e}")))?;
+    let docs: Vec<OcrDoc> = serde_json::from_value(manifest["ocr_docs"].clone()).unwrap_or_default();
+    let pages: Vec<String> = docs.iter().flat_map(|d| d.page_images.clone()).collect();
+    if pages.is_empty() {
+        return err("no rendered OCR pages in manifest");
+    }
+    println!("ocr bench: {} docs, {} pages", docs.len(), pages.len());
+
+    // Tesseract triage pass.
+    let tess_available = run_cmd("tesseract", &["--version"], &[]).map(|(ok, _, _)| ok).unwrap_or(false);
+    let mut tess: HashMap<String, (f64, usize, String)> = HashMap::new(); // page -> (mean_conf, chars, text)
+    if tess_available {
+        for p in &pages {
+            let (ok, tsv, _) = run_cmd("tesseract", &[p, "stdout", "--psm", "6", "tsv"], &[])?;
+            if !ok {
+                continue;
+            }
+            let (mut conf_sum, mut conf_n, mut chars, mut text) = (0.0f64, 0usize, 0usize, String::new());
+            for line in tsv.lines().skip(1) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 12 {
+                    if let Ok(c) = cols[10].parse::<f64>() {
+                        if c >= 0.0 {
+                            conf_sum += c;
+                            conf_n += 1;
+                        }
+                    }
+                    let w = cols[11].trim();
+                    if !w.is_empty() {
+                        chars += w.chars().count();
+                        text.push_str(w);
+                        text.push(' ');
+                    }
+                }
+            }
+            tess.insert(p.clone(), (if conf_n > 0 { conf_sum / conf_n as f64 } else { 0.0 }, chars, text));
+        }
+    }
+    let triage_pass = |p: &str| -> bool {
+        tess.get(p).map(|(conf, chars, _)| *conf >= 85.0 && *chars >= 200).unwrap_or(false)
+    };
+    let triage_share = if tess_available {
+        pages.iter().filter(|p| triage_pass(p)).count() as f64 / pages.len() as f64
+    } else {
+        0.0
+    };
+
+    // Surya batched throughput at batch sizes 8/16/32 (parallel slots
+    // = batch). Each run: fresh dir with the first N pages.
+    let mut surya_runs = Vec::new();
+    let mut surya_texts: HashMap<String, String> = HashMap::new();
+    for batch in [8usize, 16, 32] {
+        let take: Vec<&String> = pages.iter().take(batch).collect();
+        if take.is_empty() {
+            continue;
+        }
+        let work = unique_dir(&ocr_root, &format!("surya{batch}"))?;
+        let indir = work.join("in");
+        std::fs::create_dir_all(&indir).map_err(|e| Error::Other(anyhow::anyhow!("mkdir surya in: {e}")))?;
+        for (i, p) in take.iter().enumerate() {
+            std::fs::copy(p, indir.join(format!("p{i:03}.png")))
+                .map_err(|e| Error::Other(anyhow::anyhow!("copy page: {e}")))?;
+        }
+        let outdir = work.join("out");
+        let vram_before = vram_used_mib();
+        let t0 = std::time::Instant::now();
+        let (ok, _so, se) = run_cmd(
+            "surya_ocr",
+            &[indir.to_str().unwrap_or(""), "--output_dir", outdir.to_str().unwrap_or("")],
+            &surya_env(batch),
+        )?;
+        let secs = t0.elapsed().as_secs_f64();
+        let vram_after = vram_used_mib();
+        let mut done_pages = 0usize;
+        if ok {
+            // results.json under out/<dir>/results.json; map back by filename order.
+            let mut results: Vec<PathBuf> = Vec::new();
+            let mut stack = vec![outdir.clone()];
+            while let Some(d) = stack.pop() {
+                if let Ok(rd) = std::fs::read_dir(&d) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.file_name().map(|n| n == "results.json").unwrap_or(false) {
+                            results.push(p);
+                        }
+                    }
+                }
+            }
+            for r in &results {
+                let text = surya_text(r);
+                // Attribute to pages by sorted filename index when possible.
+                let parent_name = r.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                if let Some(idx) = parent_name.strip_prefix('p').and_then(|s| s.parse::<usize>().ok()) {
+                    if let Some(orig) = take.get(idx) {
+                        surya_texts.insert((*orig).clone(), text.clone());
+                        done_pages += 1;
+                    }
+                } else if !text.is_empty() {
+                    done_pages += 1;
+                }
+            }
+        }
+        surya_runs.push(serde_json::json!({
+            "batch": batch,
+            "pages_attempted": take.len(),
+            "pages_done": done_pages,
+            "seconds": secs,
+            "pages_per_sec": if secs > 0.0 { done_pages as f64 / secs } else { 0.0 },
+            "ok": ok,
+            "stderr_tail": se.chars().rev().take(300).collect::<String>().chars().rev().collect::<String>(),
+            "vram_before_mib": vram_before,
+            "vram_after_mib": vram_after,
+        }));
+        println!("surya batch={batch} done={done_pages}/{} secs={secs:.1}", take.len());
+    }
+
+    // Triage quality: on triage-passing pages, does Surya add anything?
+    let (mut jac_sum, mut jac_n) = (0.0f64, 0usize);
+    for p in &pages {
+        if !triage_pass(p) {
+            continue;
+        }
+        if let (Some((_, _, ttext)), Some(stext)) = (tess.get(p), surya_texts.get(p)) {
+            let a: HashSet<String> = ttext.split_whitespace().map(norm_name).filter(|s| !s.is_empty()).collect();
+            let b: HashSet<String> = stext.split_whitespace().map(norm_name).filter(|s| !s.is_empty()).collect();
+            if !a.is_empty() && !b.is_empty() {
+                jac_sum += a.intersection(&b).count() as f64 / a.union(&b).count() as f64;
+                jac_n += 1;
+            }
+        }
+    }
+
+    // Corpus recompute.
+    let best_pps = surya_runs
+        .iter()
+        .filter_map(|r| r["pages_per_sec"].as_f64())
+        .fold(0.0f64, f64::max);
+    let avg_pages: f64 = if docs.is_empty() {
+        0.0
+    } else {
+        docs.iter().map(|d| d.pages as f64).sum::<f64>() / docs.len() as f64
+    };
+    let ocr_share = manifest["ocr_share_estimate"].as_f64().unwrap_or(0.029);
+    let corpus_docs = 22_871_041.0f64;
+    let ocr_docs = corpus_docs * ocr_share;
+    let corpus_pages = ocr_docs * avg_pages;
+    let gpu_hours = |pages_n: f64| if best_pps > 0.0 { pages_n / best_pps / 3600.0 } else { 0.0 };
+    let hours_full = gpu_hours(corpus_pages);
+    let hours_triage = gpu_hours(corpus_pages * (1.0 - triage_share));
+    let report = serde_json::json!({
+        "docs_measured": docs.len(),
+        "pages_rendered": pages.len(),
+        "avg_pages_per_ocr_doc": avg_pages,
+        "ocr_share_estimate": ocr_share,
+        "ocr_share_sampled_docs": manifest["sampled_docs"],
+        "tesseract_available": tess_available,
+        "triage_threshold": {"mean_conf_gte": 85.0, "chars_gte": 200},
+        "triage_share": triage_share,
+        "triage_vs_surya_token_jaccard_mean": if jac_n > 0 { jac_sum / jac_n as f64 } else { 0.0 },
+        "triage_jaccard_n": jac_n,
+        "surya_runs": surya_runs,
+        "best_pages_per_sec": best_pps,
+        "corpus": {
+            "corpus_docs": corpus_docs,
+            "ocr_docs": ocr_docs,
+            "corpus_pages": corpus_pages,
+            "gpu_hours_no_triage": hours_full,
+            "gpu_hours_with_triage": hours_triage,
+            "usd_g5xlarge_spot_0_69_no_triage": hours_full * 0.69,
+            "usd_g5xlarge_spot_0_69_with_triage": hours_triage * 0.69,
+            "usd_fleet_shared_marginal_note": "co-scheduled in embed-fleet idle GPU slots: ~$0 marginal GPU cost; wall-clock only",
+        },
+        "corpus_ocr_usd_with_triage": hours_triage * 0.69,
+        "planning_line_usd": 925.0,
+    });
+    std::fs::write(ocr_root.join("report.json"), serde_json::to_string_pretty(&report).unwrap())
+        .map_err(|e| Error::Other(anyhow::anyhow!("write ocr report: {e}")))?;
+    let s3cfg = cfg.s3.clone().expect("s3 configured");
+    let s3 = S3Source::connect(&s3cfg.bucket, &s3cfg.region).await?;
+    s3.with_bucket(REPORT_BUCKET)
+        .put("_bootstrap/jv-gates/ocr/report.json", serde_json::to_string_pretty(&report).unwrap().into_bytes())
+        .await?;
+    println!("OCR_REPORT_UPLOADED best_pps={best_pps:.3} triage_share={triage_share:.3} corpus_usd_with_triage={:.2}", hours_triage * 0.69);
+    Ok(())
+}
+
 async fn cmd_probe() -> Result<()> {
     let corpus = load_corpus().await?;
     for fam in ["SC", "Acts", "Trib", "HC"] {
@@ -1846,8 +2369,10 @@ async fn main() {
         "export" => cmd_export(&out_dir).await.map(|_| 0),
         "submit" => cmd_submit(&out_dir, &run_id).await.map(|_| 0),
         "collect" => cmd_collect(&out_dir).await,
+        "ocr-prep" => cmd_ocr_prep(&out_dir).await.map(|_| 0),
+        "ocr-bench" => cmd_ocr_bench(&out_dir).await.map(|_| 0),
         _ => {
-            eprintln!("usage: batch-gates probe|export|submit|collect");
+            eprintln!("usage: batch-gates probe|export|submit|collect|ocr-prep|ocr-bench");
             Ok(2)
         }
     };
