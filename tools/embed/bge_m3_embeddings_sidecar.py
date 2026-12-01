@@ -34,6 +34,11 @@ PORT = int(os.environ.get("EMBED_PORT", "8083"))
 
 print(f"loading embedding model {MODEL_NAME} ...", flush=True)
 model = SentenceTransformer(MODEL_NAME, model_kwargs={"torch_dtype": "float16"})
+if os.environ.get("EMBED_COMPILE") == "1":
+    import torch
+
+    model[0].auto_model = torch.compile(model[0].auto_model)
+    print("torch.compile enabled on transformer", flush=True)
 DIM = model.get_sentence_embedding_dimension()
 print(f"model ready: dims={DIM} on {HOST}:{PORT}", flush=True)
 _lock = threading.Lock()
