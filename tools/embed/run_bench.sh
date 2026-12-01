@@ -35,8 +35,8 @@ echo "→ installing bench dependencies"
 "$VENV/bin/pip" install -q \
   torch sentence-transformers transformers \
   "onnxruntime-gpu==1.32.0" onnx "tensorrt-cu13==10.16.1.11" \
-  nvidia-cudnn-cu13 nvidia-curand-cu13 nvidia-cublas-cu13 \
-  nvidia-cuda-runtime-cu13 nvidia-cufft-cu13
+  nvidia-cudnn-cu13 nvidia-curand nvidia-cublas \
+  nvidia-cuda-runtime nvidia-cufft
 
 # ORT's TRT/CUDA EPs dlopen libnvinfer/libcurand/etc. from the pip
 # NVIDIA payloads; put every nvidia lib dir + tensorrt_libs on the
