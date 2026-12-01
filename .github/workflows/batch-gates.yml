@@ -113,7 +113,12 @@ jobs:
         run: |
           set -e
           mkdir -p gates-report
-          aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/ocr/report.json" gates-report/ocr_report.json || echo "no ocr report yet"
+          for i in 1 2 3 4 5; do
+            if aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/ocr/report.json" gates-report/ocr_report.json; then break; fi
+            echo "ocr report not visible yet (attempt $i); listing prefix:"
+            aws s3 ls "s3://$REPORT_BUCKET/_bootstrap/jv-gates/ocr/" || true
+            sleep 10
+          done
           python3 - <<'PY'
           import json, os
           if os.path.exists("gates-report/ocr_report.json"):
@@ -136,7 +141,12 @@ jobs:
           set -e
           mkdir -p gates-report
           for f in report.json samples.json g1_outputs.jsonl g6_outputs.jsonl g5q_outputs.jsonl g7_outputs.jsonl; do
-            aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/$RUN_ID/$f" "gates-report/$f" || echo "missing $f"
+            ok=""
+            for i in 1 2 3; do
+              if aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/$RUN_ID/$f" "gates-report/$f"; then ok=1; break; fi
+              sleep 10
+            done
+            [ -n "$ok" ] || echo "missing $f"
           done
           python3 - <<'PY'
           import json

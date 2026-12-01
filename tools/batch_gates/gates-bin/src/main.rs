@@ -1928,14 +1928,18 @@ async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
             continue;
         }
         let bucket_s3 = s3.with_bucket(&bucket);
+        // Stride across prefixes (the pilot's bounded prefixes were
+        // spread over the queue, not the first ones) and take a few
+        // keys per prefix for corpus representativeness.
+        let pstride = (entries.len() / 120).max(1);
         let mut collected = 0usize;
-        for e in &entries {
-            if collected >= 400 {
+        for e in entries.iter().step_by(pstride) {
+            if collected >= 600 {
                 break;
             }
             if let Some(prefix) = e.get("prefix").and_then(|x| x.as_str()) {
                 let Ok(keys) = bucket_s3.list_keys(prefix).await else { continue };
-                for k in keys.into_iter().take(50) {
+                for k in keys.into_iter().take(8) {
                     if k.to_lowercase().ends_with(".pdf") {
                         queue.push((bucket.clone(), k));
                         collected += 1;
@@ -1966,21 +1970,23 @@ async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
     // OCR-share sample: deterministic stride over the queue.
     let ocr_root = out_dir.join("ocr");
     std::fs::create_dir_all(&ocr_root).map_err(|e| Error::Other(anyhow::anyhow!("mkdir ocr: {e}")))?;
-    let stride = (queue.len() / 240).max(1);
-    let mut sample: Vec<(String, String)> = queue.iter().step_by(stride).take(240).cloned().collect();
-    // Missing docs first (pilot failures — the OCR-routed set).
+    let stride = (queue.len() / 300).max(1);
+    let mut sample: Vec<(String, String)> = queue.iter().step_by(stride).take(300).cloned().collect();
+    // Missing docs appended (pilot failures — the OCR-routed set).
     let mut missing: Vec<(String, String)> = queue
         .iter()
         .filter(|(b, k)| !ingested.contains(&format!("s3://{b}/{k}")))
-        .take(120)
+        .take(240)
         .cloned()
         .collect();
     sample.append(&mut missing);
 
     let mut docs: Vec<OcrDoc> = Vec::new();
     let (mut sampled, mut sampled_no_text) = (0usize, 0usize);
-    for (bucket, key) in &sample {
-        let is_missing = !ingested.contains(&format!("s3://{bucket}/{key}"));
+    let stride_n = sample.len().min(300);
+    for (si, (bucket, key)) in sample.iter().enumerate() {
+        let in_stride_sample = si < stride_n;
+        let _is_missing = !ingested.contains(&format!("s3://{bucket}/{key}"));
         let fam = if bucket.contains("supreme-court") {
             "SC"
         } else if bucket.contains("high-court") {
@@ -2005,7 +2011,12 @@ async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
             .lines()
             .find_map(|l| l.strip_prefix("Pages:").and_then(|v| v.trim().parse().ok()))
             .unwrap_or(0);
-        if !is_missing {
+        // OCR-share: every successfully probed stride-sample doc
+        // counts (at corpus scale ~all keys are un-ingested, so
+        // ingest state cannot define the sample; text-layer yield
+        // is measured directly). The appended missing-set docs only
+        // enrich the OCR bench page set.
+        if in_stride_sample {
             sampled += 1;
             if text_chars < 100 {
                 sampled_no_text += 1;
@@ -2113,32 +2124,44 @@ fn vram_used_mib() -> u64 {
     out.trim().lines().next().and_then(|l| l.trim().parse().ok()).unwrap_or(0)
 }
 
-fn surya_text(results_json: &Path) -> String {
-    let Ok(bytes) = std::fs::read(results_json) else { return String::new() };
+/// Surya 0.22 results.json: {image_name: [{page, blocks:[{html}]}]}
+/// (one file per input directory, one entry per image). Returns
+/// image_name -> extracted text for entries that produced blocks.
+fn surya_texts_by_image(results_json: &Path) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let Ok(bytes) = std::fs::read(results_json) else { return out };
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-    let mut out = String::new();
     if let Some(obj) = v.as_object() {
-        for (_, pages) in obj {
+        for (img, pages) in obj {
             let pages = pages.as_array().cloned().unwrap_or_else(|| vec![pages.clone()]);
+            let mut text = String::new();
             for page in pages {
                 if let Some(blocks) = page.get("blocks").and_then(|b| b.as_array()) {
                     for b in blocks {
                         let raw = b.get("html").and_then(|h| h.as_str()).unwrap_or("");
-                        let mut text = String::new();
+                        let mut t = String::new();
                         let mut in_tag = false;
                         for c in raw.chars() {
                             match c {
                                 '<' => in_tag = true,
                                 '>' => in_tag = false,
-                                _ if !in_tag => text.push(c),
+                                _ if !in_tag => t.push(c),
                                 _ => {}
                             }
                         }
-                        out.push_str(text.trim());
-                        out.push('\n');
+                        text.push_str(t.trim());
+                        text.push('\n');
+                    }
+                } else if let Some(lines) = page.get("text_lines").and_then(|b| b.as_array()) {
+                    for l in lines {
+                        if let Some(t) = l.get("text").and_then(|x| x.as_str()) {
+                            text.push_str(t.trim());
+                            text.push('\n');
+                        }
                     }
                 }
             }
+            out.insert(img.clone(), text);
         }
     }
     out
@@ -2226,7 +2249,8 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
         let vram_after = vram_used_mib();
         let mut done_pages = 0usize;
         if ok {
-            // results.json under out/<dir>/results.json; map back by filename order.
+            // One results.json per input dir; entries keyed by image
+            // filename (pNNN.png) — attribute by filename index.
             let mut results: Vec<PathBuf> = Vec::new();
             let mut stack = vec![outdir.clone()];
             while let Some(d) = stack.pop() {
@@ -2242,16 +2266,16 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
                 }
             }
             for r in &results {
-                let text = surya_text(r);
-                // Attribute to pages by sorted filename index when possible.
-                let parent_name = r.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                if let Some(idx) = parent_name.strip_prefix('p').and_then(|s| s.parse::<usize>().ok()) {
-                    if let Some(orig) = take.get(idx) {
-                        surya_texts.insert((*orig).clone(), text.clone());
-                        done_pages += 1;
+                for (img, text) in surya_texts_by_image(r) {
+                    let stem = img.trim_end_matches(".png");
+                    if let Some(idx) = stem.strip_prefix('p').and_then(|s| s.parse::<usize>().ok()) {
+                        if let Some(orig) = take.get(idx) {
+                            if !text.trim().is_empty() {
+                                done_pages += 1;
+                            }
+                            surya_texts.insert((*orig).clone(), text);
+                        }
                     }
-                } else if !text.is_empty() {
-                    done_pages += 1;
                 }
             }
         }
@@ -2285,11 +2309,29 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
         }
     }
 
-    // Corpus recompute.
+    // Corpus recompute. Steady-state (marginal) pace between the
+    // smallest and largest batch runs excludes llama-server startup,
+    // which a long-running fleet amortizes; corpus cost uses it.
     let best_pps = surya_runs
         .iter()
         .filter_map(|r| r["pages_per_sec"].as_f64())
         .fold(0.0f64, f64::max);
+    let marginal_pps = {
+        let ok_runs: Vec<&serde_json::Value> = surya_runs
+            .iter()
+            .filter(|r| r["pages_done"].as_u64().unwrap_or(0) > 0)
+            .collect();
+        if ok_runs.len() >= 2 {
+            let first = ok_runs.first().unwrap();
+            let last = ok_runs.last().unwrap();
+            let dp = last["pages_done"].as_f64().unwrap_or(0.0) - first["pages_done"].as_f64().unwrap_or(0.0);
+            let dt = last["seconds"].as_f64().unwrap_or(0.0) - first["seconds"].as_f64().unwrap_or(0.0);
+            if dp > 0.0 && dt > 0.0 { dp / dt } else { 0.0 }
+        } else {
+            0.0
+        }
+    };
+    let corpus_pps = if marginal_pps > 0.0 { marginal_pps } else { best_pps };
     let avg_pages: f64 = if docs.is_empty() {
         0.0
     } else {
@@ -2299,7 +2341,7 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
     let corpus_docs = 22_871_041.0f64;
     let ocr_docs = corpus_docs * ocr_share;
     let corpus_pages = ocr_docs * avg_pages;
-    let gpu_hours = |pages_n: f64| if best_pps > 0.0 { pages_n / best_pps / 3600.0 } else { 0.0 };
+    let gpu_hours = |pages_n: f64| if corpus_pps > 0.0 { pages_n / corpus_pps / 3600.0 } else { 0.0 };
     let hours_full = gpu_hours(corpus_pages);
     let hours_triage = gpu_hours(corpus_pages * (1.0 - triage_share));
     let report = serde_json::json!({
@@ -2315,6 +2357,8 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
         "triage_jaccard_n": jac_n,
         "surya_runs": surya_runs,
         "best_pages_per_sec": best_pps,
+        "marginal_pages_per_sec": marginal_pps,
+        "corpus_pages_per_sec_used": corpus_pps,
         "corpus": {
             "corpus_docs": corpus_docs,
             "ocr_docs": ocr_docs,
