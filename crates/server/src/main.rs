@@ -588,10 +588,40 @@ async fn main() -> anyhow::Result<()> {
         data_dir.join("private_vault.json"),
     ));
     // Boot migration: a default matter always exists and adopts every
-    // indexed document that is not filed anywhere yet.
-    let known_docs: Vec<String> = rag.list_documents().into_iter().map(|d| d.id).collect();
+    // indexed user document that is not filed anywhere yet. Corpus
+    // documents (S3 batch ingest) are never adopted: they are not
+    // Vault documents and must not surface in the default Workspace.
+    let known_docs: Vec<String> = rag
+        .list_documents()
+        .into_iter()
+        .filter(|d| !d.is_corpus())
+        .map(|d| d.id)
+        .collect();
     let default_matter = matters.ensure_default(&known_docs);
     tracing::info!(default_matter = %default_matter, matters = matters.list().len(), "matters ready");
+    // Corpus backfill (idempotent, every boot): corpus documents
+    // ingested before the corpus/Vault split were filed under the
+    // default matter and stamped with the ingest account. Unfile
+    // them everywhere and clear the owner stamp so they read as
+    // system corpus, never as user data. Retrieval and citations
+    // are unaffected (they do not consult matter filing or owner).
+    let mut corpus_unfiled = 0usize;
+    let mut corpus_owner_cleared = 0usize;
+    for doc in rag.list_documents() {
+        if doc.is_corpus() {
+            corpus_unfiled += matters.unfile_document_everywhere(&doc.id);
+            if rag.clear_document_owner(&doc.id) {
+                corpus_owner_cleared += 1;
+            }
+        }
+    }
+    if corpus_unfiled > 0 || corpus_owner_cleared > 0 {
+        tracing::info!(
+            corpus_unfiled,
+            corpus_owner_cleared,
+            "corpus backfill: corpus documents unfiled and owner stamps cleared"
+        );
+    }
 
     let state = AppState {
         config: config.clone(),

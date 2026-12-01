@@ -544,13 +544,12 @@ pub async fn ingest_s3(
             report.documents += 1;
             report.chunks += r.chunks;
             report.modal_processed += r.modal_processed;
-            if let Some(doc_id) = &r.doc_id {
-                state.rag.set_document_owner(doc_id, &user.id);
-            }
-            // Batch-ingested documents are filed under the default matter.
-            if let (Some(mid), Some(doc_id)) = (&report.matter_id, &r.doc_id) {
-                state.matters.add_document(mid, doc_id);
-            }
+            // S3 batch ingest is corpus ingest: documents stay
+            // system-owned (no user owner stamp — the admin purge
+            // must never read corpus as user data) and unfiled
+            // (no default-matter adoption), so they never surface
+            // as Vault documents. Retrieval/citations use them
+            // through the corpus, not the Vault.
         } else {
             report.failed.push(FailedIngest {
                 file: r.file_name.clone(),
@@ -589,8 +588,13 @@ pub async fn list_documents(
     Query(q): Query<ListDocsQuery>,
 ) -> Result<Json<Vec<legal_rag_rag::DocumentInfo>>, ApiError> {
     let docs = state.rag.list_documents();
+    // Corpus documents (S3 batch ingest) are never Vault documents:
+    // they power retrieval/citations but stay out of every Vault
+    // listing, including matter-filtered ones (legacy filings of
+    // corpus docs under the default matter are backfilled away at
+    // boot, and filtered here regardless).
     let visible = |d: &legal_rag_rag::DocumentInfo| {
-        crate::routes::matters::doc_visible(&state, &user, &d.id)
+        !d.is_corpus() && crate::routes::matters::doc_visible(&state, &user, &d.id)
     };
     match q.matter_id {
         Some(mid) if !mid.trim().is_empty() => {
@@ -643,6 +647,12 @@ pub async fn document_chunks(
     crate::routes::matters::doc_visible(&state, &user, &doc.id)
         .then_some(())
         .ok_or_else(|| legal_rag_common::Error::NotFound(format!("document {id}")))?;
+    // The Indexing view is a Vault management view: corpus
+    // documents are not Vault documents (citations carry their
+    // passages from retrieval, not this endpoint).
+    if doc.is_corpus() {
+        return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
+    }
     let all = state.store.all_chunks().await?;
     let mut chunks: Vec<ChunkAugView> = all
         .into_iter()
@@ -768,6 +778,11 @@ pub async fn search_documents(
     };
     let mut hits: Vec<DocSearchHit> = Vec::new();
     for doc in state.rag.list_documents() {
+        // Vault search covers the user's documents only; corpus
+        // documents are found through Knowledge, not the Vault.
+        if doc.is_corpus() {
+            continue;
+        }
         let text = state
             .rag
             .document_text(&doc.id, 200_000)
@@ -817,6 +832,18 @@ pub async fn delete_document(
     AuthUser(_user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<HashMap<String, usize>>, ApiError> {
+    // Corpus documents are not Vault documents: the Vault delete
+    // route must not remove them (corpus removal is an ingest/admin
+    // operation). Report as not found, consistent with their
+    // absence from every Vault listing.
+    if state
+        .rag
+        .doc_info(&id)
+        .map(|d| d.is_corpus())
+        .unwrap_or(false)
+    {
+        return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
+    }
     let removed = state.rag.remove_document(&id).await?;
     // Unfile it from every matter holding it (a document can be filed
     // in several briefs; the old code unfiled only the first).

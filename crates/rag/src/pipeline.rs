@@ -155,6 +155,18 @@ pub struct DocumentInfo {
     pub uploaded_by: Option<String>,
 }
 
+impl DocumentInfo {
+    /// Corpus documents (S3 batch ingest) power retrieval and
+    /// citations but are not user Vault documents: they must never
+    /// appear in Vault listings, searches, or management views.
+    /// Provenance marker: their `source_uri` is the full
+    /// `s3://bucket/key` of the source object, while user uploads
+    /// carry the file name (see the construction site).
+    pub fn is_corpus(&self) -> bool {
+        self.source_uri.starts_with("s3://")
+    }
+}
+
 /// Prepare PDF bytes for the pipeline: a password-protected PDF is
 /// decrypted in memory (see `legal_rag_ingest::pdf_password`); anything
 /// else passes through untouched. Non-PDF inputs ignore the password.
@@ -672,6 +684,23 @@ impl RagAnything {
         match docs.get_mut(doc_id) {
             Some(doc) if doc.uploaded_by.is_none() => {
                 doc.uploaded_by = Some(user_id.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Clear a document's owner stamp (back to system/corpus
+    /// ownership). Used by the corpus backfill: S3-ingested corpus
+    /// documents stamped with an ingest account before the corpus
+    /// split must not read as that account's user data (the admin
+    /// purge keys off `uploaded_by`). Returns true when a stamp
+    /// was actually cleared.
+    pub fn clear_document_owner(&self, doc_id: &str) -> bool {
+        let mut docs = self.documents.write().expect("lock poisoned");
+        match docs.get_mut(doc_id) {
+            Some(doc) if doc.uploaded_by.is_some() => {
+                doc.uploaded_by = None;
                 true
             }
             _ => false,
@@ -2250,6 +2279,44 @@ mod tests {
         assert!(store.chunks_of_doc(&mine.doc_id).await.unwrap().is_empty());
         assert!(!store.chunks_of_doc(&other.doc_id).await.unwrap().is_empty());
         assert_eq!(rag.list_documents().len(), 1);
+    }
+
+    /// Corpus/Vault split: S3-ingested documents are corpus (never
+    /// Vault documents); user uploads are not. The corpus backfill
+    /// clears ingest-account owner stamps so corpus never reads as
+    /// user data.
+    #[tokio::test]
+    async fn corpus_classification_and_owner_clear() {
+        let info = |source_uri: &str| DocumentInfo {
+            id: "doc-x".to_string(),
+            title: "t".to_string(),
+            source_uri: source_uri.to_string(),
+            chars: 1,
+            chunks: 1,
+            chunk_ids: Vec::new(),
+            ingested_at: chrono::Utc::now(),
+            meta: DocMeta::default(),
+            uploaded_by: None,
+        };
+        assert!(info("s3://indian-tribunal-judgments-lex-149/CESTAT/x.pdf").is_corpus());
+        assert!(!info("my-brief.pdf").is_corpus());
+
+        let rag = rag();
+        let doc = rag
+            .process_document_complete(
+                "stamped.txt",
+                b"Corpus backfill owner-clear test document about river disputes.",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(rag.set_document_owner(&doc.doc_id, "ingest-account"));
+        assert_eq!(rag.documents_of_user("ingest-account").len(), 1);
+        assert!(rag.clear_document_owner(&doc.doc_id));
+        assert!(rag.documents_of_user("ingest-account").is_empty());
+        // Clearing again is a no-op.
+        assert!(!rag.clear_document_owner(&doc.doc_id));
     }
 
     #[tokio::test]
