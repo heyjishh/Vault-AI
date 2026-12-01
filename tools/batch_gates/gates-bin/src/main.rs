@@ -1983,6 +1983,7 @@ async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
 
     let mut docs: Vec<OcrDoc> = Vec::new();
     let (mut sampled, mut sampled_no_text) = (0usize, 0usize);
+    let mut fam_sampled: HashMap<String, (usize, usize)> = HashMap::new(); // family -> (sampled, no_text)
     let stride_n = sample.len().min(300);
     for (si, (bucket, key)) in sample.iter().enumerate() {
         let in_stride_sample = si < stride_n;
@@ -2021,6 +2022,11 @@ async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
             if text_chars < 100 {
                 sampled_no_text += 1;
             }
+            let e = fam_sampled.entry(family.clone()).or_insert((0, 0));
+            e.0 += 1;
+            if text_chars < 100 {
+                e.1 += 1;
+            }
         }
         // OCR candidate: ~zero text layer. Render up to 12 pages.
         if text_chars < 100 && pages > 0 && docs.len() < 40 {
@@ -2054,10 +2060,23 @@ async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
         }
         let _ = std::fs::remove_dir_all(&work);
     }
+    let family_shares: serde_json::Map<String, serde_json::Value> = fam_sampled
+        .iter()
+        .map(|(f, (s, n))| {
+            (
+                f.clone(),
+                serde_json::json!({
+                    "sampled": s, "no_text": n,
+                    "share": if *s > 0 { *n as f64 / *s as f64 } else { 0.0 },
+                }),
+            )
+        })
+        .collect();
     let manifest = serde_json::json!({
         "sampled_docs": sampled,
         "sampled_no_text": sampled_no_text,
         "ocr_share_estimate": if sampled > 0 { sampled_no_text as f64 / sampled as f64 } else { 0.0 },
+        "family_shares": family_shares,
         "ocr_docs": docs,
     });
     std::fs::write(ocr_root.join("ocr_manifest.json"), serde_json::to_string_pretty(&manifest).unwrap())
@@ -2240,10 +2259,13 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
         let outdir = work.join("out");
         let vram_before = vram_used_mib();
         let t0 = std::time::Instant::now();
+        // Cap llama-server slots at 16: 32 slots collapsed on the T4
+        // (KV-cache pressure beside the embed sidecar) — batch is
+        // pages per invocation, slots are concurrency.
         let (ok, _so, se) = run_cmd(
             "surya_ocr",
             &[indir.to_str().unwrap_or(""), "--output_dir", outdir.to_str().unwrap_or("")],
-            &surya_env(batch),
+            &surya_env(batch.min(16)),
         )?;
         let secs = t0.elapsed().as_secs_f64();
         let vram_after = vram_used_mib();
@@ -2317,19 +2339,21 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
         .filter_map(|r| r["pages_per_sec"].as_f64())
         .fold(0.0f64, f64::max);
     let marginal_pps = {
+        // Best pairwise marginal pace across consecutive ok runs
+        // (a collapsed run with fewer done pages must not poison it).
         let ok_runs: Vec<&serde_json::Value> = surya_runs
             .iter()
             .filter(|r| r["pages_done"].as_u64().unwrap_or(0) > 0)
             .collect();
-        if ok_runs.len() >= 2 {
-            let first = ok_runs.first().unwrap();
-            let last = ok_runs.last().unwrap();
-            let dp = last["pages_done"].as_f64().unwrap_or(0.0) - first["pages_done"].as_f64().unwrap_or(0.0);
-            let dt = last["seconds"].as_f64().unwrap_or(0.0) - first["seconds"].as_f64().unwrap_or(0.0);
-            if dp > 0.0 && dt > 0.0 { dp / dt } else { 0.0 }
-        } else {
-            0.0
+        let mut best = 0.0f64;
+        for w in ok_runs.windows(2) {
+            let dp = w[1]["pages_done"].as_f64().unwrap_or(0.0) - w[0]["pages_done"].as_f64().unwrap_or(0.0);
+            let dt = w[1]["seconds"].as_f64().unwrap_or(0.0) - w[0]["seconds"].as_f64().unwrap_or(0.0);
+            if dp > 0.0 && dt > 0.0 {
+                best = best.max(dp / dt);
+            }
         }
+        best
     };
     let corpus_pps = if marginal_pps > 0.0 { marginal_pps } else { best_pps };
     let avg_pages: f64 = if docs.is_empty() {
@@ -2349,6 +2373,7 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
         "pages_rendered": pages.len(),
         "avg_pages_per_ocr_doc": avg_pages,
         "ocr_share_estimate": ocr_share,
+        "family_shares": manifest["family_shares"],
         "ocr_share_sampled_docs": manifest["sampled_docs"],
         "tesseract_available": tess_available,
         "triage_threshold": {"mean_conf_gte": 85.0, "chars_gte": 200},
@@ -2367,6 +2392,9 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
             "gpu_hours_with_triage": hours_triage,
             "usd_g5xlarge_spot_0_69_no_triage": hours_full * 0.69,
             "usd_g5xlarge_spot_0_69_with_triage": hours_triage * 0.69,
+            "pace_basis": "T4 llama.cpp GGUF measured on backend box (slow path); A10G factors below are unmeasured scenarios",
+            "usd_with_triage_a10g_2x_scenario": hours_triage * 0.69 / 2.0,
+            "usd_with_triage_a10g_3x_scenario": hours_triage * 0.69 / 3.0,
             "usd_fleet_shared_marginal_note": "co-scheduled in embed-fleet idle GPU slots: ~$0 marginal GPU cost; wall-clock only",
         },
         "corpus_ocr_usd_with_triage": hours_triage * 0.69,

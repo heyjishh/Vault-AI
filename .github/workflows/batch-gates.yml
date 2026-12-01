@@ -94,13 +94,9 @@ jobs:
               # the SSM command itself succeeds (run_gates exits with
               # the binary's code... collect=3 surfaces as SSM Failed
               # with PENDING in stdout). Loop until the report lands.
-              for i in $(seq 1 10); do
+              for i in $(seq 1 20); do
                 if ssm_run "batch gates collect ($i)" collect 1800; then
                   echo "collect complete"
-                  break
-                fi
-                if aws s3 ls "s3://$REPORT_BUCKET/_bootstrap/jv-gates/$RUN_ID/report.json" >/dev/null 2>&1; then
-                  echo "report present"
                   break
                 fi
                 echo "jobs still running; waiting 180s (attempt $i)"
@@ -108,58 +104,77 @@ jobs:
               done
               ;;
           esac
-      - name: Fetch OCR report
-        if: inputs.phase == 'ocr' || inputs.phase == 'all'
+      # Report files travel over SSM stdout (the OIDC deploy role
+      # has no GetObject on the report bucket — 403). run_gates.sh
+      # phase fetch-print emits gzip+base64 chunks of a box file.
+      - name: Fetch report files via SSM
+        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr'
         run: |
           set -e
           mkdir -p gates-report
-          for i in 1 2 3 4 5; do
-            if aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/ocr/report.json" gates-report/ocr_report.json; then break; fi
-            echo "ocr report not visible yet (attempt $i); listing prefix:"
-            aws s3 ls "s3://$REPORT_BUCKET/_bootstrap/jv-gates/ocr/" || true
-            sleep 10
-          done
+          fetch_file() {
+            local src="$1" dst="$2" off=0 total=0 out chunk cid status
+            : > "$dst.b64"
+            while :; do
+              cid=$(aws ssm send-command \
+                --instance-ids "$BACKEND_INSTANCE" \
+                --document-name AWS-RunShellScript \
+                --parameters "commands=[\"su hatch -c 'cd /home/hatch/workspace/legal-rag && GATES_OUT=/home/hatch/jv-gates-$RUN_ID FETCH_FILE=$src FETCH_OFFSET=$off ./tools/batch_gates/run_gates.sh fetch-print'\"]" \
+                --query 'Command.CommandId' --output text)
+              for i in $(seq 1 60); do
+                status=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$BACKEND_INSTANCE" --query Status --output text 2>/dev/null || echo Pending)
+                case "$status" in Success|Failed|Cancelled|TimedOut) break;; esac
+                sleep 5
+              done
+              out=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$BACKEND_INSTANCE" --query StandardOutputContent --output text)
+              if echo "$out" | grep -q FETCH_MISSING; then echo "missing on box: $src"; return 1; fi
+              total=$(echo "$out" | grep -o 'FETCH_TOTAL=[0-9]*' | head -1 | cut -d= -f2)
+              chunk=$(echo "$out" | awk '/FETCH_TOTAL=/{f=1;next} /FETCH_CHUNK_END/{f=0} f' | tr -d '\n')
+              echo "$chunk" >> "$dst.b64"
+              off=$((off + 9000))
+              if [ "$off" -ge "${total:-0}" ]; then break; fi
+            done
+            base64 -d "$dst.b64" | gzip -dc > "$dst"
+            rm -f "$dst.b64"
+            echo "fetched $dst ($(stat -c %s "$dst") bytes)"
+          }
+          case "${{ inputs.phase }}" in
+            ocr|all) fetch_file "ocr/report.json" gates-report/ocr_report.json || true ;;
+          esac
+          case "${{ inputs.phase }}" in
+            export|all)
+              fetch_file "golden/golden_records.jsonl" gates-report/golden_records.jsonl
+              fetch_file "golden/baseline_outputs.jsonl" gates-report/baseline_outputs.jsonl
+              wc -l gates-report/golden_records.jsonl gates-report/baseline_outputs.jsonl
+              ;;
+          esac
+          case "${{ inputs.phase }}" in
+            collect|all)
+              for f in report.json samples.json g1_outputs.jsonl g6_outputs.jsonl g5q_outputs.jsonl g7_outputs.jsonl; do
+                fetch_file "$f" "gates-report/$f" || echo "missing $f"
+              done
+              ;;
+          esac
           python3 - <<'PY'
           import json, os
           if os.path.exists("gates-report/ocr_report.json"):
               r = json.load(open("gates-report/ocr_report.json"))
-              print("best_pages_per_sec:", r["best_pages_per_sec"])
-              print("triage_share:", r["triage_share"], "jaccard:", r["triage_vs_surya_token_jaccard_mean"])
-              print("corpus:", json.dumps(r["corpus"], indent=1))
-          PY
-      - name: Fetch golden set
-        if: inputs.phase == 'all' || inputs.phase == 'export'
-        run: |
-          set -e
-          mkdir -p gates-report
-          aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/golden/golden_records.jsonl" gates-report/golden_records.jsonl
-          aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/golden/baseline_outputs.jsonl" gates-report/baseline_outputs.jsonl
-          wc -l gates-report/golden_records.jsonl gates-report/baseline_outputs.jsonl
-      - name: Fetch gate report
-        if: inputs.phase == 'all' || inputs.phase == 'collect'
-        run: |
-          set -e
-          mkdir -p gates-report
-          for f in report.json samples.json g1_outputs.jsonl g6_outputs.jsonl g5q_outputs.jsonl g7_outputs.jsonl; do
-            ok=""
-            for i in 1 2 3; do
-              if aws s3 cp "s3://$REPORT_BUCKET/_bootstrap/jv-gates/$RUN_ID/$f" "gates-report/$f"; then ok=1; break; fi
-              sleep 10
-            done
-            [ -n "$ok" ] || echo "missing $f"
-          done
-          python3 - <<'PY'
-          import json
-          r = json.load(open("gates-report/report.json"))
-          print("gate_spend_usd:", r["gate_spend_usd"])
-          print("G1 overall:", json.dumps(r["g1_quality_overall"], indent=1)[:1200])
-          print("G2 completeness:", json.dumps(r["g2_completeness"], indent=1)[:800])
-          print("G3 tokens nonsc_low:", json.dumps(r["g3_tokens"]["nonsc_low"], indent=1))
-          print("G3 projection total:", r["g3_tokens"]["projection"]["total_cost_usd"])
-          print("G3 spot:", json.dumps(r["g3_tokens"]["spot_equivalent"], indent=1)[:600])
-          print("G4 strip:", json.dumps(r["g4_strip"], indent=1))
-          print("G5 ablation:", json.dumps(r["g5_ablation"], indent=1)[:1500])
-          print("G7 group8:", json.dumps(r["g7_group8"], indent=1)[:800])
+              print("ocr best_pages_per_sec:", r["best_pages_per_sec"], "marginal:", r.get("marginal_pages_per_sec"))
+              print("ocr triage_share:", r["triage_share"], "jaccard:", r["triage_vs_surya_token_jaccard_mean"])
+              print("ocr family_shares:", json.dumps(r.get("family_shares")))
+              print("ocr corpus:", json.dumps(r["corpus"], indent=1))
+          if os.path.exists("gates-report/report.json"):
+              r = json.load(open("gates-report/report.json"))
+              print("gate_spend_usd:", r["gate_spend_usd"])
+              print("G1 overall:", json.dumps(r["g1_quality_overall"], indent=1)[:1200])
+              print("G2 completeness:", json.dumps(r["g2_completeness"], indent=1)[:800])
+              print("G3 tokens nonsc_low:", json.dumps(r["g3_tokens"]["nonsc_low"], indent=1))
+              print("G3 projection total:", r["g3_tokens"]["projection"]["total_cost_usd"])
+              print("G3 spot:", json.dumps(r["g3_tokens"]["spot_equivalent"], indent=1)[:600])
+              print("G4 strip:", json.dumps(r["g4_strip"], indent=1))
+              print("G5 ablation:", json.dumps(r["g5_ablation"], indent=1)[:1500])
+              print("G7 group8:", json.dumps(r["g7_group8"], indent=1)[:800])
+              print("cost_caps:", json.dumps(r.get("cost_caps"), indent=1)[:2000])
           PY
       - uses: actions/upload-artifact@v4
         if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr'

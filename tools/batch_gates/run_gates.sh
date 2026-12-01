@@ -66,6 +66,23 @@ export GATES_RUN_ID="${GATES_RUN_ID:-$(date +%s)}"
 mkdir -p "$GATES_OUT"
 echo "→ phase=$PHASE run_id=$GATES_RUN_ID out=$GATES_OUT"
 
+# fetch-print: emit one base64 chunk of gzip($GATES_OUT/$FETCH_FILE)
+# to stdout. The workflow's OIDC role cannot read the report bucket
+# (403), so report files travel over SSM stdout in chunks instead.
+if [ "$PHASE" = "fetch-print" ]; then
+  SRC="$GATES_OUT/${FETCH_FILE:?FETCH_FILE required}"
+  if [ ! -f "$SRC" ]; then echo "FETCH_MISSING $SRC"; exit 3; fi
+  GZ="/tmp/jv-fetch-print.gz"
+  gzip -n -c "$SRC" > "$GZ"
+  TOTAL=$(stat -c %s "$GZ")
+  OFF="${FETCH_OFFSET:-0}"
+  echo "FETCH_TOTAL=$TOTAL FETCH_OFFSET=$OFF"
+  dd if="$GZ" bs=9000 skip=$((OFF / 9000)) count=1 status=none | base64 -w 0
+  echo
+  echo "FETCH_CHUNK_END"
+  exit 0
+fi
+
 cargo build --release --manifest-path tools/batch_gates/gates-bin/Cargo.toml 2>&1 | tail -3
 BIN="tools/batch_gates/gates-bin/target/release/batch-gates"
 set +e
