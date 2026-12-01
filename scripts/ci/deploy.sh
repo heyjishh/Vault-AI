@@ -79,8 +79,10 @@ ssm_run "$FRONTEND_INSTANCE_ID" "jv deploy frontend $GITHUB_SHA" \
   "tar -xzf /tmp/jv-dist.tar.gz" \
   "chmod 755 dist" \
   "chmod -R a+rX dist" \
+  "printf 'proxy_read_timeout 300s;\nproxy_send_timeout 300s;\n' > /etc/nginx/conf.d/jv-proxy-timeouts.conf" \
+  "nginx -t" \
   "systemctl reload nginx" \
-  "curl -fs http://127.0.0.1/ | grep -q \"$BUNDLE\" || { echo \"served bundle does not match $BUNDLE\"; exit 1; }" \
+  "curl -fs --resolve jurisvault.ai:443:127.0.0.1 https://jurisvault.ai/ | grep -q \"$BUNDLE\" || { echo \"served bundle does not match $BUNDLE\"; exit 1; }" \
   "echo \"served bundle matches $BUNDLE\""
 
 echo "✓ Frontend deployed (bundle $BUNDLE live on the micro)"

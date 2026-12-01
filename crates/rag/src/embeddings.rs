@@ -23,7 +23,14 @@ pub struct OpenAiEmbeddings {
 impl OpenAiEmbeddings {
     pub fn new(url: &str, api_key: Option<&str>, model: &str, dims: usize) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            // Bounded client: ingest batches compute in seconds, so 60s
+            // only ever fires on a hung sidecar — but it must fire, or a
+            // stuck embed stalls retrieval (and ingest) forever.
+            client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             url: url.to_string(),
             api_key: api_key.map(|s| s.to_string()),
             model: model.to_string(),

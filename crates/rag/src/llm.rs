@@ -291,7 +291,16 @@ pub struct OpenAiLlm {
 impl OpenAiLlm {
     pub fn new(url: &str, api_key: Option<&str>, model: &str) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            // Bounded client: an unbounded reqwest client lets a hung or
+            // rate-limited provider stall query preparation and generation
+            // indefinitely (observed live 2026-12-02: Knowledge queries
+            // hanging past the proxy timeout). Prep-path calls add tighter
+            // per-call timeouts at their call sites.
+            client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             url: url.to_string(),
             api_key: api_key.map(|s| s.to_string()),
             model: model.to_string(),

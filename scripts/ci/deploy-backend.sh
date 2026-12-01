@@ -35,6 +35,38 @@ cargo build --release
 NEW_BIN="./target/release/legal-rag-server"
 echo "→ New binary: $(stat -c '%y %s' "$NEW_BIN")"
 
+# --- restart the embeddings sidecar when its code changed -------------
+# The sidecar serves the repo file via jv-embed.service; a pull that
+# changes it must restart the unit or the old code keeps serving.
+# Change-gated on the pull's reflog entry (HEAD@{1} is the pre-pull
+# HEAD after --ff-only); restarts when the reflog is unavailable.
+# Runs before the prod restart so a sidecar failure aborts with the
+# old prod + old sidecar still serving.
+if systemctl list-unit-files jv-embed.service >/dev/null 2>&1; then
+  if git diff --quiet 'HEAD@{1}' HEAD -- tools/embed/bge_m3_embeddings_sidecar.py 2>/dev/null; then
+    echo "→ Embeddings sidecar unchanged; leaving jv-embed running"
+  else
+    echo "→ Embeddings sidecar changed; restarting jv-embed"
+    if sudo -n systemctl restart jv-embed 2>/dev/null || systemctl --user restart jv-embed 2>/dev/null; then
+      SIDECAR_OK=""
+      for _ in $(seq 1 60); do
+        if curl -fs "http://127.0.0.1:8083/health" >/dev/null 2>&1; then
+          SIDECAR_OK=1
+          break
+        fi
+        sleep 2
+      done
+      if [ -z "$SIDECAR_OK" ]; then
+        echo "✗ embeddings sidecar did not become healthy after restart"
+        exit 1
+      fi
+      echo "→ Embeddings sidecar healthy"
+    else
+      echo "⚠ could not restart jv-embed (no sudo / no user unit); old sidecar code still serving — restart it manually"
+    fi
+  fi
+fi
+
 # --- restart prod --------------------------------------------------------
 if [ -n "$OLD_PID" ]; then
   echo "→ Stopping prod PID $OLD_PID"

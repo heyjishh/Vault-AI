@@ -41,7 +41,38 @@ if os.environ.get("EMBED_COMPILE") == "1":
     print("torch.compile enabled on transformer", flush=True)
 DIM = model.get_sentence_embedding_dimension()
 print(f"model ready: dims={DIM} on {HOST}:{PORT}", flush=True)
-_lock = threading.Lock()
+# GPU gate with a priority lane: query embeds (a handful of texts)
+# must not queue behind bulk ingest batches. The gate is held per
+# pack forward, never per request: a bulk request yields between
+# packs while a priority request waits, so a query waits at most
+# one in-flight pack (~1-2s) instead of the whole ingest queue.
+# Bulk throughput is unchanged (priority requests are rare + tiny).
+_cond = threading.Condition()
+_gpu_busy = False
+_priority_waiting = 0
+PRIORITY_MAX_TEXTS = int(os.environ.get("EMBED_PRIORITY_MAX_TEXTS", "8"))
+
+
+def _run_pack(fn, priority):
+    global _gpu_busy, _priority_waiting
+    with _cond:
+        if priority:
+            _priority_waiting += 1
+            try:
+                while _gpu_busy:
+                    _cond.wait()
+            finally:
+                _priority_waiting -= 1
+        else:
+            while _gpu_busy or _priority_waiting > 0:
+                _cond.wait()
+        _gpu_busy = True
+    try:
+        return fn()
+    finally:
+        with _cond:
+            _gpu_busy = False
+            _cond.notify_all()
 
 
 MAX_TEXTS = int(os.environ.get("EMBED_BATCH_MAX_TEXTS", "256"))
@@ -58,51 +89,52 @@ def embed(texts):
     # 1200-char chunks; packed forwards are the T4 saturation knob.
     order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
     out = [None] * len(texts)
-    with _lock:
-        pack = []
-        pack_chars = 0
+    priority = len(texts) <= PRIORITY_MAX_TEXTS
+    pack = []
+    pack_chars = 0
 
-        def encode_pack(idxs):
-            # OOM guard: on CUDA OOM, empty the cache and retry the pack
-            # in halves (recursively) instead of failing the request or
-            # crashing the sidecar. A single text that still OOMs raises.
-            try:
-                return model.encode(
-                    [texts[i] for i in idxs],
-                    normalize_embeddings=True,
-                    batch_size=len(idxs),
-                    show_progress_bar=False,
-                )
-            except Exception as e:
-                if "out of memory" not in str(e).lower() or len(idxs) == 1:
-                    raise
-                import torch
+    def encode_pack(idxs):
+        # OOM guard: on CUDA OOM, empty the cache and retry the pack
+        # in halves (recursively) instead of failing the request or
+        # crashing the sidecar. A single text that still OOMs raises.
+        try:
+            return model.encode(
+                [texts[i] for i in idxs],
+                normalize_embeddings=True,
+                batch_size=len(idxs),
+                show_progress_bar=False,
+            )
+        except Exception as e:
+            if "out of memory" not in str(e).lower() or len(idxs) == 1:
+                raise
+            import torch
 
-                torch.cuda.empty_cache()
-                mid = len(idxs) // 2
-                print(f"OOM guard: pack {len(idxs)} -> {mid}+{len(idxs) - mid}", flush=True)
-                left = encode_pack(idxs[:mid])
-                right = encode_pack(idxs[mid:])
-                import numpy as np
+            torch.cuda.empty_cache()
+            mid = len(idxs) // 2
+            print(f"OOM guard: pack {len(idxs)} -> {mid}+{len(idxs) - mid}", flush=True)
+            left = encode_pack(idxs[:mid])
+            right = encode_pack(idxs[mid:])
+            import numpy as np
 
-                return np.concatenate([left, right], axis=0)
+            return np.concatenate([left, right], axis=0)
 
-        def flush():
-            if not pack:
-                return
-            vecs = encode_pack(list(pack))
-            for i, v in zip(pack, vecs):
-                out[i] = [float(x) for x in v]
-            pack.clear()
+    def flush():
+        if not pack:
+            return
+        idxs = list(pack)
+        pack.clear()
+        vecs = _run_pack(lambda: encode_pack(idxs), priority)
+        for i, v in zip(idxs, vecs):
+            out[i] = [float(x) for x in v]
 
-        for i in order:
-            n = len(texts[i])
-            if pack and (len(pack) >= MAX_TEXTS or pack_chars + n > MAX_CHARS):
-                flush()
-                pack_chars = 0
-            pack.append(i)
-            pack_chars += n
-        flush()
+    for i in order:
+        n = len(texts[i])
+        if pack and (len(pack) >= MAX_TEXTS or pack_chars + n > MAX_CHARS):
+            flush()
+            pack_chars = 0
+        pack.append(i)
+        pack_chars += n
+    flush()
     return out
 
 

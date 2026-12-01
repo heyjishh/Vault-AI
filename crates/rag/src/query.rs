@@ -2062,6 +2062,95 @@ impl QueryService {
         Ok((system, user_prompt, citations, scope_note, expansions, governing_line))
     }
 
+    /// Fast context preparation — the backstop when full preparation
+    /// exceeds its time budget (contended stores, a rate-limited LLM
+    /// leg). Bare-question retrieval + rerank + citations, skipping
+    /// HyDE expansion, graph legs, and citator resolution. The scope
+    /// note states the degradation plainly; citations still resolve
+    /// to their source documents.
+    async fn prepare_context_fast(
+        &self,
+        question: &str,
+        top_k: usize,
+        scope: Option<DocScope>,
+    ) -> Result<(String, String, Vec<Citation>, Option<String>, Vec<String>, Option<String>)> {
+        let top_k = top_k.clamp(1, 50);
+        let fetch_k = if self.reranker.is_some() {
+            self.rerank_candidates.max(top_k)
+        } else {
+            top_k
+        };
+        let (hits, _graph) = self
+            .retrieve(question, QueryMode::Naive, fetch_k, scope.as_ref())
+            .await?;
+        let hits = self.maybe_rerank(question, hits, top_k).await?;
+        let hits = apply_per_doc_cap(hits);
+        let chunks_text = litm_order(hits.len())
+            .into_iter()
+            .map(|i| {
+                let h = &hits[i];
+                format!(
+                    "[doc:{}] (chunk {}):\n{}",
+                    i,
+                    h.record.id,
+                    h.record.text.chars().take(1500).collect::<String>()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let user_prompt = if chunks_text.is_empty() {
+            format!("Question: {question}")
+        } else {
+            format!("Question: {question}\n\nSource excerpts:\n{chunks_text}")
+        };
+        let citations: Vec<Citation> = hits
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| Citation {
+                doc_title: (self.doc_titles)(&h.record.doc_id),
+                stale: self.stale_of(&h.record.doc_id),
+                sentence: best_sentence(&h.record.text, question),
+                snippet: h.record.text.chars().take(1500).collect(),
+                doc_id: format!("doc:{i}"),
+                chunk_id: h.record.id,
+                ordinal: h.record.ordinal,
+                score: h.score,
+                source_url: None,
+                source_date: None,
+                treatment: None,
+            })
+            .collect();
+        let mut system = ANSWER_SYSTEM.to_string();
+        system.push_str(CORPUS_FORMAT_ADDENDUM);
+        Ok((
+            system,
+            user_prompt,
+            citations,
+            Some(
+                "Answered with fast retrieval — full pipeline checks (expansion, knowledge graph, authority treatment) were skipped this time."
+                    .to_string(),
+            ),
+            Vec::new(),
+            None,
+        ))
+    }
+
+    /// Corpus-only degraded answer: when generation is unavailable
+    /// (provider limit or outage) but retrieval succeeded, the user
+    /// gets the retrieved passages with working citations and a
+    /// plain note — never a bare error (standing product rule).
+    fn corpus_only_answer(citations: &[Citation]) -> String {
+        let mut out = String::from(
+            "The answer generator is unavailable right now, so here are the most relevant passages from the corpus for your question. Open any source to read it in full.\n",
+        );
+        for c in citations.iter().take(5) {
+            let title = c.doc_title.as_deref().unwrap_or("Untitled source");
+            let snippet: String = c.snippet.chars().take(700).collect();
+            out.push_str(&format!("\n[{}] {}\n{}\n", c.doc_id, title, snippet.trim()));
+        }
+        out
+    }
+
     async fn query_inner(
         &self,
         question: &str,
@@ -2117,21 +2206,50 @@ impl QueryService {
                 }
             }
         }
+        // Preparation is time-bounded: past 60s the fast path answers
+        // from bare retrieval instead of leaving the request hanging
+        // (observed live 2026-12-02 under ingest contention).
+        let scope_for_fast = scope.clone();
         let (system, user_prompt, citations, scope_note, expansions, governing_line) =
-            self.prepare_context(question, mode, top_k, web_pages, scope, extra, strict, ctx, opts).await?;
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                self.prepare_context(question, mode, top_k, web_pages, scope, extra, strict, ctx, opts),
+            )
+            .await
+            {
+                Ok(r) => r?,
+                Err(_) => {
+                    warn!("context preparation timed out; fast retrieval");
+                    self.prepare_context_fast(question, top_k, scope_for_fast).await?
+                }
+            };
         // Only this final call ever sees confidential (extra) source
         // text, so only it honors the private-LLM override.
         let gen_llm = llm_override.as_ref().unwrap_or(&self.llm);
-        let answer = gen_llm.complete(&system, &user_prompt).await?;
-        // A provider failure page is not an answer (Piece 14): error
-        // out BEFORE the audit, the treatment note, and the answer
-        // cache, so a transient generation failure is never polished
-        // into — or stored as — a grounded-looking response.
-        if is_failure_output(&answer) {
-            return Err(legal_rag_common::Error::Upstream(
-                "llm provider returned a failure message instead of an answer".into(),
-            ));
-        }
+        // Generation failure degrades to a corpus-only answer when
+        // retrieval produced citations (standing product rule: a
+        // failed leg never takes the request down with a bare error).
+        // A provider failure page is still never polished into — or
+        // cached as — a grounded-looking response (Piece 14): the
+        // degraded answer states the outage plainly and skips the
+        // answer cache below.
+        let (answer, degraded) = match gen_llm.complete(&system, &user_prompt).await {
+            Ok(a) if !is_failure_output(&a) => (a, false),
+            Ok(_) if !citations.is_empty() => {
+                warn!("generation returned a failure page; corpus-only degrade");
+                (Self::corpus_only_answer(&citations), true)
+            }
+            Err(e) if !citations.is_empty() => {
+                warn!(error = %e, "generation failed; corpus-only degrade");
+                (Self::corpus_only_answer(&citations), true)
+            }
+            Ok(_) => {
+                return Err(legal_rag_common::Error::Upstream(
+                    "llm provider returned a failure message instead of an answer".into(),
+                ))
+            }
+            Err(e) => return Err(e),
+        };
         // Citation-integrity audit: strip markers the cited source does
         // not support, before the answer (or its cached copy) ships.
         let audit_sources: Vec<(String, String)> = citations
@@ -2161,7 +2279,10 @@ impl QueryService {
             expansions,
         };
         if let Some((qvec, key)) = cache_slot {
-            if !out.citations.is_empty() {
+            // Degraded (corpus-only) answers are never cached: a later
+            // identical question must regenerate properly once the
+            // provider recovers.
+            if !degraded && !out.citations.is_empty() {
                 self.answer_cache.store(qvec, key, out.clone());
             }
         }
@@ -2307,6 +2428,7 @@ impl QueryService {
         // Retrieval + rerank can take seconds on a loaded box; keep the
         // status line moving while it runs so the wait never reads as a
         // frozen "connecting" — the user sees work happening throughout.
+        let scope_for_fast = scope.clone();
         let prep = self.prepare_context(question, mode, top_k, &pages, scope, extra, strict, &ctx, opts);
         tokio::pin!(prep);
         let mut beat = tokio::time::interval(std::time::Duration::from_millis(1600));
@@ -2317,17 +2439,35 @@ impl QueryService {
             "Weighing the evidence…",
         ];
         let mut beat_no = 0usize;
-        let (system, user_prompt, citations, scope_note, expansions, governing_line) = loop {
+        // Preparation is time-bounded (~60s of heartbeats): past the
+        // budget the fast path answers from bare retrieval instead of
+        // leaving the stream hanging (observed live 2026-12-02 under
+        // ingest contention).
+        let prep_outcome = loop {
             tokio::select! {
-                done = &mut prep => break done?,
+                done = &mut prep => break Some(done),
                 _ = beat.tick() => {
                     let _ = tx.send(QueryEvent::Status {
                         message: heartbeats[beat_no % heartbeats.len()].to_string(),
                     });
                     beat_no += 1;
+                    if beat_no >= 38 {
+                        break None;
+                    }
                 }
             }
         };
+        let (system, user_prompt, citations, scope_note, expansions, governing_line) =
+            match prep_outcome {
+                Some(r) => r?,
+                None => {
+                    warn!("context preparation timed out; fast retrieval");
+                    let _ = tx.send(QueryEvent::Status {
+                        message: "Switching to fast retrieval…".to_string(),
+                    });
+                    self.prepare_context_fast(question, top_k, scope_for_fast).await?
+                }
+            };
         if let Some(note) = &scope_note {
             let _ = tx.send(QueryEvent::Status { message: note.clone() });
         }
@@ -2356,15 +2496,34 @@ impl QueryService {
         // fallback text converge here: the failure-page guard, the
         // citation audit, the treatment note and the Done below apply
         // identically to both.
-        let answer = generate_with_fallback(gen_llm.as_ref(), &system, &user_prompt, &mut sink).await?;
-        // Same failure-page guard as the blocking path (Piece 14):
-        // no Done, no answer-cache store — the stream reports an
-        // error and a retry regenerates.
-        if is_failure_output(&answer) {
-            return Err(legal_rag_common::Error::Upstream(
-                "llm provider returned a failure message instead of an answer".into(),
-            ));
-        }
+        // Generation failure degrades to a corpus-only answer when
+        // retrieval produced citations (standing product rule). The
+        // degraded text streams as a delta and the Done below carries
+        // it as the audited answer the client re-renders; it is never
+        // cached (Piece 14), so a retry regenerates properly once
+        // the provider recovers. With no citations there is nothing
+        // honest to degrade to — the stream reports the error.
+        let (answer, degraded) = match generate_with_fallback(gen_llm.as_ref(), &system, &user_prompt, &mut sink).await {
+            Ok(a) if !is_failure_output(&a) => (a, false),
+            Ok(_) if !citations.is_empty() => {
+                warn!("generation returned a failure page; corpus-only degrade");
+                let text = Self::corpus_only_answer(&citations);
+                sink(&text);
+                (text, true)
+            }
+            Err(e) if !citations.is_empty() => {
+                warn!(error = %e, "generation failed; corpus-only degrade");
+                let text = Self::corpus_only_answer(&citations);
+                sink(&text);
+                (text, true)
+            }
+            Ok(_) => {
+                return Err(legal_rag_common::Error::Upstream(
+                    "llm provider returned a failure message instead of an answer".into(),
+                ))
+            }
+            Err(e) => return Err(e),
+        };
         // Same integrity audit as the blocking path. Deltas already
         // streamed raw; the Done event carries the audited answer,
         // which is what the client persists and re-renders.
@@ -2382,7 +2541,8 @@ impl QueryService {
             None => answer,
         };
         if let Some((qvec, key)) = cache_slot {
-            if !citations.is_empty() {
+            // Degraded (corpus-only) answers are never cached.
+            if !degraded && !citations.is_empty() {
                 self.answer_cache.store(
                     qvec,
                     key,
@@ -2458,20 +2618,24 @@ impl QueryService {
             #[serde(default)]
             variants: Vec<String>,
         }
-        let raw = match self
-            .llm
-            .complete(
+        // Bounded: expansion is an optimisation, never worth stalling
+        // retrieval on a slow or rate-limited provider — degrade to the
+        // bare question after 8s.
+        let raw = match tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            self.llm.complete(
                 "You expand terse legal questions for document retrieval. \
                  Reply with ONLY JSON: {\"hyde\": \"<a 2-3 sentence passage that would directly \
                  answer the question, written as formal legal text citing the relevant Act and \
                  section>\", \"variants\": [\"<two or three paraphrases of the question: one \
                  formal, one plain-language, one in Hinglish if the question is Indian law>\"]}",
                 question,
-            )
-            .await
+            ),
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
+            Ok(Ok(r)) => r,
+            _ => return Vec::new(),
         };
         let Some(parsed) = crate::graph::parse_llm_json::<Expansion>(&raw) else {
             return Vec::new();
@@ -2655,13 +2819,49 @@ impl QueryService {
                 Ok((Vec::new(), String::new()))
             }
         };
-        let (vec_res, local_res, global_res) = tokio::join!(vec_leg, local_leg, global_leg);
-        let vec_hits = vec_res?;
-        let (local_hits, local_ctx) = local_res?;
+        // Every leg is time-bounded. The vector leg is primary — its
+        // failure is an honest error. The graph legs are supplementary:
+        // a slow or failing graph leg (its entity-extraction LLM call on
+        // a rate-limited provider, a contended store) degrades to no
+        // graph contribution instead of stalling or failing the query.
+        let (vec_res, local_res, global_res) = tokio::join!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), vec_leg),
+            tokio::time::timeout(std::time::Duration::from_secs(12), local_leg),
+            tokio::time::timeout(std::time::Duration::from_secs(12), global_leg),
+        );
+        let vec_hits = match vec_res {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(legal_rag_common::Error::Upstream(
+                    "retrieval timed out".into(),
+                ))
+            }
+        };
+        let (local_hits, local_ctx) = match local_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                warn!(error = %e, "local graph leg failed; continuing without it");
+                (Vec::new(), String::new())
+            }
+            Err(_) => {
+                warn!("local graph leg timed out; continuing without it");
+                (Vec::new(), String::new())
+            }
+        };
         if !local_ctx.is_empty() {
             graph_context.push_str(&local_ctx);
         }
-        let (global_hits, global_ctx) = global_res?;
+        let (global_hits, global_ctx) = match global_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                warn!(error = %e, "global graph leg failed; continuing without it");
+                (Vec::new(), String::new())
+            }
+            Err(_) => {
+                warn!("global graph leg timed out; continuing without it");
+                (Vec::new(), String::new())
+            }
+        };
         if !graph_context.is_empty() && !global_ctx.is_empty() {
             graph_context.push_str("\n\n");
         }
@@ -3818,18 +4018,28 @@ mod tests {
 
     #[tokio::test]
     async fn failure_output_is_an_error_and_never_cached() {
-        // Piece 14 regression: a provider failure page must surface
-        // as an error — never as an answer, and never into the
-        // semantic answer cache, where it would be re-served forever.
+        // Piece 14 + corpus-only degrade: a provider failure page is
+        // never served as an answer and never enters the semantic
+        // answer cache. With citations retrieved, the request degrades
+        // to a corpus-only answer (passages + plain outage note)
+        // instead of a bare error; the retry regenerates properly,
+        // proving the degraded answer was not cached.
         let svc = flaky_seeded().await;
         let first = svc
             .query("What did Acme agree to?", QueryMode::Mix, 3, CitatorContext::default())
-            .await;
+            .await
+            .unwrap();
         assert!(
-            first.is_err(),
-            "failure page must not be served as an answer: {:?}",
-            first.map(|a| a.answer)
+            first.answer.contains("answer generator is unavailable"),
+            "failure page must degrade to corpus-only, got: {}",
+            first.answer
         );
+        assert!(
+            !first.answer.contains("Sorry, something went wrong"),
+            "failure page text must never be served: {}",
+            first.answer
+        );
+        assert!(!first.citations.is_empty(), "degraded answer keeps citations");
         // The identical retry regenerates (nothing was cached) and
         // succeeds now that the provider has recovered.
         let second = svc
@@ -3855,15 +4065,30 @@ mod tests {
 
     #[tokio::test]
     async fn failure_output_stream_is_an_error_and_never_cached() {
-        // Piece 14, streaming path: the failed stream errors (no
-        // Done, no cache store); the identical retry streams to Done.
+        // Piece 14 + corpus-only degrade, streaming path: the failed
+        // generation completes with a Done carrying the corpus-only
+        // answer (never the failure text, never cached); the
+        // identical retry streams to a recovered Done.
         let svc = flaky_seeded().await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<QueryEvent>();
-        let first = svc
-            .query_stream("What did Acme agree to?", QueryMode::Mix, 3, false, 3, tx)
-            .await;
-        assert!(first.is_err(), "streamed failure page must error, not Done");
-        while rx.try_recv().is_ok() {}
+        svc.query_stream("What did Acme agree to?", QueryMode::Mix, 3, false, 3, tx)
+            .await
+            .unwrap();
+        let mut first_done = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let QueryEvent::Done { answer, .. } = ev {
+                first_done = Some(answer);
+            }
+        }
+        let first_done = first_done.expect("degraded stream completes with Done");
+        assert!(
+            first_done.contains("answer generator is unavailable"),
+            "streamed failure page must degrade to corpus-only: {first_done}"
+        );
+        assert!(
+            !first_done.contains("Sorry, something went wrong"),
+            "failure page text must never be served: {first_done}"
+        );
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<QueryEvent>();
         svc.query_stream("What did Acme agree to?", QueryMode::Mix, 3, false, 3, tx2)
             .await
@@ -3881,19 +4106,27 @@ mod tests {
     #[tokio::test]
     async fn failure_variant_is_an_error_and_never_cached() {
         // Piece 15 regression: the SECOND Gemini failure page gets
-        // the Piece 14 contract too — it errors instead of serving,
-        // and the identical retry regenerates rather than replaying
-        // a cached copy of the failure (the :3001 incident: this
-        // exact text was served as an answer, then re-served in 0s).
+        // the Piece 14 contract too — it is never served as an answer
+        // and never cached (the :3001 incident: this exact text was
+        // served as an answer, then re-served in 0s). With citations
+        // retrieved it degrades to a corpus-only answer; the
+        // identical retry regenerates rather than replaying anything.
         let svc = variant_flaky_seeded().await;
         let first = svc
             .query("What did Acme agree to?", QueryMode::Mix, 3, CitatorContext::default())
-            .await;
+            .await
+            .unwrap();
         assert!(
-            first.is_err(),
-            "failure variant must not be served as an answer: {:?}",
-            first.map(|a| a.answer)
+            first.answer.contains("answer generator is unavailable"),
+            "failure variant must degrade to corpus-only, got: {}",
+            first.answer
         );
+        assert!(
+            !first.answer.contains("I seem to be encountering an error"),
+            "failure variant text must never be served: {}",
+            first.answer
+        );
+        assert!(!first.citations.is_empty(), "degraded answer keeps citations");
         let second = svc
             .query("What did Acme agree to?", QueryMode::Mix, 3, CitatorContext::default())
             .await
@@ -3908,19 +4141,28 @@ mod tests {
     #[tokio::test]
     async fn failure_variant_stream_is_an_error_and_never_cached() {
         // Piece 15, streaming composition: a failure variant arriving
-        // over the stream errors the stream (no Done carrying the
+        // over the stream degrades to a corpus-only Done (never the
         // failure text, no cache store); the retry streams honestly.
         let svc = variant_flaky_seeded().await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<QueryEvent>();
-        let first = svc
-            .query_stream("What did Acme agree to?", QueryMode::Mix, 3, false, 3, tx)
-            .await;
-        assert!(first.is_err(), "streamed failure variant must error, not Done");
+        svc.query_stream("What did Acme agree to?", QueryMode::Mix, 3, false, 3, tx)
+            .await
+            .unwrap();
+        let mut first_done = None;
         while let Ok(ev) = rx.try_recv() {
             if let QueryEvent::Done { answer, .. } = ev {
-                panic!("failed stream must not emit Done, got: {answer}");
+                first_done = Some(answer);
             }
         }
+        let first_done = first_done.expect("degraded stream completes with Done");
+        assert!(
+            first_done.contains("answer generator is unavailable"),
+            "streamed failure variant must degrade to corpus-only: {first_done}"
+        );
+        assert!(
+            !first_done.contains("I seem to be encountering an error"),
+            "failure variant text must never be served: {first_done}"
+        );
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<QueryEvent>();
         svc.query_stream("What did Acme agree to?", QueryMode::Mix, 3, false, 3, tx2)
             .await
@@ -4698,6 +4940,16 @@ mod tests {
             source_date: None,
             treatment: None,
         }
+    }
+
+    #[test]
+    fn corpus_only_answer_carries_citations_and_note() {
+        let mut c = v2cit("doc:0", "CESTAT Order 203930");
+        c.snippet = "Transaction value cannot be rejected without reasons.".to_string();
+        let out = QueryService::corpus_only_answer(&[c]);
+        assert!(out.contains("answer generator is unavailable"));
+        assert!(out.contains("[doc:0] CESTAT Order 203930"));
+        assert!(out.contains("Transaction value cannot be rejected"));
     }
 
     #[tokio::test]
