@@ -62,15 +62,35 @@ def embed(texts):
         pack = []
         pack_chars = 0
 
+        def encode_pack(idxs):
+            # OOM guard: on CUDA OOM, empty the cache and retry the pack
+            # in halves (recursively) instead of failing the request or
+            # crashing the sidecar. A single text that still OOMs raises.
+            try:
+                return model.encode(
+                    [texts[i] for i in idxs],
+                    normalize_embeddings=True,
+                    batch_size=len(idxs),
+                    show_progress_bar=False,
+                )
+            except Exception as e:
+                if "out of memory" not in str(e).lower() or len(idxs) == 1:
+                    raise
+                import torch
+
+                torch.cuda.empty_cache()
+                mid = len(idxs) // 2
+                print(f"OOM guard: pack {len(idxs)} -> {mid}+{len(idxs) - mid}", flush=True)
+                left = encode_pack(idxs[:mid])
+                right = encode_pack(idxs[mid:])
+                import numpy as np
+
+                return np.concatenate([left, right], axis=0)
+
         def flush():
             if not pack:
                 return
-            vecs = model.encode(
-                [texts[i] for i in pack],
-                normalize_embeddings=True,
-                batch_size=len(pack),
-                show_progress_bar=False,
-            )
+            vecs = encode_pack(list(pack))
             for i, v in zip(pack, vecs):
                 out[i] = [float(x) for x in v]
             pack.clear()
