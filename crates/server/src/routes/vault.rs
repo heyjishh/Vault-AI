@@ -343,6 +343,7 @@ pub(crate) async fn run_upload(
                 Some(body.title.clone()),
                 None,
                 file_password.as_deref(),
+                None,
             )
             .await
     })
@@ -489,9 +490,16 @@ pub async fn ingest_s3(
     let supported = state.rag.config().supported_file_extensions.clone();
     let mut downloaded = Vec::new();
     let mut failed: Vec<FailedIngest> = Vec::new();
+    // Provenance: keep each object's s3://bucket/key URI so the
+    // document record (and everything derived from it) traces back
+    // to its exact source object.
+    let mut source_uris: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for key in filter_supported_files(&keys, &supported) {
         match state.ingest.download_s3_object_in(key, q.bucket.as_deref()).await {
-            Ok((_uri, bytes)) => downloaded.push((key.clone(), bytes)),
+            Ok((uri, bytes)) => {
+                source_uris.insert(key.clone(), uri);
+                downloaded.push((key.clone(), bytes));
+            }
             Err(e) => {
                 tracing::warn!(key = %key, error = %e, "skipping object");
                 failed.push(FailedIngest {
@@ -508,8 +516,13 @@ pub async fn ingest_s3(
     for key in &skipped_encrypted {
         tracing::warn!(key = %key, "skipping encrypted S3 object (no file password in v1)");
     }
-    let items: Vec<(String, Vec<u8>, Option<String>)> =
-        kept.into_iter().map(|(k, b)| (k, b, None)).collect();
+    let items: Vec<(String, Vec<u8>, Option<String>, Option<String>)> = kept
+        .into_iter()
+        .map(|(k, b)| {
+            let uri = source_uris.get(&k).cloned();
+            (k, b, None, uri)
+        })
+        .collect();
     let scope = legal_rag_rag::usage::new_scope();
     let results = legal_rag_rag::usage::scope_usage(scope.clone(), async {
         state.rag.process_documents_batch(items).await

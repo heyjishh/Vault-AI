@@ -41,22 +41,32 @@ pub fn filter_supported_files<'a>(
 impl RagAnything {
     /// Process many documents concurrently, capped at `max_concurrent_files`.
     ///
-    /// Each item is `(file_name, bytes, optional doc_id)`.
+    /// Each item is `(file_name, bytes, optional doc_id, optional source_uri)`.
+    /// `source_uri` carries provenance (e.g. `s3://bucket/key`) into the
+    /// document record so derived records trace to their source object.
     pub async fn process_documents_batch(
         self: &Arc<Self>,
-        items: Vec<(String, Vec<u8>, Option<String>)>,
+        items: Vec<(String, Vec<u8>, Option<String>, Option<String>)>,
     ) -> Vec<BatchItemResult> {
         let max_concurrent = self.config().max_concurrent_files.max(1);
         let semaphore = Arc::new(Semaphore::new(max_concurrent));
         let mut handles = Vec::with_capacity(items.len());
 
-        for (file_name, bytes, doc_id) in items {
+        for (file_name, bytes, doc_id, source_uri) in items {
             let rag = self.clone();
             let permit_slot = semaphore.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = permit_slot.acquire_owned().await.expect("semaphore closed");
-                let result: Result<ProcessReport> =
-                    rag.process_document_complete(&file_name, &bytes, None, doc_id).await;
+                let result: Result<ProcessReport> = rag
+                    .process_document_complete_with_password(
+                        &file_name,
+                        &bytes,
+                        None,
+                        doc_id,
+                        None,
+                        source_uri,
+                    )
+                    .await;
                 match result {
                     Ok(report) => BatchItemResult {
                         file_name,
@@ -140,6 +150,7 @@ mod tests {
                     f,
                     format!("Contract text about obligations, file number {i}.").into_bytes(),
                     None,
+                    None,
                 )
             })
             .collect();
@@ -147,6 +158,36 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| r.success));
         assert!(results.iter().all(|r| r.chunks > 0));
+    }
+
+    /// Provenance: an S3-sourced batch item's document record carries
+    /// the full s3://bucket/key URI, so every derived record (chunks,
+    /// vectors, graph, manifest) traces to its source object.
+    #[tokio::test]
+    async fn batch_source_uri_lands_on_document_record() {
+        let rag = Arc::new(RagAnything::new(
+            RagAnythingConfig::default(),
+            Arc::new(MockEmbeddings::new(8)),
+            Arc::new(InMemoryVectorStore::new()),
+            Arc::new(InMemoryGraphStore::new()),
+            Arc::new(MockLlm::new(r#"{"entities":[],"relations":[]}"#)),
+            200,
+            20,
+        ));
+        let items = vec![(
+            "SC/1950/case.txt".to_string(),
+            b"Plain text about limitation periods in contract claims.".to_vec(),
+            None,
+            Some("s3://supreme-court-order-lex/SC/1950/case.txt".to_string()),
+        )];
+        let results = rag.process_documents_batch(items).await;
+        assert!(results[0].success, "{:?}", results[0].error);
+        let docs = rag.list_documents();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(
+            docs[0].source_uri,
+            "s3://supreme-court-order-lex/SC/1950/case.txt"
+        );
     }
 
     /// The Interact upload loop's contract at the pipeline level: a
@@ -170,15 +211,18 @@ mod tests {
                 "notes.txt".to_string(),
                 b"Plain text about limitation periods in contract claims.".to_vec(),
                 None,
+                None,
             ),
             (
                 "broken.pdf".to_string(),
                 b"this is not a pdf at all, just garbage bytes".to_vec(),
                 None,
+                None,
             ),
             (
                 "memo.md".to_string(),
                 b"# Memo\n\nMarkdown about stamp duty on agreements.".to_vec(),
+                None,
                 None,
             ),
         ];

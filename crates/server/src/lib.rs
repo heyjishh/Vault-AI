@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! HTTP API: auth, vault (S3 ingestion), knowledge (RAG query).
 //!
 //! Route map mirrors the reference product's surfaces:
