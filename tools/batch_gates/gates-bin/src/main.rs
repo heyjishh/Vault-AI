@@ -1908,27 +1908,48 @@ async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
     let s3cfg = cfg.s3.clone().expect("s3 configured");
     let s3 = S3Source::connect(&s3cfg.bucket, &s3cfg.region).await?;
 
-    // Pilot queue keys (bounded prefixes) from S3 enum staging.
+    // Pilot queue (bounded prefixes) from S3 enum staging:
+    // {bucket, queue: [{prefix, docs, bytes}]}. List keys under a
+    // deterministic prefix sample to reconstruct pilot keys.
     let enum_s3 = s3.with_bucket(REPORT_BUCKET);
+    let enum_keys = enum_s3.list_keys("_bootstrap/jv-enum/").await?;
     let mut queue: Vec<(String, String)> = Vec::new(); // (bucket, key)
-    for qname in ["jv_ingest_queue_tribunals.json", "jv_ingest_queue_hc.json", "jv_ingest_queue_sc.json", "jv_ingest_queue_lexagent.json"] {
-        let Ok(bytes) = enum_s3.download(&format!("_bootstrap/jv-enum/{qname}")).await else {
-            println!("queue {qname}: not found, skipping");
-            continue;
-        };
+    for qkey in enum_keys.iter().filter(|k| k.ends_with(".json")) {
+        let Ok(bytes) = enum_s3.download(qkey).await else { continue };
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        let entries = v.as_array().cloned().unwrap_or_default();
-        for e in entries {
-            let bucket = e.get("bucket").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let key = e.get("key").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            if !bucket.is_empty() && !key.is_empty() {
-                queue.push((bucket, key));
+        let bucket = v.get("bucket").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let entries = v
+            .get("queue")
+            .and_then(|q| q.as_array())
+            .cloned()
+            .unwrap_or_else(|| v.as_array().cloned().unwrap_or_default());
+        if bucket.is_empty() || entries.is_empty() {
+            println!("queue {qkey}: unrecognized shape, skipping");
+            continue;
+        }
+        let bucket_s3 = s3.with_bucket(&bucket);
+        let mut collected = 0usize;
+        for e in &entries {
+            if collected >= 400 {
+                break;
+            }
+            if let Some(prefix) = e.get("prefix").and_then(|x| x.as_str()) {
+                let Ok(keys) = bucket_s3.list_keys(prefix).await else { continue };
+                for k in keys.into_iter().take(50) {
+                    if k.to_lowercase().ends_with(".pdf") {
+                        queue.push((bucket.clone(), k));
+                        collected += 1;
+                    }
+                }
+            } else if let Some(key) = e.get("key").and_then(|x| x.as_str()) {
+                queue.push((bucket.clone(), key.to_string()));
+                collected += 1;
             }
         }
-        println!("queue {qname}: cumulative {} entries", queue.len());
+        println!("queue {qkey}: bucket={bucket} collected={collected} cumulative={}", queue.len());
     }
     if queue.is_empty() {
-        return err("no pilot queue entries found under _bootstrap/jv-enum/");
+        return err("no pilot queue keys reconstructed from _bootstrap/jv-enum/");
     }
 
     // Ingested source URIs from PG.
