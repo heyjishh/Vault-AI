@@ -373,6 +373,24 @@ async fn main() -> anyhow::Result<()> {
             hook_writer.enqueue(legal_rag_server::db_sql::manifest_write(&event, &model));
         }));
     }
+    // Bedrock Batch ingest driver (gpt-oss is batch-only): when a
+    // batch role + S3 are configured, document ingest sends its
+    // augment + graph calls as batch jobs; the live LLM stays the
+    // query-time provider. Absent config keeps the live path.
+    if config.batch.role_arn.is_some() {
+        if let Some(s3cfg) = config.s3.as_ref() {
+            match legal_rag_ingest::s3::S3Source::connect(&s3cfg.bucket, &s3cfg.region).await {
+                Ok(s3) => match legal_rag_rag::BatchClient::new(&config.batch, s3) {
+                    Ok(client) => {
+                        rag.set_batch_client(client);
+                        info!("bedrock batch ingest driver installed");
+                    }
+                    Err(e) => tracing::warn!(error = %e, "bedrock batch client unavailable; live LLM ingest path"),
+                },
+                Err(e) => tracing::warn!(error = %e, "bedrock batch S3 connect failed; live LLM ingest path"),
+            }
+        }
+    }
     let rag_for_query = rag.clone();
     // Reranker (precision pass over candidates). Default decision layer is
     // the local cross-encoder service (LEGAL_RAG_RERANKER=local +

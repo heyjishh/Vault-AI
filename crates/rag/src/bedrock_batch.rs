@@ -24,12 +24,14 @@
 //!    (embedding is outside this driver, same as the live path's aux
 //!    embedding step).
 //!
-//! Batch input records use the Converse request shape as `modelInput`
-//! (the format Bedrock documents for Converse-capable models); batch
-//! outputs carry the Converse response as `modelOutput`. The exact
-//! record shapes are covered by unit tests and must be confirmed by
-//! the live smoke test on the backend before the first real run (see
-//! `docs/bedrock-gpt-oss-120b.md`).
+//! Batch input records use the OpenAI chat-completions shape as
+//! `modelInput` — gpt-oss is an OpenAI-format model (the live path
+//! posts to `/openai/v1/chat/completions`), and its batch
+//! deserializer rejects the Converse shape (`Invalid 'content':
+//! value did not match any expected variant`, proven by the live
+//! smoke on 2026-12-01). Outputs carry the chat-completion response
+//! as `modelOutput`; the parser also accepts the Converse response
+//! shape so a future Converse-native model needs no parser change.
 //!
 //! No live Bedrock or S3 call is made in tests — the builders, parsers
 //! and apply step are exercised with canned JSON and an in-memory
@@ -89,6 +91,34 @@ fn sanitize_record_id(raw: &str) -> String {
         .collect()
 }
 
+/// Bedrock Batch rejects a job with fewer than 100 input records
+/// (account minimum, enforced at validation: "contains less records
+/// (N) than the required minimum of: 100"). Small batches — a
+/// single-document ingest is ~50 records — are padded with filler
+/// records whose outputs are discarded, so the real records ride in
+/// the same job. Filler record ids carry the `pad-` prefix.
+pub const BATCH_MIN_RECORDS: usize = 100;
+pub const PAD_RECORD_PREFIX: &str = "pad-";
+
+/// Return `jobs` padded with filler records up to
+/// [`BATCH_MIN_RECORDS`]; batches already at or above the minimum
+/// are returned unchanged (cloned).
+pub fn pad_to_minimum(jobs: &[BatchLlmJob]) -> Vec<BatchLlmJob> {
+    let mut all: Vec<BatchLlmJob> = jobs.to_vec();
+    for i in all.len()..BATCH_MIN_RECORDS {
+        all.push(BatchLlmJob {
+            record_id: format!("{PAD_RECORD_PREFIX}{i}"),
+            kind: BatchJobKind::Augment,
+            doc_id: "pad".to_string(),
+            chunk_ordinal: None,
+            chunk_id: None,
+            system: "Reply with OK.".to_string(),
+            user: "OK".to_string(),
+        });
+    }
+    all
+}
+
 /// Build the batch jobs for one document: one augment job for the
 /// whole document plus one graph job per chunk, using the same prompt
 /// builders as the live path.
@@ -126,39 +156,24 @@ pub fn build_batch_jobs(
     jobs
 }
 
-/// Converse-shaped `modelInput` for one batch record. The batch API
-/// takes the Converse request body for Converse-capable models; the
-/// `reasoning_effort` rides in `additionalModelRequestFields`, the
-/// Converse passthrough for model-specific parameters.
+/// OpenAI chat-completions-shaped `modelInput` for one batch
+/// record: the same body the live path posts to
+/// `/openai/v1/chat/completions`, minus `model` (bound by the job)
+/// and `stream` (batch is non-streaming). `content` is a plain
+/// string — the gpt-oss batch deserializer rejects Converse-style
+/// content parts.
 #[derive(Serialize)]
-struct ConverseModelInput<'a> {
-    messages: Vec<ConverseMessage<'a>>,
-    system: Vec<ConverseText<'a>>,
-    #[serde(rename = "inferenceConfig")]
-    inference_config: ConverseInferenceConfig,
-    #[serde(
-        rename = "additionalModelRequestFields",
-        skip_serializing_if = "Option::is_none"
-    )]
-    additional_model_request_fields: Option<serde_json::Value>,
-}
-
-#[derive(Serialize)]
-struct ConverseMessage<'a> {
-    role: &'a str,
-    content: Vec<ConverseText<'a>>,
-}
-
-#[derive(Serialize)]
-struct ConverseText<'a> {
-    text: &'a str,
-}
-
-#[derive(Serialize)]
-struct ConverseInferenceConfig {
-    #[serde(rename = "maxTokens")]
+struct ChatModelInput<'a> {
+    messages: Vec<ChatMessageIn<'a>>,
     max_tokens: u32,
     temperature: f32,
+    reasoning_effort: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatMessageIn<'a> {
+    role: &'a str,
+    content: &'a str,
 }
 
 /// Build the batch input JSONL: one line per job,
@@ -170,19 +185,22 @@ pub fn build_input_jsonl(
 ) -> Result<String> {
     let mut out = String::new();
     for job in jobs {
-        let input = ConverseModelInput {
-            messages: vec![ConverseMessage {
-                role: "user",
-                content: vec![ConverseText { text: &job.user }],
-            }],
-            system: vec![ConverseText { text: &job.system }],
-            inference_config: ConverseInferenceConfig {
-                max_tokens,
-                temperature: 0.1,
-            },
-            additional_model_request_fields: Some(
-                serde_json::json!({"reasoning_effort": reasoning_effort.as_str()}),
-            ),
+        let mut messages = Vec::with_capacity(2);
+        if !job.system.is_empty() {
+            messages.push(ChatMessageIn {
+                role: "system",
+                content: &job.system,
+            });
+        }
+        messages.push(ChatMessageIn {
+            role: "user",
+            content: &job.user,
+        });
+        let input = ChatModelInput {
+            messages,
+            max_tokens,
+            temperature: 0.1,
+            reasoning_effort: reasoning_effort.as_str(),
         };
         let line = serde_json::json!({
             "recordId": job.record_id,
@@ -200,8 +218,10 @@ pub fn build_input_jsonl(
 #[derive(Debug, Clone)]
 pub struct BatchOutput {
     pub record_id: String,
-    /// The model's reply text (Converse `output.message.content[].text`
-    /// joined), or `None` when the record errored.
+    /// The model's reply text (chat-completion
+    /// `choices[0].message.content`, or the Converse
+    /// `output.message.content[].text` joined), or `None` when the
+    /// record errored.
     pub text: Option<String>,
     /// The record-level error, if Bedrock reported one.
     pub error: Option<String>,
@@ -236,23 +256,38 @@ pub fn parse_output_jsonl(text: &str) -> Vec<BatchOutput> {
             });
             continue;
         }
+        // OpenAI chat-completion shape first (gpt-oss), Converse
+        // shape as fallback.
         let text = v
-            .pointer("/modelOutput/output/message/content")
-            .and_then(|c| c.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("")
+            .pointer("/modelOutput/choices/0/message/content")
+            .and_then(|c| c.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                v.pointer("/modelOutput/output/message/content")
+                    .and_then(|c| c.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
             });
         let input_tokens = v
-            .pointer("/modelOutput/usage/inputTokens")
+            .pointer("/modelOutput/usage/prompt_tokens")
             .and_then(|n| n.as_u64())
+            .or_else(|| {
+                v.pointer("/modelOutput/usage/inputTokens")
+                    .and_then(|n| n.as_u64())
+            })
             .unwrap_or(0);
         let output_tokens = v
-            .pointer("/modelOutput/usage/outputTokens")
+            .pointer("/modelOutput/usage/completion_tokens")
             .and_then(|n| n.as_u64())
+            .or_else(|| {
+                v.pointer("/modelOutput/usage/outputTokens")
+                    .and_then(|n| n.as_u64())
+            })
             .unwrap_or(0);
         out.push(BatchOutput {
             record_id: record_id.to_string(),
@@ -351,6 +386,18 @@ pub struct BatchRunReport {
     pub outputs: Vec<BatchOutput>,
 }
 
+/// One auxiliary match-unit text from the augment output, with the
+/// parent chunk it belongs to — the same (text, kind, source)
+/// triple the live path embeds as `pc=aug` units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchAuxText {
+    pub text: String,
+    /// `question` or `keywords`.
+    pub kind: String,
+    /// Parent chunk id this unit maps back to.
+    pub source_id: String,
+}
+
 /// Report for applying batch outputs to a document.
 #[derive(Debug, Clone, Default)]
 pub struct BatchApplyReport {
@@ -364,10 +411,10 @@ pub struct BatchApplyReport {
     pub graph_failed_chunks: usize,
     pub entities: usize,
     pub relations: usize,
-    /// Auxiliary question texts for the caller to embed (the live
-    /// path embeds these as `pc=aug` match units; embedding is
+    /// Auxiliary match-unit texts for the caller to embed (the
+    /// live path embeds these as `pc=aug` units; embedding is
     /// outside this driver).
-    pub aux_texts: Vec<String>,
+    pub aux_texts: Vec<BatchAuxText>,
 }
 
 /// Bedrock Batch Inference client: submits jobs, polls them, and
@@ -412,7 +459,11 @@ impl BatchClient {
             output_prefix: config.output_prefix.clone(),
             job_name_prefix: config.job_name_prefix.clone(),
             reasoning_effort: ReasoningEffort::from_env_str(&config.reasoning_effort),
-            max_tokens: 2000,
+            // gpt-oss bills reasoning as output tokens and a
+            // whole-document augment reply scales with chunk count;
+            // 2000 truncated both. 16000 covers large documents at
+            // low reasoning effort.
+            max_tokens: 16000,
             creds: Arc::new(CredentialCache::new(&config.region)),
             s3,
         })
@@ -427,7 +478,7 @@ impl BatchClient {
 
     fn control_plane_url(&self, path: &str) -> String {
         format!(
-            "https://bedrock.{}.amazonaws.com{}",
+            "https://bedrock.{}.amazonaws.com/{}",
             self.region,
             path.trim_start_matches('/')
         )
@@ -553,7 +604,15 @@ impl BatchClient {
             return Ok(BatchRunReport::default());
         }
         let job_name = format!("{}-{}", self.job_name_prefix, job_suffix);
-        let input_jsonl = build_input_jsonl(jobs, self.reasoning_effort, self.max_tokens)?;
+        let all_jobs = pad_to_minimum(jobs);
+        if all_jobs.len() > jobs.len() {
+            info!(
+                real = jobs.len(),
+                padded_to = all_jobs.len(),
+                "bedrock batch padded to the 100-record minimum"
+            );
+        }
+        let input_jsonl = build_input_jsonl(&all_jobs, self.reasoning_effort, self.max_tokens)?;
         let input_key = format!("{}{}.jsonl", self.input_prefix, job_name);
         self.s3
             .with_bucket(&self.input_bucket)
@@ -589,7 +648,22 @@ impl BatchClient {
             let text = String::from_utf8_lossy(&bytes);
             outputs.extend(parse_output_jsonl(&text));
         }
+        outputs.retain(|o| !o.record_id.starts_with(PAD_RECORD_PREFIX));
         let succeeded = outputs.iter().filter(|o| o.error.is_none()).count();
+        if succeeded == 0 && !jobs.is_empty() {
+            // A job can "Complete" with every record errored (e.g. a
+            // request-shape rejection). That is a driver failure,
+            // not a result: surface it so the caller falls back to
+            // the live path instead of silently indexing without
+            // graph/augment.
+            let first_error = outputs
+                .iter()
+                .find_map(|o| o.error.clone())
+                .unwrap_or_default();
+            return Err(Error::Upstream(format!(
+                "bedrock batch job {job_arn} completed with 0 successful records; first error: {first_error}"
+            )));
+        }
         let failed = outputs.len() - succeeded;
         let input_tokens = outputs.iter().map(|o| o.input_tokens).sum();
         let output_tokens = outputs.iter().map(|o| o.output_tokens).sum();
@@ -659,8 +733,19 @@ pub async fn apply_batch_results(
                                     joined.chars().take(1000).collect(),
                                 );
                                 for q in &item.questions {
-                                    report.aux_texts.push(q.clone());
+                                    report.aux_texts.push(BatchAuxText {
+                                        text: q.clone(),
+                                        kind: "question".to_string(),
+                                        source_id: parent.id.clone(),
+                                    });
                                 }
+                            }
+                            if !item.keywords.is_empty() {
+                                report.aux_texts.push(BatchAuxText {
+                                    text: item.keywords.join(" "),
+                                    kind: "keywords".to_string(),
+                                    source_id: parent.id.clone(),
+                                });
                             }
                         }
                         report.augment_applied += 1;
@@ -704,6 +789,45 @@ pub async fn apply_batch_results(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pad_to_minimum_pads_small_batches() {
+        let jobs = vec![BatchLlmJob {
+            record_id: "doc-x-augment".to_string(),
+            kind: BatchJobKind::Augment,
+            doc_id: "x".to_string(),
+            chunk_ordinal: None,
+            chunk_id: None,
+            system: "s".to_string(),
+            user: "u".to_string(),
+        }];
+        let padded = pad_to_minimum(&jobs);
+        assert_eq!(padded.len(), BATCH_MIN_RECORDS);
+        assert_eq!(padded[0].record_id, "doc-x-augment");
+        assert!(padded[1..]
+            .iter()
+            .all(|j| j.record_id.starts_with(PAD_RECORD_PREFIX)));
+    }
+
+    #[test]
+    fn pad_to_minimum_leaves_large_batches_alone() {
+        let jobs: Vec<BatchLlmJob> = (0..150)
+            .map(|i| BatchLlmJob {
+                record_id: format!("doc-x-chunk-{i}-graph"),
+                kind: BatchJobKind::Graph,
+                doc_id: "x".to_string(),
+                chunk_ordinal: Some(i),
+                chunk_id: None,
+                system: "s".to_string(),
+                user: "u".to_string(),
+            })
+            .collect();
+        let padded = pad_to_minimum(&jobs);
+        assert_eq!(padded.len(), 150);
+        assert!(padded
+            .iter()
+            .all(|j| !j.record_id.starts_with(PAD_RECORD_PREFIX)));
+    }
+
     use super::*;
     use crate::graph::InMemoryGraphStore;
 
@@ -751,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn input_jsonl_is_converse_shaped_with_low_reasoning() {
+    fn input_jsonl_is_openai_shaped_with_low_reasoning() {
         let chunks = test_chunks();
         let jobs = build_batch_jobs("d1", None, &chunks);
         let jsonl = build_input_jsonl(&jobs, ReasoningEffort::Low, 2000).unwrap();
@@ -760,33 +884,35 @@ mod tests {
         let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(first["recordId"], "doc-d1-augment");
         let input = &first["modelInput"];
-        assert_eq!(input["messages"][0]["role"], "user");
-        assert!(input["messages"][0]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("[0] Acme pays Beta."));
-        assert_eq!(input["inferenceConfig"]["maxTokens"], 2000);
-        // f32 0.1 serializes as 0.10000000149011612; compare loosely.
-        let temp = input["inferenceConfig"]["temperature"]
-            .as_f64()
-            .expect("temperature is a number");
-        assert!((temp - 0.1).abs() < 1e-6, "temperature {temp}");
-        assert_eq!(
-            input["additionalModelRequestFields"]["reasoning_effort"],
-            "low"
-        );
-        // System block present (the augment system prompt).
-        assert!(input["system"][0]["text"]
+        // OpenAI chat-completions shape: system + user messages with
+        // plain-string content (the gpt-oss batch deserializer
+        // rejects Converse content parts).
+        assert_eq!(input["messages"][0]["role"], "system");
+        assert!(input["messages"][0]["content"]
             .as_str()
             .unwrap()
             .contains("JSON array"));
+        assert_eq!(input["messages"][1]["role"], "user");
+        assert!(input["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[0] Acme pays Beta."));
+        assert_eq!(input["max_tokens"], 2000);
+        // f32 0.1 serializes as 0.10000000149011612; compare loosely.
+        let temp = input["temperature"]
+            .as_f64()
+            .expect("temperature is a number");
+        assert!((temp - 0.1).abs() < 1e-6, "temperature {temp}");
+        assert_eq!(input["reasoning_effort"], "low");
+        assert!(input.get("inferenceConfig").is_none());
+        assert!(input.get("model").is_none());
     }
 
     #[test]
-    fn output_jsonl_parses_converse_outputs_and_errors() {
+    fn output_jsonl_parses_openai_outputs_errors_and_converse_fallback() {
         let text = concat!(
-            "{\"recordId\":\"doc-d1-augment\",\"modelOutput\":{\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"[{\\\"keywords\\\":[\\\"a\\\"]}]\"}]}},\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":10,\"outputTokens\":5}}}\n",
-            "{\"recordId\":\"doc-d1-chunk-0-graph\",\"error\":{\"code\":\"ValidationException\",\"message\":\"bad input\"}}\n",
+            "{\"recordId\":\"doc-d1-augment\",\"modelOutput\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"[{\\\"keywords\\\":[\\\"a\\\"]}]\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}}\n",
+            "{\"recordId\":\"doc-d1-chunk-0-graph\",\"error\":{\"errorCode\":400,\"errorMessage\":\"bad input\"}}\n",
             "not json at all\n",
             "{\"recordId\":\"doc-d1-chunk-1-graph\",\"modelOutput\":{\"output\":{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"part1 \"},{\"text\":\"part2\"}]}}}}\n",
         );
@@ -798,7 +924,7 @@ mod tests {
         assert_eq!(outputs[0].output_tokens, 5);
         assert!(outputs[1].error.is_some());
         assert_eq!(outputs[1].text, None);
-        // Multi-part content joins in order.
+        // Converse fallback: multi-part content joins in order.
         assert_eq!(outputs[2].text.as_deref(), Some("part1 part2"));
     }
 
@@ -858,7 +984,26 @@ mod tests {
         assert_eq!(report.graph_applied_chunks, 2);
         assert_eq!(report.entities, 1);
         assert_eq!(report.relations, 1);
-        assert_eq!(report.aux_texts, vec!["Who pays whom?"]);
+        assert_eq!(
+            report.aux_texts,
+            vec![
+                BatchAuxText {
+                    text: "Who pays whom?".to_string(),
+                    kind: "question".to_string(),
+                    source_id: "c0".to_string(),
+                },
+                BatchAuxText {
+                    text: "acme beta".to_string(),
+                    kind: "keywords".to_string(),
+                    source_id: "c0".to_string(),
+                },
+                BatchAuxText {
+                    text: "section 86".to_string(),
+                    kind: "keywords".to_string(),
+                    source_id: "c1".to_string(),
+                },
+            ]
+        );
         assert_eq!(
             records[0].metadata.get("aug_keywords").map(String::as_str),
             Some("acme, beta")

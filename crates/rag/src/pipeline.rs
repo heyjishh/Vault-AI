@@ -214,6 +214,12 @@ pub struct RagAnything {
     /// means nothing happens, and a failing hook can never fail a
     /// chunk — see [`Self::emit_manifest`].
     manifest_hook: RwLock<Option<crate::manifest::ManifestHook>>,
+    /// Bedrock Batch driver for ingest augment+graph (gpt-oss is
+    /// batch-only; the live LLM stays the query-time provider).
+    /// Installed by the server when a batch role + S3 are
+    /// configured; `None` keeps the live LLM ingest path. A failed
+    /// batch run falls back to the live path per document.
+    batch: RwLock<Option<Arc<crate::bedrock_batch::BatchClient>>>,
 }
 
 impl RagAnything {
@@ -273,6 +279,7 @@ impl RagAnything {
             treatments: Arc::new(crate::citator::TreatmentStore::new()),
             v2_treatments: Arc::new(crate::citator_v2::V2EdgeStore::new()),
             manifest_hook: RwLock::new(None),
+            batch: RwLock::new(None),
         }
     }
 
@@ -283,6 +290,107 @@ impl RagAnything {
     /// and swallowed, never propagated into chunking.
     pub fn set_manifest_hook(&self, hook: crate::manifest::ManifestHook) {
         *self.manifest_hook.write().expect("lock poisoned") = Some(hook);
+    }
+
+    /// Install the Bedrock Batch ingest driver. With it set (and
+    /// LEGAL_RAG_BATCH_INGEST not "0"), document ingest sends its
+    /// augment + graph-extraction calls as one batch job instead of
+    /// live LLM calls.
+    pub fn set_batch_client(&self, client: crate::bedrock_batch::BatchClient) {
+        *self.batch.write().expect("lock poisoned") = Some(Arc::new(client));
+    }
+
+    fn batch_client(&self) -> Option<Arc<crate::bedrock_batch::BatchClient>> {
+        if std::env::var("LEGAL_RAG_BATCH_INGEST").map(|v| v == "0").unwrap_or(false) {
+            return None;
+        }
+        self.batch.read().expect("lock poisoned").clone()
+    }
+
+    /// Batch-mode augment + graph for one document: submit the
+    /// augment and per-chunk graph jobs as one Bedrock Batch job,
+    /// apply the outputs (graph upsert + metadata stamping), and
+    /// embed the auxiliary units exactly as the live path does.
+    /// Returns (aux_records, entities, relations).
+    async fn run_batch_augment_graph(
+        &self,
+        client: &crate::bedrock_batch::BatchClient,
+        doc_id: &str,
+        title: Option<&str>,
+        records: &mut [ChunkRecord],
+        augment_enabled: bool,
+    ) -> Result<(Vec<ChunkRecord>, usize, usize)> {
+        let mut jobs = crate::bedrock_batch::build_batch_jobs(doc_id, title, records);
+        if !augment_enabled {
+            jobs.retain(|j| j.kind == crate::bedrock_batch::BatchJobKind::Graph);
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let suffix: String = format!("{doc_id}-{secs}")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let run = client.run_batch(&jobs, &suffix).await?;
+        info!(
+            doc_id = %doc_id,
+            job_arn = %run.job_arn,
+            submitted = run.submitted,
+            succeeded = run.succeeded,
+            failed = run.failed,
+            "bedrock batch augment/graph job completed"
+        );
+        let apply = crate::bedrock_batch::apply_batch_results(
+            self.graph.as_ref(),
+            records,
+            &jobs,
+            &run.outputs,
+        )
+        .await?;
+        // Embed the auxiliary units with the live path's ids and
+        // metadata (pc=aug, source_id back to the parent chunk).
+        let mut aux_records: Vec<ChunkRecord> = Vec::new();
+        if !apply.aux_texts.is_empty() {
+            let texts: Vec<String> = apply.aux_texts.iter().map(|a| a.text.clone()).collect();
+            match self.embeddings.embed(&texts).await {
+                Ok(vecs) if vecs.len() == texts.len() => {
+                    let mut q_counters: HashMap<String, usize> = HashMap::new();
+                    for (aux, embedding) in apply.aux_texts.iter().zip(vecs) {
+                        let id = if aux.kind == "question" {
+                            let n = q_counters.entry(aux.source_id.clone()).or_insert(0);
+                            let id = format!("{}#q{n}", aux.source_id);
+                            *n += 1;
+                            id
+                        } else {
+                            format!("{}#kw", aux.source_id)
+                        };
+                        let src = records.iter().find(|r| r.id == aux.source_id);
+                        let mut metadata = HashMap::new();
+                        metadata.insert("pc".to_string(), "aug".to_string());
+                        metadata.insert("aug_kind".to_string(), aux.kind.clone());
+                        metadata.insert("source_id".to_string(), aux.source_id.clone());
+                        aux_records.push(ChunkRecord {
+                            id,
+                            doc_id: src.map(|r| r.doc_id.clone()).unwrap_or_default(),
+                            ordinal: src.map(|r| r.ordinal).unwrap_or(0),
+                            text: aux.text.clone(),
+                            embedding,
+                            metadata,
+                        });
+                    }
+                    info!(doc_id = %doc_id, aux = aux_records.len(), "batch augmentation indexed");
+                }
+                _ => warn!(doc_id = %doc_id, "batch augmentation embedding failed; skipping aux units"),
+            }
+        }
+        Ok((aux_records, apply.entities, apply.relations))
     }
 
     /// Emit one manifest event to the installed hook, if any. Never
@@ -936,7 +1044,40 @@ impl RagAnything {
                 // mismatch (incl. Hindi phrasing of English text) at
                 // zero query-time cost. Kill switch LEGAL_RAG_AUGMENT=0.
                 let mut aux_records: Vec<ChunkRecord> = Vec::new();
-                if std::env::var("LEGAL_RAG_AUGMENT").map(|v| v != "0").unwrap_or(true) {
+                // Batch-mode augment+graph (Bedrock Batch driver):
+                // one batch job per document replaces the live
+                // augment call and the per-chunk graph calls below.
+                // Any batch failure falls back to the live path.
+                let mut batch_graph_done = false;
+                let mut batch_entities = 0usize;
+                let mut batch_relations = 0usize;
+                let augment_enabled =
+                    std::env::var("LEGAL_RAG_AUGMENT").map(|v| v != "0").unwrap_or(true);
+                if let Some(client) = self.batch_client() {
+                    match self
+                        .run_batch_augment_graph(
+                            &client,
+                            doc_id,
+                            title.as_deref(),
+                            &mut records,
+                            augment_enabled,
+                        )
+                        .await
+                    {
+                        Ok((aux, ents, rels)) => {
+                            aux_records = aux;
+                            batch_graph_done = true;
+                            batch_entities = ents;
+                            batch_relations = rels;
+                        }
+                        Err(e) => warn!(
+                            doc_id = %doc_id,
+                            error = %e,
+                            "bedrock batch augment/graph failed; falling back to live LLM path"
+                        ),
+                    }
+                }
+                if !batch_graph_done && augment_enabled {
                     match augment_chunks(self.llm.as_ref(), title.as_deref(), &records).await {
                         Some(items) => {
                             let mut aux_texts: Vec<String> = Vec::new();
@@ -1100,9 +1241,14 @@ impl RagAnything {
                     ingest_source_title,
                     &source_meta_map,
                 );
+                entities_total += batch_entities;
+                relations_total += batch_relations;
                 for record in &records {
-                    let (entities, relations) =
-                        extract_graph_elements(self.llm.as_ref(), record).await;
+                    let (entities, relations) = if batch_graph_done {
+                        (Vec::new(), Vec::new())
+                    } else {
+                        extract_graph_elements(self.llm.as_ref(), record).await
+                    };
                     entities_total += entities.len();
                     relations_total += relations.len();
                     if !entities.is_empty() {

@@ -227,8 +227,53 @@ Respond with ONLY a JSON object of the form \
 
 fn clean_json(raw: &str) -> &str {
     let t = raw.trim();
+    // Reasoning models (gpt-oss) prepend a `<reasoning>...</reasoning>`
+    // block to the answer; strip it before looking for the JSON.
+    let t = strip_reasoning_block(t);
     let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
-    t.strip_suffix("```").unwrap_or(t).trim()
+    let t = t.strip_suffix("```").unwrap_or(t).trim();
+    // Skip any prose before the payload; the tail is left intact so
+    // the truncation repair still sees partial trailing elements.
+    json_head(t)
+}
+
+/// From the first `{`/`[` onward (the whole string when there is
+/// none). Clean JSON passes through unchanged.
+fn json_head(t: &str) -> &str {
+    match t.bytes().position(|b| b == b'{' || b == b'[') {
+        Some(start) => &t[start..],
+        None => t,
+    }
+}
+
+/// Drop a leading `<reasoning>...</reasoning>` (or `<think>...`)
+/// block. An unterminated block is left in place — `json_span`
+/// still finds the payload when one follows.
+fn strip_reasoning_block(t: &str) -> &str {
+    for (open, close) in [("<reasoning>", "</reasoning>"), ("<think>", "</think>")] {
+        if let Some(rest) = t.strip_prefix(open) {
+            if let Some(end) = rest.find(close) {
+                return rest[end + close.len()..].trim_start();
+            }
+        }
+    }
+    t
+}
+
+/// Head through the matching last closer — drops trailing prose
+/// after a complete payload. Tried as a parse candidate after the
+/// head-only form, never as the truncation-repair input (repair
+/// needs the partial tail).
+fn json_span(t: &str) -> &str {
+    let bytes = t.as_bytes();
+    let Some(start) = bytes.iter().position(|&b| b == b'{' || b == b'[') else {
+        return t;
+    };
+    let closer = if bytes[start] == b'{' { b'}' } else { b']' };
+    match bytes.iter().rposition(|&b| b == closer) {
+        Some(end) if end >= start => &t[start..=end],
+        _ => &t[start..],
+    }
 }
 
 /// Tolerant parse of LLM-produced JSON: direct, then escape repair.
@@ -238,11 +283,18 @@ where
     T: serde::de::DeserializeOwned,
 {
     let cleaned = clean_json(raw);
-    if let Ok(v) = serde_json::from_str::<T>(cleaned) {
-        return Some(v);
+    // Candidates: as-is (clean or truncated payload), span-cut
+    // (trailing prose dropped), then escape-repaired forms.
+    for candidate in [cleaned, json_span(cleaned)] {
+        if let Ok(v) = serde_json::from_str::<T>(candidate) {
+            return Some(v);
+        }
+        let repaired = repair_escapes(candidate);
+        if let Ok(v) = serde_json::from_str::<T>(&repaired) {
+            return Some(v);
+        }
     }
-    let repaired = repair_escapes(cleaned);
-    serde_json::from_str::<T>(&repaired).ok()
+    None
 }
 
 /// Best-effort parse of LLM extraction JSON: tolerant parse first, then
@@ -461,6 +513,26 @@ mod tests {
         assert_eq!(relations.len(), 1);
         assert_eq!(relations[0].from, "Assessee");
         assert_eq!(relations[0].to, "Income-tax");
+    }
+
+    #[test]
+    fn parse_strips_reasoning_block_and_prose() {
+        // gpt-oss wraps its chain-of-thought in <reasoning> tags
+        // ahead of the JSON payload.
+        let raw = "<reasoning>We need to output JSON with entities and relations. Identify parties: Acme.</reasoning>\n{\"entities\":[{\"name\":\"Acme\",\"kind\":\"party\",\"description\":\"buyer\"}],\"relations\":[]}";
+        let e = parse_extraction(raw).expect("reasoning-prefixed extraction should parse");
+        assert_eq!(e.entities.len(), 1);
+        assert_eq!(e.entities[0].name, "Acme");
+        // Augment-shaped array behind reasoning + trailing prose.
+        let raw_arr = "<reasoning>Two objects, keywords and questions.</reasoning>[{\"keywords\":[\"acme\"],\"questions\":[\"Who pays?\"]}]\nDone.";
+        let items: Vec<crate::pipeline::AugmentItem> =
+            parse_llm_json(raw_arr).expect("reasoning-prefixed augment should parse");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].questions, vec!["Who pays?".to_string()]);
+        // <think> variant and clean JSON both pass.
+        let e2 = parse_extraction("<think>hmm</think>{\"entities\":[],\"relations\":[]}")
+            .expect("think-prefixed extraction should parse");
+        assert!(e2.entities.is_empty());
     }
 
     #[test]
