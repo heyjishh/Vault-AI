@@ -49,6 +49,31 @@ if [ "$PHASE" = "diag" ]; then
   echo "--- embed health ---"; curl -s -m 5 http://127.0.0.1:8083/health || echo "embed unreachable"
   echo; echo "--- rerank health ---"; curl -s -m 5 http://127.0.0.1:8081/health || echo "rerank unreachable"
   echo
+  echo "--- bedrock access ---"
+  python3 - <<'PY' 2>&1 | head -40
+try:
+    import boto3
+    b = boto3.client("bedrock", region_name="ap-south-1")
+    try:
+        av = b.get_foundation_model_availability(modelId="openai.gpt-oss-120b-1:0")
+        print("availability:", {k: av.get(k) for k in ("modelId", "agreementAvailability", "authorizationStatus", "entitlementAvailability", "regionAvailability")})
+    except Exception as e:
+        print("availability error:", e)
+    try:
+        jobs = b.list_model_invocation_jobs(maxResults=5)
+        for j in jobs.get("modelInvocationJobSummaries", []):
+            print("job:", j.get("jobName"), j.get("status"), j.get("submitTime"))
+    except Exception as e:
+        print("list jobs error:", e)
+    try:
+        fm = b.list_foundation_models(byOutputModality="TEXT")
+        ids = [m["modelId"] for m in fm.get("modelSummaries", []) if "gpt-oss" in m["modelId"]]
+        print("gpt-oss models visible:", ids)
+    except Exception as e:
+        print("list models error:", e)
+except ImportError:
+    print("boto3 unavailable")
+PY
   exit 0
 fi
 
