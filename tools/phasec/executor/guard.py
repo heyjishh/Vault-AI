@@ -54,7 +54,54 @@ PRICE_CEILINGS = {  # $/h, launch only at/below
     "g6e.24xlarge": 7.00,
     "g5.24xlarge": 4.00,
     "p5.48xlarge": 22.00,
+    # Chunk/embed-first fleets (2026-12-03, ap-south-1 probes:
+    # g4dn.xlarge $0.307-0.313, g4dn.2xlarge $0.460-0.504,
+    # g5.xlarge $0.618-0.665, g6.xlarge $0.522-0.589). Ceilings sit
+    # above the probe band so normal drift launches, but never chase.
+    "g4dn.xlarge": 0.45,
+    "g4dn.2xlarge": 0.70,
+    "g5.xlarge": 0.85,
+    "g6.xlarge": 0.75,
 }
+
+# Per-mode budget lines for the chunk/embed-first campaign
+# (JISHAN 2026-12-03): OCR $915, embed $116. New launches HALT at
+# >= 90% of the line (the HALT_AT pattern); >= 110% is the hard
+# stop — in-flight work must already have wound down by then.
+MODE_LINE_CAPS = {
+    "ocr": 915.0,
+    "embed": 116.0,
+}
+MODE_LINE_HARD_STOP = 1.10
+
+# Per-mode concurrency caps. The chunk/embed-first fleet split is
+# OCR 12 x g4dn.xlarge (48 vCPU) + embed 4 x g4dn.xlarge (16 vCPU)
+# = the 64 vCPU ap-south-1 Spot G quota.
+MODE_MAX_CONCURRENCY = {
+    "extract": 8,
+    "ocr": 12,
+    "embed": 4,
+}
+
+ITYPE_VCPU = {
+    "g4dn.xlarge": 4,
+    "g4dn.2xlarge": 8,
+    "g5.xlarge": 4,
+    "g6.xlarge": 4,
+    "g5.12xlarge": 48,
+    "g5.24xlarge": 96,
+    "g6e.12xlarge": 48,
+    "g6e.24xlarge": 96,
+    "p5.48xlarge": 192,
+}
+
+# Per-mode vCPU shares of the regional Spot G quota. A mode with no
+# entry is bounded only by the total.
+MODE_VCPU_CAPS = {
+    "ocr": 48,
+    "embed": 16,
+}
+TOTAL_SPOT_G_VCPU_CAP = 64
 
 FAMILY_ENVELOPES = {  # measured record shares of the $9,000 inference cap
     "SC": 99.0,
@@ -400,12 +447,23 @@ def realized_price(ec2, itype, az, start, end):
 # Launch gate
 # ---------------------------------------------------------------------------
 
-def may_launch(ledger, itype, price, family, running):
-    """Return (decision, reason) for launching one more shard.
+def may_launch(ledger, itype, price, family, running, mode="extract",
+               running_vcpus=None, total_running_vcpus=None,
+               max_concurrency=None):
+    """Return (decision, reason) for launching one more shard/worker.
 
-    HALT conditions (halt file, caps, envelopes, unknown config) are
-    checked before PAUSE conditions (price, concurrency) so a capped-out
-    run reports the terminal reason instead of inviting a retry loop.
+    HALT conditions (halt file, caps, envelopes, mode budget lines,
+    unknown config) are checked before PAUSE conditions (price,
+    concurrency, vCPU shares) so a capped-out run reports the
+    terminal reason instead of inviting a retry loop.
+
+    mode: "extract" keeps the inference-cap/envelope logic;
+    "ocr"/"embed" additionally enforce their MODE_LINE_CAPS budget
+    line (HALT new launches at >= 90% of the line, hard stop at
+    >= 110%) and their MODE_MAX_CONCURRENCY / MODE_VCPU_CAPS share.
+    running_vcpus / total_running_vcpus: live vCPU counts for this
+    mode / all Spot G modes; when given, a launch that would breach
+    the mode share or the 64 vCPU regional total PAUSEs.
     """
     halt_check = getattr(ledger, "halt_file_present", None)
     if halt_check is not None and halt_check():
@@ -420,6 +478,8 @@ def may_launch(ledger, itype, price, family, running):
     if fam is None:
         return HALT, (f"HALT: no envelope for family {family!r} "
                       f"(known: {', '.join(FAMILY_ENVELOPES)})")
+    if mode not in ("extract", "embed", "ocr"):
+        return HALT, f"HALT: unknown mode {mode!r}"
     total = spend(ledger, route="spot")
     halt_line = INFERENCE_CAP * HALT_AT
     if total >= halt_line:
@@ -433,9 +493,28 @@ def may_launch(ledger, itype, price, family, running):
                       f"(halt line ${all_in_halt:,.2f})")
     env = FAMILY_ENVELOPES[fam]
     fam_spend = spend(ledger, fam, route="spot")
-    if fam_spend >= env:
+    if mode == "extract" and fam_spend >= env:
         return HALT, (f"HALT: {fam} spend ${fam_spend:,.2f} >= envelope "
                       f"${env:,.0f} — envelope transfers need a JISHAN call")
+    mode_line_note = ""
+    line_cap = MODE_LINE_CAPS.get(mode)
+    if line_cap is not None:
+        mode_spend = spend(ledger, mode=mode, route="spot")
+        # Round to cents: 116 * 1.10 = 127.60000000000001 in float,
+        # which would let an exactly-at-hard-stop ledger slip past.
+        hard_stop = round(line_cap * MODE_LINE_HARD_STOP, 2)
+        launch_halt = round(line_cap * HALT_AT, 2)
+        if mode_spend >= hard_stop:
+            return HALT, (f"HALT: {mode} spend ${mode_spend:,.2f} >= 110% "
+                          f"hard stop of {mode} line ${line_cap:,.0f} "
+                          f"(hard stop ${hard_stop:,.2f}) — wind down")
+        if mode_spend >= launch_halt:
+            return HALT, (f"HALT: {mode} spend ${mode_spend:,.2f} >= 90% "
+                          f"of {mode} line ${line_cap:,.0f} "
+                          f"(launch halt ${launch_halt:,.2f}, hard stop "
+                          f"${hard_stop:,.2f}) — no new launches")
+        mode_line_note = (f", {mode} ${mode_spend:,.2f}/${line_cap:,.0f} "
+                          f"(halt at ${launch_halt:,.2f})")
     if price is None:
         return PAUSE, (f"PAUSE: no Spot price available for {itype} — "
                        f"refusing to launch blind against ceiling ${ceiling:.2f}/h")
@@ -443,13 +522,35 @@ def may_launch(ledger, itype, price, family, running):
     if price > ceiling:
         return PAUSE, (f"PAUSE: {itype} at ${price:.2f}/h above ceiling "
                        f"${ceiling:.2f}/h — never chase price")
-    if int(running) >= MAX_CONCURRENCY:
-        return PAUSE, (f"PAUSE: {running} shards running = max concurrency "
-                       f"{MAX_CONCURRENCY}")
+    conc_cap = (int(max_concurrency) if max_concurrency is not None
+                else MODE_MAX_CONCURRENCY.get(mode, MAX_CONCURRENCY))
+    if int(running) >= conc_cap:
+        return PAUSE, (f"PAUSE: {running} {mode} shards/workers running "
+                       f"= max concurrency {conc_cap}")
+    itype_vcpu = ITYPE_VCPU.get(itype)
+    if itype_vcpu is not None:
+        mode_vcpu_cap = MODE_VCPU_CAPS.get(mode)
+        if (mode_vcpu_cap is not None and running_vcpus is not None
+                and int(running_vcpus) + itype_vcpu > mode_vcpu_cap):
+            return PAUSE, (f"PAUSE: {mode} vCPU share {running_vcpus}"
+                           f"+{itype_vcpu} ({itype}) would exceed "
+                           f"{mode_vcpu_cap} vCPU")
+        # The 64 vCPU total binds the modes that share it (ocr +
+        # embed chunk/embed-first fleets). Extract runs under its
+        # own quota plan (8 x g5.12xlarge) and is not held to it.
+        if (mode_vcpu_cap is not None
+                and total_running_vcpus is not None
+                and int(total_running_vcpus) + itype_vcpu
+                > TOTAL_SPOT_G_VCPU_CAP):
+            return PAUSE, (f"PAUSE: total Spot G vCPUs "
+                           f"{total_running_vcpus}+{itype_vcpu} ({itype}) "
+                           f"would exceed {TOTAL_SPOT_G_VCPU_CAP} vCPU "
+                           f"regional quota")
     return LAUNCH, (f"ok: total ${total:,.2f}/${INFERENCE_CAP:,.0f} "
                     f"(halt at ${halt_line:,.2f}), {fam} ${fam_spend:,.2f}/"
-                    f"${env:,.0f}, price ${price:.2f}<=${ceiling:.2f}, "
-                    f"running {running}/{MAX_CONCURRENCY}")
+                    f"${env:,.0f}{mode_line_note}, price "
+                    f"${price:.2f}<=${ceiling:.2f}, "
+                    f"running {running}/{conc_cap}")
 
 
 # ---------------------------------------------------------------------------
@@ -573,6 +674,13 @@ def report(ledger):
     for fam, env in FAMILY_ENVELOPES.items():
         s = spend(ledger, fam)
         lines.append(f"  {fam}: ${s:,.2f} / ${env:,.0f} ({s / env * 100:.1f}%)")
+    for mode, line_cap in MODE_LINE_CAPS.items():
+        s = spend(ledger, mode=mode, route="spot")
+        lines.append(
+            f"  {mode} line: ${s:,.2f} / ${line_cap:,.0f} "
+            f"({s / line_cap * 100:.1f}%, launch halt at "
+            f"${line_cap * HALT_AT:,.2f}, hard stop at "
+            f"${line_cap * MODE_LINE_HARD_STOP:,.2f})")
     by_event = {}
     for row in rows:
         by_event[row.get("event", "?")] = by_event.get(row.get("event", "?"), 0) + 1
@@ -604,6 +712,10 @@ def main(argv=None):
     chk.add_argument("--price", type=float, default=None)
     chk.add_argument("--family", default=None)
     chk.add_argument("--running", type=int, default=None)
+    chk.add_argument("--mode", default="extract",
+                     choices=["extract", "embed", "ocr"])
+    chk.add_argument("--running-vcpus", type=int, default=None)
+    chk.add_argument("--total-running-vcpus", type=int, default=None)
 
     sub.add_parser("report", help="spend report against caps/envelopes")
 
@@ -626,7 +738,10 @@ def main(argv=None):
         print("usage: guard.py check <itype> <price> <family> [running] "
               "(or --itype/--price/--family/--running)", file=sys.stderr)
         return 2
-    decision, reason = may_launch(ledger, itype, price, family, running)
+    decision, reason = may_launch(
+        ledger, itype, price, family, running, mode=args.mode,
+        running_vcpus=args.running_vcpus,
+        total_running_vcpus=args.total_running_vcpus)
     print(decision, reason)
     return 0 if decision == LAUNCH else 2
 

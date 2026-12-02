@@ -112,6 +112,100 @@ class TestMayLaunch(GuardTestBase):
         self.assertEqual(guard.canonical_family("Tribunals"), "Trib")
 
 
+class TestModeLines(GuardTestBase):
+    """Chunk/embed-first per-mode budget lines + vCPU shares."""
+
+    def seed_mode_spend(self, mode, cost, family="Acts"):
+        self.ledger.append({
+            "ts": "2026-12-03T00:00:00+00:00", "family": family,
+            "shard_id": "seed", "event": "shard_complete", "mode": mode,
+            "instance_id": "i-seed", "itype": "g4dn.xlarge",
+            "az": "ap-south-1a", "hours": 1.0, "price": cost,
+            "cost_usd": cost, "records_done": 0})
+
+    def test_g4dn_ceiling(self):
+        self.assertEqual(guard.PRICE_CEILINGS["g4dn.xlarge"], 0.45)
+        decision, _ = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="ocr")
+        self.assertEqual(decision, guard.LAUNCH)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.50, "SC", 0, mode="ocr")
+        self.assertEqual(decision, guard.PAUSE)
+        self.assertIn("ceiling", reason)
+
+    def test_ocr_line_launch_halt_at_90pct(self):
+        self.seed_mode_spend("ocr", 915.0 * 0.90)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="ocr")
+        self.assertEqual(decision, guard.HALT)
+        self.assertIn("90% of ocr line", reason)
+
+    def test_ocr_line_hard_stop_at_110pct(self):
+        self.seed_mode_spend("ocr", 915.0 * 1.10)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="ocr")
+        self.assertEqual(decision, guard.HALT)
+        self.assertIn("110% hard stop", reason)
+
+    def test_ocr_line_below_halt_launches(self):
+        self.seed_mode_spend("ocr", 800.0)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "Acts", 3, mode="ocr")
+        self.assertEqual(decision, guard.LAUNCH)
+        self.assertIn("ocr $800.00/$915", reason)
+
+    def test_embed_line_cap(self):
+        self.seed_mode_spend("embed", 116.0 * 0.90)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "HC", 0, mode="embed")
+        self.assertEqual(decision, guard.HALT)
+        self.assertIn("embed line", reason)
+
+    def test_ocr_line_does_not_block_extract(self):
+        self.seed_mode_spend("ocr", 1000.0)
+        decision, _ = guard.may_launch(
+            self.ledger, "g5.12xlarge", 2.10, "SC", 0, mode="extract")
+        self.assertEqual(decision, guard.LAUNCH)
+
+    def test_ocr_concurrency_12(self):
+        decision, _ = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 11, mode="ocr")
+        self.assertEqual(decision, guard.LAUNCH)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 12, mode="ocr")
+        self.assertEqual(decision, guard.PAUSE)
+        self.assertIn("max concurrency 12", reason)
+
+    def test_ocr_vcpu_share(self):
+        decision, _ = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 11, mode="ocr",
+            running_vcpus=44, total_running_vcpus=60)
+        self.assertEqual(decision, guard.LAUNCH)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 11, mode="ocr",
+            running_vcpus=46, total_running_vcpus=62)
+        self.assertEqual(decision, guard.PAUSE)
+        self.assertIn("vCPU share", reason)
+        # 2xlarge fallback does not fit in the last 4 vCPUs.
+        decision, _ = guard.may_launch(
+            self.ledger, "g4dn.2xlarge", 0.50, "SC", 11, mode="ocr",
+            running_vcpus=44, total_running_vcpus=60)
+        self.assertEqual(decision, guard.PAUSE)
+
+    def test_total_vcpu_cap(self):
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 5, mode="ocr",
+            running_vcpus=20, total_running_vcpus=62)
+        self.assertEqual(decision, guard.PAUSE)
+        self.assertIn("64 vCPU", reason)
+
+    def test_extract_not_held_to_64_total(self):
+        decision, _ = guard.may_launch(
+            self.ledger, "g5.12xlarge", 2.10, "HC", 1, mode="extract",
+            running_vcpus=48, total_running_vcpus=48)
+        self.assertEqual(decision, guard.LAUNCH)
+
+
 class TestSpendMath(GuardTestBase):
     def test_record_spend_cost(self):
         row = guard.record_spend(
@@ -219,6 +313,105 @@ class TestS3Ledger(unittest.TestCase):
         self.assertIn("s3://indian-tribunal-judgments-lex-149/"
                       "_bootstrap/jv-phasec/spend_ledger.jsonl",
                       ledger.describe())
+
+
+class TestModeLineCaps(GuardTestBase):
+    """Chunk/embed-first mode lines (JISHAN 2026-12-03): embed $116
+    with launch halt at 90% and hard stop at 110% ($127.60); OCR
+    $915 likewise. Mode lines bind only their own mode's spend."""
+
+    def seed_mode_spend(self, mode, cost, family="SC"):
+        self.ledger.append({
+            "ts": "2026-12-03T00:00:00+00:00", "family": family,
+            "shard_id": "seed", "event": "shard_complete", "mode": mode,
+            "instance_id": "i-seed", "itype": "g4dn.xlarge",
+            "az": "ap-south-1a", "hours": 1.0, "price": cost,
+            "cost_usd": cost, "records_done": 0})
+
+    def test_embed_line_constants(self):
+        self.assertEqual(guard.MODE_LINE_CAPS["embed"], 116.0)
+        self.assertEqual(guard.MODE_LINE_CAPS["ocr"], 915.0)
+        self.assertAlmostEqual(116.0 * guard.MODE_LINE_HARD_STOP, 127.60)
+
+    def test_embed_launch_ok_below_line(self):
+        self.seed_mode_spend("embed", 100.0)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="embed")
+        self.assertEqual(decision, guard.LAUNCH)
+        self.assertIn("embed $100.00/$116", reason)
+
+    def test_embed_halts_at_90_percent_of_line(self):
+        self.seed_mode_spend("embed", 116.0 * 0.90)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="embed")
+        self.assertEqual(decision, guard.HALT)
+        self.assertIn("90%", reason)
+        self.assertIn("embed", reason)
+
+    def test_embed_hard_stop_at_110_percent(self):
+        self.seed_mode_spend("embed", 127.60)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="embed")
+        self.assertEqual(decision, guard.HALT)
+        self.assertIn("110%", reason)
+
+    def test_embed_spend_does_not_block_extract(self):
+        # Embed spend counts toward all-in, not the inference cap or
+        # family envelopes: extract still launches (all-in headroom).
+        self.seed_mode_spend("embed", 116.0)
+        decision, _ = guard.may_launch(
+            self.ledger, "g5.12xlarge", 2.10, "SC", 0, mode="extract")
+        self.assertEqual(decision, guard.LAUNCH)
+
+    def test_extract_envelope_does_not_block_embed(self):
+        # SC extract envelope ($99) exhausted: embed launches anyway.
+        self.seed_spend("SC", 99.0)
+        decision, _ = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="embed")
+        self.assertEqual(decision, guard.LAUNCH)
+        decision, _ = guard.may_launch(
+            self.ledger, "g5.12xlarge", 2.10, "SC", 0, mode="extract")
+        self.assertEqual(decision, guard.HALT)
+
+    def test_embed_price_ceiling(self):
+        decision, _ = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.45, "SC", 0, mode="embed")
+        self.assertEqual(decision, guard.LAUNCH)
+        decision, _ = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.46, "SC", 0, mode="embed")
+        self.assertEqual(decision, guard.PAUSE)
+
+    def test_embed_concurrency_cap_four(self):
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 4, mode="embed")
+        self.assertEqual(decision, guard.PAUSE)
+        self.assertIn("max concurrency 4", reason)
+
+    def test_embed_vcpu_share_pauses(self):
+        # 16 vCPU embed share: 12 running + 4 (g4dn.xlarge) fits,
+        # 16 running + 4 breaches.
+        decision, _ = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 3, mode="embed",
+            running_vcpus=12, total_running_vcpus=60)
+        self.assertEqual(decision, guard.LAUNCH)
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 3, mode="embed",
+            running_vcpus=16, total_running_vcpus=60)
+        self.assertEqual(decision, guard.PAUSE)
+        self.assertIn("vCPU share", reason)
+
+    def test_total_vcpu_quota_pauses(self):
+        decision, reason = guard.may_launch(
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="embed",
+            running_vcpus=0, total_running_vcpus=64)
+        self.assertEqual(decision, guard.PAUSE)
+        self.assertIn("regional quota", reason)
+
+    def test_report_carries_mode_lines(self):
+        self.seed_mode_spend("embed", 31.0)
+        text = guard.report(self.ledger)
+        self.assertIn("embed line: $31.00 / $116", text)
+        self.assertIn("hard stop at $127.60", text)
 
 
 class TestCLI(GuardTestBase):
