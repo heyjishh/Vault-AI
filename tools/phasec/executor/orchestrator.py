@@ -2270,9 +2270,14 @@ def build_config(args):
                          f"(known: {', '.join(guard.FAMILY_ENVELOPES)})")
     if args.reasoning_effort == "medium" and fam != "SC":
         raise ValueError("reasoning-effort medium is reserved for SC shards")
-    regions = tuple(r.strip() for r in
-                    getattr(args, "regions", "ap-south-1,us-east-1").split(",")
-                    if r.strip()) or (args.region,)
+    regions_arg = getattr(args, "regions", None)
+    if regions_arg:
+        regions = tuple(r.strip() for r in regions_arg.split(",")
+                        if r.strip()) or (args.region,)
+    elif args.mode == "ocr":
+        regions = ("ap-south-1",)
+    else:
+        regions = ("ap-south-1", "us-east-1")
     itype = args.itype
     max_concurrency = args.max_concurrency
     tp = args.tp
@@ -2291,8 +2296,6 @@ def build_config(args):
             max_concurrency = guard.MODE_MAX_CONCURRENCY["ocr"]
         if tp == 4:
             tp = 1
-        if regions == ("ap-south-1", "us-east-1"):
-            regions = ("ap-south-1",)
         if not fallback_itypes:
             # g4dn.2xlarge first (task fallback); g6/g5 xlarge are
             # same-4-vCPU Spot GPU types hunted only when the whole
@@ -2348,8 +2351,10 @@ def main(argv=None):
     ap.add_argument("--mode", required=True, choices=["extract", "embed", "ocr"])
     ap.add_argument("--itype", default="g5.12xlarge")
     ap.add_argument("--region", default="ap-south-1")
-    ap.add_argument("--regions", default="ap-south-1,us-east-1",
-                    help="Spot launch order; capacity fallback across regions")
+    ap.add_argument("--regions", default=None,
+                    help="Spot launch order; capacity fallback across "
+                         "regions (default: ocr ap-south-1 only, "
+                         "else ap-south-1,us-east-1)")
     ap.add_argument("--max-concurrency", type=int, default=8)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--local", default=None,
