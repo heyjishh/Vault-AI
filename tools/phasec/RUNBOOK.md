@@ -1,10 +1,13 @@
 # Phase C runbook — corpus-scale Batch inference (Spot vLLM route)
 
-Programme: 100% gpt-oss-120b, one merged record per 5 sequential chunks
-(Appendix A prompt), 33.83M records over 22.87M docs. Hard caps:
-**inference ≤ $6,700 · all-in ≤ $8,500**, enforced mechanically by the
-budget guard (see "Guard behavior"). Sequence: **SC → Acts →
-Tribunals → HC**, each family reconciled before the next launches.
+Programme: 100% gpt-oss-120b, one merged record per N sequential chunks
+(Appendix A prompt) over 22.87M docs. Group size N is set by the
+re-gate arm that launches (group-2 / group-3 / trimmed group-5; the
+group-5 basis is 33.83M records). Hard caps (JISHAN, 2026-12-02
+13:43 IST — quality-first on Spot): **inference ≤ $9,000 · all-in
+≤ $10,800**, enforced mechanically by the budget guard (see "Guard
+behavior"). Sequence: **SC → Acts → Tribunals → HC**, each family
+reconciled before the next launches.
 
 State lives in S3 `indian-tribunal-judgments-lex-149` under
 `_bootstrap/jv-phasec/` (plans, shard manifests, records, outputs,
@@ -13,17 +16,27 @@ re-running a stage skips completed work and never re-pays for it.
 
 ## Prerequisites (once)
 
-1. **Phase B gates passed** with measured numbers written to
+1. **Re-gate arm selected** with measured numbers written to
    `gate_measurements.json` (input/output token means + p95, F1 vs
-   baseline, fallback rate, truncation count). Launch bars: F1 within
-   2 points of baseline, fallback ≤3%, zero truncation at 4096.
-   `phasec plan` refuses (exit 2) if the projection breaches caps —
-   with the placeholder measurements it prints a loud warning; never
-   launch on placeholder numbers.
-2. **Spot G/VT quota** in ap-south-1 approved for 8× g5.12xlarge
-   (request 0055516dd3844d6994c34cd4a90d8ac1eTP9pmck). If quota
-   blocks, the orchestrator reports it — never silently switch
-   region/account.
+   baseline, fallback rate, truncation count). G8 (group-5) missed:
+   entity recall 0.216, fallback 5.4% pre-repair (1.4% post-repair),
+   mean output 994.7 tokens, zero truncation. Selection rule
+   (JISHAN, 2026-12-02): launch the arm with the best F1/recall
+   whose measured projection fits the $9,000 cap, with fallback
+   ≤3% post-repair and zero truncation at 4096. `phasec plan`
+   refuses (exit 2) if the projection breaches caps — with the
+   placeholder measurements it prints a loud warning; never launch
+   on placeholder numbers.
+2. **Spot G/VT quota**: ap-south-1 effective 64 vCPUs (1×
+   g5.12xlarge) with the 384-vCPU request `866d96b7…` CASE_OPENED;
+   us-east-1 effective 0 with the 384-vCPU request `b57689d6…`
+   PENDING (both checked 2026-12-02). Cross-region Spot is approved
+   (JISHAN, 2026-12-02): ap-south-1 first, us-east-1 fallback, each
+   region gated by its own $2.50/h g5.12xlarge ceiling. The fleet
+   fills quota in both regions (8× g5.12xlarge target, more if
+   quota allows); SC can start on the single ap-south-1 seat while
+   the 384 requests are pending. (The old request `0055516dd…`
+   closed 2026-11-24 without moving quota — do not cite it.)
 3. **IAM**: instance profile `hc-copy-role` (SSM + S3 RW on the
    corpus buckets) — confirm, or pass `--iam-profile`.
 4. **Server apply endpoint enabled**: `LEGAL_RAG_PHASEC_APPLY=1` on
@@ -42,9 +55,12 @@ credentials for account 149471546115. `$FAM` ∈ SC, Acts, Trib, HC.
 
 ```bash
 # 0. Plan (once for all families; writes plans + manifests, prints
-#    per-family guard verdicts; exit 2 = REFUSED, stop and report)
+#    per-family guard verdicts; exit 2 = REFUSED, stop and report).
+#    --price is the launch region's current Spot price — re-pull at
+#    launch (2026-12-02 check: ap-south-1b $2.13/h, us-east-1f
+#    $1.43/h; ceiling $2.50/h):
 phasec plan --queue-dir <dir-with-jv_ingest_queue_*.json> --s3 \
-  --gate-measurements gate_measurements.json --price 2.03
+  --gate-measurements gate_measurements.json --price 2.13
 
 # 1. Build records for every shard of the family (chunk/strip/
 #    dedupe/group; OCR-needed docs queue per shard). Shard ids come
@@ -81,28 +97,34 @@ for shard in $SHARDS; do phasec reconcile --shard $shard --s3 ...; done
 phasec guard-report --s3   # burn-down vs caps + envelopes
 ```
 
-Group-8 lever (only if gate-measured output tokens run hot):
-re-plan + rebuild records with `--group 8` **before** extract; the
-prompt widens mechanically and the scorer hook re-validates F1 on a
-sampled shard.
+Group ladder: smaller groups buy recall at more records (decode
+volume per chunk is roughly flat, so Spot cost rises only modestly
+from group-5 to group-3). Re-plan + rebuild records with
+`--group <launch arm>` **before** extract; the prompt narrows
+mechanically and the scorer hook re-validates F1 on a sampled
+shard. Group-8 (fewer, wider records) is the cost lever only if a
+future gate shows output tokens running hot — it is not the
+quality direction and needs its own gate numbers before use.
 
 ## Guard behavior (plan §8, mechanical)
 
 - **Launch gate**: `phasec plan` projects family + total + all-in
   cost from gate-measured tokens; projection over envelope/cap →
   REFUSE (exit 2), no shards launch.
-- **90% halt**: cumulative inference spend ≥ $6,030 (90% of $6,700)
-  or all-in spend ≥ $7,650 → no new shard launches, report issued.
+- **90% halt**: cumulative inference spend ≥ $8,100 (90% of $9,000)
+  or all-in spend ≥ $9,720 → no new shard launches, report issued.
   Never spends past 100%.
-- **Price ceiling**: g5.12xlarge ≤ $2.50/h (MaxPrice on the Spot
-  request + pre-launch check). Above ceiling the fleet pauses and
-  reports — it never chases price.
-- **Envelopes**: SC $75 · Acts $303 · Trib $1,480 · HC $4,844
+- **Price ceiling**: g5.12xlarge ≤ $2.50/h per region (MaxPrice on
+  the Spot request + pre-launch check). Above ceiling that region
+  pauses and the orchestrator falls to the next region — it never
+  chases price.
+- **Envelopes**: SC $99 · Acts $405 · Trib $1,989 · HC $6,507
   (extract spend only; embed/OCR spend counts against all-in lines
   $116/$915). Envelope breach halts the programme for JISHAN's call;
   envelopes never auto-transfer.
 - **No idle burn**: instances auto-terminate on shard completion
-  (shutdown-behavior + orchestrator terminate); max 8 concurrent.
+  (shutdown-behavior + orchestrator terminate); fleet width fills
+  available Spot quota in both regions (8× g5.12xlarge target).
 - **Daily burn-down**: `phasec guard-report` (markdown; cron it
   daily during the programme) — spent vs caps, per-family records
   done vs estimated, halt status.
