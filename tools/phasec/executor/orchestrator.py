@@ -690,12 +690,11 @@ class AwsBackend:
         cfg = self.cfg
         itypes = [cfg.itype] + [t for t in cfg.fallback_itypes
                                 if t != cfg.itype]
-        out = []
+        per_tier = []  # one candidate list per (region, itype)
         for region in cfg.regions:
             client = self.ec2_by_region.get(region)
             if client is None:
                 continue
-            per_itype = []
             for itype in itypes:
                 ceiling = guard.PRICE_CEILINGS.get(itype)
                 if ceiling is None:
@@ -713,16 +712,17 @@ class AwsBackend:
                 if per_az and max(per_az.values()) <= ceiling:
                     cands.append((region, itype, None,
                                   max(per_az.values())))
-                per_itype.append(cands)
-            # Round-robin across itype tiers: best AZ of every
-            # itype before second AZs, so a dry primary itype
-            # reaches g6/g5 fallbacks in the first minute of the
-            # hunt instead of after every g4dn AZ/any-AZ attempt.
-            depth = max((len(c) for c in per_itype), default=0)
-            for i in range(depth):
-                for cands in per_itype:
-                    if i < len(cands):
-                        out.append(cands[i])
+                per_tier.append(cands)
+        # Round-robin across (region, itype) tiers: best AZ of
+        # every tier before second AZs, so a dry region/itype
+        # reaches fallbacks (other itypes AND other regions) in
+        # the first minute of the hunt.
+        out = []
+        depth = max((len(c) for c in per_tier), default=0)
+        for i in range(depth):
+            for cands in per_tier:
+                if i < len(cands):
+                    out.append(cands[i])
         return out
 
     def _launch_in(self, shard, region, az, price, itype=None):
