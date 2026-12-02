@@ -60,8 +60,10 @@ try:
     def call(path):
         req = AWSRequest(method="GET", url=f"https://bedrock.ap-south-1.amazonaws.com{path}")
         SigV4Auth(creds, "bedrock", "ap-south-1").add_auth(req)
+        prepared = req.prepare()
+        http_req = urllib.request.Request(prepared.url, headers=dict(prepared.headers))
         try:
-            with urllib.request.urlopen(req.prepare().url, timeout=30) as r:
+            with urllib.request.urlopen(http_req, timeout=30) as r:
                 return r.status, r.read().decode()[:1200]
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode()[:600]
