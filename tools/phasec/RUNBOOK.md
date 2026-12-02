@@ -202,3 +202,17 @@ Cost framing: group-5 trimmed <=700 tok $12,580; group-5 @994.7
 ~$15.5k; group-3 ~$16.8k; hybrid Bedrock SC+Acts+Trib ~$4,650 +
 Spot HC ~$5,100 = ~$9,750. Grouping/trimmed decided by re-gate arms
 (--group N --trimmed work on both routes).
+
+### Bedrock launch sequence (per family)
+
+`~/workspace/tools/g8_spot_vllm/launch_bedrock.sh <group> <trimmed> <gm.json> <FAM>`
+runs: `phasec plan --route bedrock` (token-priced gate vs
+$12,600/$14,400) -> build-records --group -> orchestrator
+`--backend bedrock --bedrock-max-jobs 100` -> embed -> apply ->
+reconcile -> guard-report --route bedrock. Prerequisites: ladder
+arm selected (gm.json from ladder metrics), backend apply endpoint
+enabled (LEGAL_RAG_PHASEC_APPLY=1 + admin token; rides the launch
+push window with fff5702). Embed/OCR stages still run on GPU
+(Spot embed shards under the $116 line, or backend sidecar);
+extract is Bedrock-only. Hybrid grouping per family is allowed
+(re-plan + rebuild records per family group; gm.json per arm).
