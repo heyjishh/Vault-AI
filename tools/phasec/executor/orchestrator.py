@@ -1399,6 +1399,63 @@ def discover_shards(cfg, s3=None, shard_ids=None):
 
 def dry_run_plan(cfg, shards, ledger):
     """Print every would-be AWS call. Makes none. Returns exit code."""
+    if cfg.backend == "bedrock":
+        per_record = (
+            cfg.bedrock_mean_in_tokens
+            * guard.BEDROCK_BATCH_INPUT_USD_PER_MTOK
+            + cfg.bedrock_mean_out_tokens
+            * guard.BEDROCK_BATCH_OUTPUT_USD_PER_MTOK) / 1_000_000.0
+        print("=== Phase C orchestrator DRY RUN — BEDROCK route "
+              "(no AWS calls) ===")
+        print(f"family={cfg.family} mode={cfg.mode} "
+              f"model={cfg.bedrock_model_id} region={cfg.region} "
+              f"group={cfg.group} trimmed={cfg.trimmed}")
+        print(f"ledger: {ledger.describe()}")
+        print(f"bedrock cap ${cfg.bedrock_cap_usd:,.0f} (halt at "
+              f"${cfg.bedrock_cap_usd * guard.HALT_AT:,.2f}); "
+              f"rates ${guard.BEDROCK_BATCH_INPUT_USD_PER_MTOK}/"
+              f"${guard.BEDROCK_BATCH_OUTPUT_USD_PER_MTOK} per 1M "
+              f"in/out tokens; projected ${per_record:.5f}/record at "
+              f"mean {cfg.bedrock_mean_in_tokens:.0f} in / "
+              f"{cfg.bedrock_mean_out_tokens:.0f} out tokens")
+        worst = EXIT_OK
+        for shard in shards:
+            print(f"\n--- shard {shard.label} ---")
+            if cfg.local_root:
+                state = get_stage_state(read_manifest(shard.store),
+                                        cfg.mode)
+                print(f"manifest stage {cfg.mode}: {state}")
+                if state == "done":
+                    print("WOULD refuse: stage already done")
+                    worst = EXIT_REFUSED
+                    continue
+                records = shard_runner.read_jsonl(shard.store,
+                                                  "records.jsonl") or []
+                done = shard_runner.load_done_ids(shard.store, "outputs",
+                                                  "record_id")
+                pending = [r for r in records
+                           if shard_runner.record_id_of(r) not in done]
+                est = round(per_record * len(pending), 2)
+                decision, reason = guard.may_launch_bedrock(
+                    ledger, shard.family, est, 0, cfg.bedrock_max_jobs,
+                    cap=cfg.bedrock_cap_usd)
+                print(f"pending={len(pending)} est=${est:,.2f}")
+                print(f"guard: {decision} — {reason}")
+                if decision != guard.LAUNCH:
+                    worst = EXIT_REFUSED
+                    continue
+            print(f"WOULD s3.put_object s3://{cfg.bucket}/"
+                  f"{guard.PHASEC_PREFIX}/bedrock/input/"
+                  f"jv-phasec-{shard.family.lower()}-"
+                  f"{shard.shard_id.lower()}-j0-<ts>.jsonl "
+                  f"(<=100k records, <=1GB per job)")
+            print(f"WOULD bedrock.create_model_invocation_job "
+                  f"modelId={cfg.bedrock_model_id} "
+                  f"roleArn={cfg.bedrock_role_arn}")
+            print("WOULD poll get_model_invocation_job; on Completed "
+                  "download outputs -> outputs/part-*.jsonl + DONE.json; "
+                  "spend row from measured usage tokens")
+        return worst
     ceiling = guard.PRICE_CEILINGS.get(cfg.itype)
     if ceiling is None:
         print(f"HALT: no price ceiling defined for {cfg.itype}")
