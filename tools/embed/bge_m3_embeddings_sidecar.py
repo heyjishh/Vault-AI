@@ -48,6 +48,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 MODEL_NAME = os.environ.get("EMBED_MODEL", "BAAI/bge-m3")
+# Pinned HF revision (chunk/embed-first contract, 2026-12-03):
+# identical to phasec contracts::EMBED_MODEL_REVISION and
+# shard_runner.EMBED_REVISION. EMBED_MODEL_REVISION overrides for
+# benches only.
+MODEL_REVISION = os.environ.get(
+    "EMBED_MODEL_REVISION", "5617a9f61b028005a4858fdac845db406aefb181"
+)
 HOST = os.environ.get("EMBED_HOST", "127.0.0.1")
 PORT = int(os.environ.get("EMBED_PORT", "8083"))
 BACKEND = os.environ.get("EMBED_BACKEND", "pytorch").strip().lower()
@@ -119,9 +126,18 @@ class PyTorchEncoder:
         from sentence_transformers import SentenceTransformer
 
         print(f"loading embedding model {MODEL_NAME} (pytorch) ...", flush=True)
+        # Pinned revision + EMBED_MAX_LENGTH truncation, matching
+        # the ONNX paths and the Phase C embed fleet
+        # (shard_runner.STEncoder): stored corpus vectors and
+        # query-time vectors must come from the identical encoder
+        # configuration. Production chunks tokenize well below
+        # 1024, so this changes nothing for current traffic — it
+        # removes the >1024-token tail where the paths diverged.
         self.model = SentenceTransformer(
-            MODEL_NAME, model_kwargs={"torch_dtype": "float16"}
+            MODEL_NAME, revision=MODEL_REVISION,
+            model_kwargs={"torch_dtype": "float16"}
         )
+        self.model.max_seq_length = MAX_LENGTH
         if os.environ.get("EMBED_COMPILE") == "1":
             import torch
 
@@ -175,10 +191,11 @@ def _export_onnx(path, dtype):
     print(f"exporting {MODEL_NAME} to ONNX ({dtype}) at {path} ...", flush=True)
     t0 = time.time()
     base = AutoModel.from_pretrained(
-        MODEL_NAME, torch_dtype=dtype, low_cpu_mem_usage=True
+        MODEL_NAME, revision=MODEL_REVISION, torch_dtype=dtype,
+        low_cpu_mem_usage=True
     )
     base.eval()
-    tok = AutoTokenizer.from_pretrained(MODEL_NAME)
+    tok = AutoTokenizer.from_pretrained(MODEL_NAME, revision=MODEL_REVISION)
     # Two unequal-length texts: the traced graph must include the
     # padded-batch path (transformers' masking code branches on
     # padding presence; a single unpadded warmup would trace the
@@ -322,7 +339,8 @@ class OnnxEncoder:
 
         self.name = backend
         graph = ensure_onnx_graph(backend)
-        self.tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            MODEL_NAME, revision=MODEL_REVISION)
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
