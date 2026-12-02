@@ -40,28 +40,50 @@ if [ "$MODE" = "extract" ] && [ "$GPU_COUNT" -lt 4 ]; then
   echo "ERROR: extract mode needs 4 GPUs (TP=4), found $GPU_COUNT" >&2
   exit 1
 fi
+if [ "$GPU_COUNT" -lt 1 ]; then
+  echo "ERROR: mode=$MODE needs a GPU, found $GPU_COUNT" >&2
+  exit 1
+fi
 
 # venv (create once; pip installs below are idempotent).
+# --system-site-packages: the DLAMI ships torch/CUDA; inheriting it
+# keeps OCR/embed setup minutes shorter than a pip torch download.
 if [ ! -x /opt/phasec/venv/bin/python ]; then
-  python3 -m venv /opt/phasec/venv
+  python3 -m venv --system-site-packages /opt/phasec/venv
 fi
 # shellcheck disable=SC1091
 . /opt/phasec/venv/bin/activate
 pip install -q --upgrade pip
-# vllm pulls torch; sentence-transformers for embed mode; boto3 for S3.
-pip install -q "vllm>=0.11,<0.13" "sentence-transformers>=2.7,<4" "boto3>=1.34" "huggingface_hub[cli]>=0.24"
+pip install -q "boto3>=1.34" "huggingface_hub[cli]>=0.24"
+if [ "$MODE" = "extract" ]; then
+  # vllm pulls torch; sentence-transformers rides along for co-pack.
+  pip install -q "vllm>=0.11,<0.13" "sentence-transformers>=2.7,<4"
+elif [ "$MODE" = "embed" ] || [ "$MODE" = "fleet" ]; then
+  pip install -q "sentence-transformers>=2.7,<4"
+fi
 hb
 
-if [ "$MODE" = "ocr" ]; then
-  # OCR stage: Surya (GPU) + Tesseract triage + PyMuPDF rendering.
+if [ "$MODE" = "ocr" ] || [ "$MODE" = "fleet" ]; then
+  # OCR stage: Surya (GPU) + PyMuPDF rendering + poppler tools.
   # Surya 0.22 needs a llama.cpp backend (LLAMA_CPP_BINARY); the DLAMI
   # may not ship llama-server — fail loud here rather than OCR-empty.
+  # SURYA_ONLY=1 (chunk/embed-first default, JISHAN standing
+  # decision): Tesseract triage is NOT adopted, so tesseract is
+  # installed only when SURYA_ONLY=0.
   pip install -q "surya-ocr>=0.14" "PyMuPDF>=1.24" "Pillow>=10"
-  if ! command -v tesseract >/dev/null 2>&1; then
-    apt-get update -qq && apt-get install -y -qq tesseract-ocr
+  APT_PKGS="poppler-utils"
+  if [ "${SURYA_ONLY:-1}" != "1" ]; then
+    APT_PKGS="$APT_PKGS tesseract-ocr"
+  fi
+  if ! command -v pdftoppm >/dev/null 2>&1 || { [ "${SURYA_ONLY:-1}" != "1" ] && ! command -v tesseract >/dev/null 2>&1; }; then
+    apt-get update -qq && apt-get install -y -qq $APT_PKGS
   fi
   command -v surya_ocr >/dev/null 2>&1 || { echo "ERROR: surya_ocr not on PATH" >&2; exit 1; }
-  command -v tesseract >/dev/null 2>&1 || { echo "ERROR: tesseract not on PATH" >&2; exit 1; }
+  command -v pdftoppm >/dev/null 2>&1 || { echo "ERROR: pdftoppm (poppler-utils) not on PATH" >&2; exit 1; }
+  if [ "${SURYA_ONLY:-1}" != "1" ]; then
+    command -v tesseract >/dev/null 2>&1 || { echo "ERROR: tesseract not on PATH" >&2; exit 1; }
+  fi
+  python -c "import torch; assert torch.cuda.is_available(), 'torch CUDA unavailable'; print('torch', torch.__version__, 'cuda ok')" || { echo "ERROR: torch/CUDA not usable" >&2; exit 1; }
   # Pre-warm Surya weights on a 1x1 image (downloads models once).
   python - <<'PY'
 from PIL import Image
@@ -106,8 +128,9 @@ if [ "$MODE" = "extract" ]; then
   fi
   test -f "$MODEL_DIR/config.json"
   hb
-elif [ "$MODE" = "embed" ]; then
-  # Embed mode: pre-warm the bge-m3 cache so the runner starts fast.
+elif [ "$MODE" = "embed" ] || [ "$MODE" = "fleet" ]; then
+  # Embed mode / fleet co-pack: pre-warm the bge-m3 cache so the
+  # runner starts fast when an embed shard is claimed.
   python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('$EMBED_MODEL', model_kwargs={'torch_dtype': 'float16'})"
   hb
 fi
@@ -115,7 +138,7 @@ fi
 python - <<'PY'
 import json, platform
 versions = {"python": platform.python_version()}
-for mod in ("vllm", "sentence_transformers", "boto3", "torch"):
+for mod in ("vllm", "sentence_transformers", "boto3", "torch", "surya", "fitz"):
     try:
         versions[mod] = __import__(mod).__version__
     except Exception as exc:  # record, don't hide
