@@ -695,23 +695,34 @@ class AwsBackend:
             client = self.ec2_by_region.get(region)
             if client is None:
                 continue
+            per_itype = []
             for itype in itypes:
                 ceiling = guard.PRICE_CEILINGS.get(itype)
                 if ceiling is None:
                     continue
                 _, _, per_az = cheapest_az_price(client, itype)
-                for az, price in sorted(per_az.items(),
-                                        key=lambda kv: kv[1]):
-                    if price <= ceiling:
-                        out.append((region, itype, az, price))
+                cands = [(region, itype, az, price)
+                         for az, price in sorted(per_az.items(),
+                                                 key=lambda kv: kv[1])
+                         if price <= ceiling]
                 # Last resort per itype: let EC2 pick the AZ (AWS
                 # capacity errors sometimes clear when no AZ is
                 # pinned). Priced at the max AZ price for guard
                 # conservatism; the realized AZ/price come from
                 # the launch response.
                 if per_az and max(per_az.values()) <= ceiling:
-                    out.append((region, itype, None,
-                                max(per_az.values())))
+                    cands.append((region, itype, None,
+                                  max(per_az.values())))
+                per_itype.append(cands)
+            # Round-robin across itype tiers: best AZ of every
+            # itype before second AZs, so a dry primary itype
+            # reaches g6/g5 fallbacks in the first minute of the
+            # hunt instead of after every g4dn AZ/any-AZ attempt.
+            depth = max((len(c) for c in per_itype), default=0)
+            for i in range(depth):
+                for cands in per_itype:
+                    if i < len(cands):
+                        out.append(cands[i])
         return out
 
     def _launch_in(self, shard, region, az, price, itype=None):
@@ -817,12 +828,16 @@ class AwsBackend:
         for i in live:
             if i["tags"].get("phasec:worker") == "1":
                 workers_per_az[i["az"]] = workers_per_az.get(i["az"], 0) + 1
-        # Stable sort by (tier order, workers in AZ): tier order is
-        # the candidate list order's (region, itype) grouping.
-        tier = {}
-        for idx, (region, itype, _, _) in enumerate(candidates):
-            tier.setdefault((region, itype), idx)
-        candidates.sort(key=lambda c: (tier[(c[0], c[1])],
+        # Preserve the round-robin hunt order (best AZ of every
+        # itype first); within one round prefer AZs holding fewer
+        # workers so the fleet spreads across AZs.
+        rank = {}
+        seen = {}
+        for region, itype, az, price in candidates:
+            key = (region, itype)
+            rank[(region, itype, az)] = seen.get(key, 0)
+            seen[key] = seen.get(key, 0) + 1
+        candidates.sort(key=lambda c: (rank[(c[0], c[1], c[2])],
                                        workers_per_az.get(c[2], 0),
                                        c[3]))
         # A fallback itype with more vCPUs must still fit the mode
@@ -1928,6 +1943,21 @@ class FleetSupervisor:
         live_workers = {i["instance_id"]: i for i in live
                         if i["tags"].get("phasec:worker") == "1"
                         and i["tags"].get("phasec:mode") == cfg.mode}
+        # Adopt live workers this supervisor did not launch (e.g.
+        # after a supervisor restart) so their spend/claims are
+        # still reconciled when they die.
+        for iid, inst in live_workers.items():
+            if iid not in self.known_workers:
+                _, _, per_az = cheapest_az_price(
+                    self.backend._client(inst["region"]), inst["itype"])
+                self.known_workers[iid] = Handle(
+                    instance_id=iid, az=inst["az"],
+                    price=per_az.get(inst["az"], 0.0),
+                    launch_dt=inst["launch_dt"]
+                    or datetime.now(timezone.utc),
+                    region=inst["region"], itype=inst["itype"])
+                print(f"[fleet] adopted live worker {iid} "
+                      f"{inst['itype']} {inst['az']}", flush=True)
         for iid, handle in list(self.known_workers.items()):
             if iid not in live_workers:
                 self.reconcile_dead_worker(handle)
@@ -2446,22 +2476,24 @@ def main(argv=None):
     else:
         import boto3  # lazy: AWS path only
 
-        s3 = boto3.client("s3", region_name=cfg.region)
+        # Tight timeouts: a flaky egress proxy must not stall a
+        # supervisor cycle for minutes (observed 2026-12-03).
+        try:
+            from botocore.config import Config as BotoConfig
+
+            aws_cfg = BotoConfig(connect_timeout=5, read_timeout=30,
+                                 retries={"max_attempts": 2,
+                                          "mode": "standard"})
+        except Exception:
+            aws_cfg = None
+        s3 = boto3.client("s3", region_name=cfg.region, config=aws_cfg)
         ledger = guard.default_ledger(cfg.ledger_file, s3_client=s3,
                                       bucket=cfg.bucket, region=cfg.region)
         if cfg.backend == "bedrock":
             bedrock = boto3.client("bedrock", region_name=cfg.region)
             backend = BedrockBackend(cfg, bedrock, s3)
         else:
-            # Few retries: capacity errors should surface fast so
-            # the hunt moves to the next AZ/itype candidate.
-            try:
-                from botocore.config import Config as BotoConfig
-
-                ec2_cfg = BotoConfig(retries={"max_attempts": 2,
-                                              "mode": "standard"})
-            except Exception:
-                ec2_cfg = None
+            ec2_cfg = aws_cfg
             ec2 = boto3.client("ec2", region_name=cfg.region,
                                config=ec2_cfg)
             ec2_by_region = {r: boto3.client("ec2", region_name=r,
