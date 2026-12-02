@@ -121,14 +121,29 @@ impl S3Source {
 
     /// Download one object fully into memory.
     pub async fn download(&self, key: &str) -> Result<Vec<u8>> {
-        let resp = self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(|e| Error::Upstream(format!("s3 get failed for {key}: {e}")))?;
+        self.download_opt(key)
+            .await?
+            .ok_or_else(|| Error::Upstream(format!("s3 get failed for {key}: NoSuchKey")))
+    }
+
+    /// Download one object, returning None when the key does not
+    /// exist. Not-found is detected via the SDK service error
+    /// (its Display is a generic "service error" that does not
+    /// carry the NoSuchKey code as text).
+    pub async fn download_opt(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let resp = match self.client.get_object().bucket(&self.bucket).key(key).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let not_found = e
+                    .as_service_error()
+                    .map(|se| se.is_no_such_key())
+                    .unwrap_or(false);
+                if not_found {
+                    return Ok(None);
+                }
+                return Err(Error::Upstream(format!("s3 get failed for {key}: {e}")));
+            }
+        };
         let bytes = resp
             .body
             .collect()
@@ -136,7 +151,7 @@ impl S3Source {
             .map_err(|e| Error::Upstream(format!("s3 body read failed: {e}")))?
             .into_bytes()
             .to_vec();
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 }
 

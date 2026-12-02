@@ -165,20 +165,9 @@ impl S3Store {
 #[async_trait]
 impl PhasecStore for S3Store {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        // S3Source::download errors on a missing key; distinguish
-        // not-found via list is wasteful, so treat the upstream
-        // error string for NoSuchKey as absence.
-        match self.source.download(key).await {
-            Ok(b) => Ok(Some(b)),
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("NoSuchKey") || msg.contains("404") {
-                    Ok(None)
-                } else {
-                    Err(e.into())
-                }
-            }
-        }
+        // download_opt detects NoSuchKey via the SDK service
+        // error; a missing key is absence, not failure.
+        Ok(self.source.download_opt(key).await?)
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
