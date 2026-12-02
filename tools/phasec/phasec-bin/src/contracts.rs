@@ -883,17 +883,31 @@ pub fn parse_key_metadata(family: Family, key: &str) -> KeyMetadata {
 
     match family {
         Family::SC => {
-            // Kanoon: <Appellant>_vs_<Respondent>_on_<d>_<Month>_<yyyy>
-            let lower = stem.to_ascii_lowercase();
-            let (party_part, date_part) = match lower.rfind("_on_") {
-                Some(pos) => (&stem[..pos], Some(&stem[pos + 4..])),
-                None => (stem, None),
+            // SC key shapes in the bucket:
+            //  a) Kanoon: <Appellant>_vs_<Respondent>_on_<d>_<Month>_<yyyy>
+            //  b) SCR date-first: <yyyy-mm-dd>_<Appellant>_v_<Respondent>_<yyyy>_INSC_<n>
+            //  c) SCR stem: <yyyy>_<vol>_<pages>_<yyyy>_<yyyy-mm-dd>_<yyyy>_INSC_0
+            //  d) INSC: <yyyy-mm-dd>_<yyyy>_INSC_<n>__<shortid>
+            // SCR-derived dates are year-precision padded to Jan 1
+            // (every sampled SCR key carries <year>-01-01): a
+            // Jan-1 token matching the key's year segment is a
+            // placeholder, not an order date — report null.
+            let year_seg = segments.get(1).copied().unwrap_or("");
+            let real_date = |tok: &str| -> Option<String> {
+                let d = parse_iso_date(tok)?;
+                if d == format!("{year_seg}-01-01") {
+                    None
+                } else {
+                    Some(d)
+                }
             };
-            let (app, resp) = split_parties(party_part);
-            meta.appellant = app;
-            meta.respondent = resp;
-            if let Some(dp) = date_part {
-                let toks: Vec<&str> = dp.split('_').collect();
+            let lower = stem.to_ascii_lowercase();
+            if let Some(pos) = lower.rfind("_on_") {
+                // (a) Kanoon.
+                let (app, resp) = split_parties(&stem[..pos]);
+                meta.appellant = app;
+                meta.respondent = resp;
+                let toks: Vec<&str> = stem[pos + 4..].split('_').collect();
                 if toks.len() >= 3 {
                     if let (Ok(d), Some(m), Ok(y)) = (
                         toks[0].parse::<u32>(),
@@ -902,6 +916,52 @@ pub fn parse_key_metadata(family: Family, key: &str) -> KeyMetadata {
                     ) {
                         if (1..=31).contains(&d) && (1900..=2100).contains(&y) {
                             meta.order_date = Some(format!("{y:04}-{m:02}-{d:02}"));
+                        }
+                    }
+                }
+            } else {
+                // (b)/(d): leading ISO date token, then parties.
+                let mut rest = stem;
+                if stem.len() > 11 && stem.as_bytes().get(10) == Some(&b'_') {
+                    if let Some(d) = real_date(&stem[..10]) {
+                        meta.order_date = Some(d);
+                    }
+                    if parse_iso_date(&stem[..10]).is_some() {
+                        rest = &stem[11..];
+                    }
+                }
+                // Strip trailing _<yyyy>_INSC_<n> citation.
+                if let Some(pos) = rest.to_ascii_lowercase().rfind("_insc_") {
+                    let tail = &rest[pos + 6..];
+                    if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                        // Also drop the _<yyyy> before _INSC_.
+                        let before = &rest[..pos];
+                        rest = match before.rfind('_') {
+                            Some(u) if before[u + 1..].len() == 4
+                                && before[u + 1..].chars().all(|c| c.is_ascii_digit()) =>
+                            {
+                                &before[..u]
+                            }
+                            _ => before,
+                        };
+                    }
+                }
+                // Parties split on _vs_ or SC-style _v_.
+                let rest_lower = rest.to_ascii_lowercase();
+                let split_at = rest_lower
+                    .find("_vs_")
+                    .map(|p| (p, 4))
+                    .or_else(|| rest_lower.find("_v_").map(|p| (p, 3)));
+                if let Some((pos, sep_len)) = split_at {
+                    meta.appellant = clean_key_part(&rest[..pos]);
+                    meta.respondent = clean_key_part(&rest[pos + sep_len..]);
+                }
+                // (c): embedded ISO token (SCR stem) as last resort.
+                if meta.order_date.is_none() {
+                    for tok in stem.split('_') {
+                        if let Some(d) = real_date(tok) {
+                            meta.order_date = Some(d);
+                            break;
                         }
                     }
                 }
@@ -1454,6 +1514,44 @@ mod tests {
         assert_eq!(s.respondent, None);
         assert_eq!(s.order_date, None);
         assert_eq!(s.case_no, None);
+    }
+
+    #[test]
+    fn key_metadata_sc_scr_and_insc_shapes() {
+        // SCR date-first with _v_ parties; Jan-1 = year-precision
+        // placeholder -> order_date null, parties still parse.
+        let m = parse_key_metadata(
+            Family::SC,
+            "SC/1950/1950-01-01_SHETH_MANEKLAL_MANSUKHBHAI_v_MESSRS._HORMUSJI_JAMSHEDJI_GINWALLA_1950_INSC_0.pdf",
+        );
+        assert_eq!(m.order_date, None);
+        assert_eq!(m.appellant.as_deref(), Some("SHETH MANEKLAL MANSUKHBHAI"));
+        assert_eq!(
+            m.respondent.as_deref(),
+            Some("MESSRS. HORMUSJI JAMSHEDJI GINWALLA")
+        );
+        // SCR stem: no parties, placeholder date -> all null.
+        let s = parse_key_metadata(
+            Family::SC,
+            "SC/2024/2024_10_108_125_2024_2024-01-01_2024_INSC_0.pdf",
+        );
+        assert_eq!(s.appellant, None);
+        assert_eq!(s.order_date, None);
+        assert_eq!(s.case_no, None);
+        // INSC with a real date.
+        let i = parse_key_metadata(Family::SC, "SC/2026/2026-10-07_2026_INSC_1092__a23ec95c.pdf");
+        assert_eq!(i.order_date.as_deref(), Some("2026-10-07"));
+        assert_eq!(i.appellant, None);
+        assert_eq!(i.case_no, None);
+        // Fleet __ rename inside SC bucket: real date + parties.
+        let f = parse_key_metadata(
+            Family::SC,
+            "SC/2005/2005_1_1100_1111__GOVINDARAJU_vs_MARIAMMAN__2005-02-04__cd1c4b24.pdf",
+        );
+        assert_eq!(f.order_date.as_deref(), Some("2005-02-04"));
+        assert_eq!(f.appellant.as_deref(), Some("GOVINDARAJU"));
+        assert_eq!(f.respondent.as_deref(), Some("MARIAMMAN"));
+        assert_eq!(f.case_no.as_deref(), Some("2005 1 1100 1111"));
     }
 
     #[test]
