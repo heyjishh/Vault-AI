@@ -38,13 +38,19 @@ a box with none of them installed.
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
+import html
 import json
 import math
 import os
 import random
+import re
+import shutil
 import signal
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -542,6 +548,215 @@ class STEncoder:
         return [[float(x) for x in v] for v in vecs]
 
 
+# ---------------------------------------------------------------------------
+# OCR engines (mode=ocr)
+# ---------------------------------------------------------------------------
+
+# Tesseract triage thresholds measured in Phase B (gates ocr-bench):
+# a page passing triage needs no Surya GPU time. Measured share
+# 53.8% at Jaccard 0.902 vs Surya on passing pages (n=21).
+TRIAGE_MIN_MEAN_CONF = 85.0
+TRIAGE_MIN_CHARS = 200
+# Surya batching from the Phase B bench: batch 16 pages, 8 slots.
+SURYA_BATCH_PAGES = 16
+
+
+def _surya_block_text(block):
+    raw = block.get("html") or block.get("text") or ""
+    return html.unescape(re.sub(r"<[^>]+>", "", raw)).strip()
+
+
+def surya_extract_text(data):
+    """Port of tools/ocr/surya_sidecar.py extract_text (both schemas)."""
+    chunks = []
+    for value in data.values():
+        pages = value if isinstance(value, list) else [value]
+        for page in pages:
+            if not isinstance(page, dict):
+                continue
+            if page.get("blocks"):
+                for block in page["blocks"]:
+                    t = _surya_block_text(block)
+                    if t:
+                        chunks.append(t)
+            elif page.get("text_lines"):
+                for line in page["text_lines"]:
+                    t = (line.get("text") or "").strip()
+                    if t:
+                        chunks.append(t)
+    return "\n".join(chunks)
+
+
+def tesseract_triage(tsv_text):
+    """Parse tesseract TSV -> (passes, text, mean_conf, chars).
+
+    Pass rule (Phase B measured): mean word confidence >= 85 and
+    >= 200 chars of recognized text.
+    """
+    lines = tsv_text.splitlines()
+    if len(lines) < 2:
+        return False, "", 0.0, 0
+    header = lines[0].split("\t")
+    try:
+        conf_i = header.index("conf")
+        text_i = header.index("text")
+    except ValueError:
+        return False, "", 0.0, 0
+    words, confs = [], []
+    for line in lines[1:]:
+        parts = line.split("\t")
+        if len(parts) <= max(conf_i, text_i):
+            continue
+        word = parts[text_i].strip()
+        if not word:
+            continue
+        try:
+            conf = float(parts[conf_i])
+        except ValueError:
+            continue
+        if conf < 0:
+            continue
+        words.append(word)
+        confs.append(conf)
+    text = " ".join(words)
+    mean_conf = sum(confs) / len(confs) if confs else 0.0
+    passes = mean_conf >= TRIAGE_MIN_MEAN_CONF and len(text) >= TRIAGE_MIN_CHARS
+    return passes, text, mean_conf, len(text)
+
+
+class SuryaOcrEngine:
+    """Surya (GPU) + Tesseract triage OCR over PDF/image bytes.
+
+    fetch_bytes(source_uri) -> bytes is injected (S3 or local).
+    ocr_doc(source_uri, data) -> {text, pages, engine,
+    pages_tesseract, pages_surya} or raises OcrSkip for docs that
+    cannot be OCRed (encrypted, unsupported type) — those stay
+    queued and are counted, never silently dropped.
+    """
+
+    def __init__(self, fetch_bytes, render_dpi=200):
+        self.fetch_bytes = fetch_bytes
+        self.render_dpi = render_dpi
+
+    def _render_pages(self, source_uri, data, workdir):
+        """Return list of PNG paths (one per page)."""
+        lower = source_uri.lower()
+        if lower.endswith((".png", ".jpg", ".jpeg")):
+            p = os.path.join(workdir, "page-0000.png")
+            with open(p, "wb") as f:
+                f.write(data)
+            return [p]
+        if not lower.endswith(".pdf"):
+            raise OcrSkip(f"unsupported OCR source type: {source_uri}")
+        import fitz  # PyMuPDF, lazy
+
+        doc = fitz.open(stream=data, filetype="pdf")
+        if doc.needs_pass:
+            raise OcrSkip("encrypted_pdf_no_password")
+        paths = []
+        zoom = self.render_dpi / 72.0
+        for i, page in enumerate(doc):
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+            p = os.path.join(workdir, f"page-{i:04d}.png")
+            pix.save(p)
+            paths.append(p)
+        return paths
+
+    def _tesseract_page(self, png_path):
+        proc = subprocess.run(
+            ["tesseract", png_path, "stdout", "--psm", "6", "tsv"],
+            capture_output=True, text=True, timeout=300)
+        if proc.returncode != 0:
+            return False, "", 0.0, 0
+        return tesseract_triage(proc.stdout)
+
+    def _surya_pages(self, png_paths, workdir):
+        """Run surya_ocr over a directory of pages; {path: text}."""
+        out = {}
+        for i in range(0, len(png_paths), SURYA_BATCH_PAGES):
+            batch = png_paths[i:i + SURYA_BATCH_PAGES]
+            batch_dir = os.path.join(workdir, f"surya-batch-{i}")
+            os.makedirs(batch_dir, exist_ok=True)
+            names = {}
+            for j, p in enumerate(batch):
+                name = f"p{j:03d}.png"
+                shutil.copyfile(p, os.path.join(batch_dir, name))
+                names[name] = p
+            outdir = os.path.join(batch_dir, "out")
+            proc = subprocess.run(
+                ["surya_ocr", batch_dir, "--output_dir", outdir],
+                capture_output=True, text=True, timeout=3600)
+            if proc.returncode != 0:
+                raise FatalEngineError(
+                    f"surya_ocr failed: {proc.stderr[-1000:]}")
+            candidates = glob.glob(os.path.join(outdir, "**", "results.json"),
+                                   recursive=True)
+            if not candidates:
+                raise FatalEngineError("surya_ocr produced no results.json")
+            data = json.loads(open(candidates[0]).read())
+            # results.json keys are image names (with/without ext/dir).
+            by_stem = {}
+            for key, value in data.items():
+                stem = os.path.splitext(os.path.basename(key))[0]
+                by_stem[stem] = surya_extract_text({key: value})
+            for name, orig in names.items():
+                stem = os.path.splitext(name)[0]
+                out[orig] = by_stem.get(stem, "")
+        return out
+
+    def ocr_doc(self, source_uri):
+        data = self.fetch_bytes(source_uri)
+        with tempfile.TemporaryDirectory(prefix="phasec-ocr-") as td:
+            pages = self._render_pages(source_uri, data, td)
+            texts = {}
+            need_surya = []
+            n_tess = 0
+            for p in pages:
+                passes, text, _conf, _chars = self._tesseract_page(p)
+                if passes:
+                    texts[p] = text
+                    n_tess += 1
+                else:
+                    need_surya.append(p)
+            if need_surya:
+                texts.update(self._surya_pages(need_surya, td))
+            ordered = [texts.get(p, "") for p in pages]
+            n_surya = len(need_surya)
+            engine = ("tesseract" if n_surya == 0
+                      else "surya" if n_tess == 0 else "mixed")
+            return {
+                "text": "\n\n".join(t for t in ordered if t.strip()),
+                "pages": len(pages),
+                "engine": engine,
+                "pages_tesseract": n_tess,
+                "pages_surya": n_surya,
+            }
+
+
+class OcrSkip(Exception):
+    """Doc cannot be OCRed (encrypted/unsupported); stays queued."""
+
+
+class StubOcrEngine:
+    """Deterministic fake OCR for dry-runs/tests."""
+
+    def __init__(self, skip_doc_ids=()):
+        self.skip_doc_ids = set(skip_doc_ids)
+
+    def ocr_doc(self, source_uri):
+        doc_id = source_uri.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        if doc_id in self.skip_doc_ids:
+            raise OcrSkip("stub skip")
+        return {
+            "text": (f"Stub OCR text for {doc_id}. The appeal is allowed. "
+                     f"Section 34 of the Act applies to this matter."),
+            "pages": 2,
+            "engine": "stub",
+            "pages_tesseract": 1,
+            "pages_surya": 1,
+        }
+
+
 class StubEncoder:
     """Deterministic 1024-dim fake embeddings (hash-seeded, normalized)."""
 
@@ -572,6 +787,7 @@ def _now_iso():
 
 class ShardRunner:
     def __init__(self, store, mode, generator=None, encoder=None,
+                 ocr_engine=None,
                  batch_records=1000, group=5, watcher=None,
                  stub_interrupt_after_batches=None,
                  stub_hang_after_batches=None, stub_batch_delay_s=0.0):
@@ -579,6 +795,7 @@ class ShardRunner:
         self.mode = mode
         self.generator = generator
         self.encoder = encoder
+        self.ocr_engine = ocr_engine
         self.batch_records = batch_records
         self.group = group
         self.watcher = watcher or SpotWatcher()
@@ -627,6 +844,13 @@ class ShardRunner:
         if self.mode == "embed":
             payload["texts_per_s"] = round(self.stats["records_done"] / wall, 2)
             payload["dim"] = EMBED_DIM
+        if self.mode == "ocr":
+            payload["pages_total"] = self.stats.get("pages_total", 0)
+            payload["pages_tesseract"] = self.stats.get("pages_tesseract", 0)
+            payload["pages_surya"] = self.stats.get("pages_surya", 0)
+            payload["docs_skipped"] = self.stats.get("docs_skipped", 0)
+            payload["pages_per_s"] = round(
+                self.stats.get("pages_total", 0) / wall, 3)
         write_json(self.store, "DONE.json", payload)
         return payload
 
@@ -838,6 +1062,80 @@ class ShardRunner:
                          "embedding": [float(x) for x in vec]})
         return rows
 
+    # -- ocr -----------------------------------------------------------------
+
+    def run_ocr(self):
+        queue = read_jsonl(self.store, "ocr_queue.jsonl")
+        if queue is None:
+            raise FatalEngineError("ocr_queue.jsonl not found in shard prefix")
+        done = load_done_ids(self.store, "ocr_texts", "doc_id")
+        pending = [r for r in queue if r["doc_id"] not in done]
+        self.stats["records_total"] = len(queue)
+        self.stats["records_done"] = len(queue) - len(pending)
+        self.stats["pages_total"] = 0
+        self.stats["pages_tesseract"] = 0
+        self.stats["pages_surya"] = 0
+        self.stats["docs_skipped"] = 0
+        batches = list(self._batches(pending))
+        self.stats["batches_total"] = len(batches)
+        print(f"ocr: {len(queue)} queued docs, {len(done)} already done, "
+              f"{len(pending)} pending in {len(batches)} batches", flush=True)
+        self.write_heartbeat(-1)
+        self.write_progress()
+        part_idx = next_part_index(self.store, "ocr_texts")
+        for batch_idx, batch in enumerate(batches):
+            rows = []
+            failures = 0
+            for rec in batch:
+                try:
+                    res = self.ocr_engine.ocr_doc(rec["source_uri"])
+                except OcrSkip as exc:
+                    # Encrypted/unsupported: stays queued for operator
+                    # handling; counted, never silently dropped.
+                    self.stats["docs_skipped"] += 1
+                    print(f"[ocr] skip {rec['doc_id']}: {exc}", flush=True)
+                    continue
+                except FatalEngineError:
+                    raise
+                except Exception as exc:
+                    failures += 1
+                    print(f"[ocr] doc {rec['doc_id']} failed: {exc}; "
+                          f"stays pending", flush=True)
+                    continue
+                rows.append({
+                    "doc_id": rec["doc_id"],
+                    "text": res["text"],
+                    "pages": res["pages"],
+                    "engine": res["engine"],
+                })
+                self.stats["pages_total"] += res["pages"]
+                self.stats["pages_tesseract"] += res.get("pages_tesseract", 0)
+                self.stats["pages_surya"] += res.get("pages_surya", 0)
+            if failures == len(batch) and not rows:
+                raise FatalEngineError(
+                    f"all {len(batch)} OCR docs in batch {batch_idx} "
+                    f"failed; engine presumed dead, batch left pending")
+            if failures:
+                self.stats["errors"] += failures
+            if rows:
+                write_jsonl(self.store, part_name("ocr_texts", part_idx), rows)
+                part_idx += 1
+            self.stats["records_done"] += len(rows)
+            rc = self._after_batch(batch_idx)
+            if rc is not None:
+                return rc
+        # Merged file for `phasec build-records --ocr-texts`
+        # (dedupe by doc_id; parts should not overlap).
+        by_doc = {}
+        for name in part_names(self.store, "ocr_texts"):
+            for row in read_jsonl(self.store, name) or []:
+                by_doc[row["doc_id"]] = row
+        write_jsonl(self.store, "ocr_texts.jsonl",
+                    [by_doc[k] for k in sorted(by_doc)])
+        self.write_done()
+        print(f"ocr DONE: {self.stats}", flush=True)
+        return EXIT_DONE
+
     # -- entry ---------------------------------------------------------------
 
     def run(self):
@@ -845,6 +1143,8 @@ class ShardRunner:
             return self.run_extract()
         if self.mode == "embed":
             return self.run_embed()
+        if self.mode == "ocr":
+            return self.run_ocr()
         raise FatalEngineError(f"unknown mode {self.mode!r}")
 
 
@@ -890,7 +1190,10 @@ def main(argv=None):
                     help="local shard directory (filesystem mode)")
     ap.add_argument("--bucket", default=BUCKET)
     ap.add_argument("--region", default="ap-south-1")
-    ap.add_argument("--mode", required=True, choices=["extract", "embed"])
+    ap.add_argument("--mode", required=True, choices=["extract", "embed", "ocr"])
+    ap.add_argument("--doc-root", default=None,
+                    help="ocr local mode: directory holding source docs "
+                         "(source_uri key -> path under this root)")
     ap.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
     ap.add_argument("--tp", type=int, default=4)
     ap.add_argument("--max-tokens", type=int, default=4096)
@@ -921,6 +1224,9 @@ def main(argv=None):
     if args.batch_records < 1:
         print("--batch-records must be >= 1", file=sys.stderr)
         return EXIT_USAGE
+    if args.mode == "ocr" and args.batch_records == 1000:
+        # OCR docs average ~17 pages; checkpoint every 20 docs.
+        args.batch_records = 20
     if args.max_tokens != 4096:
         print(f"WARNING: --max-tokens {args.max_tokens} != gates MAX_TOKENS "
               f"4096; outputs will not be gate-comparable", flush=True)
@@ -941,9 +1247,32 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, _signal_handler)
     signal.signal(signal.SIGINT, _signal_handler)
 
-    generator = encoder = None
+    generator = encoder = ocr_engine = None
     try:
-        if args.mode == "extract":
+        if args.mode == "ocr":
+            if args.stub:
+                ocr_engine = StubOcrEngine()
+            else:
+                if args.local:
+                    doc_root = Path(args.doc_root or args.local)
+
+                    def fetch_local(source_uri):
+                        key = source_uri.split("://", 1)[-1].split("/", 1)[-1]
+                        return (doc_root / key).read_bytes()
+
+                    ocr_engine = SuryaOcrEngine(fetch_local)
+                else:
+                    import boto3  # lazy
+
+                    s3 = boto3.client("s3", region_name=args.region)
+
+                    def fetch_s3(source_uri):
+                        rest = source_uri[len("s3://"):]
+                        b, _, key = rest.partition("/")
+                        return s3.get_object(Bucket=b, Key=key)["Body"].read()
+
+                    ocr_engine = SuryaOcrEngine(fetch_s3)
+        elif args.mode == "extract":
             if args.stub:
                 generator = StubGenerator(
                     group=args.group,
@@ -966,6 +1295,7 @@ def main(argv=None):
                                       batch_size=args.embed_batch))
         runner = ShardRunner(
             store, args.mode, generator=generator, encoder=encoder,
+            ocr_engine=ocr_engine,
             batch_records=args.batch_records, group=args.group,
             watcher=watcher,
             stub_interrupt_after_batches=args.stub_interrupt_after_batches,

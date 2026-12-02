@@ -156,6 +156,13 @@ pub fn may_launch_shard(
             HALT_FRACTION * 100.0,
         ));
     }
+    let all_in = all_in_spend(ledger);
+    if all_in >= ALL_IN_CAP_USD * HALT_FRACTION {
+        return LaunchDecision::Halt(format!(
+            "all-in spend ${all_in:.2} >= {:.0}% of all-in cap ${ALL_IN_CAP_USD:.0}",
+            HALT_FRACTION * 100.0,
+        ));
+    }
     let envelope = family.envelope_usd();
     let fam_spent = spend(ledger, Some(family));
     if fam_spent >= envelope {
@@ -167,13 +174,22 @@ pub fn may_launch_shard(
     LaunchDecision::Allow
 }
 
-/// Cumulative spend from ledger rows: every row with cost_usd > 0
-/// except "projection" rows (projections are forecasts, not
-/// spend). `family: None` sums all families.
+/// Cumulative INFERENCE spend from ledger rows: extract-mode rows
+/// with cost_usd > 0 except "projection" rows (projections are
+/// forecasts, not spend). Embed/OCR spend lives on the all-in cap
+/// lines ($116 / $915), never against the $6,700 inference cap or
+/// family envelopes. `family: None` sums all families.
 pub fn spend(ledger: &[LedgerRow], family: Option<Family>) -> f64 {
+    spend_mode(ledger, family, Some("extract"))
+}
+
+/// Spend for one executor mode ("extract" | "embed" | "ocr"), or
+/// all modes when `mode` is None.
+pub fn spend_mode(ledger: &[LedgerRow], family: Option<Family>, mode: Option<&str>) -> f64 {
     let total: f64 = ledger
         .iter()
         .filter(|r| r.cost_usd > 0.0 && r.event != "projection")
+        .filter(|r| mode.map(|m| r.mode == m).unwrap_or(true))
         .filter(|r| match family {
             None => true,
             Some(f) => Family::from_name(&r.family) == Some(f),
@@ -182,6 +198,13 @@ pub fn spend(ledger: &[LedgerRow], family: Option<Family>) -> f64 {
         .sum();
     // Normalize -0.0 (f64 sum identity) so reports never print -0.0%.
     if total == 0.0 { 0.0 } else { total }
+}
+
+/// All-in spend: inference + embed + OCR actuals from the ledger
+/// (buffer/gate spend are tracked by the caller via
+/// all_in_committed_usd at launch checks).
+pub fn all_in_spend(ledger: &[LedgerRow]) -> f64 {
+    spend_mode(ledger, None, None)
 }
 
 /// Records completed per the ledger (shard_complete rows carry
@@ -234,7 +257,11 @@ fn fmt_usd0(x: f64) -> String {
 pub fn burn_down(ledger: &[LedgerRow], manifests: &[ShardManifest]) -> String {
     let total_spent = spend(ledger, None);
     let halt_line = INFERENCE_CAP_USD * HALT_FRACTION;
-    let fixed = OCR_USD + EMBED_USD + BUFFER_USD;
+    // All-in actuals: ledger embed/OCR spend replaces the planning
+    // lines once real spend exists; buffer stays reserved.
+    let embed_spent = spend_mode(ledger, None, Some("embed"));
+    let ocr_spent = spend_mode(ledger, None, Some("ocr"));
+    let fixed = OCR_USD.max(ocr_spent) + EMBED_USD.max(embed_spent) + BUFFER_USD;
     let all_in_spent = total_spent + fixed;
     let mut halt_reasons: Vec<String> = Vec::new();
     if total_spent >= halt_line {
@@ -267,13 +294,18 @@ pub fn burn_down(ledger: &[LedgerRow], manifests: &[ShardManifest]) -> String {
         fmt_usd0(halt_line),
     ));
     out.push_str(&format!(
-        "- All-in: ${} / cap ${} (inference spent + fixed OCR ${} + embed ${} + buffer ${}); headroom ${}\n",
+        "- All-in: ${} / cap ${} (inference spent + OCR ${} + embed ${} + buffer ${}); headroom ${}\n",
         fmt_usd(all_in_spent),
         fmt_usd0(ALL_IN_CAP_USD),
-        fmt_usd0(OCR_USD),
-        fmt_usd0(EMBED_USD),
+        fmt_usd(OCR_USD.max(ocr_spent)),
+        fmt_usd(EMBED_USD.max(embed_spent)),
         fmt_usd0(BUFFER_USD),
         fmt_usd(ALL_IN_CAP_USD - all_in_spent),
+    ));
+    out.push_str(&format!(
+        "- Embed spend (actual): ${} · OCR spend (actual): ${}\n",
+        fmt_usd(embed_spent),
+        fmt_usd(ocr_spent),
     ));
     if halt_reasons.is_empty() {
         out.push_str("- Status: OK — launches permitted subject to price ceiling + concurrency\n");
@@ -371,6 +403,7 @@ pub fn shard_complete_row(
         family: family.name().to_string(),
         shard_id: shard_id.to_string(),
         event: "shard_complete".to_string(),
+        mode: "extract".to_string(),
         instance_id,
         itype: Some(itype.to_string()),
         az,
@@ -393,6 +426,7 @@ mod tests {
             family: family.into(),
             shard_id: "X-00001".into(),
             event: event.into(),
+            mode: "extract".into(),
             instance_id: None,
             itype: None,
             az: None,

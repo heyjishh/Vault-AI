@@ -261,12 +261,21 @@ def default_ledger(ledger_file=None, s3_client=None, bucket=BUCKET,
 # Spend accounting
 # ---------------------------------------------------------------------------
 
-def spend(ledger, family=None):
-    """Cumulative counted spend (USD), optionally for one family."""
+def spend(ledger, family=None, mode="extract"):
+    """Cumulative counted spend (USD), optionally for one family/mode.
+
+    Default mode="extract": INFERENCE spend — the only spend counted
+    against the $6,700 cap and family envelopes. Embed/OCR spend
+    lives on the all-in cap lines ($116 / $915); pass mode=None for
+    all-in totals. Rows without a mode predate mode tracking and
+    count as extract.
+    """
     fam = canonical_family(family) if family is not None else None
     total = 0.0
     for row in ledger.read_rows():
         if row.get("event") not in SPEND_EVENTS:
+            continue
+        if mode is not None and row.get("mode", "extract") != mode:
             continue
         if fam is not None and canonical_family(row.get("family")) != fam:
             continue
@@ -274,8 +283,14 @@ def spend(ledger, family=None):
     return round(total, 2)
 
 
+def all_in_spend(ledger):
+    """All-mode spend total (inference + embed + OCR actuals)."""
+    return spend(ledger, mode=None)
+
+
 def record_spend(ledger, family, shard_id, event, instance_id, itype, az,
-                 hours, price, records_done=0, price_source=None):
+                 hours, price, records_done=0, price_source=None,
+                 mode="extract"):
     """Append one spend row; returns the row. cost = hours * price.
 
     Fails loud on nonsense inputs: a real instance burn must never be
@@ -295,11 +310,14 @@ def record_spend(ledger, family, shard_id, event, instance_id, itype, az,
     price = float(price)
     if price <= 0:
         raise ValueError(f"price must be > 0, got {price}")
+    if mode not in ("extract", "embed", "ocr"):
+        raise ValueError(f"unknown spend mode {mode!r}")
     row = {
         "ts": _utcnow_iso(),
         "family": fam,
         "shard_id": shard_id,
         "event": event,
+        "mode": mode,
         "instance_id": instance_id,
         "itype": itype,
         "az": az,
@@ -373,6 +391,12 @@ def may_launch(ledger, itype, price, family, running):
     if total >= halt_line:
         return HALT, (f"HALT: cumulative ${total:,.2f} >= 90% of inference "
                       f"cap ${INFERENCE_CAP:,.0f} (halt line ${halt_line:,.2f})")
+    all_in = all_in_spend(ledger)
+    all_in_halt = ALL_IN_CAP * HALT_AT
+    if all_in >= all_in_halt:
+        return HALT, (f"HALT: all-in spend ${all_in:,.2f} >= 90% of "
+                      f"all-in cap ${ALL_IN_CAP:,.0f} "
+                      f"(halt line ${all_in_halt:,.2f})")
     env = FAMILY_ENVELOPES[fam]
     fam_spend = spend(ledger, fam)
     if fam_spend >= env:

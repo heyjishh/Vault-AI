@@ -282,9 +282,27 @@ async fn cmd_guard_report(args: &Args) -> Result<i32> {
     Ok(0)
 }
 
-async fn cmd_dry_run(_args: &Args) -> Result<i32> {
-    println!("dry-run: not yet implemented (piece B/integration wires executor dry runs); use `phasec plan --local-dir <dir>` for a local planning dry run.");
-    Ok(3)
+async fn cmd_dry_run(args: &Args) -> Result<i32> {
+    let local_dir = PathBuf::from(args.require("local-dir")?);
+    let store = LocalStore::new(local_dir);
+    let cfg = phasec::dryrun::DryRunConfig {
+        golden_path: PathBuf::from(args.get("golden").unwrap_or("tools/batch_gates/golden_records.jsonl")),
+        baseline_path: PathBuf::from(args.get("baseline").unwrap_or("tools/batch_gates/baseline_outputs.jsonl")),
+        score_script: if args.has("no-score") {
+            None
+        } else {
+            Some(PathBuf::from(args.get("score-script").unwrap_or("tools/batch_gates/score_outputs.py")))
+        },
+        price: args.f64_or("price", 2.03)?,
+        seed: args.usize_or("seed", 42) as u64,
+    };
+    let report = phasec::dryrun::run_dry_run(&store, &cfg).await?;
+    println!("{}", report.markdown);
+    if report.failures.is_empty() {
+        Ok(0)
+    } else {
+        Ok(1)
+    }
 }
 
 async fn load_or_create_manifest(
@@ -317,6 +335,27 @@ async fn cmd_build_records(args: &Args) -> Result<()> {
         chunk_overlap: args.usize_or("chunk-overlap", 200),
         max_docs_per_scope_list: args.usize_or("max-docs-per-scope-list", 10_000),
     };
+    if let Some(ocr_path) = args.get("ocr-texts") {
+        // OCR second pass: consume executor OCR results for queued docs.
+        let text = std::fs::read_to_string(ocr_path)
+            .with_context(|| format!("read OCR texts {ocr_path}"))?;
+        let rows: Vec<phasec::contracts::OcrTextRow> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).context("parse OCR text row"))
+            .collect::<Result<_>>()?;
+        let outcome =
+            phasec::records::build_ocr_second_pass(store.as_ref(), &mut manifest, &cfg, &rows).await?;
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+            "shard": manifest.shard_id,
+            "ocr_docs_resolved": outcome.docs_resolved,
+            "ocr_docs_still_queued": outcome.docs_still_queued,
+            "records_added": outcome.records_added,
+            "dup_copies_added": outcome.dup_copies_added,
+            "chunks_added": outcome.chunks_added,
+        }))?);
+        return Ok(());
+    }
     let outcome = build_shard_records(store.as_ref(), &mut manifest, &cfg, source.as_ref()).await?;
     println!("{}", serde_json::to_string_pretty(&serde_json::json!({
         "shard": manifest.shard_id,
@@ -542,6 +581,7 @@ mod e2e_tests {
                 error: None,
                 input_tokens: 100,
                 output_tokens: 50,
+            finish_reason: None,
             });
         }
         // A duplicate output row (first wins; counted).
@@ -571,6 +611,7 @@ mod e2e_tests {
                 error: None,
                 input_tokens: 40,
                 output_tokens: 20,
+            finish_reason: None,
             })
             .collect();
         write_jsonl(&store, &shard_key(shard_id, "fallback_outputs.jsonl"), &fb_outputs)
@@ -697,6 +738,7 @@ mod e2e_tests {
                     error: None,
                     input_tokens: 0,
                     output_tokens: 0,
+            finish_reason: None,
                 })
                 .collect::<Vec<_>>(),
         )
@@ -719,6 +761,7 @@ mod e2e_tests {
                     error: None,
                     input_tokens: 0,
                     output_tokens: 0,
+            finish_reason: None,
                 })
                 .collect::<Vec<_>>(),
         )
@@ -764,6 +807,7 @@ mod e2e_tests {
                     error: None,
                     input_tokens: 0,
                     output_tokens: 0,
+                    finish_reason: None,
                 })
                 .collect::<Vec<_>>(),
         )

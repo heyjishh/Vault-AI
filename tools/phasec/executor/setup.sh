@@ -52,6 +52,26 @@ pip install -q --upgrade pip
 pip install -q "vllm>=0.11,<0.13" "sentence-transformers>=2.7,<4" "boto3>=1.34" "huggingface_hub[cli]>=0.24"
 hb
 
+if [ "$MODE" = "ocr" ]; then
+  # OCR stage: Surya (GPU) + Tesseract triage + PyMuPDF rendering.
+  # Surya 0.22 needs a llama.cpp backend (LLAMA_CPP_BINARY); the DLAMI
+  # may not ship llama-server — fail loud here rather than OCR-empty.
+  pip install -q "surya-ocr>=0.14" "PyMuPDF>=1.24" "Pillow>=10"
+  if ! command -v tesseract >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq tesseract-ocr
+  fi
+  command -v surya_ocr >/dev/null 2>&1 || { echo "ERROR: surya_ocr not on PATH" >&2; exit 1; }
+  command -v tesseract >/dev/null 2>&1 || { echo "ERROR: tesseract not on PATH" >&2; exit 1; }
+  # Pre-warm Surya weights on a 1x1 image (downloads models once).
+  python - <<'PY'
+from PIL import Image
+Image.new("RGB", (8, 8), "white").save("/tmp/phasec-surya-warm.png")
+PY
+  mkdir -p /tmp/phasec-surya-warm && cp /tmp/phasec-surya-warm.png /tmp/phasec-surya-warm/
+  surya_ocr /tmp/phasec-surya-warm --output_dir /tmp/phasec-surya-warm/out || true
+  hb
+fi
+
 if [ "$MODE" = "extract" ]; then
   if [ -f "$MODEL_DIR/config.json" ]; then
     echo "model already present at $MODEL_DIR — skipping download"
@@ -86,7 +106,7 @@ if [ "$MODE" = "extract" ]; then
   fi
   test -f "$MODEL_DIR/config.json"
   hb
-else
+elif [ "$MODE" = "embed" ]; then
   # Embed mode: pre-warm the bge-m3 cache so the runner starts fast.
   python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('$EMBED_MODEL', model_kwargs={'torch_dtype': 'float16'})"
   hb

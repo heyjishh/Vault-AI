@@ -789,6 +789,172 @@ pub async fn load_chunk_sets(store: &dyn PhasecStore, shard_id: &str) -> Result<
     read_jsonl(store, &shard_key(shard_id, "chunks.jsonl")).await
 }
 
+/// Outcome of an OCR second pass over a shard.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OcrPassOutcome {
+    pub docs_resolved: u64,
+    pub docs_still_queued: u64,
+    pub records_added: u64,
+    pub dup_copies_added: u64,
+    pub chunks_added: u64,
+}
+
+/// OCR second pass: consume ocr_texts.jsonl rows for docs queued in
+/// ocr_queue.jsonl, chunk their OCR text exactly like the first pass
+/// (same chunker/strip/children/grouping/dedupe), and merge the new
+/// chunks/records/texts into the shard artifacts. Resolved docs
+/// leave the OCR queue; manifest counts are recomputed from the
+/// merged files so reconciliation identities keep holding
+/// (docs_ocr_pending shrinks, docs_in unchanged).
+///
+/// Idempotent: rows for docs no longer queued are skipped. The
+/// extract/embed stages must run again for the added records/texts
+/// (their part-file resume makes that cheap); apply then picks the
+/// docs up as ordinary stored docs.
+pub async fn build_ocr_second_pass(
+    store: &dyn PhasecStore,
+    manifest: &mut ShardManifest,
+    cfg: &BuildConfig,
+    ocr_texts: &[crate::contracts::OcrTextRow],
+) -> Result<OcrPassOutcome> {
+    let shard_id = manifest.shard_id.clone();
+    let mut chunk_sets = load_chunk_sets(store, &shard_id).await?;
+    let mut records = load_records(store, &shard_id).await?;
+    let mut dedupe_rows: Vec<DedupeRow> =
+        read_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl")).await?;
+    let mut texts: Vec<TextRow> = read_jsonl(store, &shard_key(&shard_id, "texts.jsonl")).await?;
+    let ocr_queue: Vec<OcrQueueRow> =
+        read_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl")).await?;
+    let queued: std::collections::HashSet<&str> =
+        ocr_queue.iter().map(|r| r.doc_id.as_str()).collect();
+
+    // Canonical dedupe keys from existing records.
+    let mut canonical_by_key: HashMap<String, String> = HashMap::new();
+    for record in &records {
+        canonical_by_key.insert(record_dedupe_key(&record.texts), record.rid.clone());
+    }
+
+    let chunker = Chunker::new(cfg.chunk_size, cfg.chunk_overlap);
+    let mut outcome = OcrPassOutcome::default();
+    let mut resolved: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for row in ocr_texts {
+        if !queued.contains(row.doc_id.as_str()) || resolved.contains(&row.doc_id) {
+            continue;
+        }
+        let Some(cs_idx) = chunk_sets.iter().position(|cs| cs.doc_id == row.doc_id) else {
+            continue;
+        };
+        let (source_uri, title) = {
+            let cs = &chunk_sets[cs_idx];
+            (cs.source_uri.clone(), cs.title.clone())
+        };
+        let doc_id = row.doc_id.clone();
+        let raw_chunks = chunker.chunk(&doc_id, &row.text);
+        let mut chunks: Vec<ChunkLite> = Vec::new();
+        let mut children: Vec<ChildLite> = Vec::new();
+        let mut stripped_ids: Vec<String> = Vec::new();
+        for raw in &raw_chunks {
+            let chunk_id = format!("{doc_id}#{}", raw.ordinal);
+            let stripped_reason = classify_strip(&raw.text).map(|r| r.to_string());
+            if stripped_reason.is_some() {
+                stripped_ids.push(chunk_id.clone());
+            }
+            texts.push(TextRow { id: chunk_id.clone(), text: raw.text.clone() });
+            let pieces = split_children(&raw.text, CHILD_TARGET_CHARS);
+            if pieces.len() >= 2 {
+                for (n, piece) in pieces.into_iter().enumerate() {
+                    let child_id = format!("{chunk_id}#c{n}");
+                    texts.push(TextRow { id: child_id.clone(), text: piece.clone() });
+                    children.push(ChildLite {
+                        chunk_id: child_id,
+                        parent_id: chunk_id.clone(),
+                        text: piece,
+                    });
+                }
+            }
+            chunks.push(ChunkLite {
+                chunk_id,
+                ordinal: raw.ordinal,
+                text: raw.text.clone(),
+                char_start: raw.char_start,
+                char_end: raw.char_end,
+                stripped_reason,
+            });
+        }
+        outcome.chunks_added += chunks.len() as u64;
+        // doc_seq = position in chunk_sets order (stable across passes).
+        let new_records = group_doc_records(
+            manifest.family.name(),
+            &shard_id,
+            &doc_id,
+            &source_uri,
+            &title,
+            &chunks,
+            cfg.group,
+            cs_idx,
+        );
+        for record in new_records {
+            let key = record_dedupe_key(&record.texts);
+            match canonical_by_key.get(&key) {
+                Some(canonical_rid) => {
+                    outcome.dup_copies_added += 1;
+                    dedupe_rows.push(DedupeRow {
+                        dup_rid: record.rid.clone(),
+                        canonical_rid: canonical_rid.clone(),
+                        doc_id: record.doc_id.clone(),
+                        chunk_ids: record.chunk_ids.clone(),
+                    });
+                }
+                None => {
+                    canonical_by_key.insert(key, record.rid.clone());
+                    outcome.records_added += 1;
+                    records.push(record);
+                }
+            }
+        }
+        chunk_sets[cs_idx] = ChunkSet {
+            doc_id: doc_id.clone(),
+            source_uri,
+            title,
+            family: manifest.family.clone(),
+            ocr_needed: false,
+            chunks,
+            children,
+            stripped_ids,
+        };
+        resolved.insert(doc_id);
+        outcome.docs_resolved += 1;
+    }
+
+    let remaining_queue: Vec<OcrQueueRow> = ocr_queue
+        .into_iter()
+        .filter(|r| !resolved.contains(&r.doc_id))
+        .collect();
+    outcome.docs_still_queued = remaining_queue.len() as u64;
+
+    write_jsonl(store, &shard_key(&shard_id, "chunks.jsonl"), &chunk_sets).await?;
+    write_jsonl(store, &shard_key(&shard_id, "records.jsonl"), &records).await?;
+    write_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl"), &dedupe_rows).await?;
+    write_jsonl(store, &shard_key(&shard_id, "texts.jsonl"), &texts).await?;
+    write_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl"), &remaining_queue).await?;
+
+    // Recompute manifest counts from merged artifacts.
+    let chunks_total: u64 = chunk_sets.iter().map(|cs| cs.chunks.len() as u64).sum();
+    let chunks_stripped: u64 = chunk_sets.iter().map(|cs| cs.stripped_ids.len() as u64).sum();
+    let children_total: u64 = chunk_sets.iter().map(|cs| cs.children.len() as u64).sum();
+    manifest.set_count("docs_ocr", outcome.docs_still_queued);
+    manifest.set_count("chunks_total", chunks_total);
+    manifest.set_count("chunks_stripped", chunks_stripped);
+    manifest.set_count("children_total", children_total);
+    manifest.set_count("records_built", records.len() as u64);
+    manifest.set_count("dup_copies", dedupe_rows.len() as u64);
+    let ocr_resolved_total = manifest.count("ocr_resolved") + outcome.docs_resolved;
+    manifest.set_count("ocr_resolved", ocr_resolved_total);
+    save_manifest(store, manifest).await?;
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

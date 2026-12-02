@@ -10,6 +10,7 @@
 
 pub mod apply;
 pub mod contracts;
+pub mod dryrun;
 pub mod guard;
 pub mod manifest;
 pub mod parse;

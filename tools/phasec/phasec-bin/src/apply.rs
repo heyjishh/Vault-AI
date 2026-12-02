@@ -596,6 +596,26 @@ async fn load_embeddings(
             map.insert(row.id, row.embedding);
         }
     }
+    // Embed stage writes checkpointed part files under embeddings/
+    // (and aux parts under aux_embeddings/); merge them like
+    // load_outputs does. Flat files above win on id collisions
+    // (they are the merged/operator-corrected form).
+    for base in ["embeddings", "aux_embeddings"] {
+        let part_prefix = shard_key(shard_id, &format!("{base}/"));
+        let mut parts: Vec<String> = store
+            .list(&part_prefix)
+            .await?
+            .into_iter()
+            .filter(|k| k.ends_with(".jsonl"))
+            .collect();
+        parts.sort();
+        for part in parts {
+            let rows: Vec<EmbeddingRow> = read_jsonl(store, &part).await?;
+            for row in rows {
+                map.entry(row.id).or_insert(row.embedding);
+            }
+        }
+    }
     Ok(map)
 }
 

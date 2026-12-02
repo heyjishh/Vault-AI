@@ -601,7 +601,7 @@ class Orchestrator:
             self.ledger, shard.family, shard.shard_id, event,
             handle.instance_id, self.cfg.itype, handle.az, hours, price,
             records_done=self._records_done(shard),
-            price_source=price_source)
+            price_source=price_source, mode=self.cfg.mode)
         print(f"[{shard.label}] spend {event}: {hours:.3f}h x ${price:.2f} "
               f"= ${row['cost_usd']:.2f} ({price_source})", flush=True)
         return row
@@ -925,7 +925,7 @@ def main(argv=None):
     ap.add_argument("--family", required=True)
     ap.add_argument("--shard-id", default=None)
     ap.add_argument("--all-pending", action="store_true")
-    ap.add_argument("--mode", required=True, choices=["extract", "embed"])
+    ap.add_argument("--mode", required=True, choices=["extract", "embed", "ocr"])
     ap.add_argument("--itype", default="g5.12xlarge")
     ap.add_argument("--region", default="ap-south-1")
     ap.add_argument("--max-concurrency", type=int, default=8)

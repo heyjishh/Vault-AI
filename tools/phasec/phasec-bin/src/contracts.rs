@@ -456,6 +456,22 @@ pub struct ExtractOutput {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    /// vLLM finish reason ("stop" | "length" | ...). "length" marks
+    /// truncation at max_tokens — apply treats it as salvage-only.
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+}
+
+/// One OCR result row (ocr_texts.jsonl), produced by the executor's
+/// OCR stage for a doc queued in ocr_queue.jsonl.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OcrTextRow {
+    pub doc_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub pages: u64,
+    #[serde(default)]
+    pub engine: String,
 }
 
 impl From<&ExtractOutput> for OutputRow {
@@ -479,6 +495,7 @@ impl From<&OutputRow> for ExtractOutput {
             error: o.error.clone(),
             input_tokens: o.input_tokens,
             output_tokens: o.output_tokens,
+            finish_reason: None,
         }
     }
 }
@@ -729,6 +746,10 @@ pub struct Reconciliation {
     pub cost_actual_usd: f64,
 }
 
+fn default_ledger_mode() -> String {
+    "extract".to_string()
+}
+
 /// One spend-ledger row (JSONL at [`ledger_key`]). Spend is
 /// instance-hours x realized Spot price per shard event; the
 /// guard sums rows with cost_usd > 0 except event "projection".
@@ -740,6 +761,11 @@ pub struct LedgerRow {
     pub shard_id: String,
     /// e.g. "shard_complete" | "embed_complete" | "projection".
     pub event: String,
+    /// Executor mode that produced the spend: "extract" (inference
+    /// cap), "embed" / "ocr" (all-in cap lines only). Missing =
+    /// "extract" for rows written before mode tracking.
+    #[serde(default = "default_ledger_mode")]
+    pub mode: String,
     #[serde(default)]
     pub instance_id: Option<String>,
     #[serde(default)]
