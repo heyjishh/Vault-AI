@@ -39,8 +39,16 @@ CORPUS_CHUNKS = 172_483_852  # sum of family chunks (pilot-measured)
 
 
 def norm_name(s):
+    # Mirror Rust char::is_alphanumeric (Unicode Alphabetic + Nd/Nl/No):
+    # keep letters, marks (Devanagari vowel signs/virama), and numbers.
+    # Python str.isalnum drops combining marks and would split
+    # Devanagari names that the Rust scorer keeps whole.
+    import unicodedata
+
     s = s.lower()
-    s = "".join(c if (c.isalnum() or c.isspace()) else " " for c in s)
+    s = "".join(
+        c if (unicodedata.category(c)[0] in "LMN" or c.isspace()) else " " for c in s
+    )
     return " ".join(s.split())
 
 
@@ -135,7 +143,7 @@ def parse_merged(raw):
             v = json.loads(cand)
         except Exception:
             continue
-        if isinstance(v, dict) and v.get("items"):
+        if isinstance(v, dict) and isinstance(v.get("items"), list):
             return v
     return None
 
@@ -189,8 +197,8 @@ def score_record(items_by_id, rec, baseline, sc):
         sc.chunks += 1
         item = items_by_id.get(f"c{ci + 1}")
         base = baseline.get(cid, {})
-        ref_names = [e["name"] for e in base.get("entities", [])]
-        ref_rels = {(s, o) for s, o in base.get("relations", [])}
+        ref_names = [norm_name(e["name"]) for e in base.get("entities", [])]
+        ref_rels = {(norm_name(s), norm_name(o)) for s, o in base.get("relations", [])}
         pred_names, pred_rels = [], set()
         if item:
             for trip in item.get("r", []) or []:
@@ -253,7 +261,7 @@ def main():
     fam_scores = defaultdict(FamScore)
     overall = FamScore()
     recs = recs_fallback = 0
-    chunks_total = chunks_missing = parse_failed = 0
+    chunks_total = chunks_missing = parse_failed = omitted_base_empty = 0
     per_fam_fb = defaultdict(lambda: [0, 0, 0, 0])
     for rec in golden:
         recs += 1
@@ -275,16 +283,17 @@ def main():
             if f"c{ci + 1}" not in items_by_id:
                 base = baseline.get(cid, {})
                 base_empty = not base.get("entities") and not base.get("relations")
-                # Without the strip classifier here, "legitimately
-                # omitted-empty" = baseline found nothing AND the
-                # chunk is short; the Rust gate refines this with
-                # the strip rules. Count base-empty omissions
-                # separately so both readings are available.
+                # Legitimately omitted-empty: the pilot baseline
+                # also found nothing in this chunk (the Rust gate
+                # additionally requires strip-classification; this
+                # scorer has no strip rules, so baseline-empty is
+                # the proxy and is reported separately).
                 if base_empty:
-                    pass  # counted below as omitted_base_empty
-                chunks_missing += 1
-                e[3] += 1
-                rec_fallback = True
+                    omitted_base_empty += 1
+                else:
+                    chunks_missing += 1
+                    e[3] += 1
+                    rec_fallback = True
         if rec_fallback:
             recs_fallback += 1
             e[1] += 1
@@ -316,6 +325,7 @@ def main():
             "parse_failed_records": parse_failed,
             "chunks_total": chunks_total,
             "chunks_missing_or_omitted": chunks_missing,
+            "chunks_omitted_baseline_empty": omitted_base_empty,
             "per_family": {f: {"records": v[0], "fallback_records": v[1], "chunks": v[2], "missing_chunks": v[3]}
                            for f, v in sorted(per_fam_fb.items())},
         },
