@@ -93,6 +93,14 @@ class Config:
     tp: int = 4
     model_dir: str = "/opt/phasec/gpt-oss-120b"
     embed_batch: int = 256
+    surya_only: bool = True       # ocr: Surya-only (JISHAN standing decision)
+    fallback_itypes: tuple = ()   # capacity fallback, e.g. ("g4dn.2xlarge",)
+    # Fleet supervisor (chunk/embed-first): persistent workers claim
+    # shards from S3; supervisor keeps the fleet at target size.
+    fleet: bool = False
+    prewarm_workers: int = 2
+    fleet_poll_s: float = 60.0
+    worker_empty_timeout_s: float = 7200.0
     executor_prefix: str = f"{guard.PHASEC_PREFIX}/executor"
     price_override: float = None
     simulated_hours: float = None   # local-mode test hook for spend math
@@ -117,7 +125,8 @@ class Config:
 
     @property
     def effective_concurrency(self):
-        return max(1, min(self.max_concurrency, guard.MAX_CONCURRENCY))
+        cap = guard.MODE_MAX_CONCURRENCY.get(self.mode, guard.MAX_CONCURRENCY)
+        return max(1, min(self.max_concurrency, cap))
 
 
 @dataclass
@@ -268,20 +277,52 @@ def latest_ami(ec2):
     return images[0]["ImageId"]
 
 
-def count_running_phasec(ec2):
-    """Live instances carrying the phasec:shard tag (any orchestrator)."""
-    count = 0
+def list_phasec_instances(ec2):
+    """Live phasec instances (shard runners + fleet workers).
+
+    Returns dicts {instance_id, itype, az, state, launch_dt, tags}.
+    Filters on the phasec:mode tag, which both launch paths set.
+    """
+    out = []
     kwargs = {"Filters": [
-        {"Name": "tag-key", "Values": ["phasec:shard"]},
+        {"Name": "tag-key", "Values": ["phasec:mode"]},
         {"Name": "instance-state-name", "Values": ["pending", "running"]}]}
     while True:
         resp = ec2.describe_instances(**kwargs)
         for res in resp.get("Reservations", []):
-            count += len(res.get("Instances", []))
+            for inst in res.get("Instances", []):
+                tags = {t["Key"]: t["Value"]
+                        for t in inst.get("Tags", [])}
+                out.append({
+                    "instance_id": inst["InstanceId"],
+                    "itype": inst["InstanceType"],
+                    "az": inst["Placement"]["AvailabilityZone"],
+                    "state": inst["State"]["Name"],
+                    "launch_dt": inst.get("LaunchTime"),
+                    "tags": tags,
+                })
         token = resp.get("NextToken")
         if not token:
-            return count
+            return out
         kwargs["NextToken"] = token
+
+
+def count_running_phasec(ec2, mode=None):
+    """Live phasec instances, optionally only one mode's."""
+    insts = list_phasec_instances(ec2)
+    if mode is not None:
+        insts = [i for i in insts if i["tags"].get("phasec:mode") == mode]
+    return len(insts)
+
+
+def phasec_vcpus(insts, mode=None):
+    """Spot G vCPUs held by phasec instances (optionally one mode)."""
+    total = 0
+    for i in insts:
+        if mode is not None and i["tags"].get("phasec:mode") != mode:
+            continue
+        total += guard.ITYPE_VCPU.get(i["itype"], 0)
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +348,29 @@ hb() {
   printf '{"ts": %s, "mode": "%s", "records_done": 0, "batch_idx": -2, "source": "userdata"}' "$(date +%s)" "$MODE" | aws s3 cp - "s3://$BUCKET/$SHARD_PREFIX/heartbeat.json" >/dev/null 2>&1 || true
 }
 hb
+# GPU util sampler: appends nvidia-smi samples to a local JSONL and
+# uploads it to _bootstrap/jv-phasec/fleet-util/{instance_id}.jsonl
+# every 60s (fleet saturation evidence; see fleet_worker.py).
+util_sampler() {
+  local f=/opt/phasec/fleet-util.jsonl
+  : > "$$f"
+  while true; do
+    local line
+    line=$(nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -1)
+    if [ -n "$$line" ]; then
+      local util mem_used mem_total temp
+      IFS=',' read -r util mem_used mem_total temp <<< "$$line"
+      printf '{"ts": %s, "instance_id": "%s", "shard": "%s", "mode": "%s", "gpu_util_pct": %s, "mem_used_mib": %s, "mem_total_mib": %s, "temp_c": %s}\n' \
+        "$(date +%s)" "$$IID" "$SHARD_PREFIX" "$MODE" \
+        "$$(echo $$util | tr -d ' ')" "$$(echo $$mem_used | tr -d ' ')" \
+        "$$(echo $$mem_total | tr -d ' ')" "$$(echo $$temp | tr -d ' ')" >> "$$f" || true
+      aws s3 cp "$$f" "s3://$BUCKET/_bootstrap/jv-phasec/fleet-util/$$IID.jsonl" >/dev/null 2>&1 || true
+    fi
+    sleep 60
+  done
+}
+util_sampler &
+SAMPLER_PID=$$!
 aws s3 cp "s3://$BUCKET/$EXECUTOR_PREFIX/shard_runner.py" /opt/phasec/shard_runner.py
 aws s3 cp "s3://$BUCKET/$EXECUTOR_PREFIX/setup.sh" /opt/phasec/setup.sh
 chmod +x /opt/phasec/setup.sh
@@ -320,12 +384,48 @@ if [ $$SETUP_RC -eq 0 ]; then
     --mode "$MODE" --model-dir "$MODEL_DIR" --tp $tp \\
     --max-tokens $max_tokens --batch-records $batch_records \\
     --group $group --reasoning-effort $reasoning_effort \\
-    --embed-batch $embed_batch $trimmed_flag
+    --embed-batch $embed_batch $trimmed_flag $surya_flag
   RC=$$?
 else
   printf '{"mode": "%s", "reason": "setup_failed", "setup_rc": %s, "instance_id": "%s"}' "$MODE" "$$SETUP_RC" "$$IID" | aws s3 cp - "s3://$BUCKET/$SHARD_PREFIX/FAILED.json" || true
 fi
 printf '{"rc": %s, "setup_rc": %s, "instance_id": "%s"}' "$$RC" "$$SETUP_RC" "$$IID" | aws s3 cp - "s3://$BUCKET/$SHARD_PREFIX/runner_exit.json" || true
+kill $$SAMPLER_PID 2>/dev/null || true
+shutdown -h now
+""")
+
+
+WORKER_USER_DATA = Template("""#!/bin/bash
+# Phase C fleet worker bootstrap (chunk/embed-first). Setup once,
+# then fleet_worker.py claims shards from S3 until the queues
+# drain; shutdown at the end self-terminates the instance.
+set -uo pipefail
+exec > >(tee -a /var/log/phasec-userdata.log) 2>&1
+BUCKET="$bucket"
+EXECUTOR_PREFIX="$executor_prefix"
+export MODE="fleet" SURYA_ONLY="$surya_only" BUCKET
+export MODEL_SNAPSHOT="0" MODEL_DIR="$model_dir"
+mkdir -p /opt/phasec
+TOKEN=$(curl -s -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 300" http://169.254.169.254/latest/api/token || true)
+IID=$(curl -s -H "X-aws-ec2-metadata-token: $$TOKEN" http://169.254.169.254/latest/meta-data/instance-id || echo unknown)
+AZ=$(curl -s -H "X-aws-ec2-metadata-token: $$TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone || echo unknown)
+export INSTANCE_ID="$$IID" AZ="$$AZ" ITYPE="$itype" LAUNCH_PRICE="$launch_price"
+for f in shard_runner.py fleet_worker.py guard.py setup.sh; do
+  aws s3 cp "s3://$BUCKET/$EXECUTOR_PREFIX/$$f" "/opt/phasec/$$f"
+done
+chmod +x /opt/phasec/setup.sh
+/opt/phasec/setup.sh
+SETUP_RC=$$?
+RC=4
+if [ $$SETUP_RC -eq 0 ]; then
+  /opt/phasec/venv/bin/python /opt/phasec/fleet_worker.py \\
+    --bucket "$BUCKET" --region "$region" \\
+    --empty-timeout-s $empty_timeout_s $surya_flag
+  RC=$$?
+else
+  printf '{"ts": %s, "state": "setup_failed", "setup_rc": %s, "instance_id": "%s"}' "$(date +%s)" "$$SETUP_RC" "$$IID" | aws s3 cp - "s3://$BUCKET/_bootstrap/jv-phasec/fleet-workers/$$IID.json" || true
+fi
+printf '{"rc": %s, "setup_rc": %s, "instance_id": "%s"}' "$$RC" "$$SETUP_RC" "$$IID" | aws s3 cp - "s3://$BUCKET/_bootstrap/jv-phasec/fleet-workers/$$IID.exit.json" || true
 shutdown -h now
 """)
 
@@ -348,6 +448,22 @@ def build_user_data(cfg, shard):
         reasoning_effort=cfg.reasoning_effort,
         embed_batch=cfg.embed_batch,
         trimmed_flag="--trimmed" if cfg.trimmed else "",
+        surya_flag=("--surya-only" if cfg.surya_only
+                    else "--no-surya-only") if cfg.mode == "ocr" else "",
+    )
+
+
+def build_worker_user_data(cfg, itype, launch_price):
+    return WORKER_USER_DATA.safe_substitute(
+        bucket=cfg.bucket,
+        executor_prefix=cfg.executor_prefix,
+        surya_only="1" if cfg.surya_only else "0",
+        model_dir=cfg.model_dir,
+        itype=itype,
+        launch_price=f"{launch_price:.4f}",
+        region=cfg.region,
+        empty_timeout_s=int(cfg.worker_empty_timeout_s),
+        surya_flag="--surya-only" if cfg.surya_only else "--no-surya-only",
     )
 
 
@@ -360,16 +476,21 @@ def shard_tags(cfg, shard):
     ]
 
 
-def build_launch_spec(cfg, shard, az, subnet_id, ami_id, snapshot_size=None):
+def build_launch_spec(cfg, shard, az, subnet_id, ami_id, snapshot_size=None,
+                      itype=None):
     """run_instances kwargs for one shard. Pure: unit-tested directly."""
-    ceiling = guard.PRICE_CEILINGS[cfg.itype]
+    itype = itype or cfg.itype
+    ceiling = guard.PRICE_CEILINGS[itype]
     tags = shard_tags(cfg, shard)
     iface = {"DeviceIndex": 0, "SubnetId": subnet_id,
              "AssociatePublicIpAddress": True}
     if cfg.security_group_id:
         iface["Groups"] = [cfg.security_group_id]
+    # Extract needs room for the 63GB model; ocr/embed/fleet boxes
+    # carry only Surya/bge-m3 weights + transient page renders.
+    volume_gb = 300 if cfg.mode == "extract" else 120
     devices = [{"DeviceName": "/dev/sda1",
-                "Ebs": {"VolumeSize": 300, "VolumeType": "gp3",
+                "Ebs": {"VolumeSize": volume_gb, "VolumeType": "gp3",
                         "DeleteOnTermination": True}}]
     if cfg.model_snapshot:
         ebs = {"SnapshotId": cfg.model_snapshot, "VolumeType": "gp3",
@@ -379,7 +500,7 @@ def build_launch_spec(cfg, shard, az, subnet_id, ami_id, snapshot_size=None):
         devices.append({"DeviceName": "/dev/sdf", "Ebs": ebs})
     spec = {
         "ImageId": ami_id,
-        "InstanceType": cfg.itype,
+        "InstanceType": itype,
         "MinCount": 1,
         "MaxCount": 1,
         "InstanceMarketOptions": {
@@ -413,6 +534,55 @@ def build_launch_spec(cfg, shard, az, subnet_id, ami_id, snapshot_size=None):
 # Backends: how an "instance" is launched / observed / terminated.
 # ---------------------------------------------------------------------------
 
+def build_worker_launch_spec(cfg, worker_name, subnet_id, ami_id, itype,
+                             launch_price):
+    """run_instances kwargs for one fleet worker. Pure: unit-tested."""
+    ceiling = guard.PRICE_CEILINGS[itype]
+    tags = [
+        {"Key": "Name", "Value": f"phasec-fleet-{cfg.mode}-{worker_name}"},
+        {"Key": "phasec:worker", "Value": "1"},
+        {"Key": "phasec:fleet", "Value": "chunkfirst"},
+        {"Key": "phasec:mode", "Value": cfg.mode},
+    ]
+    iface = {"DeviceIndex": 0, "SubnetId": subnet_id,
+             "AssociatePublicIpAddress": True}
+    if cfg.security_group_id:
+        iface["Groups"] = [cfg.security_group_id]
+    spec = {
+        "ImageId": ami_id,
+        "InstanceType": itype,
+        "MinCount": 1,
+        "MaxCount": 1,
+        "InstanceMarketOptions": {
+            "MarketType": "spot",
+            "SpotOptions": {
+                "SpotInstanceType": "one-time",
+                "InstanceInterruptionBehavior": "terminate",
+                "MaxPrice": f"{ceiling:.2f}",
+            },
+        },
+        "IamInstanceProfile": {"Name": cfg.iam_profile},
+        "NetworkInterfaces": [iface],
+        "BlockDeviceMappings": [{"DeviceName": "/dev/sda1",
+                                 "Ebs": {"VolumeSize": 120,
+                                         "VolumeType": "gp3",
+                                         "DeleteOnTermination": True}}],
+        "TagSpecifications": [
+            {"ResourceType": "instance", "Tags": tags},
+            {"ResourceType": "volume", "Tags": tags},
+        ],
+        "UserData": build_worker_user_data(cfg, itype, launch_price),
+        "InstanceInitiatedShutdownBehavior": "terminate",
+        "MetadataOptions": {"HttpEndpoint": "enabled",
+                            "HttpTokens": "required",
+                            "HttpPutResponseHopLimit": 1},
+        "EbsOptimized": True,
+    }
+    if cfg.key_name:
+        spec["KeyName"] = cfg.key_name
+    return spec
+
+
 @dataclass
 class Handle:
     instance_id: str
@@ -420,6 +590,7 @@ class Handle:
     price: float
     launch_dt: datetime
     region: str = "ap-south-1"
+    itype: str = None
     proc: object = None
     log_f: object = None
     # Bedrock backend state (unused on the Spot/local paths).
@@ -467,9 +638,20 @@ class AwsBackend:
     def _client(self, region):
         return self.ec2_by_region[region]
 
-    def running_count(self):
-        return sum(count_running_phasec(c)
+    def live_instances(self):
+        insts = []
+        for region, client in self.ec2_by_region.items():
+            for i in list_phasec_instances(client):
+                i["region"] = region
+                insts.append(i)
+        return insts
+
+    def running_count(self, mode=None):
+        return sum(count_running_phasec(c, mode=mode)
                    for c in self.ec2_by_region.values())
+
+    def running_vcpus(self, mode=None):
+        return phasec_vcpus(self.live_instances(), mode=mode)
 
     def price_and_az(self):
         ceiling = guard.PRICE_CEILINGS[self.cfg.itype]
@@ -484,15 +666,42 @@ class AwsBackend:
         self._launch_region = region or self.cfg.region
         return az, price, per_az
 
-    def _launch_in(self, shard, region, az, price):
+    def _candidates(self):
+        """(region, itype, az, price) launch candidates, best first.
+
+        Region order, then primary itype before fallbacks, then
+        cheapest AZ first. Only candidates at/below their itype
+        ceiling are returned (never chase price).
+        """
         cfg = self.cfg
+        itypes = [cfg.itype] + [t for t in cfg.fallback_itypes
+                                if t != cfg.itype]
+        out = []
+        for region in cfg.regions:
+            client = self.ec2_by_region.get(region)
+            if client is None:
+                continue
+            for itype in itypes:
+                ceiling = guard.PRICE_CEILINGS.get(itype)
+                if ceiling is None:
+                    continue
+                _, _, per_az = cheapest_az_price(client, itype)
+                for az, price in sorted(per_az.items(),
+                                        key=lambda kv: kv[1]):
+                    if price <= ceiling:
+                        out.append((region, itype, az, price))
+        return out
+
+    def _launch_in(self, shard, region, az, price, itype=None):
+        cfg = self.cfg
+        itype = itype or cfg.itype
         ec2 = self._client(region)
         subnet_id, az = pick_subnet(ec2, az,
                                     cfg.subnet_id if region == cfg.region
                                     else None)
         if cfg.subnet_id and region == cfg.region:
             # Override pins the AZ: re-price in that AZ for the guard record.
-            _, _, per_az = cheapest_az_price(ec2, cfg.itype)
+            _, _, per_az = cheapest_az_price(ec2, itype)
             price = per_az.get(az, price)
         ami_id = (cfg.ami_id if region == cfg.region else None) \
             or latest_ami(ec2)
@@ -503,7 +712,7 @@ class AwsBackend:
                 SnapshotIds=[snapshot])["Snapshots"][0]
             snapshot_size = snap.get("VolumeSize")
         spec = build_launch_spec(cfg, shard, az, subnet_id, ami_id,
-                                 snapshot_size=snapshot_size)
+                                 snapshot_size=snapshot_size, itype=itype)
         if not snapshot:
             spec["BlockDeviceMappings"] = [
                 d for d in spec["BlockDeviceMappings"]
@@ -512,36 +721,27 @@ class AwsBackend:
         inst = resp["Instances"][0]
         launch_dt = inst.get("LaunchTime") or datetime.now(timezone.utc)
         return Handle(instance_id=inst["InstanceId"], az=az, price=price,
-                      launch_dt=launch_dt, region=region)
+                      launch_dt=launch_dt, region=region, itype=itype)
 
     def launch(self, shard, az, price):
-        ceiling = guard.PRICE_CEILINGS[self.cfg.itype]
-        order = [self._launch_region] + [
-            r for r in self.cfg.regions if r != self._launch_region]
+        """Capacity hunt: every AZ, then fallback itypes, then regions."""
+        candidates = self._candidates()
+        if not candidates:
+            candidates = [(self._launch_region, self.cfg.itype, az, price)]
         last_exc = None
-        for region in order:
-            client = self.ec2_by_region.get(region)
-            if client is None:
-                continue
-            if region != self._launch_region:
-                az_r, price_r, _ = cheapest_az_price(client, self.cfg.itype)
-                if price_r > ceiling:
-                    print(f"[{shard.label}] fallback {region}: "
-                          f"${price_r:.2f} above ceiling ${ceiling:.2f} — "
-                          f"skipping", flush=True)
-                    continue
-                az, price = az_r, price_r
+        for region, itype, cand_az, cand_price in candidates:
             try:
-                return self._launch_in(shard, region, az, price)
+                return self._launch_in(shard, region, cand_az, cand_price,
+                                       itype=itype)
             except Exception as exc:
                 code = getattr(exc, "response", {}).get(
                     "Error", {}).get("Code", "") \
                     if hasattr(exc, "response") else ""
                 if code in CAPACITY_ERRORS or \
                         any(e in str(exc) for e in CAPACITY_ERRORS):
-                    print(f"[{shard.label}] launch {region} blocked "
-                          f"({code or 'capacity'}) — trying next region",
-                          flush=True)
+                    print(f"[{shard.label}] launch {region} {itype} "
+                          f"{cand_az} blocked ({code or 'capacity'}) — "
+                          f"trying next candidate", flush=True)
                     last_exc = exc
                     continue
                 raise
@@ -567,8 +767,67 @@ class AwsBackend:
 
     def realized_price(self, handle, end_dt):
         return guard.realized_price(self._client(handle.region),
-                                    self.cfg.itype, handle.az,
+                                    handle.itype or self.cfg.itype,
+                                    handle.az,
                                     handle.launch_dt, end_dt)
+
+    def launch_worker(self, worker_name):
+        """Launch one fleet worker via the same capacity hunt.
+
+        Returns a Handle, or raises the last capacity error when
+        every candidate AZ/itype is dry. AZ choice spreads workers:
+        among candidates of the best (region, itype) tier, prefer
+        the AZ holding the fewest live workers.
+        """
+        candidates = self._candidates()
+        if not candidates:
+            raise RuntimeError(
+                "no Spot candidate at/below ceiling for "
+                f"{self.cfg.itype} (+fallbacks {self.cfg.fallback_itypes})")
+        live = self.live_instances()
+        workers_per_az = {}
+        for i in live:
+            if i["tags"].get("phasec:worker") == "1":
+                workers_per_az[i["az"]] = workers_per_az.get(i["az"], 0) + 1
+        # Stable sort by (tier order, workers in AZ): tier order is
+        # the candidate list order's (region, itype) grouping.
+        tier = {}
+        for idx, (region, itype, _, _) in enumerate(candidates):
+            tier.setdefault((region, itype), idx)
+        candidates.sort(key=lambda c: (tier[(c[0], c[1])],
+                                       workers_per_az.get(c[2], 0),
+                                       c[3]))
+        last_exc = None
+        for region, itype, az, price in candidates:
+            ec2 = self._client(region)
+            try:
+                subnet_id, az = pick_subnet(
+                    ec2, az, self.cfg.subnet_id
+                    if region == self.cfg.region else None)
+                ami_id = (self.cfg.ami_id if region == self.cfg.region
+                          else None) or latest_ami(ec2)
+                spec = build_worker_launch_spec(
+                    self.cfg, worker_name, subnet_id, ami_id, itype, price)
+                resp = ec2.run_instances(**spec)
+                inst = resp["Instances"][0]
+                launch_dt = inst.get("LaunchTime") \
+                    or datetime.now(timezone.utc)
+                return Handle(instance_id=inst["InstanceId"], az=az,
+                              price=price, launch_dt=launch_dt,
+                              region=region, itype=itype)
+            except Exception as exc:
+                code = getattr(exc, "response", {}).get(
+                    "Error", {}).get("Code", "") \
+                    if hasattr(exc, "response") else ""
+                if code in CAPACITY_ERRORS or \
+                        any(e in str(exc) for e in CAPACITY_ERRORS):
+                    print(f"[fleet] worker launch {region} {itype} {az} "
+                          f"blocked ({code or 'capacity'}) — next "
+                          f"candidate", flush=True)
+                    last_exc = exc
+                    continue
+                raise
+        raise last_exc
 
 
 class LocalBackend:
@@ -580,9 +839,16 @@ class LocalBackend:
         self._lock = threading.Lock()
         self._counter = 0
 
-    def running_count(self):
+    def running_count(self, mode=None):
         with self._lock:
             return sum(1 for p in self._procs.values() if p.poll() is None)
+
+    def running_vcpus(self, mode=None):
+        return self.running_count() * guard.ITYPE_VCPU.get(
+            self.cfg.itype, 0)
+
+    def live_instances(self):
+        return []
 
     def price_and_az(self):
         price = self.cfg.price_override
@@ -815,11 +1081,14 @@ class BedrockBackend:
 
     # -- backend interface ---------------------------------------------------
 
-    def running_count(self):
+    def running_count(self, mode=None):
         with self._lock:
             return sum(1 for h in self._handles.values()
                        if h.collector is not None
                        and h.collector.is_alive())
+
+    def running_vcpus(self, mode=None):
+        return 0
 
     def price_and_az(self):
         return self.cfg.region, 0.0, {}
@@ -1162,7 +1431,8 @@ class Orchestrator:
             outcome, "shard_interrupted")
         row = guard.record_spend(
             self.ledger, shard.family, shard.shard_id, event,
-            handle.instance_id, self.cfg.itype, handle.az, hours, price,
+            handle.instance_id, handle.itype or self.cfg.itype,
+            handle.az, hours, price,
             records_done=self._records_done(shard),
             price_source=price_source, mode=self.cfg.mode)
         print(f"[{shard.label}] spend {event}: {hours:.3f}h x ${price:.2f} "
@@ -1246,9 +1516,16 @@ class Orchestrator:
                     per_az = {}
                 else:
                     az, price, per_az = self.backend.price_and_az()
-                    running = self.backend.running_count()
+                    running = self.backend.running_count(mode=cfg.mode)
+                    running_vcpus = self.backend.running_vcpus(
+                        mode=cfg.mode)
+                    total_vcpus = self.backend.running_vcpus()
                     decision, reason = guard.may_launch(
-                        self.ledger, cfg.itype, price, shard.family, running)
+                        self.ledger, cfg.itype, price, shard.family,
+                        running, mode=cfg.mode,
+                        running_vcpus=running_vcpus,
+                        total_running_vcpus=total_vcpus,
+                        max_concurrency=cfg.effective_concurrency)
                 print(f"[{shard.label}] guard {decision}: {reason} "
                       f"(az={az} prices={per_az})", flush=True)
                 if decision != guard.LAUNCH:
@@ -1339,6 +1616,367 @@ def exit_code_for(results):
     if any(r["status"].startswith("refused") for r in results):
         return EXIT_REFUSED
     return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Fleet supervisor (chunk/embed-first): persistent workers claim
+# shards from S3 (fleet_worker.py); the supervisor keeps the fleet
+# at target size, reconciles spend for dead workers, reclaims
+# their shard claims, and publishes fleet-status.json.
+# ---------------------------------------------------------------------------
+
+FLEET_FAMILIES = ["SC", "Acts", "Trib", "HC"]
+QUEUES_COMPLETE_KEY = f"{guard.PHASEC_PREFIX}/queues-complete"
+FLEET_STATUS_KEY = f"{guard.PHASEC_PREFIX}/fleet-status.json"
+FLEET_ALERT_KEY = f"{guard.PHASEC_PREFIX}/fleet-alert.json"
+OD_FALLBACK_PRICE = {"g4dn.xlarge": 0.579, "g4dn.2xlarge": 0.752}
+
+
+class FleetSupervisor:
+    def __init__(self, cfg, backend, ledger, s3):
+        self.cfg = cfg
+        self.backend = backend
+        self.ledger = ledger
+        self.s3 = s3
+        self.known_workers = {}   # iid -> Handle
+        self.worker_seq = 0
+        self.dry_cycles = 0
+        self.launch_hold = False
+        self.ever_launched = False
+        self._done_pages_cache = {}
+
+    # -- S3 reads -------------------------------------------------------------
+
+    def _get_json(self, key):
+        store = S3Store(self.s3, self.cfg.bucket, "")
+        return read_json(store, key)
+
+    def _put_json(self, key, payload):
+        store = S3Store(self.s3, self.cfg.bucket, "")
+        write_json(store, key, payload)
+
+    def _exists(self, key):
+        store = S3Store(self.s3, self.cfg.bucket, "")
+        return store.exists(key)
+
+    def scan_queues(self):
+        """Per-family stage counts + pending shard list (S3 truth)."""
+        queues = {}
+        pending = {"ocr": [], "embed": []}
+        for fam in FLEET_FAMILIES:
+            resp = self.s3.list_objects_v2(
+                Bucket=self.cfg.bucket,
+                Prefix=f"{guard.PHASEC_PREFIX}/{fam}/", Delimiter="/")
+            ids = sorted(cp["Prefix"].rstrip("/").rsplit("/", 1)[-1]
+                         for cp in resp.get("CommonPrefixes", []))
+            fam_q = {"shards": len(ids)}
+            for mode, input_name in (("ocr", "ocr_queue.jsonl"),
+                                     ("embed", "texts.jsonl")):
+                counts = {"pending": 0, "running": 0, "done": 0,
+                          "failed": 0, "no_input": 0}
+                for sid in ids:
+                    prefix = f"{guard.PHASEC_PREFIX}/{fam}/{sid}"
+                    manifest = self._get_json(f"{prefix}/manifest.json")
+                    state = get_stage_state(manifest, mode)
+                    has_input = self._exists(f"{prefix}/{input_name}")
+                    if state == "done":
+                        counts["done"] += 1
+                    elif state == "failed":
+                        counts["failed"] += 1
+                    elif state == "running":
+                        counts["running"] += 1
+                    elif has_input:
+                        counts["pending"] += 1
+                        pending[mode].append((fam, sid))
+                    else:
+                        counts["no_input"] += 1
+                fam_q[mode] = counts
+            queues[fam] = fam_q
+        return queues, pending
+
+    def worker_heartbeats(self):
+        out = {}
+        resp = self.s3.list_objects_v2(
+            Bucket=self.cfg.bucket,
+            Prefix=f"{guard.PHASEC_PREFIX}/fleet-workers/")
+        for obj in resp.get("Contents", []):
+            key = obj["Key"]
+            if not key.endswith(".json") or key.endswith(".exit.json"):
+                continue
+            payload = self._get_json(key)
+            if payload and payload.get("instance_id"):
+                out[payload["instance_id"]] = payload
+        return out
+
+    def worker_util(self, iid):
+        store = S3Store(self.s3, self.cfg.bucket, "")
+        text = store.read_text(f"{guard.PHASEC_PREFIX}/fleet-util/"
+                               f"{iid}.jsonl")
+        if not text:
+            return None
+        lines = [l for l in text.splitlines() if l.strip()]
+        if not lines:
+            return None
+        try:
+            return json.loads(lines[-1])
+        except ValueError:
+            return None
+
+    def done_pages(self, queues):
+        """Aggregate OCR pages from DONE.json files (cached)."""
+        total_pages = 0
+        rates = []
+        for fam in FLEET_FAMILIES:
+            resp = self.s3.list_objects_v2(
+                Bucket=self.cfg.bucket,
+                Prefix=f"{guard.PHASEC_PREFIX}/{fam}/", Delimiter="/")
+            for cp in resp.get("CommonPrefixes", []):
+                sid = cp["Prefix"].rstrip("/").rsplit("/", 1)[-1]
+                key = (fam, sid)
+                if key not in self._done_pages_cache:
+                    done = self._get_json(
+                        f"{guard.PHASEC_PREFIX}/{fam}/{sid}/DONE.json")
+                    if done and done.get("mode") == "ocr":
+                        self._done_pages_cache[key] = done
+                    else:
+                        continue
+                done = self._done_pages_cache[key]
+                total_pages += int(done.get("pages_total", 0) or 0)
+                if done.get("pages_per_s"):
+                    rates.append(float(done["pages_per_s"]))
+        return total_pages, rates
+
+    # -- dead-worker reconciliation --------------------------------------------
+
+    def reconcile_dead_worker(self, handle):
+        iid = handle.instance_id
+        rows = [r for r in self.ledger.read_rows()
+                if r.get("instance_id") == iid
+                and r.get("event") in guard.SPEND_EVENTS]
+        attributed_h = sum(float(r.get("hours") or 0) for r in rows)
+        lifetime_h = max(
+            (datetime.now(timezone.utc) - handle.launch_dt)
+            .total_seconds() / 3600.0, 0.0)
+        unattributed = lifetime_h - attributed_h
+        # Reclaim shard claims left running by the dead worker.
+        for fam in FLEET_FAMILIES:
+            resp = self.s3.list_objects_v2(
+                Bucket=self.cfg.bucket,
+                Prefix=f"{guard.PHASEC_PREFIX}/{fam}/", Delimiter="/")
+            for cp in resp.get("CommonPrefixes", []):
+                sid = cp["Prefix"].rstrip("/").rsplit("/", 1)[-1]
+                prefix = f"{guard.PHASEC_PREFIX}/{fam}/{sid}"
+                manifest = self._get_json(f"{prefix}/manifest.json")
+                for mode in ("ocr", "embed"):
+                    stages = (manifest or {}).get("stages") or {}
+                    stage = stages.get(mode)
+                    if isinstance(stage, dict) \
+                            and stage.get("state") == "running" \
+                            and stage.get("worker") == iid:
+                        manifest = set_stage_state(
+                            manifest, mode, "pending", worker=None,
+                            reason="worker_died_reclaimed")
+                        self._put_json(f"{prefix}/manifest.json", manifest)
+                        print(f"[fleet] reclaimed {fam}/{sid} {mode} "
+                              f"from dead worker {iid}", flush=True)
+        if unattributed > 0.02:
+            price = self.backend.realized_price(
+                handle, datetime.now(timezone.utc))
+            price_source = "supervisor_reconcile_realized"
+            if price is None:
+                price = handle.price
+                price_source = "supervisor_reconcile_launch"
+            hb = self.worker_heartbeats().get(iid, {})
+            family = (hb.get("session") or {}).get("last_family") or "SC"
+            row = guard.record_spend(
+                self.ledger, family, f"fleet-{iid}", "shard_interrupted",
+                iid, handle.itype or self.cfg.itype, handle.az,
+                unattributed, price, records_done=0,
+                price_source=price_source, mode=self.cfg.mode)
+            print(f"[fleet] reconciled dead worker {iid}: "
+                  f"{unattributed:.3f}h unattributed = "
+                  f"${row['cost_usd']:.2f} ({price_source})", flush=True)
+
+    # -- launch ------------------------------------------------------------------
+
+    def _guard_and_launch(self, family):
+        cfg = self.cfg
+        az, price, per_az = self.backend.price_and_az()
+        live = self.backend.live_instances()
+        workers = [i for i in live
+                   if i["tags"].get("phasec:worker") == "1"
+                   and i["tags"].get("phasec:mode") == cfg.mode]
+        decision, reason = guard.may_launch(
+            self.ledger, cfg.itype, price, family, len(workers),
+            mode=cfg.mode,
+            running_vcpus=phasec_vcpus(live, mode=cfg.mode),
+            total_running_vcpus=phasec_vcpus(live),
+            max_concurrency=cfg.effective_concurrency)
+        print(f"[fleet] guard {decision}: {reason} (az={az} "
+              f"prices={per_az})", flush=True)
+        if decision != guard.LAUNCH:
+            return decision
+        self.worker_seq += 1
+        name = f"w{self.worker_seq:03d}"
+        try:
+            handle = self.backend.launch_worker(name)
+        except Exception as exc:
+            print(f"[fleet] worker launch failed (capacity?): {exc}",
+                  flush=True)
+            return "CAPACITY"
+        self.known_workers[handle.instance_id] = handle
+        self.ever_launched = True
+        print(f"[fleet] launched worker {name}: {handle.instance_id} "
+              f"{handle.itype} {handle.az} @ ${handle.price:.4f}/h",
+              flush=True)
+        return guard.LAUNCH
+
+    def _write_spot_dry_alert(self):
+        cfg = self.cfg
+        od = OD_FALLBACK_PRICE.get(cfg.itype, 0.579)
+        n = cfg.effective_concurrency
+        alert = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "reason": "spot_dry_g4dn_class",
+            "itype": cfg.itype,
+            "fallback_itypes": list(cfg.fallback_itypes),
+            "regions": list(cfg.regions),
+            "od_fallback": {
+                "itype": cfg.itype, "od_price_per_h": od,
+                "fleet_workers": n, "fleet_cost_per_h": round(od * n, 2),
+                "note": "OD NOT launched — JISHAN call required",
+            },
+        }
+        self._put_json(FLEET_ALERT_KEY, alert)
+        print(f"[fleet] ALERT spot dry: {json.dumps(alert)}", flush=True)
+
+    # -- main loop -----------------------------------------------------------------
+
+    def cycle(self):
+        cfg = self.cfg
+        live = self.backend.live_instances()
+        live_workers = {i["instance_id"]: i for i in live
+                        if i["tags"].get("phasec:worker") == "1"
+                        and i["tags"].get("phasec:mode") == cfg.mode}
+        for iid, handle in list(self.known_workers.items()):
+            if iid not in live_workers:
+                self.reconcile_dead_worker(handle)
+                del self.known_workers[iid]
+        queues, pending = self.scan_queues()
+        pending_ocr = len(pending["ocr"])
+        running_ocr = sum(q["ocr"]["running"] for q in queues.values())
+        pending_embed = len(pending["embed"])
+        running_embed = sum(q["embed"]["running"] for q in queues.values())
+        campaign_complete = self._exists(QUEUES_COMPLETE_KEY)
+        work = pending_ocr + running_ocr
+        if work == 0 and (pending_embed + running_embed) > 0:
+            work = pending_embed + running_embed  # co-pack
+        if work > 0:
+            desired = min(cfg.effective_concurrency, work)
+        else:
+            desired = 0 if campaign_complete else cfg.prewarm_workers
+        family = (pending["ocr"][0][0] if pending["ocr"]
+                  else pending["embed"][0][0] if pending["embed"] else "SC")
+        launched = 0
+        while len(live_workers) + launched < desired:
+            if self.launch_hold and self.dry_cycles % 5 != 0:
+                break
+            outcome = self._guard_and_launch(family)
+            if outcome == guard.LAUNCH:
+                launched += 1
+                self.dry_cycles = 0
+                self.launch_hold = False
+            elif outcome == "CAPACITY":
+                self.dry_cycles += 1
+                if self.dry_cycles >= 3 and not self.launch_hold:
+                    self.launch_hold = True
+                    self._write_spot_dry_alert()
+                break
+            else:  # PAUSE/HALT from guard
+                break
+        if launched == 0 and len(live_workers) >= desired:
+            self.dry_cycles = 0
+        # Refresh liveness after launches so the status snapshot
+        # reflects this cycle's fleet, not the previous one.
+        live = self.backend.live_instances()
+        live_workers = {i["instance_id"]: i for i in live
+                        if i["tags"].get("phasec:worker") == "1"
+                        and i["tags"].get("phasec:mode") == cfg.mode}
+        # Status snapshot.
+        heartbeats = self.worker_heartbeats()
+        workers_status = []
+        for iid, inst in sorted(live_workers.items()):
+            hb = heartbeats.get(iid, {})
+            util = self.worker_util(iid) or {}
+            workers_status.append({
+                "instance_id": iid, "itype": inst["itype"],
+                "az": inst["az"], "state": inst["state"],
+                "worker_state": hb.get("state"),
+                "shard": hb.get("shard"), "mode": hb.get("mode"),
+                "gpu_util_pct": util.get("gpu_util_pct"),
+                "mem_used_mib": util.get("mem_used_mib"),
+                "session": hb.get("session"),
+            })
+        pages_total, rates = self.done_pages(queues)
+        ocr_spend = guard.spend(self.ledger, mode="ocr", route="spot")
+        embed_spend = guard.spend(self.ledger, mode="embed", route="spot")
+        status = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "mode": cfg.mode, "itype": cfg.itype,
+            "workers": workers_status,
+            "workers_live": len(live_workers),
+            "workers_desired": desired,
+            "vcpus": {"mode": phasec_vcpus(live, mode=cfg.mode),
+                      "total": phasec_vcpus(live),
+                      "mode_cap": guard.MODE_VCPU_CAPS.get(cfg.mode),
+                      "total_cap": guard.TOTAL_SPOT_G_VCPU_CAP},
+            "queues": queues,
+            "pending": {"ocr": pending_ocr, "embed": pending_embed},
+            "spend": {"ocr_usd": ocr_spend,
+                      "ocr_line_usd": guard.MODE_LINE_CAPS.get("ocr"),
+                      "embed_usd": embed_spend,
+                      "embed_line_usd": guard.MODE_LINE_CAPS.get("embed")},
+            "ocr_pages_done": pages_total,
+            "ocr_pages_per_s_recent": rates[-5:],
+            "campaign_complete": campaign_complete,
+            "dry_cycles": self.dry_cycles,
+            "launch_hold": self.launch_hold,
+        }
+        self._put_json(FLEET_STATUS_KEY, status)
+        print(f"[fleet] workers {len(live_workers)}/{desired} "
+              f"pending ocr={pending_ocr} embed={pending_embed} "
+              f"running ocr={running_ocr} vcpus "
+              f"{status['vcpus']['mode']}/{status['vcpus']['total']} "
+              f"ocr_spend=${ocr_spend:,.2f} pages={pages_total}",
+              flush=True)
+        done = (campaign_complete and pending_ocr == 0
+                and running_ocr == 0 and pending_embed == 0
+                and running_embed == 0 and not live_workers)
+        return done
+
+    def run(self):
+        print(f"[fleet] supervisor start: mode={self.cfg.mode} "
+              f"itype={self.cfg.itype} target="
+              f"{self.cfg.effective_concurrency} prewarm="
+              f"{self.cfg.prewarm_workers} regions={self.cfg.regions}",
+              flush=True)
+        while True:
+            try:
+                done = self.cycle()
+            except Exception as exc:
+                print(f"[fleet] cycle error: {exc}", flush=True)
+                done = False
+            if done:
+                print("[fleet] campaign complete — supervisor exit",
+                      flush=True)
+                return EXIT_OK
+            if self.launch_hold and not self.ever_launched \
+                    and self.dry_cycles >= 3:
+                print("[fleet] STOP: Spot dry and no worker ever "
+                      "launched — alert written, OD needs JISHAN call",
+                      flush=True)
+                return EXIT_FAILED
+            time.sleep(self.cfg.fleet_poll_s)
 
 
 # ---------------------------------------------------------------------------
@@ -1483,8 +2121,9 @@ def dry_run_plan(cfg, shards, ledger):
         else:
             print(f"WOULD s3.get_object s3://{cfg.bucket}/"
                   f"{shard.prefix_key}/manifest.json (refuse if stage done)")
-        decision, reason = guard.may_launch(ledger, cfg.itype, price,
-                                            shard.family, 0)
+        decision, reason = guard.may_launch(
+            ledger, cfg.itype, price, shard.family, 0, mode=cfg.mode,
+            max_concurrency=cfg.effective_concurrency)
         print(f"guard: {decision} — {reason}")
         if decision != guard.LAUNCH:
             print("REFUSE: guard blocks launch (exit 2)")
@@ -1532,10 +2171,39 @@ def build_config(args):
     regions = tuple(r.strip() for r in
                     getattr(args, "regions", "ap-south-1,us-east-1").split(",")
                     if r.strip()) or (args.region,)
+    itype = args.itype
+    max_concurrency = args.max_concurrency
+    tp = args.tp
+    fallback_itypes = tuple(
+        t.strip() for t in getattr(args, "fallback_itypes", "").split(",")
+        if t.strip())
+    if args.mode == "ocr":
+        # Chunk/embed-first OCR fleet defaults (2026-12-03): small
+        # T4 boxes in ap-south-1 only (S3 locality), 12 workers =
+        # the 48 vCPU OCR share, g4dn.2xlarge capacity fallback.
+        # Explicit CLI values (anything but the extract defaults)
+        # win over these.
+        if itype == "g5.12xlarge":
+            itype = "g4dn.xlarge"
+        if max_concurrency == 8:
+            max_concurrency = guard.MODE_MAX_CONCURRENCY["ocr"]
+        if tp == 4:
+            tp = 1
+        if regions == ("ap-south-1", "us-east-1"):
+            regions = ("ap-south-1",)
+        if not fallback_itypes:
+            fallback_itypes = ("g4dn.2xlarge",)
     return Config(
-        family=fam, mode=args.mode, itype=args.itype, region=args.region,
+        family=fam, mode=args.mode, itype=itype, region=args.region,
         regions=regions,
-        max_concurrency=args.max_concurrency, dry_run=args.dry_run,
+        max_concurrency=max_concurrency, dry_run=args.dry_run,
+        surya_only=getattr(args, "surya_only", True),
+        fallback_itypes=fallback_itypes,
+        fleet=getattr(args, "fleet", False),
+        prewarm_workers=getattr(args, "prewarm_workers", 2),
+        fleet_poll_s=getattr(args, "fleet_poll_s", 60.0),
+        worker_empty_timeout_s=getattr(args, "worker_empty_timeout_s",
+                                       7200.0),
         local_root=args.local, ledger_file=args.ledger_file,
         bucket=args.bucket, iam_profile=args.iam_profile,
         model_snapshot=args.model_snapshot, ami_id=args.ami_id,
@@ -1545,7 +2213,7 @@ def build_config(args):
         reasoning_effort=args.reasoning_effort, group=args.group,
         trimmed=getattr(args, "trimmed", False),
         batch_records=args.batch_records, max_tokens=args.max_tokens,
-        tp=args.tp, model_dir=args.model_dir, embed_batch=args.embed_batch,
+        tp=tp, model_dir=args.model_dir, embed_batch=args.embed_batch,
         executor_prefix=args.executor_prefix,
         price_override=args.price_override,
         simulated_hours=args.simulated_hours,
@@ -1635,10 +2303,28 @@ def main(argv=None):
     ap.add_argument("--bedrock-mean-out-tokens", type=float, default=994.7,
                     help="gate-measured mean output tokens/record")
     ap.add_argument("--bedrock-poll-s", type=float, default=60.0)
+    ap.add_argument("--surya-only", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="ocr: Surya-only, no Tesseract triage "
+                         "(default ON; JISHAN standing decision)")
+    ap.add_argument("--fallback-itypes", default="",
+                    help="comma itypes tried when the primary is "
+                         "capacity-dry (ocr default: g4dn.2xlarge)")
+    ap.add_argument("--fleet", action="store_true",
+                    help="run the fleet supervisor (persistent workers "
+                         "claim shards from S3) instead of per-shard "
+                         "instances")
+    ap.add_argument("--prewarm-workers", type=int, default=2,
+                    help="fleet: workers kept warm while queues land")
+    ap.add_argument("--fleet-poll-s", type=float, default=60.0)
+    ap.add_argument("--worker-empty-timeout-s", type=float, default=7200.0,
+                    help="fleet: worker self-terminates after this "
+                         "long with an empty queue")
     args = ap.parse_args(argv)
 
-    if not args.shard_id and not args.all_pending:
-        print("pass --shard-id or --all-pending", file=sys.stderr)
+    if not args.fleet and not args.shard_id and not args.all_pending:
+        print("pass --shard-id or --all-pending (or --fleet)",
+              file=sys.stderr)
         return EXIT_USAGE
     try:
         cfg = build_config(args)
@@ -1694,6 +2380,16 @@ def main(argv=None):
                              for r in cfg.regions}
             backend = AwsBackend(cfg, ec2, ec2_by_region=ec2_by_region)
         shards = discover_shards(cfg, s3=s3, shard_ids=shard_ids)
+
+    if cfg.fleet:
+        if cfg.local_root or cfg.backend != "spot":
+            print("config error: --fleet needs the AWS Spot backend",
+                  file=sys.stderr)
+            return EXIT_USAGE
+        supervisor = FleetSupervisor(cfg, backend, ledger, s3)
+        rc = supervisor.run()
+        print(guard.report(ledger))
+        return rc
 
     if not shards:
         print("no shards to run", flush=True)

@@ -90,7 +90,9 @@ class TestExtractE2E(E2EBase):
 
 class TestEmbedE2E(E2EBase):
     def test_embed_happy_path(self):
-        result, ledger, shard = self.run_orch(self.make_cfg(mode="embed"))
+        # Embed fleet runs small T4 boxes inside its 16 vCPU share.
+        result, ledger, shard = self.run_orch(self.make_cfg(
+            mode="embed", itype="g4dn.xlarge", price_override=0.31))
         self.assertEqual(result["status"], "done")
         merged, dupes = sr.merge_parts(shard.store, "embeddings")
         self.assertEqual(len(merged), 20)

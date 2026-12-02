@@ -134,6 +134,19 @@ class FakeEC2:
         self._counter += 1
         iid = f"i-fake{self._counter:04d}"
         self.instances[iid] = "running"
+        tags = []
+        for spec in kwargs.get("TagSpecifications", []):
+            if spec.get("ResourceType") == "instance":
+                tags = spec.get("Tags", [])
+        subnet = (kwargs.get("NetworkInterfaces") or [{}])[0].get(
+            "SubnetId", "")
+        az = subnet[len("subnet-"):] if subnet.startswith("subnet-") \
+            else "ap-south-1a"
+        self.instance_meta = getattr(self, "instance_meta", {})
+        self.instance_meta[iid] = {
+            "InstanceType": kwargs.get("InstanceType", "g5.12xlarge"),
+            "AvailabilityZone": az, "Tags": tags,
+            "LaunchTime": datetime.now(timezone.utc)}
         if self.on_launch:
             self.on_launch(iid, kwargs)
         return {"Instances": [{"InstanceId": iid,
@@ -141,13 +154,24 @@ class FakeEC2:
 
     def describe_instances(self, InstanceIds=None, Filters=None,
                            NextToken=None):
+        meta = getattr(self, "instance_meta", {})
+
+        def shape(i):
+            m = meta.get(i, {})
+            return {"InstanceId": i,
+                    "InstanceType": m.get("InstanceType", "g5.12xlarge"),
+                    "Placement": {"AvailabilityZone":
+                                  m.get("AvailabilityZone",
+                                        "ap-south-1a")},
+                    "State": {"Name": self.instances.get(i, "terminated")},
+                    "LaunchTime": m.get("LaunchTime",
+                                        datetime.now(timezone.utc)),
+                    "Tags": m.get("Tags", [])}
+
         if InstanceIds:
-            insts = [{"InstanceId": i,
-                      "State": {"Name": self.instances.get(i, "terminated")}}
-                     for i in InstanceIds]
+            insts = [shape(i) for i in InstanceIds]
         else:
-            insts = [{"InstanceId": i, "State": {"Name": s}}
-                     for i, s in self.instances.items()
+            insts = [shape(i) for i, s in self.instances.items()
                      if s in ("pending", "running")]
         return {"Reservations": [{"Instances": insts}] if insts else []}
 
