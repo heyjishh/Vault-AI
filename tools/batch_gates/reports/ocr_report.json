@@ -1,0 +1,130 @@
+{
+  "avg_pages_per_ocr_doc": 17.208333333333332,
+  "best_pages_per_sec": 0.07003348552201068,
+  "corpus": {
+    "corpus_docs": 22871041.0,
+    "corpus_pages": 1097494.0686090225,
+    "family_breakdown": {
+      "Acts": {
+        "avg_pages": 17.91304347826087,
+        "corpus_docs": 288132.0,
+        "ocr_docs": 58131.8947368421,
+        "pages": 1041319.1578947369,
+        "share": 0.20175438596491227,
+        "share_basis": "measured"
+      },
+      "HC": {
+        "avg_pages": 17.208333333333332,
+        "corpus_docs": 19393436.0,
+        "ocr_docs": 0.0,
+        "pages": 0.0,
+        "share": 0.0,
+        "share_basis": "measured"
+      },
+      "SC": {
+        "avg_pages": 17.208333333333332,
+        "corpus_docs": 43678.0,
+        "ocr_docs": 0.0,
+        "pages": 0.0,
+        "share": 0.0,
+        "share_basis": "measured"
+      },
+      "Trib": {
+        "avg_pages": 1.0,
+        "corpus_docs": 3145795.0,
+        "ocr_docs": 56174.91071428571,
+        "pages": 56174.91071428571,
+        "share": 0.017857142857142856,
+        "share_basis": "measured"
+      }
+    },
+    "gpu_hours_no_triage": 2866.804112644233,
+    "gpu_hours_with_triage": 1325.5115789645383,
+    "ocr_docs": 114306.80545112782,
+    "pace_basis": "T4 llama.cpp GGUF measured on backend box (slow path); A10G factors below are unmeasured scenarios",
+    "usd_fleet_shared_marginal_note": "co-scheduled in embed-fleet idle GPU slots: ~$0 marginal GPU cost; wall-clock only",
+    "usd_g5xlarge_spot_0_69_no_triage": 1978.0948377245206,
+    "usd_g5xlarge_spot_0_69_with_triage": 914.6029894855313,
+    "usd_with_triage_a10g_2x_scenario": 457.30149474276567,
+    "usd_with_triage_a10g_3x_scenario": 304.8676631618438
+  },
+  "corpus_ocr_usd_with_triage": 914.6029894855313,
+  "corpus_pages_per_sec_used": 0.10634122581236122,
+  "docs_measured": 24,
+  "family_shares": {
+    "Acts": {
+      "no_text": 23,
+      "sampled": 114,
+      "share": 0.20175438596491227
+    },
+    "HC": {
+      "no_text": 0,
+      "sampled": 121,
+      "share": 0.0
+    },
+    "SC": {
+      "no_text": 0,
+      "sampled": 65,
+      "share": 0.0
+    },
+    "Trib": {
+      "no_text": 1,
+      "sampled": 56,
+      "share": 0.017857142857142856
+    }
+  },
+  "marginal_pages_per_sec": 0.10634122581236122,
+  "ocr_share_estimate": 0.06741573033707865,
+  "ocr_share_sampled_docs": 356,
+  "pages_rendered": 93,
+  "planning_line_usd": 925.0,
+  "surya_runs": [
+    {
+      "attempts": 1,
+      "batch": 8,
+      "ok": true,
+      "pages_attempted": 8,
+      "pages_done": 8,
+      "pages_per_sec": 0.052208206633341254,
+      "seconds": 153.232614485,
+      "slots": 8,
+      "stderr_tail": "2026-12-02 01:24:46,496 [INFO] surya: llamacpp server ready on port 41131 (model=datalab-to/surya-ocr-2)\n2026-12-02 01:26:32,684 [INFO] surya: Wrote results to /home/hatch/jv-gates-gates-46781074953/ocr/surya8-77437-0/out/in\n2026-12-02 01:26:42,693 [WARNING] surya: Force-killed llamacpp (pid 85826)\n",
+      "vram_after_mib": 4151,
+      "vram_before_mib": 4049
+    },
+    {
+      "attempts": 1,
+      "batch": 16,
+      "ok": true,
+      "pages_attempted": 16,
+      "pages_done": 16,
+      "pages_per_sec": 0.07003348552201068,
+      "seconds": 228.462140371,
+      "slots": 8,
+      "stderr_tail": "026-12-02 01:27:58,990 [INFO] surya: llamacpp server ready on port 51519 (model=datalab-to/surya-ocr-2)\n2026-12-02 01:30:26,520 [INFO] surya: Wrote results to /home/hatch/jv-gates-gates-46781074953/ocr/surya16-77437-1/out/in\n2026-12-02 01:30:36,539 [WARNING] surya: Force-killed llamacpp (pid 86337)\n",
+      "vram_after_mib": 4049,
+      "vram_before_mib": 4151
+    },
+    {
+      "attempts": 1,
+      "batch": 32,
+      "ok": true,
+      "pages_attempted": 32,
+      "pages_done": 32,
+      "pages_per_sec": 0.03935142304400359,
+      "seconds": 813.185331677,
+      "slots": 8,
+      "stderr_tail": "026-12-02 01:31:12,977 [INFO] surya: llamacpp server ready on port 33565 (model=datalab-to/surya-ocr-2)\n2026-12-02 01:43:54,461 [INFO] surya: Wrote results to /home/hatch/jv-gates-gates-46781074953/ocr/surya32-77437-2/out/in\n2026-12-02 01:44:04,582 [WARNING] surya: Force-killed llamacpp (pid 86522)\n",
+      "vram_after_mib": 4081,
+      "vram_before_mib": 4049
+    }
+  ],
+  "tesseract_available": true,
+  "triage_jaccard_n": 21,
+  "triage_share": 0.5376344086021505,
+  "triage_threshold": {
+    "chars_gte": 200,
+    "mean_conf_gte": 85.0
+  },
+  "triage_vs_surya_token_jaccard_mean": 0.90155578025828
+}

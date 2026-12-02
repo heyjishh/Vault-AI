@@ -1,0 +1,246 @@
+{
+  "cap_ceilings": {
+    "bedrock_input_tokens_assumed": 2010.0,
+    "bedrock_max_mean_output_tokens_at_cap": 138.1378488249382,
+    "inference_cap_usd": 6700.0,
+    "note": "ceilings from measured record count; arms must measure tokens/$per-record against these",
+    "spot_max_usd_per_record_at_cap": 0.0001980575952869059
+  },
+  "dedupe_rate": 0.012423873325213155,
+  "g4_boilerplate_routing": {
+    "Acts": {
+      "pure_boilerplate": 0,
+      "records": 555,
+      "share": 0.0
+    },
+    "HC": {
+      "pure_boilerplate": 1,
+      "records": 756,
+      "share": 0.0013227513227513227
+    },
+    "SC": {
+      "pure_boilerplate": 0,
+      "records": 1935,
+      "share": 0.0
+    },
+    "Trib": {
+      "pure_boilerplate": 14,
+      "records": 859,
+      "share": 0.01629802095459837
+    }
+  },
+  "g4_strip": {
+    "Acts": {
+      "parents": 2582,
+      "reasons": {},
+      "strip_rate": 0.0,
+      "stripped": 0
+    },
+    "HC": {
+      "parents": 2800,
+      "reasons": {
+        "adjournment": 3,
+        "bench_roster": 1
+      },
+      "strip_rate": 0.0014285714285714286,
+      "stripped": 4
+    },
+    "SC": {
+      "parents": 9271,
+      "reasons": {},
+      "strip_rate": 0.0,
+      "stripped": 0
+    },
+    "Trib": {
+      "parents": 3784,
+      "reasons": {
+        "adjournment": 24
+      },
+      "strip_rate": 0.006342494714587738,
+      "stripped": 24
+    }
+  },
+  "g4b_regex_citations_vs_baseline": {
+    "Acts": {
+      "baseline_only_examples": [
+        "sec:6",
+        "case:p v kadneker",
+        "sec:8",
+        "sec:7",
+        "sec:9",
+        "sec:18",
+        "sec:1",
+        "sec:7",
+        "sec:16",
+        "sec:23",
+        "sec:9",
+        "sec:4",
+        "sec:17",
+        "sec:19",
+        "sec:14"
+      ],
+      "baseline_targets": 1286,
+      "f1": 0.5591586327782646,
+      "note": "baseline = pilot single-chunk LLM extractions; collect recomputes vs merged-arm outputs",
+      "precision_vs_baseline": 0.6405622489959839,
+      "recall_vs_baseline": 0.49611197511664074,
+      "regex_only_examples": [
+        "sec:4",
+        "sec:4",
+        "sec:4",
+        "sec:4",
+        "sec:5",
+        "sec:5",
+        "sec:4",
+        "sec:5",
+        "sec:4",
+        "sec:4",
+        "sec:4",
+        "sec:13",
+        "sec:2",
+        "sec:1l",
+        "sec:13"
+      ],
+      "regex_targets": 996,
+      "tp": 638
+    },
+    "HC": {
+      "baseline_only_examples": [
+        "sec:13",
+        "sec:29",
+        "sec:354b",
+        "sec:452",
+        "sec:3",
+        "sec:323",
+        "case:chairman and md ntpc ltd v reshmi constructions builders contractors",
+        "case:pradeep oil corporation v municipal corporation of delhi anr",
+        "case:nagubai ammal ors v b shama rao ors",
+        "case:maharashtra state road transport corporation v balwant regular motor service amravati ors",
+        "case:mr v n bhagodia",
+        "sec:427",
+        "sec:504",
+        "sec:323",
+        "sec:3"
+      ],
+      "baseline_targets": 732,
+      "f1": 0.41273326015367734,
+      "note": "baseline = pilot single-chunk LLM extractions; collect recomputes vs merged-arm outputs",
+      "precision_vs_baseline": 0.344954128440367,
+      "recall_vs_baseline": 0.5136612021857924,
+      "regex_only_examples": [
+        "sec:13(1)(g)",
+        "sec:29(2)",
+        "sec:13(1)(g)",
+        "sec:3(1)(s)",
+        "sec:2",
+        "sec:174",
+        "sec:313",
+        "sec:82",
+        "sec:229",
+        "sec:115",
+        "sec:30",
+        "sec:30",
+        "sec:10(4)",
+        "air:1969:sc:329",
+        "air:1965:sc:1216"
+      ],
+      "regex_targets": 1090,
+      "tp": 376
+    }
+  },
+  "g5_ablation": {
+    "mode": "fallback_augment_questions",
+    "queries": 240,
+    "row_composition": {
+      "Acts": {
+        "child": 15291,
+        "hyper": 154,
+        "kw": 690,
+        "parent": 2582,
+        "q": 1643
+      },
+      "HC": {
+        "child": 16027,
+        "hyper": 264,
+        "kw": 1150,
+        "parent": 2800,
+        "q": 2970
+      },
+      "SC": {
+        "child": 56797,
+        "hyper": 664,
+        "kw": 3929,
+        "parent": 9271,
+        "q": 8530
+      },
+      "Trib": {
+        "child": 21641,
+        "hyper": 106,
+        "kw": 1346,
+        "parent": 3784,
+        "q": 3297
+      }
+    },
+    "variants": [
+      {
+        "hits": 184,
+        "mrr": 0.6831250000000001,
+        "name": "all_chunk_q_kw",
+        "queries": 240,
+        "recall_at_5": 0.7666666666666667
+      },
+      {
+        "hits": 174,
+        "mrr": 0.6016666666666667,
+        "name": "no_q_chunk_kw",
+        "queries": 240,
+        "recall_at_5": 0.725
+      },
+      {
+        "hits": 158,
+        "mrr": 0.5517361111111111,
+        "name": "chunks_only",
+        "queries": 240,
+        "recall_at_5": 0.6583333333333333
+      },
+      {
+        "hits": 151,
+        "mrr": 0.5224305555555555,
+        "name": "parents_only",
+        "queries": 240,
+        "recall_at_5": 0.6291666666666667
+      }
+    ]
+  },
+  "mode": "local_bedrock_independent",
+  "record_projection": {
+    "families": {
+      "Acts": {
+        "chunks": 7750751.0,
+        "records": 1530891.330280146,
+        "routing_share": 0.0,
+        "strip_rate": 0.0
+      },
+      "HC": {
+        "chunks": 124117990.0,
+        "records": 24447789.880375378,
+        "routing_share": 0.0013227513227513227,
+        "strip_rate": 0.0014285714285714286
+      },
+      "SC": {
+        "chunks": 1921832.0,
+        "records": 379591.0805359318,
+        "routing_share": 0.0,
+        "strip_rate": 0.0
+      },
+      "Trib": {
+        "chunks": 38693279.0,
+        "records": 7470271.321561146,
+        "routing_share": 0.01629802095459837,
+        "strip_rate": 0.006342494714587738
+      }
+    },
+    "formula": "chunks x (1-strip) x (1-routing) x (1-dedupe) / 5",
+    "total_records": 33828543.6127526
+  }
+}
