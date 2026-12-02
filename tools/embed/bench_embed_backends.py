@@ -361,9 +361,11 @@ def main():
     ap.add_argument("--out", default=os.path.expanduser("~/workspace/embed-bench/bench-report.json"))
     ap.add_argument(
         "--backends",
-        default="pytorch,onnx-cuda,onnx-int8,onnx-trt",
-        help="comma-separated backend list (onnx-trt last: its "
-        "engine build is the most memory-hungry)",
+        default="pytorch,onnx-trt,onnx-cuda",
+        help="comma-separated backend list. onnx-int8 is out of the "
+        "default set: bench run 5 measured it non-viable (dynamic "
+        "INT8 on CUDA EP timed out at 1800s, <1.1 chunks/s). Pass "
+        "--backends explicitly to re-measure it.",
     )
     ap.add_argument("--one-backend", default=None, help="run a single backend (subprocess mode)")
     ap.add_argument("--fragment", default=None, help="fragment JSON path for --one-backend")
@@ -543,7 +545,8 @@ def main():
                 cwd=HERE,
                 capture_output=True,
                 text=True,
-                timeout=1800,
+                # TRT gets an hour: engine build + warmup + bench.
+                timeout=3600 if name == "onnx-trt" else 1800,
             )
             sys.stdout.write(proc.stdout[-3000:])
             if proc.returncode == 0 and os.path.exists(fragment):
@@ -561,7 +564,7 @@ def main():
         except subprocess.TimeoutExpired:
             report["backends"][name] = {
                 "backend": name,
-                "error": "subprocess timeout (1800s)",
+                "error": "subprocess timeout",
             }
             print(f"{name}: FAILED — timeout", flush=True)
         # Incremental write: a later failure must not lose the

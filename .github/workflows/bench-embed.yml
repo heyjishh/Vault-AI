@@ -37,7 +37,7 @@ jobs:
           # 30 min instead of the ~100s waiter budget), plus an
           # executionTimeout so the box-side command is not killed
           # early, and the full stdout is printed either way.
-          cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && bash tools/embed/run_bench.sh'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["2700"]}))')"
+          cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && bash tools/embed/run_bench.sh'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["5400"]}))')"
           cmd_id="$(aws ssm send-command \
             --instance-ids "$BACKEND_INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
@@ -46,7 +46,7 @@ jobs:
             --query "Command.CommandId" --output text)"
           echo "→ SSM command $cmd_id on $BACKEND_INSTANCE_ID"
           status="" waited=0
-          while [ "$waited" -lt 2700 ]; do
+          while [ "$waited" -lt 5400 ]; do
             status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
             case "$status" in
               Success|Failed|Cancelled|TimedOut|Cancelling) break ;;

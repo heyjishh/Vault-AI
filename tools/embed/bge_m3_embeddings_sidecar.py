@@ -157,6 +157,7 @@ def _onnx_paths():
     return {
         "fp32": os.path.join(ONNX_DIR, "model.onnx"),
         "fp16": os.path.join(ONNX_DIR, "model-fp16.onnx"),
+        "fp16_opt": os.path.join(ONNX_DIR, "model-fp16-opt.onnx"),
         "int8": os.path.join(ONNX_DIR, "model-int8.onnx"),
     }
 
@@ -257,6 +258,33 @@ def _quantize_int8(src, dst):
     print("INT8 quantization done", flush=True)
 
 
+def _optimize_fp16(src, dst):
+    """ORT transformer optimization (fused attention / LayerNorm).
+
+    The plain torch.onnx export measured 18.1 chunks/s on CUDA EP
+    (bench run 5): the unfused attention materializes the full
+    attention matrix per layer and drowns in small kernels. The
+    ORT transformer optimizer rewrites it to fused
+    MultiHeadAttention kernels, which is the graph CUDA EP is
+    meant to run. Falls back to the plain graph on any failure.
+    """
+    from onnxruntime.transformers.optimizer import optimize_model
+
+    print(f"transformer-optimizing ONNX: {dst} ...", flush=True)
+    tmp = dst + ".tmp"
+    opt = optimize_model(
+        src,
+        model_type="bert",
+        num_heads=16,
+        hidden_size=1024,
+        use_gpu=True,
+        only_onnxruntime=True,
+    )
+    opt.save_model_to_file(tmp, use_external_data_format=False)
+    os.replace(tmp, dst)
+    print("transformer optimization done", flush=True)
+
+
 def ensure_onnx_graph(backend):
     """Return the ONNX graph path for a backend, building it if missing."""
     os.makedirs(ONNX_DIR, exist_ok=True)
@@ -269,7 +297,17 @@ def ensure_onnx_graph(backend):
     if backend == "onnx-cuda":
         if not os.path.exists(paths["fp16"]):
             _export_fp16(paths["fp16"])
-        return paths["fp16"]
+        if not os.path.exists(paths["fp16_opt"]):
+            try:
+                _optimize_fp16(paths["fp16"], paths["fp16_opt"])
+            except Exception as e:
+                print(
+                    f"transformer optimization failed ({e}); "
+                    "using plain fp16 graph",
+                    flush=True,
+                )
+                return paths["fp16"]
+        return paths["fp16_opt"]
     if backend == "onnx-int8":
         if not os.path.exists(paths["int8"]):
             _quantize_int8(paths["fp32"], paths["int8"])
