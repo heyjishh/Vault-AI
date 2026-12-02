@@ -2258,6 +2258,10 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
         }
         let outdir = work.join("out");
         let vram_before = vram_used_mib();
+        // A lingering llama-server from the previous batch makes the
+        // next surya_ocr fail fast (port/GPU held). Clear it first.
+        let _ = run_cmd("pkill", &["-f", "llama-server"], &[]);
+        std::thread::sleep(std::time::Duration::from_secs(5));
         let t0 = std::time::Instant::now();
         // Cap llama-server slots at 16: 32 slots collapsed on the T4
         // (KV-cache pressure beside the embed sidecar) — batch is

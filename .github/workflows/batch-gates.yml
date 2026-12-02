@@ -14,7 +14,12 @@ on:
         required: true
         default: "all"
         type: choice
-        options: [diag, probe, export, submit, collect, ocr, all]
+        options: [diag, probe, export, submit, collect, ocr, all, fetch]
+      fetch_run_id:
+        description: "Run id whose box outputs to fetch (phase=fetch only)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -37,6 +42,7 @@ jobs:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
       - name: Run gates on backend box
+        if: inputs.phase != 'fetch'
         env:
           PHASE: ${{ inputs.phase }}
         run: |
@@ -108,48 +114,55 @@ jobs:
       # has no GetObject on the report bucket — 403). run_gates.sh
       # phase fetch-print emits gzip+base64 chunks of a box file.
       - name: Fetch report files via SSM
-        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr'
+        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr' || inputs.phase == 'fetch'
+        env:
+          FETCH_RUN_ID: ${{ inputs.fetch_run_id }}
         run: |
           set -e
           mkdir -p gates-report
+          EFF_RUN_ID="${FETCH_RUN_ID:-$RUN_ID}"
+          echo "fetching box outputs for run $EFF_RUN_ID"
           fetch_file() {
-            local src="$1" dst="$2" off=0 total=0 out chunk cid status
+            local src="$1" dst="$2" off=0 total="" out chunk cid status
             : > "$dst.b64"
             while :; do
               cid=$(aws ssm send-command \
-                --instance-ids "$BACKEND_INSTANCE" \
+                --instance-ids "$BACKEND_INSTANCE_ID" \
                 --document-name AWS-RunShellScript \
-                --parameters "commands=[\"su hatch -c 'cd /home/hatch/workspace/legal-rag && GATES_OUT=/home/hatch/jv-gates-$RUN_ID FETCH_FILE=$src FETCH_OFFSET=$off ./tools/batch_gates/run_gates.sh fetch-print'\"]" \
+                --parameters "commands=[\"su hatch -c 'cd /home/hatch/workspace/legal-rag && GATES_OUT=/home/hatch/jv-gates-$EFF_RUN_ID FETCH_FILE=$src FETCH_OFFSET=$off ./tools/batch_gates/run_gates.sh fetch-print'\"]" \
                 --query 'Command.CommandId' --output text)
+              if [ -z "$cid" ] || [ "$cid" = "None" ]; then echo "send-command failed for $src"; return 1; fi
               for i in $(seq 1 60); do
-                status=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$BACKEND_INSTANCE" --query Status --output text 2>/dev/null || echo Pending)
+                status=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$BACKEND_INSTANCE_ID" --query Status --output text 2>/dev/null || echo Pending)
                 case "$status" in Success|Failed|Cancelled|TimedOut) break;; esac
                 sleep 5
               done
-              out=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$BACKEND_INSTANCE" --query StandardOutputContent --output text)
+              out=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$BACKEND_INSTANCE_ID" --query StandardOutputContent --output text)
               if echo "$out" | grep -q FETCH_MISSING; then echo "missing on box: $src"; return 1; fi
               total=$(echo "$out" | grep -o 'FETCH_TOTAL=[0-9]*' | head -1 | cut -d= -f2)
+              if [ -z "$total" ]; then echo "no FETCH_TOTAL for $src (status=$status)"; echo "$out" | head -5; return 1; fi
               chunk=$(echo "$out" | awk '/FETCH_TOTAL=/{f=1;next} /FETCH_CHUNK_END/{f=0} f' | tr -d '\n')
               echo "$chunk" >> "$dst.b64"
               off=$((off + 9000))
-              if [ "$off" -ge "${total:-0}" ]; then break; fi
+              if [ "$off" -ge "$total" ]; then break; fi
             done
             base64 -d "$dst.b64" | gzip -dc > "$dst"
             rm -f "$dst.b64"
+            if [ ! -s "$dst" ]; then echo "fetched empty $dst"; return 1; fi
             echo "fetched $dst ($(stat -c %s "$dst") bytes)"
           }
           case "${{ inputs.phase }}" in
-            ocr|all) fetch_file "ocr/report.json" gates-report/ocr_report.json || true ;;
+            ocr|all|fetch) fetch_file "ocr/report.json" gates-report/ocr_report.json || true ;;
           esac
           case "${{ inputs.phase }}" in
-            export|all)
-              fetch_file "golden/golden_records.jsonl" gates-report/golden_records.jsonl
-              fetch_file "golden/baseline_outputs.jsonl" gates-report/baseline_outputs.jsonl
-              wc -l gates-report/golden_records.jsonl gates-report/baseline_outputs.jsonl
+            export|all|fetch)
+              fetch_file "golden_records.jsonl" gates-report/golden_records.jsonl || true
+              fetch_file "baseline_outputs.jsonl" gates-report/baseline_outputs.jsonl || true
+              wc -l gates-report/golden_records.jsonl gates-report/baseline_outputs.jsonl 2>/dev/null || true
               ;;
           esac
           case "${{ inputs.phase }}" in
-            collect|all)
+            collect|all|fetch)
               for f in report.json samples.json g1_outputs.jsonl g6_outputs.jsonl g5q_outputs.jsonl g7_outputs.jsonl; do
                 fetch_file "$f" "gates-report/$f" || echo "missing $f"
               done
@@ -177,7 +190,7 @@ jobs:
               print("cost_caps:", json.dumps(r.get("cost_caps"), indent=1)[:2000])
           PY
       - uses: actions/upload-artifact@v4
-        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr'
+        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr' || inputs.phase == 'fetch'
         with:
           name: batch-gates-report
           path: gates-report/
