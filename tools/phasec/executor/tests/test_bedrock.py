@@ -209,7 +209,7 @@ class TestBedrockGuard(unittest.TestCase):
     def test_family_envelope_and_concurrency(self):
         with tempfile.TemporaryDirectory() as tmp:
             led = self.ledger(tmp)
-            # SC envelope at $12k cap = 12000 * 99/9000 = $132
+            # SC envelope at $12.6k cap = 12600 * 99/9000 = $139
             d, reason = guard.may_launch_bedrock(led, "SC", 200.0, 0, 20)
             self.assertEqual(d, guard.HALT)
             self.assertIn("envelope", reason)

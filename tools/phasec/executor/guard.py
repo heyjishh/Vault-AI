@@ -95,7 +95,11 @@ SPEND_EVENTS = {"shard_complete", "shard_interrupted", "shard_failed"}
 # count against the Bedrock cap — the hybrid route (Bedrock small
 # families + Spot HC) stays guardable. All-in spend still sums both.
 BEDROCK_ITYPE = "bedrock-gpt-oss-120b"
-BEDROCK_INFERENCE_CAP = 12000.0
+# JISHAN 2026-12-02 15:32 IST: GO BEDROCK NOW — inference cap
+# $12,600, all-in $14,400; envelopes by record shares:
+# HC $9,110 · Trib $2,785 · Acts $567 · SC $139.
+BEDROCK_INFERENCE_CAP = 12600.0
+BEDROCK_ALL_IN_CAP = 14400.0
 BEDROCK_BATCH_INPUT_USD_PER_MTOK = 0.075
 BEDROCK_BATCH_OUTPUT_USD_PER_MTOK = 0.30
 
@@ -524,6 +528,12 @@ def may_launch_bedrock(ledger, family, est_cost_usd, running_jobs,
     if total >= halt_line:
         return HALT, (f"HALT: bedrock cumulative ${total:,.2f} >= 90% of "
                       f"bedrock cap ${cap:,.0f} (halt line ${halt_line:,.2f})")
+    all_in = total + spend(ledger, mode="embed") + spend(ledger, mode="ocr")
+    all_in_halt = BEDROCK_ALL_IN_CAP * HALT_AT
+    if all_in >= all_in_halt:
+        return HALT, (f"HALT: bedrock-route all-in ${all_in:,.2f} >= 90% "
+                      f"of all-in cap ${BEDROCK_ALL_IN_CAP:,.0f} "
+                      f"(halt line ${all_in_halt:,.2f})")
     env = bedrock_family_envelope(fam, cap)
     fam_spend = spend(ledger, fam, route="bedrock")
     if fam_spend >= env:

@@ -108,7 +108,7 @@ class Config:
     bedrock_model_id: str = "openai.gpt-oss-120b-1:0"
     bedrock_role_arn: str = None
     bedrock_cap_usd: float = guard.BEDROCK_INFERENCE_CAP
-    bedrock_max_jobs: int = 20
+    bedrock_max_jobs: int = 100
     bedrock_mean_in_tokens: float = 1893.7
     bedrock_mean_out_tokens: float = 994.7
     bedrock_poll_s: float = 60.0
@@ -1629,7 +1629,7 @@ def main(argv=None):
                     help="IAM role Bedrock assumes (LEGAL_RAG_BATCH_ROLE_ARN)")
     ap.add_argument("--bedrock-cap-usd", type=float,
                     default=guard.BEDROCK_INFERENCE_CAP)
-    ap.add_argument("--bedrock-max-jobs", type=int, default=20)
+    ap.add_argument("--bedrock-max-jobs", type=int, default=100)
     ap.add_argument("--bedrock-mean-in-tokens", type=float, default=1893.7,
                     help="gate-measured mean input tokens/record")
     ap.add_argument("--bedrock-mean-out-tokens", type=float, default=994.7,
