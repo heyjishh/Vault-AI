@@ -8,19 +8,63 @@
 # reasoning effort) are carried forward from /proc/<pid>/environ, because
 # they live in the launch env, not in .env — a plain restart would drop
 # them and prod would fall back to Cloudflare embeddings.
+#
+# Blue-green restart (orchestrated deploys only, JV_DEPLOY_ORCHESTRATED=1,
+# set by scripts/ci/deploy.sh): the new binary starts on the idle port
+# (3000 <-> 3002 ping-pong) and loads state while the old prod keeps
+# serving. Only once the new process is healthy does deploy.sh flip the
+# micro's nginx upstream and stop the old process, so the ~12-minute
+# state-load 502 window disappears. A memory preflight guards the dual
+# residency: if MemAvailable cannot cover the old prod's RSS plus
+# headroom, the script falls back to the legacy kill-first restart on
+# the live port (never dual-load into an OOM). Standalone runs (no
+# orchestrator to flip nginx) always take the legacy path.
+# JV_DEPLOY_BLUEGREEN=0 forces the legacy path.
 set -euo pipefail
 
 cd /home/hatch/workspace/legal-rag
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# --- capture the running prod's launch overrides, if prod is up --------
-# Prod is the process LISTENING on :3000 — never pgrep, which returns the
-# test instance (:3001) first and would kill the wrong server.
-OLD_PID="$(ss -ltnp 2>/dev/null | sed -n 's/^.*:3000 .*pid=\([0-9][0-9]*\).*$/\1/p' | head -1)"
-if [ -n "$OLD_PID" ] && ! tr '\0' ' ' < "/proc/$OLD_PID/cmdline" 2>/dev/null | grep -q 'legal-rag-server'; then
-  echo "✗ PID $OLD_PID on :3000 is not legal-rag-server; refusing to touch it"
+# --- find the live prod ---------------------------------------------------
+# Prod is the legal-rag-server process LISTENING on :3000 or :3002 —
+# never pgrep, which returns the test instance (:3001) first and would
+# kill the wrong server. /tmp/jv-prod-live-port records the live port
+# after each successful deploy; discovery verifies it against the
+# actual listener and refuses to guess when both ports are occupied.
+listener_pid() {
+  ss -ltnp 2>/dev/null | sed -n "s/^.*:$1 .*pid=\([0-9][0-9]*\).*$/\1/p" | head -1
+}
+is_prod_pid() {
+  [ -n "$1" ] && tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q 'legal-rag-server'
+}
+LIVE_PORT=""
+OLD_PID=""
+PID_3000="$(listener_pid 3000)"
+PID_3002="$(listener_pid 3002)"
+RECORDED_PORT=""
+[ -r /tmp/jv-prod-live-port ] && RECORDED_PORT="$(tr -dc '0-9' < /tmp/jv-prod-live-port)"
+for CANDIDATE in "$RECORDED_PORT" 3000 3002; do
+  [ -n "$CANDIDATE" ] || continue
+  CANDIDATE_PID="$(listener_pid "$CANDIDATE")"
+  if is_prod_pid "$CANDIDATE_PID"; then
+    LIVE_PORT="$CANDIDATE"
+    OLD_PID="$CANDIDATE_PID"
+    break
+  fi
+done
+if is_prod_pid "$PID_3000" && is_prod_pid "$PID_3002"; then
+  echo "✗ legal-rag-server is listening on BOTH :3000 (PID $PID_3000) and :3002 (PID $PID_3002)"
+  echo "  A previous blue-green deploy stopped mid-flip. Refusing to guess which serves traffic;"
+  echo "  check the micro's nginx upstream, stop the stale PID, then re-run."
   exit 1
 fi
+if [ -n "$LIVE_PORT" ]; then
+  echo "→ Live prod: PID $OLD_PID on :$LIVE_PORT"
+else
+  LIVE_PORT=3000
+  echo "→ No running prod found on :3000/:3002; cold start will use :3000"
+fi
+if [ "$LIVE_PORT" = "3000" ]; then BLUE_PORT=3002; else BLUE_PORT=3000; fi
 OVERRIDES_FILE="/tmp/jv-prod-overrides.env"
 rm -f "$OVERRIDES_FILE"
 if [ -n "$OLD_PID" ] && [ -r "/proc/$OLD_PID/environ" ]; then
@@ -100,52 +144,119 @@ for RERANK_UNIT in jv-rerank rerank bge-reranker; do
 done
 
 # --- restart prod --------------------------------------------------------
-if [ -n "$OLD_PID" ]; then
-  echo "→ Stopping prod PID $OLD_PID"
-  kill "$OLD_PID" || true
+stop_prod() {
+  local pid="$1"
+  echo "→ Stopping prod PID $pid"
+  kill "$pid" || true
   # SIGTERM can hang while an ingest is stuck in an LLM call (reqwest has
   # no timeout); give it 30s, then SIGKILL.
   for _ in $(seq 1 30); do
-    kill -0 "$OLD_PID" 2>/dev/null || break
+    kill -0 "$pid" 2>/dev/null || break
     sleep 1
   done
-  if kill -0 "$OLD_PID" 2>/dev/null; then
-    echo "→ Prod did not exit on SIGTERM; SIGKILL"
-    kill -9 "$OLD_PID" || true
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "→ Prod PID $pid did not exit on SIGTERM; SIGKILL"
+    kill -9 "$pid" || true
     sleep 2
+  fi
+}
+
+start_prod() {
+  local port="$1"
+  (
+    set -a
+    [ -s "$OVERRIDES_FILE" ] && . "$OVERRIDES_FILE"
+    set +a
+    exec env LEGAL_RAG_ADDR="0.0.0.0:$port" "$NEW_BIN"
+  ) >> server.log 2>&1 < /dev/null &
+  echo $!
+}
+
+wait_healthy() {
+  local port="$1" pid="$2"
+  # 180 x 5s = 15 min: prod startup loads state from Postgres and
+  # rebuilds in-memory indexes; measured ~6-7 min at pilot scale
+  # (194 docs / 21k graph entities, 2026-12-01) and it grows with
+  # the corpus. The old 300s window nearly failed a good deploy.
+  for _ in $(seq 1 180); do
+    if curl -fs "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "✗ prod PID $pid exited during startup"
+      return 1
+    fi
+    sleep 5
+  done
+  return 1
+}
+
+# Blue-green eligibility: orchestrated deploy, blue-green not disabled,
+# a live prod to keep serving, and enough free memory for dual residency
+# (old RSS x 1.3 + 1 GiB headroom — the new process's state-load peak
+# exceeds its steady RSS, and overlapping loads OOM-killed this box on
+# 2026-12-02). Anything short of that takes the legacy path below.
+BLUEGREEN=""
+if [ "${JV_DEPLOY_ORCHESTRATED:-0}" = "1" ] && [ "${JV_DEPLOY_BLUEGREEN:-1}" != "0" ] && [ -n "$OLD_PID" ]; then
+  OLD_RSS_KB="$(awk '/^VmRSS:/ {print $2}' "/proc/$OLD_PID/status" 2>/dev/null || true)"
+  AVAIL_KB="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
+  case "$OLD_RSS_KB" in ''|*[!0-9]*) OLD_RSS_KB=0 ;; esac
+  case "$AVAIL_KB" in ''|*[!0-9]*) AVAIL_KB=0 ;; esac
+  NEED_KB=$(( OLD_RSS_KB * 13 / 10 + 1048576 ))
+  echo "→ Blue-green memory preflight: MemAvailable ${AVAIL_KB} kB, need ${NEED_KB} kB (old RSS ${OLD_RSS_KB} kB x1.3 + 1 GiB)"
+  if [ "$AVAIL_KB" -ge "$NEED_KB" ]; then
+    BLUEGREEN=1
+  else
+    echo "⚠ Insufficient memory headroom for dual residency; falling back to kill-first restart on :$LIVE_PORT"
   fi
 fi
 
-echo "→ Starting prod on the new binary"
-(
-  set -a
-  [ -s "$OVERRIDES_FILE" ] && . "$OVERRIDES_FILE"
-  set +a
-  exec env LEGAL_RAG_ADDR=0.0.0.0:3000 "$NEW_BIN"
-) >> server.log 2>&1 < /dev/null &
-NEW_PID=$!
+if [ -n "$BLUEGREEN" ]; then
+  echo "→ Blue-green: starting new prod on :$BLUE_PORT while PID $OLD_PID keeps serving :$LIVE_PORT"
+  NEW_PID="$(start_prod "$BLUE_PORT")"
+  echo "→ New prod PID $NEW_PID (warming on :$BLUE_PORT)"
+  if ! wait_healthy "$BLUE_PORT" "$NEW_PID"; then
+    echo "✗ new prod did not become healthy on :$BLUE_PORT; old prod PID $OLD_PID untouched and still serving :$LIVE_PORT"
+    tail -50 server.log || true
+    kill "$NEW_PID" 2>/dev/null || true
+    exit 1
+  fi
+  echo "→ New prod healthy on :$BLUE_PORT:"
+  curl -fs "http://127.0.0.1:$BLUE_PORT/health" | head -c 500
+  echo
+  # Hand the flip to deploy.sh: it points the micro's nginx upstream at
+  # BLUE_PORT, verifies the public path, then stops OLD_PID.
+  cat > /tmp/jv-deploy-bluegreen.state <<EOF
+OLD_PID=$OLD_PID
+OLD_PORT=$LIVE_PORT
+NEW_PID=$NEW_PID
+NEW_PORT=$BLUE_PORT
+DEPLOY_SHA=$(git rev-parse HEAD)
+EOF
+  echo "BLUEGREEN_READY old=$OLD_PID:$LIVE_PORT new=$NEW_PID:$BLUE_PORT"
+  echo "✓ Backend warmed (flip + old-stop owned by deploy.sh)"
+  exit 0
+fi
+
+# Legacy kill-first restart, on the live port so the micro's nginx
+# upstream stays correct whichever port the last blue-green left live.
+if [ -n "$OLD_PID" ]; then
+  stop_prod "$OLD_PID"
+fi
+
+echo "→ Starting prod on the new binary (:$LIVE_PORT)"
+NEW_PID="$(start_prod "$LIVE_PORT")"
 echo "→ Prod PID $NEW_PID"
 
 # --- verify ---------------------------------------------------------------
-echo "→ Waiting for /health"
-HEALTHY=""
-# 180 x 5s = 15 min: prod startup loads state from Postgres and
-# rebuilds in-memory indexes; measured ~6-7 min at pilot scale
-# (194 docs / 21k graph entities, 2026-12-01) and it grows with
-# the corpus. The old 300s window nearly failed a good deploy.
-for _ in $(seq 1 180); do
-  if curl -fs "http://127.0.0.1:3000/health" >/dev/null 2>&1; then
-    HEALTHY=1
-    break
-  fi
-  sleep 5
-done
-if [ -z "$HEALTHY" ]; then
-  echo "✗ prod did not become healthy on :3000"
+echo "→ Waiting for /health on :$LIVE_PORT"
+if ! wait_healthy "$LIVE_PORT" "$NEW_PID"; then
+  echo "✗ prod did not become healthy on :$LIVE_PORT"
   tail -50 server.log || true
   exit 1
 fi
 echo "→ /health OK"
-curl -fs "http://127.0.0.1:3000/health" | head -c 500
+curl -fs "http://127.0.0.1:$LIVE_PORT/health" | head -c 500
 echo
+echo "$LIVE_PORT" > /tmp/jv-prod-live-port
 echo "✓ Backend deployed"

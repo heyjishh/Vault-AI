@@ -44,12 +44,100 @@ ssm_run() {
   fi
 }
 
+# --- helper: run an SSM command and capture its stdout (tolerant) -------
+# Used to read the blue-green state file after the backend step. Prints
+# the command's StandardOutputContent on Success; prints nothing (and
+# returns non-zero) otherwise, so "no state file" reads as "legacy path".
+ssm_capture() {
+  local instance_id="$1" comment="$2"
+  shift 2
+  local cmd_json cmd_id status="" waited=0
+  cmd_json="$(printf '%s\n' "$@" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().splitlines()))')"
+  cmd_id="$(aws ssm send-command \
+    --instance-ids "$instance_id" \
+    --document-name "AWS-RunShellScript" \
+    --parameters "commands=$cmd_json" \
+    --comment "$comment" \
+    --query "Command.CommandId" --output text)"
+  while [ "$waited" -lt 600 ]; do
+    status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$instance_id" --query "Status" --output text 2>/dev/null || echo Pending)"
+    case "$status" in
+      Success|Failed|Cancelled|TimedOut|Cancelling) break ;;
+    esac
+    sleep 10
+    waited=$((waited + 10))
+  done
+  if [ "$status" != "Success" ]; then
+    return 1
+  fi
+  aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$instance_id" --query "StandardOutputContent" --output text
+}
+
 # === 1. Backend ============================================================
 # Pulls main on the box, rebuilds, restarts prod (carrying the launch
 # overrides forward), verifies /health. See scripts/ci/deploy-backend.sh.
+# JV_DEPLOY_ORCHESTRATED=1 enables the blue-green warmup there: the new
+# binary loads state on the idle port while the old prod keeps serving,
+# and step 1b below flips nginx + stops the old process.
 echo "=== Deploying backend (b6e72cd+; box pulls main) ==="
 ssm_run "$BACKEND_INSTANCE_ID" "jv deploy backend $GITHUB_SHA" \
-  "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && ./scripts/ci/deploy-backend.sh'"
+  "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && JV_DEPLOY_ORCHESTRATED=1 ./scripts/ci/deploy-backend.sh'"
+
+# === 1b. Blue-green flip (only when the backend warmed a new prod) =======
+BG_STATE="$(ssm_capture "$BACKEND_INSTANCE_ID" "jv bluegreen state $GITHUB_SHA" \
+  "cat /tmp/jv-deploy-bluegreen.state" || true)"
+if [ -n "$BG_STATE" ]; then
+  BG_OLD_PORT="$(printf '%s\n' "$BG_STATE" | sed -n 's/^OLD_PORT=//p')"
+  BG_NEW_PORT="$(printf '%s\n' "$BG_STATE" | sed -n 's/^NEW_PORT=//p')"
+  BG_OLD_PID="$(printf '%s\n' "$BG_STATE" | sed -n 's/^OLD_PID=//p')"
+  BG_NEW_PID="$(printf '%s\n' "$BG_STATE" | sed -n 's/^NEW_PID=//p')"
+  case "$BG_OLD_PORT:$BG_NEW_PORT" in
+    3000:3002|3002:3000) ;;
+    *) echo "✗ Unexpected blue-green ports '$BG_OLD_PORT -> $BG_NEW_PORT'; refusing to flip"; exit 1 ;;
+  esac
+  echo "=== Blue-green flip: nginx :$BG_OLD_PORT -> :$BG_NEW_PORT (old PID $BG_OLD_PID, new PID $BG_NEW_PID) ==="
+
+  # Flip the micro's nginx upstream to the warmed port. Discovers the
+  # conf carrying proxy_pass, backs it up, rewrites only the backend
+  # port, tests + reloads, verifies the public health path, and rolls
+  # the conf back on any failure (old prod keeps serving throughout).
+  ssm_run "$FRONTEND_INSTANCE_ID" "jv bluegreen flip $GITHUB_SHA" \
+    "set -e" \
+    "CONF=\$(grep -rl 'proxy_pass' /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/nginx/nginx.conf 2>/dev/null | head -1)" \
+    "[ -n \"\$CONF\" ] || { echo 'no nginx conf with proxy_pass found'; exit 1; }" \
+    "echo \"nginx conf: \$CONF\"" \
+    "grep -n 'proxy_pass\\|upstream\\|server 1' \"\$CONF\" || true" \
+    "grep -q ':$BG_OLD_PORT' \"\$CONF\" || { echo \"backend port :$BG_OLD_PORT not found in \$CONF\"; exit 1; }" \
+    "cp \"\$CONF\" \"\$CONF.jv-bak-$GITHUB_SHA\"" \
+    "sed -i 's/:$BG_OLD_PORT\\([;/ ]\\|$\\)/:$BG_NEW_PORT\\1/g' \"\$CONF\"" \
+    "grep -n 'proxy_pass\\|upstream\\|server 1' \"\$CONF\" || true" \
+    "if ! nginx -t; then cp \"\$CONF.jv-bak-$GITHUB_SHA\" \"\$CONF\"; nginx -t; echo 'nginx -t failed; rolled back'; exit 1; fi" \
+    "systemctl reload nginx" \
+    "sleep 2" \
+    "if ! curl -fs --resolve jurisvault.ai:443:127.0.0.1 https://jurisvault.ai/api/v1/health >/dev/null; then cp \"\$CONF.jv-bak-$GITHUB_SHA\" \"\$CONF\"; nginx -t && systemctl reload nginx; echo 'public health failed after flip; rolled back'; exit 1; fi" \
+    "echo \"flipped \$CONF :$BG_OLD_PORT -> :$BG_NEW_PORT; public health OK\""
+
+  # Public path verified on the new prod: stop the old one and prove a
+  # single listener remains on the new port. Runs as the SSM root user
+  # (can signal the hatch-owned prod); the live-port file is chmodded
+  # so the next hatch-run deploy can overwrite it.
+  ssm_run "$BACKEND_INSTANCE_ID" "jv bluegreen stop-old $GITHUB_SHA" \
+    "set -e" \
+    "kill $BG_OLD_PID || true" \
+    "for i in \$(seq 1 30); do kill -0 $BG_OLD_PID 2>/dev/null || break; sleep 1; done" \
+    "if kill -0 $BG_OLD_PID 2>/dev/null; then echo 'old prod did not exit on SIGTERM; SIGKILL'; kill -9 $BG_OLD_PID || true; sleep 2; fi" \
+    "NEW_LISTENER=\$(ss -ltnp 2>/dev/null | sed -n \"s/^.*:$BG_NEW_PORT .*pid=\\([0-9][0-9]*\\).*$/\\1/p\" | head -1)" \
+    "[ \"\$NEW_LISTENER\" = \"$BG_NEW_PID\" ] || { echo \"expected PID $BG_NEW_PID listening on :$BG_NEW_PORT, found '\$NEW_LISTENER'\"; exit 1; }" \
+    "OLD_LISTENER=\$(ss -ltnp 2>/dev/null | sed -n \"s/^.*:$BG_OLD_PORT .*pid=\\([0-9][0-9]*\\).*$/\\1/p\" | head -1)" \
+    "[ -z \"\$OLD_LISTENER\" ] || { echo \"stale listener PID \$OLD_LISTENER still on :$BG_OLD_PORT\"; exit 1; }" \
+    "curl -fs http://127.0.0.1:$BG_NEW_PORT/health >/dev/null" \
+    "echo $BG_NEW_PORT > /tmp/jv-prod-live-port && chmod 666 /tmp/jv-prod-live-port" \
+    "rm -f /tmp/jv-deploy-bluegreen.state" \
+    "echo 'old prod stopped; single listener on :$BG_NEW_PORT verified'"
+  echo "✓ Blue-green flip complete (live port :$BG_NEW_PORT)"
+else
+  echo "→ No blue-green state (legacy restart path taken); nothing to flip"
+fi
 
 # === 2. Frontend ===========================================================
 # Build the dist in the runner, tar it to S3, then have the micro pull it
