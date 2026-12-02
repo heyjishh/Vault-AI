@@ -625,8 +625,9 @@ async fn post_payload(
         return Err(format!("http_{}", status.as_u16()));
     }
     let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-    let reported = body.get("status").and_then(|v| v.as_str()).unwrap_or("stored");
-    Ok(if reported == "skipped" { "skipped".into() } else { "stored".into() })
+    // Server contract: {doc_id, skipped: bool, chunks_stored, ...}.
+    let skipped = body.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(if skipped { "skipped".into() } else { "stored".into() })
 }
 
 pub async fn apply_shard(

@@ -698,6 +698,165 @@ mod e2e_tests {
         assert_eq!(fb[0].rid, phasec::apply::fallback_rid(&records[0].rid, 1, 0));
     }
 
+    /// Server-mode apply against a mock HTTP endpoint speaking the
+    /// real server contract: request shape (path, bearer auth,
+    /// pc/aug_keywords fields), skipped accounting from the
+    /// {skipped: bool} response, and a 500 doc landing in the
+    /// failed ledger without aborting the shard.
+    #[tokio::test]
+    async fn apply_server_mode_end_to_end() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (store, _dir) = temp_store("apply-server");
+        let shard_id = "hc-shard-00002";
+        let mut manifest = ShardManifest::new(
+            shard_id,
+            "HC",
+            Scope { bucket: "corpus".into(), prefix: "hc/".into(), ..Default::default() },
+        );
+        save_manifest(&store, &manifest).await.unwrap();
+        let mut src = InMemoryDocSource::default();
+        src.add("corpus", "hc/doc-a.txt", substantive_text("Alpha").into_bytes());
+        src.add("corpus", "hc/doc-b.txt", substantive_text("Beta").into_bytes());
+        src.add("corpus", "hc/doc-c.txt", substantive_text("Gamma").into_bytes());
+        let cfg = BuildConfig { group: 2, chunk_size: 300, chunk_overlap: 50, ..Default::default() };
+        build_shard_records(&store, &mut manifest, &cfg, &src).await.unwrap();
+
+        let records = phasec::records::load_records(&store, shard_id).await.unwrap();
+        let texts: Vec<TextRow> =
+            read_jsonl(&store, &shard_key(shard_id, "texts.jsonl")).await.unwrap();
+        let mut embeddings: Vec<EmbeddingRow> = texts
+            .iter()
+            .map(|t| EmbeddingRow { id: t.id.clone(), embedding: vec![0.1, 0.2, 0.3] })
+            .collect();
+        // Pre-write #kw aux embeddings so apply completes in one
+        // pass. Every parent needs one, including deduped copies
+        // (they inherit the canonical extraction, kw included).
+        for t in &texts {
+            embeddings.push(EmbeddingRow {
+                id: format!("{}#kw", t.id),
+                embedding: vec![0.4, 0.5, 0.6],
+            });
+        }
+        write_jsonl(&store, &shard_key(shard_id, "embeddings.jsonl"), &embeddings)
+            .await
+            .unwrap();
+        let outputs: Vec<ExtractOutput> = records
+            .iter()
+            .map(|rec| {
+                let items: Vec<String> = (1..=rec.chunk_ids.len())
+                    .map(|i| format!("{{\"id\":\"c{i}\",\"e\":[[\"Section 86\",\"SECTION\"]],\"r\":[[\"Court\",\"APPLIES_SECTION\",\"Section 86\"]],\"kw\":[\"section 86\"]}}"))
+                    .collect();
+                ExtractOutput {
+                    record_id: rec.rid.clone(),
+                    text: format!("{{\"items\":[{}]}}", items.join(",")),
+                    error: None,
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    finish_reason: Some("stop".into()),
+                }
+            })
+            .collect();
+        write_jsonl(&store, &shard_key(shard_id, "outputs.jsonl"), &outputs).await.unwrap();
+
+        // Mock server: doc order is payload order; respond stored,
+        // skipped, then 500 for the third doc.
+        let captured: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cap = captured.clone();
+        let server = tokio::spawn(async move {
+            for n in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                // Read headers, then the content-length body.
+                let mut body_start = None;
+                let mut content_len = 0usize;
+                loop {
+                    let read = sock.read(&mut tmp).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..read]);
+                    if body_start.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            body_start = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                            for line in head.lines() {
+                                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(start) = body_start {
+                        if buf.len() >= start + content_len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let path = text.lines().next().unwrap_or("").to_string();
+                let auth = text
+                    .lines()
+                    .find(|l| l.to_lowercase().starts_with("authorization:"))
+                    .unwrap_or("")
+                    .to_string();
+                let body: serde_json::Value =
+                    serde_json::from_slice(&buf[body_start.unwrap()..]).unwrap();
+                let doc_id = body["doc_id"].as_str().unwrap_or("").to_string();
+                cap.lock().unwrap().push((path, auth, body));
+                let (status, resp) = match n {
+                    0 => ("200 OK", serde_json::json!({"doc_id": doc_id, "skipped": false, "chunks_stored": 3, "entities": 1, "relations": 1})),
+                    1 => ("200 OK", serde_json::json!({"doc_id": doc_id, "skipped": true, "chunks_stored": 0, "entities": 0, "relations": 0})),
+                    _ => ("500 Internal Server Error", serde_json::json!({"error": "boom"})),
+                };
+                let resp = resp.to_string();
+                let http = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                sock.write_all(http.as_bytes()).await.unwrap();
+            }
+        });
+
+        let apply_cfg = ApplyConfig {
+            server_url: Some(format!("http://{addr}")),
+            admin_token: Some("test-admin-token".into()),
+            ..Default::default()
+        };
+        let outcome = apply_shard(&store, &mut manifest, &apply_cfg).await.unwrap();
+        server.await.unwrap();
+        let counts = match &outcome {
+            ApplyOutcome::Applied(c) => c.clone(),
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        assert_eq!(counts.docs_stored, 1, "{counts:?}");
+        assert_eq!(counts.docs_skipped, 1, "{counts:?}");
+        assert_eq!(counts.docs_failed, 1, "{counts:?}");
+
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        for (path, auth, body) in captured.iter() {
+            assert!(path.contains("POST /api/v1/admin/phasec/apply-doc"), "{path}");
+            assert!(auth.contains("Bearer test-admin-token"), "{auth}");
+            assert_eq!(body["route"], "spot-vllm");
+            assert_eq!(body["prompt_version"], "appendix-a-v1");
+            let chunks = body["chunks"].as_array().unwrap();
+            assert!(chunks.iter().all(|c| c["pc"].is_string()), "pc always a string");
+            assert!(chunks.iter().any(|c| c["pc"] == "parent" && c["aug_keywords"].is_string()));
+            assert!(chunks.iter().any(|c| c["pc"] == "aug" && c["aug_kind"] == "keywords"));
+            assert!(body.get("metadata").is_none(), "no legacy metadata field");
+        }
+        // Reconcile holds with a server-failed doc in the ledger.
+        let recon = reconcile::reconcile_shard(&store, &manifest, 2).await.unwrap();
+        assert!(recon.docs_identity_holds());
+        assert_eq!(recon.docs_failed, 1);
+    }
+
     /// A record that stays garbage through every fallback round
     /// fails its doc; identities still hold.
     #[tokio::test]
