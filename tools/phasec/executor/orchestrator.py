@@ -69,7 +69,8 @@ class Config:
     family: str = "HC"
     mode: str = "extract"
     itype: str = "g5.12xlarge"
-    region: str = "ap-south-1"
+    region: str = "ap-south-1"   # primary + S3 contract region
+    regions: tuple = ("ap-south-1", "us-east-1")  # Spot launch order
     max_concurrency: int = 8
     dry_run: bool = False
     local_root: str = None
@@ -403,44 +404,130 @@ class Handle:
     az: str
     price: float
     launch_dt: datetime
+    region: str = "ap-south-1"
     proc: object = None
     log_f: object = None
 
 
+CAPACITY_ERRORS = ("InsufficientInstanceCapacity", "SpotMaxPriceTooLow",
+                   "MaxSpotInstanceCountExceeded", "VcpuLimitExceeded",
+                   "InstanceLimitExceeded")
+
+
+def pick_region_az(prices_by_region, ceiling):
+    """First region (in order) with an AZ at/below ceiling wins.
+
+    prices_by_region: [(region, {az: price}), ...] in launch order.
+    Returns (region, az, price, per_az) or (None, az, price, per_az)
+    of the primary region when nothing is at/below ceiling (so the
+    guard can refuse with real numbers). Pure: unit-tested."""
+    primary = None
+    for region, per_az in prices_by_region:
+        if not per_az:
+            continue
+        az, price = min(per_az.items(), key=lambda kv: kv[1])
+        if primary is None:
+            primary = (None, az, price, per_az)
+        if price <= ceiling:
+            return region, az, price, per_az
+    if primary is not None:
+        return primary
+    return None, None, float("inf"), {}
+
+
 class AwsBackend:
-    def __init__(self, cfg, ec2):
+    def __init__(self, cfg, ec2, ec2_by_region=None):
         self.cfg = cfg
         self.ec2 = ec2
+        self.ec2_by_region = ec2_by_region or {cfg.region: ec2}
+        self._launch_region = cfg.region
+
+    def _client(self, region):
+        return self.ec2_by_region[region]
 
     def running_count(self):
-        return count_running_phasec(self.ec2)
+        return sum(count_running_phasec(c)
+                   for c in self.ec2_by_region.values())
 
     def price_and_az(self):
-        return cheapest_az_price(self.ec2, self.cfg.itype)
+        ceiling = guard.PRICE_CEILINGS[self.cfg.itype]
+        prices = []
+        for region in self.cfg.regions:
+            client = self.ec2_by_region.get(region)
+            if client is None:
+                continue
+            _, _, per_az = cheapest_az_price(client, self.cfg.itype)
+            prices.append((region, per_az))
+        region, az, price, per_az = pick_region_az(prices, ceiling)
+        self._launch_region = region or self.cfg.region
+        return az, price, per_az
 
-    def launch(self, shard, az, price):
+    def _launch_in(self, shard, region, az, price):
         cfg = self.cfg
-        subnet_id, az = pick_subnet(self.ec2, az, cfg.subnet_id)
-        if cfg.subnet_id:
+        ec2 = self._client(region)
+        subnet_id, az = pick_subnet(ec2, az,
+                                    cfg.subnet_id if region == cfg.region
+                                    else None)
+        if cfg.subnet_id and region == cfg.region:
             # Override pins the AZ: re-price in that AZ for the guard record.
-            _, _, per_az = cheapest_az_price(self.ec2, cfg.itype)
+            _, _, per_az = cheapest_az_price(ec2, cfg.itype)
             price = per_az.get(az, price)
-        ami_id = cfg.ami_id or latest_ami(self.ec2)
+        ami_id = (cfg.ami_id if region == cfg.region else None) \
+            or latest_ami(ec2)
         snapshot_size = None
-        if cfg.model_snapshot:
-            snap = self.ec2.describe_snapshots(
-                SnapshotIds=[cfg.model_snapshot])["Snapshots"][0]
+        snapshot = cfg.model_snapshot if region == cfg.region else None
+        if snapshot:
+            snap = ec2.describe_snapshots(
+                SnapshotIds=[snapshot])["Snapshots"][0]
             snapshot_size = snap.get("VolumeSize")
         spec = build_launch_spec(cfg, shard, az, subnet_id, ami_id,
                                  snapshot_size=snapshot_size)
-        resp = self.ec2.run_instances(**spec)
+        if not snapshot:
+            spec["BlockDeviceMappings"] = [
+                d for d in spec["BlockDeviceMappings"]
+                if d["DeviceName"] == "/dev/sda1"]
+        resp = ec2.run_instances(**spec)
         inst = resp["Instances"][0]
         launch_dt = inst.get("LaunchTime") or datetime.now(timezone.utc)
         return Handle(instance_id=inst["InstanceId"], az=az, price=price,
-                      launch_dt=launch_dt)
+                      launch_dt=launch_dt, region=region)
+
+    def launch(self, shard, az, price):
+        ceiling = guard.PRICE_CEILINGS[self.cfg.itype]
+        order = [self._launch_region] + [
+            r for r in self.cfg.regions if r != self._launch_region]
+        last_exc = None
+        for region in order:
+            client = self.ec2_by_region.get(region)
+            if client is None:
+                continue
+            if region != self._launch_region:
+                az_r, price_r, _ = cheapest_az_price(client, self.cfg.itype)
+                if price_r > ceiling:
+                    print(f"[{shard.label}] fallback {region}: "
+                          f"${price_r:.2f} above ceiling ${ceiling:.2f} — "
+                          f"skipping", flush=True)
+                    continue
+                az, price = az_r, price_r
+            try:
+                return self._launch_in(shard, region, az, price)
+            except Exception as exc:
+                code = getattr(exc, "response", {}).get(
+                    "Error", {}).get("Code", "") \
+                    if hasattr(exc, "response") else ""
+                if code in CAPACITY_ERRORS or \
+                        any(e in str(exc) for e in CAPACITY_ERRORS):
+                    print(f"[{shard.label}] launch {region} blocked "
+                          f"({code or 'capacity'}) — trying next region",
+                          flush=True)
+                    last_exc = exc
+                    continue
+                raise
+        raise last_exc
 
     def state(self, handle):
-        resp = self.ec2.describe_instances(InstanceIds=[handle.instance_id])
+        resp = self._client(handle.region).describe_instances(
+            InstanceIds=[handle.instance_id])
         for res in resp.get("Reservations", []):
             for inst in res.get("Instances", []):
                 name = inst.get("State", {}).get("Name", "")
@@ -451,12 +538,14 @@ class AwsBackend:
 
     def terminate(self, handle):
         try:
-            self.ec2.terminate_instances(InstanceIds=[handle.instance_id])
+            self._client(handle.region).terminate_instances(
+                InstanceIds=[handle.instance_id])
         except Exception as exc:
             print(f"terminate {handle.instance_id} failed: {exc}", flush=True)
 
     def realized_price(self, handle, end_dt):
-        return guard.realized_price(self.ec2, self.cfg.itype, handle.az,
+        return guard.realized_price(self._client(handle.region),
+                                    self.cfg.itype, handle.az,
                                     handle.launch_dt, end_dt)
 
 
@@ -900,8 +989,12 @@ def build_config(args):
                          f"(known: {', '.join(guard.FAMILY_ENVELOPES)})")
     if args.reasoning_effort == "medium" and fam != "SC":
         raise ValueError("reasoning-effort medium is reserved for SC shards")
+    regions = tuple(r.strip() for r in
+                    getattr(args, "regions", "ap-south-1,us-east-1").split(",")
+                    if r.strip()) or (args.region,)
     return Config(
         family=fam, mode=args.mode, itype=args.itype, region=args.region,
+        regions=regions,
         max_concurrency=args.max_concurrency, dry_run=args.dry_run,
         local_root=args.local, ledger_file=args.ledger_file,
         bucket=args.bucket, iam_profile=args.iam_profile,
@@ -928,6 +1021,8 @@ def main(argv=None):
     ap.add_argument("--mode", required=True, choices=["extract", "embed", "ocr"])
     ap.add_argument("--itype", default="g5.12xlarge")
     ap.add_argument("--region", default="ap-south-1")
+    ap.add_argument("--regions", default="ap-south-1,us-east-1",
+                    help="Spot launch order; capacity fallback across regions")
     ap.add_argument("--max-concurrency", type=int, default=8)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--local", default=None,
@@ -1011,7 +1106,9 @@ def main(argv=None):
         s3 = boto3.client("s3", region_name=cfg.region)
         ledger = guard.default_ledger(cfg.ledger_file, s3_client=s3,
                                       bucket=cfg.bucket, region=cfg.region)
-        backend = AwsBackend(cfg, ec2)
+        ec2_by_region = {r: boto3.client("ec2", region_name=r)
+                         for r in cfg.regions}
+        backend = AwsBackend(cfg, ec2, ec2_by_region=ec2_by_region)
         shards = discover_shards(cfg, s3=s3, shard_ids=shard_ids)
 
     if not shards:

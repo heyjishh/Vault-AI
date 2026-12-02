@@ -324,3 +324,48 @@ class TestExitCodes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRegionFallback(unittest.TestCase):
+    def test_pick_region_az_primary_wins(self):
+        region, az, price, _ = orch.pick_region_az(
+            [("ap-south-1", {"ap-south-1b": 2.13}),
+             ("us-east-1", {"us-east-1f": 1.43})], 2.50)
+        self.assertEqual((region, az, price), ("ap-south-1", "ap-south-1b", 2.13))
+
+    def test_pick_region_az_skips_over_ceiling(self):
+        region, az, price, _ = orch.pick_region_az(
+            [("ap-south-1", {"ap-south-1a": 6.81}),
+             ("us-east-1", {"us-east-1f": 1.43})], 2.50)
+        self.assertEqual((region, az), ("us-east-1", "us-east-1f"))
+
+    def test_pick_region_az_none_under_ceiling(self):
+        region, az, price, _ = orch.pick_region_az(
+            [("ap-south-1", {"ap-south-1a": 6.81})], 2.50)
+        self.assertIsNone(region)
+        self.assertEqual(price, 6.81)
+
+    def test_launch_falls_back_on_capacity(self):
+        ts = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        primary = FakeEC2(prices=[("ap-south-1b", 2.13, ts)])
+        fallback = FakeEC2(prices=[("us-east-1f", 1.43, ts)])
+
+        class CapacityError(Exception):
+            response = {"Error": {"Code": "InsufficientInstanceCapacity"}}
+
+        def boom(**kwargs):
+            raise CapacityError("InsufficientInstanceCapacity")
+        primary.run_instances = boom
+        cfg = make_cfg()
+        backend = orch.AwsBackend(
+            cfg, primary,
+            ec2_by_region={"ap-south-1": primary, "us-east-1": fallback})
+        az, price, _ = backend.price_and_az()
+        handle = backend.launch(make_shard_ref(), az, price)
+        self.assertEqual(handle.region, "us-east-1")
+        self.assertEqual(handle.az, "us-east-1f")
+        self.assertEqual(len(fallback.run_instances_calls), 1)
+        # state/terminate route to the handle's region
+        self.assertEqual(backend.state(handle), "running")
+        backend.terminate(handle)
+        self.assertEqual(fallback.terminate_calls, [handle.instance_id])
