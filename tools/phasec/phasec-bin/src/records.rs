@@ -676,14 +676,20 @@ async fn parse_doc_text(file_name: &str, bytes: &[u8]) -> Result<Option<String>>
     let parser = get_parser(&config.parser, file_name, &config)?;
     let file_name_owned = file_name.to_string();
     let bytes_owned = bytes.to_vec();
-    let blocks = tokio::task::spawn_blocking(move || parser.parse(&file_name_owned, &bytes_owned))
-        .await
-        .map_err(|e| anyhow::anyhow!("parser task failed: {e}"))?;
+    // pdf_extract panics on some real-world PDFs (parser.rs
+    // notes); a panic is a no-text outcome (OCR candidate),
+    // never a build failure at corpus scale.
+    let blocks = tokio::task::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parser.parse(&file_name_owned, &bytes_owned)
+        }))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("parser task failed: {e}"))?;
     let blocks = match blocks {
-        Ok(b) => b,
-        // "no extractable text" parse failures are OCR candidates,
-        // not build failures.
-        Err(_) => return Ok(None),
+        Ok(Ok(b)) => b,
+        // Parse errors and panics are OCR candidates.
+        Ok(Err(_)) | Err(_) => return Ok(None),
     };
     let (text, _modal, _intervals) = separate_content(&blocks);
     if text.trim().is_empty() {
@@ -997,16 +1003,52 @@ pub async fn build_shard_records(
     // a sequential build (determinism is structural, not timed).
     let window = cfg.fetch_concurrency.max(1);
     for key_window in keys.chunks(window) {
-        let fetched: Vec<Result<Vec<u8>>> = futures::future::join_all(
-            key_window.iter().map(|(bucket, key)| source.fetch(bucket, key)),
-        )
-        .await;
-        let mut window_bytes: Vec<Vec<u8>> = Vec::with_capacity(key_window.len());
-        for ((bucket, key), result) in key_window.iter().zip(fetched) {
-            window_bytes.push(
-                result.with_context(|| format!("fetch s3://{bucket}/{key}"))?,
-            );
+        // Fetch with retry rounds: the egress proxy intermittently
+        // refuses connections under load; a transient refusal
+        // must never kill a shard build. Failed fetches retry
+        // (only the failures) with growing sleeps; a fetch that
+        // still fails after all rounds is a genuine error.
+        let mut slots: Vec<Option<Vec<u8>>> = vec![None; key_window.len()];
+        let mut pending: Vec<usize> = (0..key_window.len()).collect();
+        let mut last_err: Option<anyhow::Error> = None;
+        for round in 0..12 {
+            if pending.is_empty() {
+                break;
+            }
+            if round > 0 {
+                let sleep_s = (5 * round as u64).min(60);
+                tokio::time::sleep(std::time::Duration::from_secs(sleep_s)).await;
+            }
+            let fetched: Vec<Result<Vec<u8>>> = futures::future::join_all(
+                pending.iter().map(|&i| {
+                    let (bucket, key) = &key_window[i];
+                    source.fetch(bucket, key)
+                }),
+            )
+            .await;
+            let mut still: Vec<usize> = Vec::new();
+            for (&i, result) in pending.iter().zip(fetched) {
+                match result {
+                    Ok(bytes) => slots[i] = Some(bytes),
+                    Err(e) => {
+                        last_err = Some(e);
+                        still.push(i);
+                    }
+                }
+            }
+            pending = still;
         }
+        if !pending.is_empty() {
+            let (bucket, key) = &key_window[pending[0]];
+            return Err(last_err
+                .unwrap_or_else(|| anyhow::anyhow!("fetch failed"))
+                .context(format!(
+                    "fetch s3://{bucket}/{key} after 12 retry rounds ({} docs pending)",
+                    pending.len()
+                )));
+        }
+        let window_bytes: Vec<Vec<u8>> =
+            slots.into_iter().map(|s| s.expect("all fetched")).collect();
         let parsed: Vec<Result<Option<String>>> = futures::future::join_all(
             key_window.iter().zip(window_bytes.iter()).map(|((_, key), bytes)| {
                 let file_name = key.rsplit('/').next().unwrap_or(key);
