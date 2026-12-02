@@ -755,6 +755,12 @@ pub struct DocumentRow {
     pub chunker_version: String,
     /// "native" | "ocr" | "none".
     pub text_source: String,
+    /// Why native parsing failed for this doc (parser panic /
+    /// parse error), when it did; null for native-text docs and
+    /// plain no-text scans. Additive field: pre-existing rows
+    /// deserialize with None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
     /// "not_needed" | "queued" | "done" | "failed".
     pub ocr_status: String,
     /// "pending" | "done".

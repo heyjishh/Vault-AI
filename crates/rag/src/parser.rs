@@ -154,7 +154,7 @@ impl PdfParser {
 /// OCR-only mode: one empty text layer per page (page count from
 /// lopdf), so the per-page Surya fallback below reads the document
 /// from its rendered pages instead of dropping it.
-fn pdf_page_texts(file_name: &str, bytes: &[u8]) -> Result<Vec<String>> {
+fn pdf_page_texts(file_name: &str, bytes: &[u8]) -> Result<(Vec<String>, Option<String>)> {
     let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pdf_extract::extract_text_from_mem(bytes)
     }));
@@ -163,23 +163,34 @@ fn pdf_page_texts(file_name: &str, bytes: &[u8]) -> Result<Vec<String>> {
         Ok(Err(e)) => Err(format!("{e}")),
         Err(_) => Err("extractor panicked".to_string()),
     };
-    let page_count = lopdf::Document::load_mem(bytes)
-        .ok()
-        .map(|doc| doc.get_pages().len());
+    // lopdf panics on some malformed PDFs too; guard the page
+    // count the same way (a panic means "page count unknown",
+    // which keeps the extraction failure a hard error below).
+    let owned = bytes.to_vec();
+    let page_count = std::panic::catch_unwind(move || {
+        lopdf::Document::load_mem(&owned)
+            .ok()
+            .map(|doc| doc.get_pages().len())
+    })
+    .ok()
+    .flatten();
     page_texts_from_extraction(file_name, extracted, page_count)
 }
 
 /// Pure decision behind [`pdf_page_texts`]: a successful extraction
 /// splits on the form-feed page separator; a failed one degrades to
 /// empty per-page layers (OCR-only) when the page count is known,
-/// and stays a hard extraction error when it is not.
+/// and stays a hard extraction error when it is not. The second
+/// element carries the extraction failure (panic/error) when the
+/// text layer degraded, so callers with OCR disabled can surface
+/// the real reason instead of a generic "no extractable text".
 fn page_texts_from_extraction(
     file_name: &str,
     extracted: std::result::Result<String, String>,
     page_count: Option<usize>,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Option<String>)> {
     match extracted {
-        Ok(text) => Ok(text.split('\u{c}').map(str::to_string).collect()),
+        Ok(text) => Ok((text.split('\u{c}').map(str::to_string).collect(), None)),
         Err(e) => match page_count {
             Some(n) if n > 0 => {
                 tracing::warn!(
@@ -188,7 +199,7 @@ fn page_texts_from_extraction(
                     pages = n,
                     "pdf text extraction failed; falling back to OCR-only page reads"
                 );
-                Ok(vec![String::new(); n])
+                Ok((vec![String::new(); n], Some(e)))
             }
             _ => Err(Error::BadRequest(format!(
                 "pdf extraction failed for {file_name}: {e}"
@@ -207,7 +218,7 @@ impl DocumentParser for PdfParser {
     }
 
     fn parse(&self, file_name: &str, bytes: &[u8]) -> Result<Vec<ContentBlock>> {
-        let raw_pages = pdf_page_texts(file_name, bytes)?;
+        let (raw_pages, extraction_error) = pdf_page_texts(file_name, bytes)?;
         let ocr = CommandOcr::from_command("surya", &self.ocr_primary_cmd);
 
         let mut blocks = Vec::new();
@@ -243,6 +254,15 @@ impl DocumentParser for PdfParser {
             });
         }
         if blocks.is_empty() {
+            // Surface the real extraction failure (panic/error)
+            // when the text layer degraded: corpus-scale callers
+            // route on this reason (OCR queue), and a generic
+            // "no extractable text" hides extractor panics.
+            if let Some(e) = &extraction_error {
+                return Err(Error::BadRequest(format!(
+                    "pdf extraction failed for {file_name}: {e}"
+                )));
+            }
             return Err(Error::BadRequest(format!("{file_name} has no extractable text")));
         }
         if ocr_pages > 0 {
@@ -1072,18 +1092,21 @@ mod tests {
     #[test]
     fn pdf_extraction_failure_falls_back_to_ocr_only_pages() {
         // Successful extraction splits on the page separator.
-        let pages =
+        let (pages, extraction_error) =
             page_texts_from_extraction("a.pdf", Ok("one\u{c}two".to_string()), Some(2)).unwrap();
         assert_eq!(pages, vec!["one".to_string(), "two".to_string()]);
+        assert_eq!(extraction_error, None);
         // Failed extraction with a known page count degrades to
-        // empty layers the OCR fallback will read from renders.
-        let pages = page_texts_from_extraction(
+        // empty layers the OCR fallback will read from renders,
+        // and carries the failure reason for OCR-off callers.
+        let (pages, extraction_error) = page_texts_from_extraction(
             "a.pdf",
             Err("extractor panicked".to_string()),
             Some(3),
         )
         .unwrap();
         assert_eq!(pages, vec![String::new(), String::new(), String::new()]);
+        assert_eq!(extraction_error.as_deref(), Some("extractor panicked"));
         // Failed extraction with no page count stays a hard error.
         let err = page_texts_from_extraction("a.pdf", Err("boom".to_string()), None).unwrap_err();
         assert!(err.to_string().contains("pdf extraction failed"), "{err}");
@@ -1094,6 +1117,56 @@ mod tests {
         // never a panic out of the parser.
         let err = pdf_page_texts("a.pdf", b"not a pdf at all").unwrap_err();
         assert!(err.to_string().contains("pdf extraction failed"), "{err}");
+    }
+
+    /// Minimal one-page PDF whose Type0 font carries a ToUnicode
+    /// CMap with a 3-byte bfrange start code — the exact shape
+    /// that makes adobe-cmap-parser panic ("bad length of
+    /// hexstring", observed live in the chunk fleet).
+    fn pdf_with_bad_cmap() -> Vec<u8> {
+        let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfrange\n<0000> <0002> <000000>\nendbfrange\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend";
+        let content = "BT /F1 24 Tf 100 700 Td <0001> Tj ET";
+        let objects: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".into(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Fake /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>".into(),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Fake /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 8 0 R /DW 1000 >>".into(),
+            format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+            "<< /Type /FontDescriptor /FontName /Fake /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>".into(),
+        ];
+        let mut out = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+        }
+        let xref_at = out.len();
+        out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+        for off in &offsets {
+            out.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        out.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        out.into_bytes()
+    }
+
+    #[test]
+    fn malformed_cmap_pdf_surfaces_extractor_panic_not_process_panic() {
+        let bytes = pdf_with_bad_cmap();
+        // The extractor panics inside pdf-extract/adobe-cmap-parser;
+        // pdf_page_texts must contain it and report the reason.
+        let (pages, extraction_error) = pdf_page_texts("bad-cmap.pdf", &bytes).unwrap();
+        assert_eq!(pages, vec![String::new()]);
+        assert_eq!(extraction_error.as_deref(), Some("extractor panicked"));
+        // With OCR disabled the parser surfaces the panic as the
+        // failure reason (corpus callers route this to OCR).
+        let parser = PdfParser::without_ocr();
+        let err = parser.parse("bad-cmap.pdf", &bytes).unwrap_err();
+        assert!(err.to_string().contains("extractor panicked"), "{err}");
     }
 
     #[test]

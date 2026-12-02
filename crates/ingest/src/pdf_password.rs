@@ -65,9 +65,19 @@ pub fn is_encrypted_pdf(bytes: &[u8]) -> bool {
     if !bytes.starts_with(b"%PDF-") {
         return false;
     }
-    lopdf::Document::load_mem(bytes)
-        .map(|doc| doc.is_encrypted())
-        .unwrap_or(false)
+    // lopdf panics on some malformed real-world PDFs (xref/CMap
+    // edge cases); a panic here must degrade to "not encrypted"
+    // so the caller's parser path can fail the doc per-file
+    // instead of taking down the whole process (observed live:
+    // chunk-fleet shards died exit 101 with this call unguarded
+    // on an async worker thread).
+    let owned = bytes.to_vec();
+    std::panic::catch_unwind(move || {
+        lopdf::Document::load_mem(&owned)
+            .map(|doc| doc.is_encrypted())
+            .unwrap_or(false)
+    })
+    .unwrap_or(false)
 }
 
 /// Decrypt `bytes` with `password` when the PDF is encrypted; return the

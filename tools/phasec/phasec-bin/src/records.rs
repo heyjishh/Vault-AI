@@ -200,6 +200,7 @@ fn make_document_row(
     children_count: u64,
     text_source: &str,
     ocr_status: &str,
+    parse_error: Option<String>,
     ingested_at: &str,
 ) -> DocumentRow {
     let meta = parse_key_metadata(manifest.family, key);
@@ -221,6 +222,7 @@ fn make_document_row(
         children_count,
         chunker_version: chunker_version.to_string(),
         text_source: text_source.to_string(),
+        parse_error,
         ocr_status: ocr_status.to_string(),
         embed_status: "pending".to_string(),
         llm_status: "pending".to_string(),
@@ -566,6 +568,9 @@ impl BuildConfig {
 pub struct BuildOutcome {
     pub docs_in: u64,
     pub docs_ocr: u64,
+    /// Docs degraded to the OCR queue by a caught parser/chunker
+    /// panic (subset of docs_ocr; the fleet-health signal).
+    pub docs_parser_panic: u64,
     pub chunks_total: u64,
     pub chunks_stripped: u64,
     pub records_built: u64,
@@ -665,38 +670,181 @@ pub fn fallback_records(record: &Record, attempt: usize) -> Vec<Record> {
         .collect()
 }
 
+/// Outcome of parsing one document: extracted text, or the OCR
+/// queue reason when there is none. Every per-doc failure mode
+/// (encrypted, parser panic, parse error, no text) is an OCR
+/// candidate with a recorded reason — never a shard failure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocParseOutcome {
+    pub text: Option<String>,
+    /// OCR queue reason when `text` is None.
+    pub ocr_reason: Option<String>,
+}
+
+impl DocParseOutcome {
+    fn ocr(reason: String) -> Self {
+        Self { text: None, ocr_reason: Some(reason) }
+    }
+
+    /// True when this doc was degraded by a caught panic.
+    pub fn is_panic(&self) -> bool {
+        self.ocr_reason
+            .as_deref()
+            .map(|r| r.contains("panic"))
+            .unwrap_or(false)
+    }
+
+    /// The parse_error recorded on documents.jsonl: the reason
+    /// for panic/parse-error degradations, None for plain
+    /// no-text scans and encrypted docs (those are not parse
+    /// failures, they are routing outcomes).
+    pub fn parse_error(&self) -> Option<String> {
+        match &self.ocr_reason {
+            Some(r) if r.starts_with("parser_panic") || r.starts_with("parse_error") => {
+                Some(r.clone())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Single-line, length-bounded rendering of a panic payload for
+/// ocr_queue/documents reasons (payloads can carry arbitrary
+/// text from the failing parser).
+pub fn panic_payload_string(payload: &(dyn std::any::Any + Send)) -> String {
+    let raw = if let Some(s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    };
+    let one_line: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let trimmed = one_line.trim();
+    if trimmed.chars().count() > 200 {
+        format!("{}…", trimmed.chars().take(200).collect::<String>())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Run a synchronous parse closure under catch_unwind, mapping
+/// every outcome to a [`DocParseOutcome`]. Factored out so the
+/// panic path is unit-testable without a malformed corpus PDF.
+pub fn guarded_parse<F>(f: F) -> DocParseOutcome
+where
+    F: FnOnce() -> std::result::Result<Option<String>, String>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(Some(text))) if !text.trim().is_empty() => {
+            DocParseOutcome { text: Some(text), ocr_reason: None }
+        }
+        Ok(Ok(_)) => DocParseOutcome::ocr("no_extractable_text".to_string()),
+        Ok(Err(e)) => DocParseOutcome::ocr(format!(
+            "parse_error: {}",
+            panic_payload_string(&e as &(dyn std::any::Any + Send))
+        )),
+        Err(payload) => {
+            DocParseOutcome::ocr(format!("parser_panic: {}", panic_payload_string(&*payload)))
+        }
+    }
+}
+
 /// Parse one document's bytes to text via the production parser
-/// entry (get_parser + separate_content, as process_inner does).
-/// Returns Ok(None) for "no extractable text" (OCR candidate).
-async fn parse_doc_text(file_name: &str, bytes: &[u8]) -> Result<Option<String>> {
-    let mut config = RagAnythingConfig::default();
-    // Phase C OCR is its own stage; never OCR inline here.
-    config.ocr_enabled = false;
-    config.display_content_stats = false;
-    let parser = get_parser(&config.parser, file_name, &config)?;
+/// entry (get_parser + separate_content, as process_inner does),
+/// with the encrypted-PDF check inside the same guarded blocking
+/// task. The encrypted check calls lopdf, which panics on some
+/// malformed PDFs — running it unguarded on an async worker
+/// thread killed whole chunk-fleet shards (exit 101) even though
+/// parser.parse itself was already guarded. Everything per-doc
+/// and CPU-bound now runs inside one catch_unwind.
+async fn parse_doc_outcome(file_name: &str, bytes: &[u8]) -> DocParseOutcome {
     let file_name_owned = file_name.to_string();
     let bytes_owned = bytes.to_vec();
-    // pdf_extract panics on some real-world PDFs (parser.rs
-    // notes); a panic is a no-text outcome (OCR candidate),
-    // never a build failure at corpus scale.
-    let blocks = tokio::task::spawn_blocking(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            parser.parse(&file_name_owned, &bytes_owned)
-        }))
+    let joined = tokio::task::spawn_blocking(move || {
+        guarded_parse(|| {
+            // Encrypted PDFs: the corpus carries no passwords,
+            // so these cannot be decrypted here (the pipeline
+            // decrypts only with a caller-supplied password).
+            if file_name_owned.to_lowercase().ends_with(".pdf")
+                && legal_rag_ingest::pdf_password::is_encrypted_pdf(&bytes_owned)
+            {
+                return Err("encrypted_pdf_no_password".to_string());
+            }
+            let mut config = RagAnythingConfig::default();
+            // Phase C OCR is its own stage; never OCR inline here.
+            config.ocr_enabled = false;
+            config.display_content_stats = false;
+            let parser = get_parser(&config.parser, &file_name_owned, &config)
+                .map_err(|e| format!("{e}"))?;
+            let blocks = parser
+                .parse(&file_name_owned, &bytes_owned)
+                .map_err(|e| format!("{e}"))?;
+            let (text, _modal, _intervals) = separate_content(&blocks);
+            if text.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(text))
+            }
+        })
     })
-    .await
-    .map_err(|e| anyhow::anyhow!("parser task failed: {e}"))?;
-    let blocks = match blocks {
-        Ok(Ok(b)) => b,
-        // Parse errors and panics are OCR candidates.
-        Ok(Err(_)) | Err(_) => return Ok(None),
-    };
-    let (text, _modal, _intervals) = separate_content(&blocks);
-    if text.trim().is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(text))
+    .await;
+    match joined {
+        Ok(outcome) => {
+            // The encrypted sentinel rides the Err channel of
+            // guarded_parse; normalize it back to its own reason
+            // (not a parse_error).
+            if outcome.ocr_reason.as_deref() == Some("parse_error: encrypted_pdf_no_password") {
+                return DocParseOutcome::ocr("encrypted_pdf_no_password".to_string());
+            }
+            outcome
+        }
+        // A panic outside the inner catch (task teardown etc.)
+        // is still just this doc's OCR routing.
+        Err(e) => DocParseOutcome::ocr(format!("parser_panic: blocking task failed: {e}")),
     }
+}
+
+/// Derive one doc's parent chunks, child match-units, and
+/// stripped ids from its extracted text (deterministic chunk
+/// ids; children only when the parent splits, matching
+/// process_inner). Pure CPU over parser output — callers guard
+/// it with catch_unwind at corpus scale.
+pub fn derive_doc_chunks(
+    chunker: &Chunker,
+    doc_id: &str,
+    text: &str,
+) -> (Vec<ChunkLite>, Vec<ChildLite>, Vec<String>) {
+    let raw_chunks = chunker.chunk(doc_id, text);
+    let mut chunks: Vec<ChunkLite> = Vec::new();
+    let mut children: Vec<ChildLite> = Vec::new();
+    let mut stripped_ids: Vec<String> = Vec::new();
+    for raw in &raw_chunks {
+        // Deterministic chunk id (see module docs).
+        let chunk_id = format!("{doc_id}#{}", raw.ordinal);
+        let stripped_reason = classify_strip(&raw.text).map(|r| r.to_string());
+        if stripped_reason.is_some() {
+            stripped_ids.push(chunk_id.clone());
+        }
+        // Children only when the parent actually splits (>= 2
+        // pieces), matching process_inner.
+        let pieces = split_children(&raw.text, CHILD_TARGET_CHARS);
+        if pieces.len() >= 2 {
+            for (n, piece) in pieces.into_iter().enumerate() {
+                let child_id = format!("{chunk_id}#c{n}");
+                children.push(make_child_lite(child_id, chunk_id.clone(), piece));
+            }
+        }
+        chunks.push(make_chunk_lite(
+            chunk_id,
+            raw.ordinal,
+            raw.text.clone(),
+            raw.char_start,
+            raw.char_end,
+            stripped_reason,
+        ));
+    }
+    (chunks, children, stripped_ids)
 }
 
 /// Artifacts derived purely from stored chunk sets: canonical
@@ -784,10 +932,38 @@ pub struct DerivedCounts {
     pub dup_copies: u64,
 }
 
-/// Temp working dir for one shard build/rebuild (cleaned by the
-/// caller; S3 remains the source of truth).
+/// Temp working dir for one shard build/rebuild (S3 remains
+/// the source of truth).
 pub fn shard_temp_dir(shard_id: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("phasec-{shard_id}-{}", std::process::id()))
+}
+
+/// RAII cleanup for a shard temp dir: removes it on drop, so
+/// failed/panicking builds cannot leak multi-GB temp files.
+/// (Chunk-fleet postmortem: failed builds left their temp dirs
+/// behind, filled the workers' 8GB root volumes, and every
+/// subsequent shard on the box failed — a disk-full cascade
+/// that masqueraded as parser failures.)
+pub struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+impl TempDirGuard {
+    pub fn create(shard_id: &str) -> Result<Self> {
+        let path = shard_temp_dir(shard_id);
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 /// Synchronous JSONL file writer (local temp files; row bytes
@@ -939,6 +1115,7 @@ pub async fn build_shard_records(
         return Ok(BuildOutcome {
             docs_in: manifest.count("docs_in"),
             docs_ocr: manifest.count("docs_ocr"),
+            docs_parser_panic: manifest.count("docs_parser_panic"),
             chunks_total: manifest.count("chunks_total"),
             chunks_stripped: manifest.count("chunks_stripped"),
             records_built: manifest.count("records_built"),
@@ -981,9 +1158,10 @@ pub async fn build_shard_records(
 
     // Streaming build: rows land in temp files as docs are
     // processed (bounded RAM for giant shards); derivation and
-    // upload stream from those files.
-    let tmp = shard_temp_dir(&shard_id);
-    std::fs::create_dir_all(&tmp)?;
+    // upload stream from those files. The guard removes the
+    // temp dir on every exit path (success, error, panic).
+    let tmp_guard = TempDirGuard::create(&shard_id)?;
+    let tmp = tmp_guard.path().to_path_buf();
     let chunks_path = tmp.join("chunks.jsonl");
     let documents_path = tmp.join("documents.jsonl");
     let ocr_queue_path = tmp.join("ocr_queue.jsonl");
@@ -1049,25 +1227,16 @@ pub async fn build_shard_records(
         }
         let window_bytes: Vec<Vec<u8>> =
             slots.into_iter().map(|s| s.expect("all fetched")).collect();
-        let parsed: Vec<Result<Option<String>>> = futures::future::join_all(
+        let parsed: Vec<DocParseOutcome> = futures::future::join_all(
             key_window.iter().zip(window_bytes.iter()).map(|((_, key), bytes)| {
                 let file_name = key.rsplit('/').next().unwrap_or(key);
-                let encrypted = file_name.to_lowercase().ends_with(".pdf")
-                    && legal_rag_ingest::pdf_password::is_encrypted_pdf(bytes);
-                async move {
-                    if encrypted {
-                        Ok(None)
-                    } else {
-                        parse_doc_text(file_name, bytes).await
-                    }
-                }
+                parse_doc_outcome(file_name, bytes)
             }),
         )
         .await;
-        for (((bucket, key), bytes), parsed_text) in
+        for (((bucket, key), bytes), parsed_outcome) in
             key_window.iter().zip(window_bytes.iter()).zip(parsed)
         {
-            let parsed_text = parsed_text?;
             outcome.docs_in += 1;
             let source_uri = format!("s3://{bucket}/{key}");
             let file_name = key.rsplit('/').next().unwrap_or(key);
@@ -1077,82 +1246,73 @@ pub async fn build_shard_records(
                 .unwrap_or(file_name)
                 .to_string();
 
-            // Encrypted PDFs: the corpus carries no passwords, so
-            // these cannot be decrypted here (pipeline decrypts
-            // only with a caller-supplied password). Queue for
-            // OCR/handling with the reason recorded; doc_id is
-            // computed on the raw bytes.
-            let encrypted = file_name.to_lowercase().ends_with(".pdf")
-                && legal_rag_ingest::pdf_password::is_encrypted_pdf(bytes);
             let doc_id = content_doc_id(bytes);
-        let Some(text) = parsed_text else {
-            outcome.docs_ocr += 1;
-            let reason = if encrypted {
-                "encrypted_pdf_no_password"
-            } else {
-                "no_extractable_text"
-            };
-            ocr_queue_w.write_row(&OcrQueueRow {
-                doc_id: doc_id.clone(),
-                source_uri: source_uri.clone(),
-                reason: reason.to_string(),
-            })?;
-            documents_w.write_row(&make_document_row(
-                manifest,
-                bucket,
-                key,
-                &doc_id,
-                bytes,
-                &chunker_version,
-                0,
-                0,
-                "none",
-                "queued",
-                &ingested_at,
-            ))?;
-            chunks_w.write_row(&ChunkSet {
-                doc_id,
-                source_uri,
-                title,
-                family: manifest.family.clone(),
-                ocr_needed: true,
-                chunks: Vec::new(),
-                children: Vec::new(),
-                stripped_ids: Vec::new(),
-                chunker_version: chunker_version.clone(),
-            })?;
-            continue;
-        };
-
-        let raw_chunks = chunker.chunk(&doc_id, &text);
-        let mut chunks: Vec<ChunkLite> = Vec::new();
-        let mut children: Vec<ChildLite> = Vec::new();
-        let mut stripped_ids: Vec<String> = Vec::new();
-        for raw in &raw_chunks {
-            // Deterministic chunk id (see module docs).
-            let chunk_id = format!("{doc_id}#{}", raw.ordinal);
-            let stripped_reason = classify_strip(&raw.text).map(|r| r.to_string());
-            if stripped_reason.is_some() {
-                stripped_ids.push(chunk_id.clone());
-            }
-            // Children only when the parent actually splits (>= 2
-            // pieces), matching process_inner.
-            let pieces = split_children(&raw.text, CHILD_TARGET_CHARS);
-            if pieces.len() >= 2 {
-                for (n, piece) in pieces.into_iter().enumerate() {
-                    let child_id = format!("{chunk_id}#c{n}");
-                    children.push(make_child_lite(child_id, chunk_id.clone(), piece));
+            // Chunk derivation is per-doc CPU work over parser
+            // output; guard it the same way so a chunker/strip
+            // panic degrades this doc to the OCR queue instead
+            // of killing the shard.
+            let derived = parsed_outcome.text.as_ref().map(|text| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    derive_doc_chunks(&chunker, &doc_id, text)
+                }))
+            });
+            let (chunks, children, stripped_ids, ocr_reason, parse_error) = match derived {
+                Some(Ok((chunks, children, stripped_ids))) => {
+                    (chunks, children, stripped_ids, None, None)
                 }
+                Some(Err(payload)) => (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some(format!("chunker_panic: {}", panic_payload_string(&*payload))),
+                    Some(format!("chunker_panic: {}", panic_payload_string(&*payload))),
+                ),
+                None => {
+                    let reason = parsed_outcome
+                        .ocr_reason
+                        .clone()
+                        .unwrap_or_else(|| "no_extractable_text".to_string());
+                    let parse_error = parsed_outcome.parse_error();
+                    (Vec::new(), Vec::new(), Vec::new(), Some(reason), parse_error)
+                }
+            };
+            if let Some(reason) = ocr_reason {
+                outcome.docs_ocr += 1;
+                if reason.contains("panic") {
+                    outcome.docs_parser_panic += 1;
+                }
+                ocr_queue_w.write_row(&OcrQueueRow {
+                    doc_id: doc_id.clone(),
+                    source_uri: source_uri.clone(),
+                    reason,
+                })?;
+                documents_w.write_row(&make_document_row(
+                    manifest,
+                    bucket,
+                    key,
+                    &doc_id,
+                    bytes,
+                    &chunker_version,
+                    0,
+                    0,
+                    "none",
+                    "queued",
+                    parse_error,
+                    &ingested_at,
+                ))?;
+                chunks_w.write_row(&ChunkSet {
+                    doc_id,
+                    source_uri,
+                    title,
+                    family: manifest.family.clone(),
+                    ocr_needed: true,
+                    chunks: Vec::new(),
+                    children: Vec::new(),
+                    stripped_ids: Vec::new(),
+                    chunker_version: chunker_version.clone(),
+                })?;
+                continue;
             }
-            chunks.push(make_chunk_lite(
-                chunk_id,
-                raw.ordinal,
-                raw.text.clone(),
-                raw.char_start,
-                raw.char_end,
-                stripped_reason,
-            ));
-        }
 
         documents_w.write_row(&make_document_row(
             manifest,
@@ -1165,6 +1325,7 @@ pub async fn build_shard_records(
             children.len() as u64,
             "native",
             "not_needed",
+            None,
             &ingested_at,
         ))?;
         chunks_w.write_row(&ChunkSet {
@@ -1210,11 +1371,12 @@ pub async fn build_shard_records(
     store.put_file(&shard_key(&shard_id, "ocr_queue.jsonl"), &ocr_queue_path).await?;
     store.put_file(&shard_key(&shard_id, "texts.jsonl"), &texts_path).await?;
     store.put_file(&shard_key(&shard_id, "documents.jsonl"), &documents_path).await?;
-    let _ = std::fs::remove_dir_all(&tmp);
+    // tmp_guard drops here at scope end, removing the temp dir.
 
     manifest.set_count("documents", outcome.documents);
     manifest.set_count("docs_in", outcome.docs_in);
     manifest.set_count("docs_ocr", outcome.docs_ocr);
+    manifest.set_count("docs_parser_panic", outcome.docs_parser_panic);
     manifest.set_count("chunks_total", outcome.chunks_total);
     manifest.set_count("chunks_stripped", outcome.chunks_stripped);
     manifest.set_count("records_built", outcome.records_built);
@@ -1288,8 +1450,8 @@ pub async fn build_ocr_second_pass(
     // rewrite the chunks file with substitutions (pass 2), then
     // re-derive. Bounded RAM at any shard size (replacements
     // hold only the OCR docs' chunks).
-    let tmp = shard_temp_dir(&shard_id);
-    std::fs::create_dir_all(&tmp)?;
+    let tmp_guard = TempDirGuard::create(&shard_id)?;
+    let tmp = tmp_guard.path().to_path_buf();
     let chunks_in = tmp.join("chunks-in.jsonl");
     let chunks_out = tmp.join("chunks.jsonl");
     if !store
@@ -1326,32 +1488,15 @@ pub async fn build_ocr_second_pass(
             continue;
         };
         let doc_id = row.doc_id.clone();
-        let raw_chunks = chunker.chunk(&doc_id, &row.text);
-        let mut chunks: Vec<ChunkLite> = Vec::new();
-        let mut children: Vec<ChildLite> = Vec::new();
-        let mut stripped_ids: Vec<String> = Vec::new();
-        for raw in &raw_chunks {
-            let chunk_id = format!("{doc_id}#{}", raw.ordinal);
-            let stripped_reason = classify_strip(&raw.text).map(|r| r.to_string());
-            if stripped_reason.is_some() {
-                stripped_ids.push(chunk_id.clone());
-            }
-            let pieces = split_children(&raw.text, CHILD_TARGET_CHARS);
-            if pieces.len() >= 2 {
-                for (n, piece) in pieces.into_iter().enumerate() {
-                    let child_id = format!("{chunk_id}#c{n}");
-                    children.push(make_child_lite(child_id, chunk_id.clone(), piece));
-                }
-            }
-            chunks.push(make_chunk_lite(
-                chunk_id,
-                raw.ordinal,
-                raw.text.clone(),
-                raw.char_start,
-                raw.char_end,
-                stripped_reason,
-            ));
-        }
+        // Guarded like the first pass: a chunker panic on OCR
+        // text leaves the doc queued instead of killing the
+        // pass.
+        let derived = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            derive_doc_chunks(&chunker, &doc_id, &row.text)
+        }));
+        let Ok((chunks, children, stripped_ids)) = derived else {
+            continue;
+        };
         outcome.chunks_added += chunks.len() as u64;
         replacements.insert(
             doc_id.clone(),
@@ -1449,7 +1594,7 @@ pub async fn build_ocr_second_pass(
     store.put_file(&shard_key(&shard_id, "dedupe.jsonl"), &dedupe_path).await?;
     store.put_file(&shard_key(&shard_id, "texts.jsonl"), &texts_path).await?;
     write_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl"), &remaining_queue).await?;
-    let _ = std::fs::remove_dir_all(&tmp);
+    // tmp_guard drops at scope end.
 
     // Recompute manifest counts from merged artifacts.
     manifest.set_count("docs_ocr", outcome.docs_still_queued);
@@ -1495,12 +1640,11 @@ pub async fn rebuild_records(
     // Streaming: chunks download to a temp file, derivation
     // streams, outputs upload via multipart — bounded RAM at
     // any shard size.
-    let tmp = shard_temp_dir(shard_id);
-    std::fs::create_dir_all(&tmp)?;
+    let tmp_guard = TempDirGuard::create(shard_id)?;
+    let tmp = tmp_guard.path().to_path_buf();
     let chunks_path = tmp.join("chunks.jsonl");
     let found = store.get_to_file(&shard_key(shard_id, "chunks.jsonl"), &chunks_path).await?;
     if !found {
-        let _ = std::fs::remove_dir_all(&tmp);
         anyhow::bail!("no chunks.jsonl for shard {shard_id} (records stage not built)");
     }
     let records_path = tmp.join("records.jsonl");
@@ -1539,7 +1683,7 @@ pub async fn rebuild_records(
     store.put_file(&key_for("records.jsonl"), &records_path).await?;
     store.put_file(&key_for("dedupe.jsonl"), &dedupe_path).await?;
     store.put_file(&key_for("texts.jsonl"), &texts_path).await?;
-    let _ = std::fs::remove_dir_all(&tmp);
+    // tmp_guard drops at scope end.
     Ok(outcome)
 }
 
@@ -1617,6 +1761,84 @@ mod tests {
         assert_eq!(record_dedupe_key(&a), record_dedupe_key(&b));
         let c = vec!["the court held section 87".to_string()];
         assert_ne!(record_dedupe_key(&a), record_dedupe_key(&c));
+    }
+
+    #[test]
+    fn guarded_parse_panic_degrades_to_ocr() {
+        // The adobe-cmap-parser failure mode: a parser panic must
+        // become this doc's OCR routing, never a shard failure.
+        let out = guarded_parse(|| panic!("bad length of hexstring"));
+        assert_eq!(out.text, None);
+        assert_eq!(out.ocr_reason.as_deref(), Some("parser_panic: bad length of hexstring"));
+        assert!(out.is_panic());
+        assert_eq!(out.parse_error().as_deref(), Some("parser_panic: bad length of hexstring"));
+    }
+
+    #[test]
+    fn guarded_parse_error_empty_and_text() {
+        let err = guarded_parse(|| Err("pdf extraction failed: boom".to_string()));
+        assert_eq!(err.ocr_reason.as_deref(), Some("parse_error: pdf extraction failed: boom"));
+        assert!(!err.is_panic());
+        assert!(err.parse_error().is_some());
+        let empty = guarded_parse(|| Ok(None));
+        assert_eq!(empty.ocr_reason.as_deref(), Some("no_extractable_text"));
+        assert_eq!(empty.parse_error(), None);
+        let ok = guarded_parse(|| Ok(Some("held".to_string())));
+        assert_eq!(ok.text.as_deref(), Some("held"));
+        assert_eq!(ok.ocr_reason, None);
+    }
+
+    #[test]
+    fn panic_payload_string_is_one_line_and_bounded() {
+        let payload = "line one\nline two\twith\ttabs".to_string();
+        assert_eq!(panic_payload_string(&payload), "line one line two with tabs");
+        let long = "x".repeat(500);
+        let rendered = panic_payload_string(&long);
+        assert_eq!(rendered.chars().count(), 201); // 200 + ellipsis
+        assert!(rendered.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn malformed_pdf_degrades_to_ocr_queue_not_shard_failure() {
+        use crate::store::LocalStore;
+        let dir = std::env::temp_dir().join(format!(
+            "phasec-badpdf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let store = LocalStore::new(&dir);
+        let mut manifest = ShardManifest::new(
+            "Trib-00042",
+            "Trib",
+            Scope { bucket: "b".into(), prefix: "fam/".into(), ..Default::default() },
+        );
+        crate::manifest::save_manifest(&store, &manifest).await.unwrap();
+        let mut src = InMemoryDocSource::default();
+        src.add("b", "fam/bad.pdf", b"%PDF-1.4 garbage that is not a real pdf at all".to_vec());
+        src.add(
+            "b",
+            "fam/good.txt",
+            "The Court held that Section 86 applies. In view of the precedent the appeal is allowed in part and the respondent shall pay compensation as directed consequently. ".repeat(8).into_bytes(),
+        );
+        let cfg = BuildConfig { group: 5, chunk_size: 300, chunk_overlap: 50, ..Default::default() };
+        let outcome = build_shard_records(&store, &mut manifest, &cfg, &src).await.unwrap();
+        assert_eq!(outcome.docs_in, 2);
+        assert_eq!(outcome.docs_ocr, 1);
+        let docs = load_documents(&store, "Trib-00042").await.unwrap();
+        let bad = docs.iter().find(|d| d.s3_key.ends_with("bad.pdf")).unwrap();
+        assert_eq!(bad.ocr_status, "queued");
+        assert_eq!(bad.text_source, "none");
+        assert!(bad.parse_error.is_some(), "parse_error recorded: {bad:?}");
+        let queue: Vec<OcrQueueRow> =
+            read_jsonl(&store, &shard_key("Trib-00042", "ocr_queue.jsonl")).await.unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].doc_id, bad.doc_id);
+        assert!(
+            queue[0].reason.starts_with("parse_error") || queue[0].reason.starts_with("parser_panic"),
+            "{}",
+            queue[0].reason
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
