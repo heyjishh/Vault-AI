@@ -464,8 +464,13 @@ async fn cmd_apply(args: &Args) -> Result<()> {
         max_fallback_rounds: args.usize_or("max-fallback-rounds", 2),
         model: args.get("model").unwrap_or("gpt-oss-120b").to_string(),
         prompt_version: args.get("prompt-version").unwrap_or("appendix-a-v1").to_string(),
+        chunk_first: args.has("chunk-first"),
     };
-    let outcome = apply_shard(store.as_ref(), &mut manifest, &cfg).await?;
+    let outcome = if cfg.chunk_first {
+        phasec::apply::apply_shard_chunk_first(store.as_ref(), &mut manifest, &cfg).await?
+    } else {
+        apply_shard(store.as_ref(), &mut manifest, &cfg).await?
+    };
     let status = match &outcome {
         ApplyOutcome::Applied(_) => "applied",
         ApplyOutcome::NeedsFallback { .. } => "needs_fallback",
@@ -776,6 +781,143 @@ mod e2e_tests {
         // fallback_records helper agrees with the rid scheme used.
         let fb = fallback_records(&records[0], 1);
         assert_eq!(fb[0].rid, phasec::apply::fallback_rid(&records[0].rid, 1, 0));
+    }
+
+    /// Chunk-first apply (file mode): payloads carry llm_pending +
+    /// freeze provenance, no graph/aug; the chunk-first ledger does
+    /// not block the later full apply, which then stores the same
+    /// docs with graph. Missing embeddings fail docs whole into the
+    /// chunk-first failed ledger and a re-run retries them.
+    #[tokio::test]
+    async fn chunk_first_apply_end_to_end() {
+        let (store, _dir) = temp_store("chunk-first");
+        let shard_id = "sc-shard-cf01";
+        let mut manifest = ShardManifest::new(
+            shard_id,
+            "SC",
+            Scope { bucket: "corpus".into(), prefix: "sc/".into(), ..Default::default() },
+        );
+        manifest.apply_freeze_pins();
+        save_manifest(&store, &manifest).await.unwrap();
+        let mut src = InMemoryDocSource::default();
+        src.add("corpus", "sc/doc-a.txt", substantive_text("Alpha").into_bytes());
+        src.add("corpus", "sc/doc-b.txt", substantive_text("Beta").into_bytes());
+        src.add("corpus", "sc/doc-scan.txt", b"   \n  ".to_vec());
+        let cfg = BuildConfig { group: 2, chunk_size: 300, chunk_overlap: 50, ..Default::default() };
+        let outcome = build_shard_records(&store, &mut manifest, &cfg, &src).await.unwrap();
+        assert_eq!(outcome.docs_in, 3);
+        assert_eq!(outcome.docs_ocr, 1);
+
+        let texts: Vec<TextRow> =
+            read_jsonl(&store, &shard_key(shard_id, "texts.jsonl")).await.unwrap();
+        assert!(!texts.is_empty());
+        // Embeddings for all but one text: one doc must fail whole.
+        let chunk_sets = phasec::records::load_chunk_sets(&store, shard_id).await.unwrap();
+        let victim_parent = chunk_sets[0].chunks[0].chunk_id.clone();
+        let embeddings: Vec<EmbeddingRow> = texts
+            .iter()
+            .filter(|t| t.id != victim_parent)
+            .map(|t| EmbeddingRow { id: t.id.clone(), embedding: vec![0.1; 1024] })
+            .collect();
+        write_jsonl(&store, &shard_key(shard_id, "embeddings.jsonl"), &embeddings)
+            .await
+            .unwrap();
+
+        let cf_cfg = ApplyConfig { chunk_first: true, ..Default::default() };
+        let first = phasec::apply::apply_shard_chunk_first(&store, &mut manifest, &cf_cfg)
+            .await
+            .unwrap();
+        let counts = match &first {
+            ApplyOutcome::Applied(c) => c.clone(),
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        assert_eq!(counts.docs_stored, 1, "{counts:?}");
+        assert_eq!(counts.docs_failed, 1);
+        assert_eq!(counts.docs_ocr_pending, 1);
+        assert!(counts.chunks_applied > 0);
+        assert!(manifest.stage_done("apply_chunk_first"));
+        assert_eq!(manifest.count("cf_docs_stored"), 1);
+
+        let payloads: Vec<phasec::apply::ApplyPayload> =
+            read_jsonl(&store, &shard_key(shard_id, "payloads_chunk_first.jsonl")).await.unwrap();
+        assert_eq!(payloads.len(), 1);
+        let p = &payloads[0];
+        assert!(p.llm_pending);
+        assert_eq!(p.route, "chunk-first");
+        assert_eq!(p.model, "BAAI/bge-m3");
+        assert!(p.entities.is_empty() && p.relations.is_empty());
+        assert!(p.chunks.iter().all(|c| c.pc != "aug" && c.aug_keywords.is_none()));
+        assert!(p.chunks.iter().any(|c| c.pc == "parent"));
+        // Full-apply ledger untouched by chunk-first.
+        let full_applied: Vec<phasec::contracts::AppliedRow> =
+            read_jsonl(&store, &shard_key(shard_id, "applied_docs.jsonl")).await.unwrap();
+        assert!(full_applied.is_empty());
+
+        // Embed stage completes: re-run stores the failed doc and
+        // clears its failure row.
+        let embeddings: Vec<EmbeddingRow> = texts
+            .iter()
+            .map(|t| EmbeddingRow { id: t.id.clone(), embedding: vec![0.1; 1024] })
+            .collect();
+        write_jsonl(&store, &shard_key(shard_id, "embeddings.jsonl"), &embeddings)
+            .await
+            .unwrap();
+        let second = phasec::apply::apply_shard_chunk_first(&store, &mut manifest, &cf_cfg)
+            .await
+            .unwrap();
+        let counts = second.counts().clone();
+        assert_eq!(counts.docs_stored, 2, "{counts:?}");
+        assert_eq!(counts.docs_failed, 0);
+        // Idempotent third run: no new payloads.
+        let third = phasec::apply::apply_shard_chunk_first(&store, &mut manifest, &cf_cfg)
+            .await
+            .unwrap();
+        assert_eq!(third.counts().docs_stored, 2);
+        let payloads: Vec<phasec::apply::ApplyPayload> =
+            read_jsonl(&store, &shard_key(shard_id, "payloads_chunk_first.jsonl")).await.unwrap();
+        assert_eq!(payloads.len(), 2);
+
+        // Full apply now enriches the same docs (file mode): the
+        // chunk-first ledger does not block it.
+        let records = phasec::records::load_records(&store, shard_id).await.unwrap();
+        let outputs: Vec<ExtractOutput> = records
+            .iter()
+            .map(|rec| {
+                let items: Vec<String> = (1..=rec.chunk_ids.len())
+                    .map(|i| format!("{{\"id\":\"c{i}\",\"e\":[[\"Section 86\",\"SECTION\"]],\"r\":[[\"Court\",\"APPLIES_SECTION\",\"Section 86\"]],\"kw\":[\"section 86\"]}}"))
+                    .collect();
+                ExtractOutput {
+                    record_id: rec.rid.clone(),
+                    text: format!("{{\"items\":[{}]}}", items.join(",")),
+                    error: None,
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    finish_reason: Some("stop".into()),
+                }
+            })
+            .collect();
+        write_jsonl(&store, &shard_key(shard_id, "outputs.jsonl"), &outputs).await.unwrap();
+        let mut aux_embeddings: Vec<EmbeddingRow> = Vec::new();
+        for t in &texts {
+            aux_embeddings.push(EmbeddingRow {
+                id: format!("{}#kw", t.id),
+                embedding: vec![0.2; 1024],
+            });
+        }
+        write_jsonl(&store, &shard_key(shard_id, "aux_embeddings.jsonl"), &aux_embeddings)
+            .await
+            .unwrap();
+        let full = apply_shard(&store, &mut manifest, &ApplyConfig::default()).await.unwrap();
+        let counts = match &full {
+            ApplyOutcome::Applied(c) => c.clone(),
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        assert_eq!(counts.docs_stored, 2, "{counts:?}");
+        let payloads: Vec<phasec::apply::ApplyPayload> =
+            read_jsonl(&store, &shard_key(shard_id, "payloads.jsonl")).await.unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert!(payloads.iter().all(|p| !p.llm_pending));
+        assert!(payloads.iter().all(|p| !p.entities.is_empty()));
     }
 
     /// Server-mode apply against a mock HTTP endpoint speaking the

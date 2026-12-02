@@ -54,6 +54,11 @@ pub struct ApplyConfig {
     pub max_fallback_rounds: usize,
     pub model: String,
     pub prompt_version: String,
+    /// Chunk-first apply (chunk/embed-first mode): apply
+    /// chunk_sets + embeddings directly with empty graph and
+    /// llm_pending=true, skipping extraction resolution entirely.
+    /// The later full apply enriches these docs server-side.
+    pub chunk_first: bool,
 }
 
 impl Default for ApplyConfig {
@@ -64,6 +69,7 @@ impl Default for ApplyConfig {
             max_fallback_rounds: 2,
             model: "gpt-oss-120b".to_string(),
             prompt_version: "appendix-a-v1".to_string(),
+            chunk_first: false,
         }
     }
 }
@@ -79,9 +85,17 @@ pub struct ApplyCounts {
     pub fallback_records_written: u64,
     pub docs_stored: u64,
     pub docs_skipped: u64,
+    /// Full-apply docs the server enriched (chunk-first docs whose
+    /// graph landed on this apply).
+    #[serde(default)]
+    pub docs_enriched: u64,
     pub docs_failed: u64,
     pub docs_ocr_pending: u64,
     pub aux_pending: u64,
+    /// Chunk-first apply: parent+child chunks carried by stored
+    /// payloads (the store-reconciliation numerator).
+    #[serde(default)]
+    pub chunks_applied: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +164,10 @@ pub struct ApplyPayload {
     pub route: String,
     pub model: String,
     pub prompt_version: String,
+    /// Chunk-first apply marker (server contract; absent in
+    /// pre-chunk-first payloads = full apply).
+    #[serde(default)]
+    pub llm_pending: bool,
     pub chunks: Vec<PayloadChunk>,
     pub entities: Vec<PayloadEntity>,
     pub relations: Vec<PayloadRelation>,
@@ -562,12 +580,38 @@ pub fn build_doc_payload(
             route: "spot-vllm".to_string(),
             model: cfg.model.clone(),
             prompt_version: cfg.prompt_version.clone(),
+            llm_pending: false,
             chunks,
             entities,
             relations,
         },
         aux_missing,
     ))
+}
+
+/// Chunk-first payload: the same chunk construction with an empty
+/// extraction map (parents + children, no #kw aux, no graph),
+/// stamped as a pending apply. Provenance fields carry the freeze
+/// pins instead of extraction identity: model = the pinned embed
+/// model, prompt_version = the chunker version that produced the
+/// chunks — the server stores both in DocMeta, and the enrich
+/// apply later overwrites them with the extraction identity.
+pub fn build_chunk_first_payload(
+    chunk_set: &ChunkSet,
+    embeddings: &HashMap<String, Vec<f32>>,
+    shard_id: &str,
+    embed_model: &str,
+    chunker_version: &str,
+) -> std::result::Result<ApplyPayload, String> {
+    let cfg = ApplyConfig::default();
+    let (mut payload, aux_missing) =
+        build_doc_payload(chunk_set, &HashMap::new(), embeddings, shard_id, &cfg)?;
+    debug_assert!(aux_missing.is_empty(), "no extraction -> no aux");
+    payload.route = "chunk-first".to_string();
+    payload.model = embed_model.to_string();
+    payload.prompt_version = chunker_version.to_string();
+    payload.llm_pending = true;
+    Ok(payload)
 }
 
 // ---------------------------------------------------------------------------
@@ -625,9 +669,18 @@ async fn post_payload(
         return Err(format!("http_{}", status.as_u16()));
     }
     let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-    // Server contract: {doc_id, skipped: bool, chunks_stored, ...}.
+    // Server contract: {doc_id, skipped: bool, enriched: bool,
+    // chunks_stored, ...}. Enriched = a chunk-first doc whose
+    // graph landed on this apply (stored, not skipped).
     let skipped = body.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false);
-    Ok(if skipped { "skipped".into() } else { "stored".into() })
+    let enriched = body.get("enriched").and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(if skipped {
+        "skipped".into()
+    } else if enriched {
+        "enriched".into()
+    } else {
+        "stored".into()
+    })
 }
 
 pub async fn apply_shard(
@@ -847,6 +900,7 @@ pub async fn apply_shard(
 
     counts.docs_stored = applied.iter().filter(|r| r.status == "stored").count() as u64;
     counts.docs_skipped = applied.iter().filter(|r| r.status == "skipped").count() as u64;
+    counts.docs_enriched = applied.iter().filter(|r| r.status == "enriched").count() as u64;
     counts.docs_failed = failed
         .iter()
         .filter_map(|r| r.doc_id.clone())
@@ -864,6 +918,7 @@ pub async fn apply_shard(
     manifest.set_count("records_pending_fallback", counts.records_pending_fallback);
     manifest.set_count("docs_stored", counts.docs_stored);
     manifest.set_count("docs_skipped", counts.docs_skipped);
+    manifest.set_count("docs_enriched", counts.docs_enriched);
     manifest.set_count("docs_failed", counts.docs_failed);
     manifest.set_count("aux_pending", counts.aux_pending);
 
@@ -879,4 +934,186 @@ pub async fn apply_shard(
     };
     save_manifest(store, manifest).await?;
     Ok(outcome)
+}
+
+// ---------------------------------------------------------------------------
+// Chunk-first apply driver (chunk/embed-first mode)
+// ---------------------------------------------------------------------------
+
+/// Chunk-first apply: chunk_sets + embeddings -> pending payloads
+/// -> server (or payloads_chunk_first.jsonl in file mode). No
+/// extraction resolution: records/outputs/fallback are never read.
+///
+/// Ledgers are chunk-first-specific (`applied_chunk_first.jsonl`,
+/// `failed_chunk_first.jsonl`) so the later full apply still sees
+/// every doc as unapplied and enriches it server-side. A doc is
+/// terminal for chunk-first when stored or server-skipped (already
+/// Ready); missing embeddings fail the doc into the chunk-first
+/// failed ledger and a re-run after the embed stage completes
+/// retries it (stale failure rows for now-applied docs drop out).
+pub async fn apply_shard_chunk_first(
+    store: &dyn PhasecStore,
+    manifest: &mut ShardManifest,
+    cfg: &ApplyConfig,
+) -> Result<ApplyOutcome> {
+    let shard_id = manifest.shard_id.clone();
+    let chunk_sets = load_chunk_sets(store, &shard_id).await?;
+    let embeddings = load_embeddings(store, &shard_id).await?;
+    let mut applied: Vec<AppliedRow> =
+        read_jsonl(store, &shard_key(&shard_id, "applied_chunk_first.jsonl")).await?;
+    let applied_docs: HashSet<String> = applied.iter().map(|r| r.doc_id.clone()).collect();
+    let mut failed: Vec<FailedRow> =
+        read_jsonl(store, &shard_key(&shard_id, "failed_chunk_first.jsonl")).await?;
+
+    // Freeze pins: the payload provenance must name the exact
+    // embed model + chunker that produced these artifacts.
+    let embed_model = if manifest.embed_model.is_empty() {
+        crate::contracts::EMBED_MODEL.to_string()
+    } else {
+        manifest.embed_model.clone()
+    };
+    let expected_dim = if manifest.embed_dim == 0 {
+        crate::contracts::EMBED_DIM
+    } else {
+        manifest.embed_dim
+    };
+    // Wrong-model vectors must never reach the store: the first
+    // embedding seen pins the shard's dimension.
+    if let Some((id, emb)) = embeddings.iter().next() {
+        if emb.len() != expected_dim {
+            anyhow::bail!(
+                "embedding {id} has {} dims, expected {expected_dim} \
+                 (manifest embed pin {embed_model}) — refusing chunk-first apply",
+                emb.len()
+            );
+        }
+    }
+
+    let client = reqwest::Client::new();
+    let mut counts = ApplyCounts::default();
+    let mut new_payloads: Vec<ApplyPayload> = Vec::new();
+    for chunk_set in &chunk_sets {
+        if chunk_set.ocr_needed {
+            counts.docs_ocr_pending += 1;
+            continue;
+        }
+        if applied_docs.contains(&chunk_set.doc_id) {
+            continue;
+        }
+        let chunker_version = if !chunk_set.chunker_version.is_empty() {
+            chunk_set.chunker_version.clone()
+        } else if !manifest.chunker_version.is_empty() {
+            manifest.chunker_version.clone()
+        } else {
+            crate::contracts::CHUNKER_VERSION.to_string()
+        };
+        match build_chunk_first_payload(
+            chunk_set,
+            &embeddings,
+            &shard_id,
+            &embed_model,
+            &chunker_version,
+        ) {
+            Err(reason) => {
+                failed.push(FailedRow {
+                    doc_id: Some(chunk_set.doc_id.clone()),
+                    record_id: None,
+                    stage: "apply_chunk_first".into(),
+                    reason,
+                });
+            }
+            Ok(payload) => {
+                let n_chunks = payload.chunks.len() as u64;
+                match &cfg.server_url {
+                    None => {
+                        new_payloads.push(payload);
+                        applied.push(AppliedRow {
+                            doc_id: chunk_set.doc_id.clone(),
+                            status: "stored".into(),
+                        });
+                        counts.chunks_applied += n_chunks;
+                    }
+                    Some(url) => {
+                        match post_payload(&client, url, cfg.admin_token.as_deref(), &payload)
+                            .await
+                        {
+                            Ok(status) => {
+                                if status != "skipped" {
+                                    counts.chunks_applied += n_chunks;
+                                }
+                                applied.push(AppliedRow {
+                                    doc_id: chunk_set.doc_id.clone(),
+                                    status,
+                                });
+                            }
+                            Err(reason) => {
+                                failed.push(FailedRow {
+                                    doc_id: Some(chunk_set.doc_id.clone()),
+                                    record_id: None,
+                                    stage: "apply_chunk_first".into(),
+                                    reason,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Persist ledgers; failure rows for docs now applied drop out,
+    // duplicates dedupe (same discipline as the full apply).
+    let applied_now: HashSet<String> = applied.iter().map(|r| r.doc_id.clone()).collect();
+    let mut seen_failures: HashSet<(Option<String>, Option<String>, String)> = HashSet::new();
+    failed.retain(|row| {
+        if let Some(doc_id) = &row.doc_id {
+            if applied_now.contains(doc_id) {
+                return false;
+            }
+        }
+        seen_failures.insert((row.doc_id.clone(), row.record_id.clone(), row.reason.clone()))
+    });
+    write_jsonl(store, &shard_key(&shard_id, "failed_chunk_first.jsonl"), &failed).await?;
+    write_jsonl(store, &shard_key(&shard_id, "applied_chunk_first.jsonl"), &applied).await?;
+    if cfg.server_url.is_none() && !new_payloads.is_empty() {
+        let mut payloads: Vec<ApplyPayload> =
+            read_jsonl(store, &shard_key(&shard_id, "payloads_chunk_first.jsonl")).await?;
+        payloads.extend(new_payloads);
+        write_jsonl(store, &shard_key(&shard_id, "payloads_chunk_first.jsonl"), &payloads).await?;
+    }
+
+    counts.docs_stored = applied.iter().filter(|r| r.status == "stored").count() as u64;
+    counts.docs_skipped = applied.iter().filter(|r| r.status == "skipped").count() as u64;
+    counts.docs_enriched = applied.iter().filter(|r| r.status == "enriched").count() as u64;
+    counts.docs_failed = failed
+        .iter()
+        .filter_map(|r| r.doc_id.clone())
+        .collect::<HashSet<_>>()
+        .len() as u64;
+
+    let report = serde_json::json!({
+        "shard_id": shard_id,
+        "mode": "chunk_first",
+        "embed_model": embed_model,
+        "embed_dim": expected_dim,
+        "counts": counts,
+    });
+    store
+        .put(
+            &shard_key(&shard_id, "chunk_first_report.json"),
+            serde_json::to_vec_pretty(&report)?,
+        )
+        .await?;
+
+    manifest.set_count("cf_docs_stored", counts.docs_stored);
+    manifest.set_count("cf_docs_skipped", counts.docs_skipped);
+    manifest.set_count("cf_docs_failed", counts.docs_failed);
+    manifest.set_count("cf_docs_ocr_pending", counts.docs_ocr_pending);
+    manifest.set_count("cf_chunks_applied", counts.chunks_applied);
+    // The chunk-first stage is done when every non-OCR doc is
+    // terminal (stored/skipped/failed); OCR-pending docs re-enter
+    // through the OCR second pass + a chunk-first re-run.
+    manifest.set_stage("apply_chunk_first", "done");
+    save_manifest(store, manifest).await?;
+    Ok(ApplyOutcome::Applied(counts))
 }

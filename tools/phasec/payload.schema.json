@@ -1,7 +1,7 @@
 {
  "$id": "phasec/apply-doc-payload",
  "$schema": "https://json-schema.org/draft/2020-12/schema",
- "description": "One document's complete Phase C ingest unit: chunks (parents, children, #kw aux) with embeddings, plus per-doc aggregated entities/relations with chunk provenance. POST /api/v1/admin/phasec/apply-doc stores the doc atomically (never partial) and replies {doc_id, skipped, chunks_stored, entities, relations}. Server derives pipeline ChunkRecord.metadata (pc/parent_id/aug_kind/source_id/aug_keywords) from chunk fields. Relation predicate maps to graph::Relation.description server-side.",
+ "description": "One document's complete Phase C ingest unit: chunks (parents, children, #kw aux) with embeddings, plus per-doc aggregated entities/relations with chunk provenance. POST /api/v1/admin/phasec/apply-doc stores the doc atomically (never partial) and replies {doc_id, skipped, enriched, chunks_stored, entities, relations}. Chunk-first form (llm_pending=true): chunks+embeddings only, empty entities/relations, no aug chunks; the doc stores Ready+retrievable and a later full apply enriches it (enriched=true) instead of skipping. Server derives pipeline ChunkRecord.metadata (pc/parent_id/aug_kind/source_id/aug_keywords) from chunk fields. Relation predicate maps to graph::Relation.description server-side.",
  "properties": {
   "chunks": {
    "items": {
@@ -161,6 +161,11 @@
   },
   "title": {
    "type": "string"
+  },
+  "llm_pending": {
+   "type": "boolean",
+   "default": false,
+   "description": "Chunk-first apply: LLM extraction pending. Requires empty entities/relations and no aug chunks/aug_keywords (server 400 otherwise). Absent = full apply."
   }
  },
  "required": [
