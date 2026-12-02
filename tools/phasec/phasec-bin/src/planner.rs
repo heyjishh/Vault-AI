@@ -16,7 +16,9 @@
 
 use anyhow::{Context, Result};
 
-use crate::contracts::{est_records, Family, GateMeasurements, Scope, ShardPlan};
+use crate::contracts::{
+    est_records, est_records_group, Family, GateMeasurements, Route, Scope, ShardPlan,
+};
 
 /// File extensions treated as per-file (exact-key) queue entries.
 const SUPPORTED_EXTS: [&str; 8] = ["pdf", "txt", "md", "doc", "docx", "png", "jpg", "jpeg"];
@@ -52,6 +54,24 @@ pub fn normalize_entry(
     bytes: u64,
     target_records: f64,
 ) -> Option<Scope> {
+    normalize_entry_group(
+        family,
+        prefix,
+        docs,
+        bytes,
+        target_records,
+        crate::contracts::GROUP_DEFAULT,
+    )
+}
+
+pub fn normalize_entry_group(
+    family: Family,
+    prefix: &str,
+    docs: u64,
+    bytes: u64,
+    target_records: f64,
+    group: usize,
+) -> Option<Scope> {
     if prefix.trim().is_empty() || prefix.starts_with("_bootstrap/") {
         return None;
     }
@@ -59,7 +79,8 @@ pub fn normalize_entry(
     let lower = trimmed.to_ascii_lowercase();
     let exact_key = SUPPORTED_EXTS.iter().any(|ext| lower.ends_with(&format!(".{ext}")));
     let scope_prefix = if exact_key { trimmed.to_string() } else { prefix.to_string() };
-    let needs_split = !exact_key && est_records(family, docs as f64) > target_records;
+    let needs_split = !exact_key
+        && est_records_group(family, docs as f64, group) > target_records;
     Some(Scope {
         bucket: family.bucket().to_string(),
         prefix: scope_prefix,
@@ -76,10 +97,14 @@ fn build_shard(
     seq: usize,
     scopes: Vec<Scope>,
     gm: &GateMeasurements,
+    route: Route,
     price: f64,
 ) -> ShardPlan {
     let est_docs: u64 = scopes.iter().map(|s| s.est_docs).sum();
-    let est_recs: f64 = scopes.iter().map(|s| est_records(family, s.est_docs as f64)).sum();
+    let est_recs: f64 = scopes
+        .iter()
+        .map(|s| est_records_group(family, s.est_docs as f64, gm.group))
+        .sum();
     ShardPlan {
         shard_id: format!("{}-{:05}", family.name(), seq),
         family,
@@ -88,7 +113,7 @@ fn build_shard(
         est_docs,
         est_chunks: est_docs as f64 * family.chunks_per_doc(),
         est_records: est_recs,
-        projected_cost_usd: est_recs * gm.usd_per_record(price),
+        projected_cost_usd: est_recs * gm.usd_per_record_route(route, price),
     }
 }
 
@@ -101,6 +126,17 @@ pub fn plan_family_checked(
     price: f64,
     target_records: f64,
 ) -> Result<Vec<ShardPlan>> {
+    plan_family_route(family, queue_json, gm, Route::Spot, price, target_records)
+}
+
+pub fn plan_family_route(
+    family: Family,
+    queue_json: &str,
+    gm: &GateMeasurements,
+    route: Route,
+    price: f64,
+    target_records: f64,
+) -> Result<Vec<ShardPlan>> {
     if target_records <= 0.0 {
         anyhow::bail!("target_records must be > 0, got {target_records}");
     }
@@ -109,7 +145,9 @@ pub fn plan_family_checked(
     let mut scopes: Vec<Scope> = queue
         .queue
         .iter()
-        .filter_map(|e| normalize_entry(family, &e.prefix, e.docs, e.bytes, target_records))
+        .filter_map(|e| {
+            normalize_entry_group(family, &e.prefix, e.docs, e.bytes, target_records, gm.group)
+        })
         .map(|mut s| {
             s.bucket = queue.bucket.clone();
             s
@@ -124,24 +162,24 @@ pub fn plan_family_checked(
         if scope.needs_split {
             if !current.is_empty() {
                 let seq = shards.len() + 1;
-                shards.push(build_shard(family, &queue.bucket, seq, std::mem::take(&mut current), gm, price));
+                shards.push(build_shard(family, &queue.bucket, seq, std::mem::take(&mut current), gm, route, price));
                 current_records = 0.0;
             }
             let seq = shards.len() + 1;
-            shards.push(build_shard(family, &queue.bucket, seq, vec![scope], gm, price));
+            shards.push(build_shard(family, &queue.bucket, seq, vec![scope], gm, route, price));
             continue;
         }
-        current_records += est_records(family, scope.est_docs as f64);
+        current_records += est_records_group(family, scope.est_docs as f64, gm.group);
         current.push(scope);
         if current_records >= target_records {
             let seq = shards.len() + 1;
-            shards.push(build_shard(family, &queue.bucket, seq, std::mem::take(&mut current), gm, price));
+            shards.push(build_shard(family, &queue.bucket, seq, std::mem::take(&mut current), gm, route, price));
             current_records = 0.0;
         }
     }
     if !current.is_empty() {
         let seq = shards.len() + 1;
-        shards.push(build_shard(family, &queue.bucket, seq, current, gm, price));
+        shards.push(build_shard(family, &queue.bucket, seq, current, gm, route, price));
     }
     Ok(shards)
 }
@@ -170,10 +208,20 @@ pub fn plan_all_checked(
     price: f64,
     target_records: f64,
 ) -> Result<Vec<ShardPlan>> {
+    plan_all_route(queues, gm, Route::Spot, price, target_records)
+}
+
+pub fn plan_all_route(
+    queues: &[(Family, String)],
+    gm: &GateMeasurements,
+    route: Route,
+    price: f64,
+    target_records: f64,
+) -> Result<Vec<ShardPlan>> {
     let mut out = Vec::new();
     for family in Family::all() {
         if let Some((_, json)) = queues.iter().find(|(f, _)| *f == family) {
-            out.extend(plan_family_checked(family, json, gm, price, target_records)?);
+            out.extend(plan_family_route(family, json, gm, route, price, target_records)?);
         }
     }
     Ok(out)

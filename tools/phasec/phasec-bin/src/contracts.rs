@@ -83,11 +83,21 @@ impl Family {
     /// Per-family share of the $9,000 inference cap (plan §3).
     /// A family breaching its envelope pauses the programme.
     pub fn envelope_usd(&self) -> f64 {
-        match self {
-            Family::SC => 99.0,
-            Family::Acts => 405.0,
-            Family::Trib => 1989.0,
-            Family::HC => 6507.0,
+        self.envelope_for(Route::Spot)
+    }
+
+    /// Per-family envelope for an execution route (Bedrock shares
+    /// are the same record shares of its $12,600 cap).
+    pub fn envelope_for(&self, route: Route) -> f64 {
+        match (route, self) {
+            (Route::Spot, Family::SC) => 99.0,
+            (Route::Spot, Family::Acts) => 405.0,
+            (Route::Spot, Family::Trib) => 1989.0,
+            (Route::Spot, Family::HC) => 6507.0,
+            (Route::Bedrock, Family::SC) => 139.0,
+            (Route::Bedrock, Family::Acts) => 567.0,
+            (Route::Bedrock, Family::Trib) => 2785.0,
+            (Route::Bedrock, Family::HC) => 9110.0,
         }
     }
 
@@ -159,6 +169,49 @@ impl fmt::Display for Family {
 pub const INFERENCE_CAP_USD: f64 = 9000.0;
 /// Hard all-in programme cap: inference + OCR + embed + buffer.
 pub const ALL_IN_CAP_USD: f64 = 10800.0;
+
+/// Execution route. Spot = vLLM shards priced $/instance-hour;
+/// Bedrock = Batch Inference priced per token (JISHAN GO BEDROCK
+/// 2026-12-02: inference cap $12,600, all-in $14,400).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Spot,
+    Bedrock,
+}
+
+impl Route {
+    pub fn from_name(s: &str) -> Option<Route> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "spot" => Some(Route::Spot),
+            "bedrock" => Some(Route::Bedrock),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Route::Spot => "spot",
+            Route::Bedrock => "bedrock",
+        }
+    }
+    pub fn inference_cap_usd(&self) -> f64 {
+        match self {
+            Route::Spot => INFERENCE_CAP_USD,
+            Route::Bedrock => BEDROCK_INFERENCE_CAP_USD,
+        }
+    }
+    pub fn all_in_cap_usd(&self) -> f64 {
+        match self {
+            Route::Spot => ALL_IN_CAP_USD,
+            Route::Bedrock => BEDROCK_ALL_IN_CAP_USD,
+        }
+    }
+}
+
+pub const BEDROCK_INFERENCE_CAP_USD: f64 = 12600.0;
+pub const BEDROCK_ALL_IN_CAP_USD: f64 = 14400.0;
+/// Bedrock Batch token rates (50% of on-demand $0.15/$0.60).
+pub const BEDROCK_INPUT_USD_PER_MTOK: f64 = 0.075;
+pub const BEDROCK_OUTPUT_USD_PER_MTOK: f64 = 0.30;
 /// Runner stops launching new shards at this fraction of the
 /// inference cap (plan §8: 90%).
 pub const HALT_FRACTION: f64 = 0.90;
@@ -250,6 +303,17 @@ pub struct GateMeasurements {
     pub output_tokens_p95: f64,
     pub source: String,
     pub measured_at: String,
+    /// Chunks per record the token means were measured at
+    /// (ladder arms regroup; record counts scale with it).
+    #[serde(default = "default_group")]
+    pub group: usize,
+    /// Trimmed prompt variant (token-budget rules) measured.
+    #[serde(default)]
+    pub trimmed: bool,
+}
+
+fn default_group() -> usize {
+    GROUP_DEFAULT
 }
 
 impl GateMeasurements {
@@ -263,6 +327,8 @@ impl GateMeasurements {
             output_tokens_p95: 1400.0,
             source: "plan-placeholder-2026-12-02".to_string(),
             measured_at: "2026-12-02T00:00:00Z".to_string(),
+            group: GROUP_DEFAULT,
+            trimmed: false,
         }
     }
 
@@ -281,21 +347,48 @@ impl GateMeasurements {
     pub fn usd_per_record(&self, price_per_hour: f64) -> f64 {
         self.sec_per_record() * price_per_hour / 3600.0
     }
+
+    /// Projected USD per record on Bedrock Batch (per-token).
+    pub fn usd_per_record_bedrock(&self) -> f64 {
+        (self.input_tokens_mean * BEDROCK_INPUT_USD_PER_MTOK
+            + self.output_tokens_mean * BEDROCK_OUTPUT_USD_PER_MTOK)
+            / 1_000_000.0
+    }
+
+    /// Route-aware USD per record. `price_per_hour` is ignored on
+    /// the Bedrock route (token-priced).
+    pub fn usd_per_record_route(&self, route: Route, price_per_hour: f64) -> f64 {
+        match route {
+            Route::Spot => self.usd_per_record(price_per_hour),
+            Route::Bedrock => self.usd_per_record_bedrock(),
+        }
+    }
 }
 
 /// Estimated merged records for `docs` documents of a family:
 /// chunks/doc x (1 - strip) x (1 - routing) x (1 - dedupe) / group.
 pub fn est_records(family: Family, docs: f64) -> f64 {
+    est_records_group(family, docs, GROUP_DEFAULT)
+}
+
+/// Group-aware estimate: token means in GateMeasurements are
+/// per-record AT the measured group, so record counts must use
+/// the same group (g3/g2 arms regroup the same chunks).
+pub fn est_records_group(family: Family, docs: f64, group: usize) -> f64 {
     docs * family.chunks_per_doc()
         * (1.0 - STRIP_RATE)
         * (1.0 - family.routing_rate())
         * (1.0 - DEDUPE_RATE)
-        / GROUP_DEFAULT as f64
+        / group.max(1) as f64
 }
 
 /// Estimated merged records for the family's whole corpus.
 pub fn corpus_est_records(family: Family) -> f64 {
     est_records(family, family.corpus_docs())
+}
+
+pub fn corpus_est_records_group(family: Family, group: usize) -> f64 {
+    est_records_group(family, family.corpus_docs(), group)
 }
 
 // ---------------------------------------------------------------------------
@@ -812,6 +905,32 @@ mod tests {
         assert_eq!(price_ceiling("g5.24xlarge"), Some(4.00));
         assert_eq!(price_ceiling("p5.48xlarge"), Some(22.00));
         assert_eq!(price_ceiling("t3.micro"), None);
+    }
+
+    #[test]
+    fn bedrock_route_caps_envelopes_and_token_pricing() {
+        assert_eq!(Route::Bedrock.inference_cap_usd(), 12600.0);
+        assert_eq!(Route::Bedrock.all_in_cap_usd(), 14400.0);
+        assert_eq!(Family::SC.envelope_for(Route::Bedrock), 139.0);
+        assert_eq!(Family::Acts.envelope_for(Route::Bedrock), 567.0);
+        assert_eq!(Family::Trib.envelope_for(Route::Bedrock), 2785.0);
+        assert_eq!(Family::HC.envelope_for(Route::Bedrock), 9110.0);
+        // G8 means: 1893.7 in / 994.7 out -> $0.0004404/record.
+        let gm = GateMeasurements {
+            input_tokens_mean: 1893.7,
+            output_tokens_mean: 994.7,
+            output_tokens_p95: 1637.0,
+            source: "g8".into(),
+            measured_at: "2026-12-02".into(),
+            group: 5,
+            trimmed: false,
+        };
+        let per = gm.usd_per_record_bedrock();
+        assert!((per - 0.0004404).abs() < 1e-6, "per {per}");
+        // Group scaling: g3 corpus records = g5 records x 5/3.
+        let g5 = corpus_est_records_group(Family::HC, 5);
+        let g3 = corpus_est_records_group(Family::HC, 3);
+        assert!((g3 / g5 - 5.0 / 3.0).abs() < 1e-9);
     }
 
     #[test]

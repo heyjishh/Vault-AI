@@ -20,7 +20,7 @@ use anyhow::{bail, Context, Result};
 use legal_rag_ingest::s3::S3Source;
 
 use phasec::apply::{apply_shard, ApplyConfig, ApplyOutcome};
-use phasec::contracts::{plan_key, Family, GateMeasurements, Scope, ShardManifest, ShardPlan};
+use phasec::contracts::{self, plan_key, Family, GateMeasurements, Scope, ShardManifest, ShardPlan};
 use phasec::guard::{self, LaunchDecision};
 use phasec::manifest::{
     contracts_reconciliation, list_manifests, load_manifest_opt, mark_done, new_manifest,
@@ -162,10 +162,19 @@ fn fmt_int(n: u64) -> String {
     out
 }
 
+fn load_route(args: &Args) -> Result<contracts::Route> {
+    match args.get("route") {
+        None => Ok(contracts::Route::Spot),
+        Some(s) => contracts::Route::from_name(s)
+            .with_context(|| format!("--route must be spot|bedrock, got {s}")),
+    }
+}
+
 async fn cmd_plan(args: &Args) -> Result<i32> {
     let queue_dir = PathBuf::from(args.require("queue-dir")?);
     let (store, store_desc) = open_store(args).await?;
     let price = args.f64_or("price", 2.03)?;
+    let route = load_route(args)?;
     let target = args.f64_or("target-records", 50_000.0)?;
     let committed = args.f64_or("all-in-committed", 0.0)?;
     let gm = load_gate_measurements(args)?;
@@ -192,7 +201,7 @@ async fn cmd_plan(args: &Args) -> Result<i32> {
         bail!("no queue files found in {} (expected jv_ingest_queue_{{tribunals,hc,sc,lexagent}}.json)", queue_dir.display());
     }
 
-    let shards = planner::plan_all_checked(&queues, &gm, price, target)?;
+    let shards = planner::plan_all_route(&queues, &gm, route, price, target)?;
     let ledger = guard::read_ledger(store.as_ref()).await?;
 
     println!(
@@ -229,7 +238,7 @@ async fn cmd_plan(args: &Args) -> Result<i32> {
         total_records += est_records;
         total_cost += projected;
 
-        let verdict = guard::check_family_launch(family, &gm, price, &ledger, committed);
+        let verdict = guard::check_family_launch_route(family, &gm, route, price, &ledger, committed);
         if matches!(verdict, LaunchDecision::Refuse(_)) {
             any_refuse = true;
         }
@@ -261,6 +270,7 @@ async fn cmd_plan(args: &Args) -> Result<i32> {
 async fn cmd_guard_report(args: &Args) -> Result<i32> {
     let (store, store_desc) = open_store(args).await?;
     let price = args.f64_or("price", 2.03)?;
+    let route = load_route(args)?;
     let committed = args.f64_or("all-in-committed", 0.0)?;
     let gm = load_gate_measurements(args)?;
     warn_if_placeholder(&gm);
@@ -270,13 +280,13 @@ async fn cmd_guard_report(args: &Args) -> Result<i32> {
     println!("{}", guard::burn_down(&ledger, &manifests));
     println!("## Launch verdicts at ${price:.2}/h (gate source {}, store {store_desc})\n", gm.source);
     for family in Family::all() {
-        let verdict = guard::check_family_launch(family, &gm, price, &ledger, committed);
+        let verdict = guard::check_family_launch_route(family, &gm, route, price, &ledger, committed);
         println!(
             "- {}: {} (projection ${:.2} vs envelope ${:.0})",
             family.name(),
             verdict.describe(),
-            guard::family_projection(family, &gm, price),
-            family.envelope_usd(),
+            guard::family_projection_route(family, &gm, route, price),
+            family.envelope_for(route),
         );
     }
     Ok(0)
@@ -437,7 +447,7 @@ async fn cmd_reconcile(args: &Args) -> Result<()> {
     Ok(())
 }
 
-const USAGE: &str = "usage: phasec <plan|build-records|apply|reconcile|guard-report|dry-run> [flags]\n  plan --queue-dir DIR (--local-dir DIR | --s3 [--store-bucket B] [--region R]) [--price 2.03] [--target-records 50000] [--gate-measurements FILE] [--all-in-committed USD]\n  guard-report (--local-dir DIR | --s3) [--price 2.03] [--gate-measurements FILE]\n  build-records|apply|reconcile --shard ID (--local-dir DIR [--src-dir DIR] | --s3 --store-bucket B) [--family F --bucket B --prefix P]";
+const USAGE: &str = "usage: phasec <plan|build-records|apply|reconcile|guard-report|dry-run> [flags]\n  plan --queue-dir DIR (--local-dir DIR | --s3 [--store-bucket B] [--region R]) [--route spot|bedrock] [--price 2.03] [--target-records 50000] [--gate-measurements FILE] [--all-in-committed USD]\n  guard-report (--local-dir DIR | --s3) [--price 2.03] [--gate-measurements FILE]\n  build-records|apply|reconcile --shard ID (--local-dir DIR [--src-dir DIR] | --s3 --store-bucket B) [--family F --bucket B --prefix P]";
 
 async fn run() -> Result<i32> {
     let argv: Vec<String> = std::env::args().collect();

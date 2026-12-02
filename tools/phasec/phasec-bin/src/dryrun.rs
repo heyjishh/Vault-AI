@@ -570,7 +570,7 @@ pub async fn run_dry_run(store: &dyn PhasecStore, cfg: &DryRunConfig) -> Result<
 
     // ---- Guard proofs ----
     md.push_str("\n## Budget guard proofs\n\n");
-    let gm700 = GateMeasurements { input_tokens_mean: 1950.0, output_tokens_mean: 700.0, output_tokens_p95: 1400.0, source: "dry-run".into(), measured_at: "dry-run".into() };
+    let gm700 = GateMeasurements { input_tokens_mean: 1950.0, output_tokens_mean: 700.0, output_tokens_p95: 1400.0, source: "dry-run".into(), measured_at: "dry-run".into(), group: 5, trimmed: false };
     let gm2000 = GateMeasurements { output_tokens_mean: 2000.0, ..gm700.clone() };
     let d_allow = check_family_launch(Family::HC, &gm700, cfg.price, &[], 0.0);
     check!(d_allow.is_allow(), &format!("HC launch Allow at 700 out-tokens/${:.2} ({})", cfg.price, d_allow.describe()));
@@ -592,7 +592,7 @@ pub async fn run_dry_run(store: &dyn PhasecStore, cfg: &DryRunConfig) -> Result<
 
     // ---- Cost rehearsal ----
     let mean_out = if total_records > 0 { total_out_tokens as f64 / total_records as f64 } else { 0.0 };
-    let gm_stub = GateMeasurements { input_tokens_mean: 1950.0, output_tokens_mean: mean_out, output_tokens_p95: mean_out * 1.6, source: "dry-run-stub".into(), measured_at: "dry-run".into() };
+    let gm_stub = GateMeasurements { input_tokens_mean: 1950.0, output_tokens_mean: mean_out, output_tokens_p95: mean_out * 1.6, source: "dry-run-stub".into(), measured_at: "dry-run".into(), group: 5, trimmed: false };
     let projection = crate::guard::total_projection(&gm_stub, cfg.price);
     md.push_str(&format!(
         "\n## Cost rehearsal (stub tokens)\n\n- stub mean output tokens/record: {:.0}\n- corpus projection at ${:.2}/h: ${:.0} vs inference cap $6,700\n",

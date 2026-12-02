@@ -14,8 +14,8 @@
 use anyhow::{Context, Result};
 
 use crate::contracts::{
-    corpus_est_records, ledger_key, now_rfc3339, price_ceiling, Family, GateMeasurements,
-    LedgerRow, ShardManifest, ALL_IN_CAP_USD, BUFFER_USD, DEFAULT_ITYPE, EMBED_USD,
+    corpus_est_records, corpus_est_records_group, ledger_key, now_rfc3339, price_ceiling, Family, GateMeasurements,
+    LedgerRow, Route, ShardManifest, ALL_IN_CAP_USD, BUFFER_USD, DEFAULT_ITYPE, EMBED_USD,
     HALT_FRACTION, INFERENCE_CAP_USD, MAX_CONCURRENCY, OCR_USD,
 };
 use crate::store::PhasecStore;
@@ -51,12 +51,30 @@ impl LaunchDecision {
 /// Projected inference cost for one family's whole corpus at the
 /// gate-measured token anatomy and a Spot price ($/hour).
 pub fn family_projection(family: Family, gm: &GateMeasurements, price: f64) -> f64 {
-    corpus_est_records(family) * gm.usd_per_record(price)
+    family_projection_route(family, gm, Route::Spot, price)
+}
+
+/// Route-aware family projection: record counts at the measured
+/// group, per-record cost by route (Bedrock ignores `price`).
+pub fn family_projection_route(
+    family: Family,
+    gm: &GateMeasurements,
+    route: Route,
+    price: f64,
+) -> f64 {
+    corpus_est_records_group(family, gm.group) * gm.usd_per_record_route(route, price)
 }
 
 /// Projected inference cost across all families.
 pub fn total_projection(gm: &GateMeasurements, price: f64) -> f64 {
-    Family::all().iter().map(|f| family_projection(*f, gm, price)).sum()
+    total_projection_route(gm, Route::Spot, price)
+}
+
+pub fn total_projection_route(gm: &GateMeasurements, route: Route, price: f64) -> f64 {
+    Family::all()
+        .iter()
+        .map(|f| family_projection_route(*f, gm, route, price))
+        .sum()
 }
 
 /// Projected all-in programme cost: inference projection + the
@@ -64,7 +82,16 @@ pub fn total_projection(gm: &GateMeasurements, price: f64) -> f64 {
 /// $786) + `all_in_committed_usd` (already-committed spend
 /// outside those lines, e.g. gate spend beyond the buffer).
 pub fn all_in_projection(gm: &GateMeasurements, price: f64, all_in_committed_usd: f64) -> f64 {
-    total_projection(gm, price) + OCR_USD + EMBED_USD + BUFFER_USD + all_in_committed_usd
+    all_in_projection_route(gm, Route::Spot, price, all_in_committed_usd)
+}
+
+pub fn all_in_projection_route(
+    gm: &GateMeasurements,
+    route: Route,
+    price: f64,
+    all_in_committed_usd: f64,
+) -> f64 {
+    total_projection_route(gm, route, price) + OCR_USD + EMBED_USD + BUFFER_USD + all_in_committed_usd
 }
 
 /// Launch gate for a family (plan §8: "Phase C launches only if
@@ -83,45 +110,88 @@ pub fn check_family_launch(
     ledger: &[LedgerRow],
     all_in_committed_usd: f64,
 ) -> LaunchDecision {
-    let fam_proj = family_projection(family, gm, price);
-    let envelope = family.envelope_usd();
+    check_family_launch_route(family, gm, Route::Spot, price, ledger, all_in_committed_usd)
+}
+
+/// Route-aware launch gate. Bedrock: token-priced projections
+/// against the $12,600/$14,400 caps and Bedrock envelopes; no
+/// price ceiling (token rates are fixed). Spend is filtered to
+/// the route's ledger rows.
+pub fn check_family_launch_route(
+    family: Family,
+    gm: &GateMeasurements,
+    route: Route,
+    price: f64,
+    ledger: &[LedgerRow],
+    all_in_committed_usd: f64,
+) -> LaunchDecision {
+    let fam_proj = family_projection_route(family, gm, route, price);
+    let envelope = family.envelope_for(route);
     if fam_proj > envelope {
         return LaunchDecision::Refuse(format!(
-            "{} projection ${fam_proj:.2} exceeds envelope ${envelope:.0} at ${price:.2}/h ({} records x ${:.6}/record, gate source {})",
+            "{} projection ${fam_proj:.2} exceeds envelope ${envelope:.0} on {} route ({} records x ${:.6}/record, gate source {})",
             family.name(),
-            corpus_est_records(family) as u64,
-            gm.usd_per_record(price),
+            route.name(),
+            corpus_est_records_group(family, gm.group) as u64,
+            gm.usd_per_record_route(route, price),
             gm.source,
         ));
     }
-    let total = total_projection(gm, price);
-    if total > INFERENCE_CAP_USD {
+    let total = total_projection_route(gm, route, price);
+    let inf_cap = route.inference_cap_usd();
+    if total > inf_cap {
         return LaunchDecision::Refuse(format!(
-            "inference projection ${total:.2} exceeds cap ${INFERENCE_CAP_USD:.0} at ${price:.2}/h (gate source {})",
+            "inference projection ${total:.2} exceeds cap ${inf_cap:.0} on {} route (gate source {})",
+            route.name(),
             gm.source,
         ));
     }
-    let all_in = all_in_projection(gm, price, all_in_committed_usd);
-    if all_in > ALL_IN_CAP_USD {
+    let all_in = all_in_projection_route(gm, route, price, all_in_committed_usd);
+    let all_cap = route.all_in_cap_usd();
+    if all_in > all_cap {
         return LaunchDecision::Refuse(format!(
-            "all-in projection ${all_in:.2} exceeds cap ${ALL_IN_CAP_USD:.0} (inference ${total:.2} + OCR ${OCR_USD:.0} + embed ${EMBED_USD:.0} + buffer ${BUFFER_USD:.0} + committed ${all_in_committed_usd:.2})",
+            "all-in projection ${all_in:.2} exceeds cap ${all_cap:.0} (inference ${total:.2} + OCR ${OCR_USD:.0} + embed ${EMBED_USD:.0} + buffer ${BUFFER_USD:.0} + committed ${all_in_committed_usd:.2})",
         ));
     }
-    let spent = spend(ledger, None);
-    if spent >= INFERENCE_CAP_USD * HALT_FRACTION {
+    let spent = spend_route(ledger, route);
+    if spent >= inf_cap * HALT_FRACTION {
         return LaunchDecision::Halt(format!(
-            "cumulative spend ${spent:.2} >= {:.0}% of inference cap ${INFERENCE_CAP_USD:.0}",
+            "cumulative {} spend ${spent:.2} >= {:.0}% of inference cap ${inf_cap:.0}",
+            route.name(),
             HALT_FRACTION * 100.0,
         ));
     }
-    if let Some(ceiling) = price_ceiling(DEFAULT_ITYPE) {
-        if price > ceiling {
-            return LaunchDecision::Pause(format!(
-                "{DEFAULT_ITYPE} at ${price:.2}/h above ceiling ${ceiling:.2}/h — pause and report, never chase price"
-            ));
+    if route == Route::Spot {
+        if let Some(ceiling) = price_ceiling(DEFAULT_ITYPE) {
+            if price > ceiling {
+                return LaunchDecision::Pause(format!(
+                    "{DEFAULT_ITYPE} at ${price:.2}/h above ceiling ${ceiling:.2}/h — pause and report, never chase price"
+                ));
+            }
         }
     }
     LaunchDecision::Allow
+}
+
+/// Route-filtered ledger spend (extract mode): Bedrock rows carry
+/// itype "bedrock-gpt-oss-120b"; Spot rows carry a g* type.
+pub fn spend_route(ledger: &[LedgerRow], route: Route) -> f64 {
+    ledger
+        .iter()
+        .filter(|r| r.mode == "extract")
+        .filter(|r| {
+            let bedrock = r
+                .itype
+                .as_deref()
+                .map(|t| t.starts_with("bedrock"))
+                .unwrap_or(false);
+            match route {
+                Route::Bedrock => bedrock,
+                Route::Spot => !bedrock,
+            }
+        })
+        .map(|r| r.cost_usd)
+        .sum()
 }
 
 /// Per-shard launch check, called before every shard launch.
