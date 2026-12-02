@@ -2494,6 +2494,204 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Bedrock-independent gates: G4 strip/routing, G4b regex-vs-baseline
+/// citation precision, dedupe rate, G5 #q ablation, and the measured
+/// record-count projection with token ceilings for the caps. Runs
+/// while Bedrock model access is blocked; collect recomputes the
+/// same quantities alongside the LLM arms.
+async fn cmd_local(out_dir: &Path) -> Result<()> {
+    let cfg = Config::from_env()?;
+    let corpus = load_corpus().await?;
+    let baseline = load_baseline().await?;
+    let strip_rules = StripRules::new();
+
+    // G4: strip rates + samples (mirrors collect).
+    let mut strip_by_fam: HashMap<String, (usize, usize, HashMap<String, usize>)> = HashMap::new();
+    let mut stripped_samples: Vec<serde_json::Value> = Vec::new();
+    let mut parents_sorted: Vec<&Row> = corpus.rows.iter().filter(|r| r.kind == RowKind::Parent).collect();
+    parents_sorted.sort_by_key(|r| fnv(&r.id));
+    for row in &parents_sorted {
+        let fam = corpus.docs.get(&row.doc_id).map(|d| d.family.clone()).unwrap_or_default();
+        let entry = strip_by_fam.entry(fam.clone()).or_default();
+        entry.0 += 1;
+        if let Some(reason) = strip_rules.classify(&row.text) {
+            entry.1 += 1;
+            *entry.2.entry(reason.to_string()).or_default() += 1;
+            if stripped_samples.len() < 200 {
+                stripped_samples.push(serde_json::json!({
+                    "family": fam, "reason": reason, "doc_id": row.doc_id,
+                    "chunk_id": row.id, "chars": row.text.chars().count(),
+                    "text": row.text.chars().take(900).collect::<String>(),
+                }));
+            }
+        }
+    }
+    let mut strip_rate_fam: HashMap<String, f64> = HashMap::new();
+    let mut g4_strip = serde_json::Map::new();
+    for (fam, (total, stripped, reasons)) in &strip_by_fam {
+        let rate = if *total > 0 { *stripped as f64 / *total as f64 } else { 0.0 };
+        strip_rate_fam.insert(fam.clone(), rate);
+        g4_strip.insert(fam.clone(), serde_json::json!({
+            "parents": total, "stripped": stripped, "strip_rate": rate, "reasons": reasons,
+        }));
+    }
+
+    // Routing: pure-boilerplate record share.
+    let all_recs = all_records(&corpus);
+    let mut boiler: HashMap<String, (usize, usize)> = HashMap::new();
+    for rec in &all_recs {
+        let e = boiler.entry(rec.family.clone()).or_default();
+        e.0 += 1;
+        if rec.texts.iter().all(|t| strip_rules.classify(t).is_some()) {
+            e.1 += 1;
+        }
+    }
+    let mut boiler_share_fam: HashMap<String, f64> = HashMap::new();
+    let mut g4_boiler = serde_json::Map::new();
+    for (fam, (total, bp)) in &boiler {
+        let share = if *total > 0 { *bp as f64 / *total as f64 } else { 0.0 };
+        boiler_share_fam.insert(fam.clone(), share);
+        g4_boiler.insert(fam.clone(), serde_json::json!({
+            "records": total, "pure_boilerplate": bp, "share": share,
+        }));
+    }
+
+    // G4b-local: regex citation targets vs pilot-baseline targets.
+    let cite_rules = CiteRules::new();
+    let baseline_targets = |rec: &Record| -> HashSet<String> {
+        let mut blob = String::new();
+        let mut out: HashSet<String> = HashSet::new();
+        for cid in &rec.chunk_ids {
+            if let Some(b) = baseline.get(cid) {
+                for n in &b.entities {
+                    blob.push_str(n);
+                    blob.push('\n');
+                    let nn = norm_name(n);
+                    let kind = b.entity_kinds.get(n).cloned().unwrap_or_default();
+                    if kind.eq_ignore_ascii_case("section") || nn.starts_with("section ") {
+                        if let Some(num) = nn.split_whitespace().nth(1) {
+                            out.insert(format!("sec:{num}"));
+                        }
+                    }
+                    if nn.contains(" v ") {
+                        out.insert(format!("case:{nn}"));
+                    }
+                }
+                for (s, o) in &b.relations {
+                    blob.push_str(s);
+                    blob.push(' ');
+                    blob.push_str(o);
+                    blob.push('\n');
+                }
+            }
+        }
+        out.extend(cite_rules.targets(&blob));
+        out
+    };
+    let mut g4_cites = serde_json::Map::new();
+    for fam in ["Acts", "HC"] {
+        let (mut tp, mut regex_n, mut base_n) = (0usize, 0usize, 0usize);
+        let (mut missed, mut extra) = (Vec::new(), Vec::new());
+        for rec in all_recs.iter().filter(|r| r.family == fam) {
+            let regex_t = cite_rules.targets(&rec.texts.join("\n"));
+            let base_t = baseline_targets(rec);
+            tp += regex_t.intersection(&base_t).count();
+            regex_n += regex_t.len();
+            base_n += base_t.len();
+            for t in base_t.difference(&regex_t) {
+                if missed.len() < 15 { missed.push(t.clone()); }
+            }
+            for t in regex_t.difference(&base_t) {
+                if extra.len() < 15 { extra.push(t.clone()); }
+            }
+        }
+        let (p, r, f) = f1(tp, regex_n, base_n);
+        g4_cites.insert(fam.to_string(), serde_json::json!({
+            "regex_targets": regex_n, "baseline_targets": base_n, "tp": tp,
+            "precision_vs_baseline": p, "recall_vs_baseline": r, "f1": f,
+            "baseline_only_examples": missed, "regex_only_examples": extra,
+            "note": "baseline = pilot single-chunk LLM extractions; collect recomputes vs merged-arm outputs",
+        }));
+    }
+
+    // Dedupe rate (mirrors collect).
+    let dedupe_rate = {
+        let mut hashes: HashMap<u64, usize> = HashMap::new();
+        for rec in &all_recs {
+            let norm: String = rec
+                .texts
+                .join("\n")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            *hashes.entry(fnv(&norm)).or_default() += 1;
+        }
+        let dup_records: usize = hashes.values().map(|n| n - 1).sum();
+        if all_recs.is_empty() { 0.0 } else { dup_records as f64 / all_recs.len() as f64 }
+    };
+
+    // Measured record projection + token ceilings vs caps.
+    let fam_chunks = CORPUS_CHUNKS;
+    let mut proj = serde_json::Map::new();
+    let mut total_records = 0.0f64;
+    for (fam, chunks) in fam_chunks {
+        let strip = strip_rate_fam.get(fam).copied().unwrap_or(0.0);
+        let routing = boiler_share_fam.get(fam).copied().unwrap_or(0.0);
+        let records = chunks * (1.0 - strip) * (1.0 - routing) * (1.0 - dedupe_rate) / CHUNKS_PER_RECORD as f64;
+        total_records += records;
+        proj.insert(fam.to_string(), serde_json::json!({
+            "chunks": chunks, "strip_rate": strip, "routing_share": routing,
+            "records": records,
+        }));
+    }
+    // Bedrock: cost/record = (in*0.0773 + out*0.3090)/1e6. Input
+    // tokens estimated from golden records (prompt + 5 chunks);
+    // ceiling = max mean output tokens fitting the $6,700 cap.
+    let in_est = 2010.0f64;
+    let bedrock_ceiling_out = if total_records > 0.0 {
+        (6700.0 / total_records * 1e6 - in_est * 0.0773) / 0.3090
+    } else {
+        0.0
+    };
+    let spot_ceiling_per_record = if total_records > 0.0 { 6700.0 / total_records } else { 0.0 };
+
+    // G5 ablation (corpus-only).
+    let g5 = run_ablation(&cfg, &corpus).await?;
+
+    let report = serde_json::json!({
+        "mode": "local_bedrock_independent",
+        "g4_strip": g4_strip,
+        "g4_boilerplate_routing": g4_boiler,
+        "g4b_regex_citations_vs_baseline": g4_cites,
+        "dedupe_rate": dedupe_rate,
+        "record_projection": {
+            "families": proj,
+            "total_records": total_records,
+            "formula": "chunks x (1-strip) x (1-routing) x (1-dedupe) / 5",
+        },
+        "cap_ceilings": {
+            "inference_cap_usd": 6700.0,
+            "bedrock_max_mean_output_tokens_at_cap": bedrock_ceiling_out,
+            "bedrock_input_tokens_assumed": in_est,
+            "spot_max_usd_per_record_at_cap": spot_ceiling_per_record,
+            "note": "ceilings from measured record count; arms must measure tokens/$per-record against these",
+        },
+        "g5_ablation": g5,
+    });
+    std::fs::write(out_dir.join("local_report.json"), serde_json::to_string_pretty(&report).unwrap())
+        .map_err(|e| Error::Other(anyhow::anyhow!("write local report: {e}")))?;
+    std::fs::write(
+        out_dir.join("strip_samples.json"),
+        serde_json::to_string_pretty(&serde_json::json!({"stripped_samples": stripped_samples})).unwrap(),
+    )
+    .map_err(|e| Error::Other(anyhow::anyhow!("write strip samples: {e}")))?;
+    println!(
+        "LOCAL_DONE total_records={total_records:.0} dedupe={dedupe_rate:.4} bedrock_out_ceiling={bedrock_ceiling_out:.0} spot_ceiling_per_record={spot_ceiling_per_record:.6}"
+    );
+    Ok(())
+}
+
 async fn cmd_probe() -> Result<()> {
     let corpus = load_corpus().await?;
     for fam in ["SC", "Acts", "Trib", "HC"] {
@@ -2545,6 +2743,7 @@ async fn main() {
         "export" => cmd_export(&out_dir).await.map(|_| 0),
         "submit" => cmd_submit(&out_dir, &run_id).await.map(|_| 0),
         "collect" => cmd_collect(&out_dir).await,
+        "local" => cmd_local(&out_dir).await.map(|_| 0),
         "ocr-prep" => cmd_ocr_prep(&out_dir).await.map(|_| 0),
         "ocr-bench" => cmd_ocr_bench(&out_dir).await.map(|_| 0),
         _ => {

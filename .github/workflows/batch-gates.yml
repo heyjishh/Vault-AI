@@ -14,7 +14,7 @@ on:
         required: true
         default: "all"
         type: choice
-        options: [diag, probe, export, submit, collect, ocr, all, fetch]
+        options: [diag, probe, export, submit, collect, ocr, all, fetch, local]
       fetch_run_id:
         description: "Run id whose box outputs to fetch (phase=fetch only)"
         required: false
@@ -115,6 +115,7 @@ jobs:
               ssm_run "ocr prep" ocr-prep 2700 || exit 1
               ssm_run "ocr bench" ocr-bench 5400 || exit 1
               ;;
+            local) ssm_run "batch gates local" local 2700 || exit 1 ;;
             all)
               ssm_run "batch gates probe" probe 1800 || exit 1
               ssm_run "batch gates export" export 1800 || exit 1
@@ -137,7 +138,7 @@ jobs:
       # has no GetObject on the report bucket — 403). run_gates.sh
       # phase fetch-print emits gzip+base64 chunks of a box file.
       - name: Fetch report files via SSM
-        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr' || inputs.phase == 'fetch'
+        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr' || inputs.phase == 'fetch' || inputs.phase == 'local'
         env:
           FETCH_RUN_ID: ${{ inputs.fetch_run_id }}
         run: |
@@ -197,6 +198,12 @@ jobs:
               done
               ;;
           esac
+          case "${{ inputs.phase }}" in
+            local|fetch)
+              fetch_file "local_report.json" gates-report/local_report.json || true
+              fetch_file "strip_samples.json" gates-report/strip_samples.json || true
+              ;;
+          esac
           python3 - <<'PY'
           import json, os
           if os.path.exists("gates-report/ocr_report.json"):
@@ -219,7 +226,7 @@ jobs:
               print("cost_caps:", json.dumps(r.get("cost_caps"), indent=1)[:2000])
           PY
       - uses: actions/upload-artifact@v4
-        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr' || inputs.phase == 'fetch'
+        if: inputs.phase == 'all' || inputs.phase == 'collect' || inputs.phase == 'export' || inputs.phase == 'ocr' || inputs.phase == 'fetch' || inputs.phase == 'local'
         with:
           name: batch-gates-report
           path: gates-report/
