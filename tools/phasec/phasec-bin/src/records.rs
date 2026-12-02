@@ -531,6 +531,11 @@ pub struct BuildConfig {
     pub chunk_overlap: usize,
     /// Scope-listing bound that triggers recursive splitting.
     pub max_docs_per_scope_list: usize,
+    /// Docs fetched+parsed concurrently per window. Output order
+    /// is always key order (results are collected in order), so
+    /// concurrency never changes artifact bytes — it only hides
+    /// S3 latency and saturates parser CPU.
+    pub fetch_concurrency: usize,
 }
 
 impl Default for BuildConfig {
@@ -540,6 +545,7 @@ impl Default for BuildConfig {
             chunk_size: FROZEN_CHUNK_SIZE,
             chunk_overlap: FROZEN_CHUNK_OVERLAP,
             max_docs_per_scope_list: 10_000,
+            fetch_concurrency: 8,
         }
     }
 }
@@ -687,6 +693,78 @@ async fn parse_doc_text(file_name: &str, bytes: &[u8]) -> Result<Option<String>>
     }
 }
 
+/// Artifacts derived purely from stored chunk sets: canonical
+/// records, dedupe rows, embed texts, and their counts. This is
+/// the single derivation used by the initial build, the OCR
+/// second pass, and rebuild-records — so records.jsonl /
+/// dedupe.jsonl / texts.jsonl are a deterministic function of
+/// chunks.jsonl + group (the identity proof and the LLM-stage
+/// contract: extraction inputs regenerate byte-identically from
+/// stored chunks with no source fetch).
+#[derive(Debug, Clone, Default)]
+pub struct DerivedArtifacts {
+    pub records: Vec<Record>,
+    pub dedupe: Vec<DedupeRow>,
+    pub texts: Vec<TextRow>,
+    pub chunks_total: u64,
+    pub chunks_stripped: u64,
+    pub children_total: u64,
+    pub dup_copies: u64,
+}
+
+pub fn derive_artifacts(chunk_sets: &[ChunkSet], shard_id: &str, group: usize) -> DerivedArtifacts {
+    let mut out = DerivedArtifacts::default();
+    let mut all_records: Vec<Record> = Vec::new();
+    for (doc_seq, cs) in chunk_sets.iter().enumerate() {
+        out.chunks_total += cs.chunks.len() as u64;
+        out.chunks_stripped += cs.stripped_ids.len() as u64;
+        out.children_total += cs.children.len() as u64;
+        // Texts: parent chunk, then its children (stored order),
+        // per chunk in ordinal order — the build's original order.
+        for chunk in &cs.chunks {
+            out.texts.push(TextRow { id: chunk.chunk_id.clone(), text: chunk.text.clone() });
+            for child in cs.children.iter().filter(|c| c.parent_id == chunk.chunk_id) {
+                out.texts.push(TextRow { id: child.chunk_id.clone(), text: child.text.clone() });
+            }
+        }
+        let records = group_doc_records(
+            cs.family.name(),
+            shard_id,
+            &cs.doc_id,
+            &cs.source_uri,
+            &cs.title,
+            &cs.chunks,
+            group,
+            doc_seq,
+        );
+        all_records.extend(records);
+    }
+    // Dedupe across the shard: first record with a given text
+    // hash is canonical; later copies are recorded, not executed.
+    // Iteration is record order; the HashMap is lookup-only, so
+    // output order never depends on hash iteration.
+    let mut canonical_by_key: HashMap<String, String> = HashMap::new();
+    for record in all_records {
+        let key = record_dedupe_key(&record.texts);
+        match canonical_by_key.get(&key) {
+            Some(canonical_rid) => {
+                out.dup_copies += 1;
+                out.dedupe.push(DedupeRow {
+                    dup_rid: record.rid.clone(),
+                    canonical_rid: canonical_rid.clone(),
+                    doc_id: record.doc_id.clone(),
+                    chunk_ids: record.chunk_ids.clone(),
+                });
+            }
+            None => {
+                canonical_by_key.insert(key, record.rid.clone());
+                out.records.push(record);
+            }
+        }
+    }
+    out
+}
+
 /// Build records/chunks/texts for one shard. Resume: a completed
 /// records stage with its files present is reused as-is.
 pub async fn build_shard_records(
@@ -748,9 +826,7 @@ pub async fn build_shard_records(
     let chunker = Chunker::new(cfg.chunk_size, cfg.chunk_overlap);
 
     let mut chunk_sets: Vec<ChunkSet> = Vec::new();
-    let mut all_records: Vec<Record> = Vec::new();
     let mut ocr_queue: Vec<OcrQueueRow> = Vec::new();
-    let mut texts: Vec<TextRow> = Vec::new();
     let mut documents: Vec<DocumentRow> = Vec::new();
     let mut outcome = BuildOutcome::default();
     // One build timestamp for every documents row (the only
@@ -759,33 +835,58 @@ pub async fn build_shard_records(
     let ingested_at = now_rfc3339();
     let chunker_version = cfg.chunker_version();
 
-    for (doc_seq, (bucket, key)) in keys.iter().enumerate() {
-        outcome.docs_in += 1;
-        let source_uri = format!("s3://{bucket}/{key}");
-        let bytes = source
-            .fetch(bucket, key)
-            .await
-            .with_context(|| format!("fetch {source_uri}"))?;
-        let file_name = key.rsplit('/').next().unwrap_or(key);
-        let title = file_name
-            .rsplit_once('.')
-            .map(|(stem, _)| stem)
-            .unwrap_or(file_name)
-            .to_string();
+    // Windowed fetch+parse: keys are processed in sorted order;
+    // each window fetches and parses concurrently but results are
+    // collected in key order, so artifact bytes are identical to
+    // a sequential build (determinism is structural, not timed).
+    let window = cfg.fetch_concurrency.max(1);
+    for key_window in keys.chunks(window) {
+        let fetched: Vec<Result<Vec<u8>>> = futures::future::join_all(
+            key_window.iter().map(|(bucket, key)| source.fetch(bucket, key)),
+        )
+        .await;
+        let mut window_bytes: Vec<Vec<u8>> = Vec::with_capacity(key_window.len());
+        for ((bucket, key), result) in key_window.iter().zip(fetched) {
+            window_bytes.push(
+                result.with_context(|| format!("fetch s3://{bucket}/{key}"))?,
+            );
+        }
+        let parsed: Vec<Result<Option<String>>> = futures::future::join_all(
+            key_window.iter().zip(window_bytes.iter()).map(|((_, key), bytes)| {
+                let file_name = key.rsplit('/').next().unwrap_or(key);
+                let encrypted = file_name.to_lowercase().ends_with(".pdf")
+                    && legal_rag_ingest::pdf_password::is_encrypted_pdf(bytes);
+                async move {
+                    if encrypted {
+                        Ok(None)
+                    } else {
+                        parse_doc_text(file_name, bytes).await
+                    }
+                }
+            }),
+        )
+        .await;
+        for (((bucket, key), bytes), parsed_text) in
+            key_window.iter().zip(window_bytes.iter()).zip(parsed)
+        {
+            let parsed_text = parsed_text?;
+            outcome.docs_in += 1;
+            let source_uri = format!("s3://{bucket}/{key}");
+            let file_name = key.rsplit('/').next().unwrap_or(key);
+            let title = file_name
+                .rsplit_once('.')
+                .map(|(stem, _)| stem)
+                .unwrap_or(file_name)
+                .to_string();
 
-        // Encrypted PDFs: the corpus carries no passwords, so these
-        // cannot be decrypted here (pipeline decrypts only with a
-        // caller-supplied password). Queue for OCR/handling with the
-        // reason recorded; doc_id is computed on the raw bytes.
-        let encrypted = file_name.to_lowercase().ends_with(".pdf")
-            && legal_rag_ingest::pdf_password::is_encrypted_pdf(&bytes);
-        let doc_id = content_doc_id(&bytes);
-
-        let parsed_text = if encrypted {
-            None
-        } else {
-            parse_doc_text(file_name, &bytes).await?
-        };
+            // Encrypted PDFs: the corpus carries no passwords, so
+            // these cannot be decrypted here (pipeline decrypts
+            // only with a caller-supplied password). Queue for
+            // OCR/handling with the reason recorded; doc_id is
+            // computed on the raw bytes.
+            let encrypted = file_name.to_lowercase().ends_with(".pdf")
+                && legal_rag_ingest::pdf_password::is_encrypted_pdf(bytes);
+            let doc_id = content_doc_id(bytes);
         let Some(text) = parsed_text else {
             outcome.docs_ocr += 1;
             let reason = if encrypted {
@@ -835,19 +936,14 @@ pub async fn build_shard_records(
             let stripped_reason = classify_strip(&raw.text).map(|r| r.to_string());
             if stripped_reason.is_some() {
                 stripped_ids.push(chunk_id.clone());
-                outcome.chunks_stripped += 1;
             }
-            outcome.chunks_total += 1;
-            texts.push(TextRow { id: chunk_id.clone(), text: raw.text.clone() });
             // Children only when the parent actually splits (>= 2
             // pieces), matching process_inner.
             let pieces = split_children(&raw.text, CHILD_TARGET_CHARS);
             if pieces.len() >= 2 {
                 for (n, piece) in pieces.into_iter().enumerate() {
                     let child_id = format!("{chunk_id}#c{n}");
-                    texts.push(TextRow { id: child_id.clone(), text: piece.clone() });
                     children.push(make_child_lite(child_id, chunk_id.clone(), piece));
-                    outcome.children_total += 1;
                 }
             }
             chunks.push(make_chunk_lite(
@@ -860,23 +956,12 @@ pub async fn build_shard_records(
             ));
         }
 
-        let records = group_doc_records(
-            manifest.family.name(),
-            &shard_id,
-            &doc_id,
-            &source_uri,
-            &title,
-            &chunks,
-            cfg.group,
-            doc_seq,
-        );
-        all_records.extend(records);
         documents.push(make_document_row(
             manifest,
             bucket,
             key,
             &doc_id,
-            &bytes,
+            bytes,
             &chunker_version,
             chunks.len() as u64,
             children.len() as u64,
@@ -895,39 +980,25 @@ pub async fn build_shard_records(
             stripped_ids,
             chunker_version: chunker_version.clone(),
         });
+        }
     }
     outcome.documents = documents.len() as u64;
 
-    // Dedupe across the shard: first record with a given text hash
-    // is canonical; later copies are recorded, not executed.
-    let mut canonical_by_key: HashMap<String, String> = HashMap::new();
-    let mut canonical_records: Vec<Record> = Vec::new();
-    let mut dedupe_rows: Vec<DedupeRow> = Vec::new();
-    for record in all_records {
-        let key = record_dedupe_key(&record.texts);
-        match canonical_by_key.get(&key) {
-            Some(canonical_rid) => {
-                outcome.dup_copies += 1;
-                dedupe_rows.push(DedupeRow {
-                    dup_rid: record.rid.clone(),
-                    canonical_rid: canonical_rid.clone(),
-                    doc_id: record.doc_id.clone(),
-                    chunk_ids: record.chunk_ids.clone(),
-                });
-            }
-            None => {
-                canonical_by_key.insert(key, record.rid.clone());
-                canonical_records.push(record);
-            }
-        }
-    }
-    outcome.records_built = canonical_records.len() as u64;
+    // Records/dedupe/texts derive purely from the chunk sets —
+    // the same derivation rebuild-records replays (identity proof
+    // holds by construction, and is still verified by hash).
+    let derived = derive_artifacts(&chunk_sets, &shard_id, cfg.group);
+    outcome.chunks_total = derived.chunks_total;
+    outcome.chunks_stripped = derived.chunks_stripped;
+    outcome.children_total = derived.children_total;
+    outcome.dup_copies = derived.dup_copies;
+    outcome.records_built = derived.records.len() as u64;
 
     write_jsonl(store, &chunks_key, &chunk_sets).await?;
-    write_jsonl(store, &shard_key(&shard_id, "records.jsonl"), &canonical_records).await?;
-    write_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl"), &dedupe_rows).await?;
+    write_jsonl(store, &shard_key(&shard_id, "records.jsonl"), &derived.records).await?;
+    write_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl"), &derived.dedupe).await?;
     write_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl"), &ocr_queue).await?;
-    write_jsonl(store, &shard_key(&shard_id, "texts.jsonl"), &texts).await?;
+    write_jsonl(store, &shard_key(&shard_id, "texts.jsonl"), &derived.texts).await?;
     write_jsonl(store, &shard_key(&shard_id, "documents.jsonl"), &documents).await?;
 
     manifest.set_count("documents", outcome.documents);
@@ -986,20 +1057,18 @@ pub async fn build_ocr_second_pass(
 ) -> Result<OcrPassOutcome> {
     let shard_id = manifest.shard_id.clone();
     let mut chunk_sets = load_chunk_sets(store, &shard_id).await?;
-    let mut records = load_records(store, &shard_id).await?;
-    let mut dedupe_rows: Vec<DedupeRow> =
+    let records = load_records(store, &shard_id).await?;
+    let dedupe_rows: Vec<DedupeRow> =
         read_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl")).await?;
-    let mut texts: Vec<TextRow> = read_jsonl(store, &shard_key(&shard_id, "texts.jsonl")).await?;
     let ocr_queue: Vec<OcrQueueRow> =
         read_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl")).await?;
     let queued: std::collections::HashSet<&str> =
         ocr_queue.iter().map(|r| r.doc_id.as_str()).collect();
 
-    // Canonical dedupe keys from existing records.
-    let mut canonical_by_key: HashMap<String, String> = HashMap::new();
-    for record in &records {
-        canonical_by_key.insert(record_dedupe_key(&record.texts), record.rid.clone());
-    }
+    // Baseline for added-count deltas (artifacts re-derive from
+    // the merged chunk sets below, keeping rebuild identity).
+    let records_before = records.len() as u64;
+    let dedupe_before = dedupe_rows.len() as u64;
 
     let chunker = Chunker::new(cfg.chunk_size, cfg.chunk_overlap);
     let mut outcome = OcrPassOutcome::default();
@@ -1027,12 +1096,10 @@ pub async fn build_ocr_second_pass(
             if stripped_reason.is_some() {
                 stripped_ids.push(chunk_id.clone());
             }
-            texts.push(TextRow { id: chunk_id.clone(), text: raw.text.clone() });
             let pieces = split_children(&raw.text, CHILD_TARGET_CHARS);
             if pieces.len() >= 2 {
                 for (n, piece) in pieces.into_iter().enumerate() {
                     let child_id = format!("{chunk_id}#c{n}");
-                    texts.push(TextRow { id: child_id.clone(), text: piece.clone() });
                     children.push(make_child_lite(child_id, chunk_id.clone(), piece));
                 }
             }
@@ -1046,36 +1113,6 @@ pub async fn build_ocr_second_pass(
             ));
         }
         outcome.chunks_added += chunks.len() as u64;
-        // doc_seq = position in chunk_sets order (stable across passes).
-        let new_records = group_doc_records(
-            manifest.family.name(),
-            &shard_id,
-            &doc_id,
-            &source_uri,
-            &title,
-            &chunks,
-            cfg.group,
-            cs_idx,
-        );
-        for record in new_records {
-            let key = record_dedupe_key(&record.texts);
-            match canonical_by_key.get(&key) {
-                Some(canonical_rid) => {
-                    outcome.dup_copies_added += 1;
-                    dedupe_rows.push(DedupeRow {
-                        dup_rid: record.rid.clone(),
-                        canonical_rid: canonical_rid.clone(),
-                        doc_id: record.doc_id.clone(),
-                        chunk_ids: record.chunk_ids.clone(),
-                    });
-                }
-                None => {
-                    canonical_by_key.insert(key, record.rid.clone());
-                    outcome.records_added += 1;
-                    records.push(record);
-                }
-            }
-        }
         chunk_sets[cs_idx] = ChunkSet {
             doc_id: doc_id.clone(),
             source_uri,
@@ -1117,26 +1154,98 @@ pub async fn build_ocr_second_pass(
         manifest.set_count("documents", documents.len() as u64);
     }
 
+    // Re-derive records/dedupe/texts from the merged chunk sets
+    // (doc-order texts; rebuild identity preserved). Rids are
+    // stable (doc_seq = chunk_sets index), so extract outputs
+    // already produced still join; a canonical flip is possible
+    // only when an OCR doc's record duplicates a later doc's —
+    // the OCR pass runs before extract in pipeline order.
+    let derived = derive_artifacts(&chunk_sets, &shard_id, cfg.group);
+    outcome.records_added = (derived.records.len() as u64).saturating_sub(records_before);
+    outcome.dup_copies_added = (derived.dedupe.len() as u64).saturating_sub(dedupe_before);
+
     write_jsonl(store, &shard_key(&shard_id, "chunks.jsonl"), &chunk_sets).await?;
-    write_jsonl(store, &shard_key(&shard_id, "records.jsonl"), &records).await?;
-    write_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl"), &dedupe_rows).await?;
-    write_jsonl(store, &shard_key(&shard_id, "texts.jsonl"), &texts).await?;
+    write_jsonl(store, &shard_key(&shard_id, "records.jsonl"), &derived.records).await?;
+    write_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl"), &derived.dedupe).await?;
+    write_jsonl(store, &shard_key(&shard_id, "texts.jsonl"), &derived.texts).await?;
     write_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl"), &remaining_queue).await?;
 
     // Recompute manifest counts from merged artifacts.
-    let chunks_total: u64 = chunk_sets.iter().map(|cs| cs.chunks.len() as u64).sum();
-    let chunks_stripped: u64 = chunk_sets.iter().map(|cs| cs.stripped_ids.len() as u64).sum();
-    let children_total: u64 = chunk_sets.iter().map(|cs| cs.children.len() as u64).sum();
     manifest.set_count("docs_ocr", outcome.docs_still_queued);
-    manifest.set_count("chunks_total", chunks_total);
-    manifest.set_count("chunks_stripped", chunks_stripped);
-    manifest.set_count("children_total", children_total);
-    manifest.set_count("records_built", records.len() as u64);
-    manifest.set_count("dup_copies", dedupe_rows.len() as u64);
+    manifest.set_count("chunks_total", derived.chunks_total);
+    manifest.set_count("chunks_stripped", derived.chunks_stripped);
+    manifest.set_count("children_total", derived.children_total);
+    manifest.set_count("records_built", derived.records.len() as u64);
+    manifest.set_count("dup_copies", derived.dedupe.len() as u64);
     let ocr_resolved_total = manifest.count("ocr_resolved") + outcome.docs_resolved;
     manifest.set_count("ocr_resolved", ocr_resolved_total);
     save_manifest(store, manifest).await?;
     Ok(outcome)
+}
+
+/// Outcome of a rebuild-records run: regenerated artifact counts
+/// and sha256 of each regenerated file's bytes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RebuildOutcome {
+    pub records: u64,
+    pub dedupe: u64,
+    pub texts: u64,
+    pub chunks_total: u64,
+    pub records_sha256: String,
+    pub dedupe_sha256: String,
+    pub texts_sha256: String,
+}
+
+/// Regenerate records.jsonl + dedupe.jsonl + texts.jsonl FROM the
+/// shard's stored chunk sets (no source fetch). This is both the
+/// identity-proof tool (rebuilt bytes must hash-match the stored
+/// artifacts) and the LLM-stage contract (extraction inputs are
+/// a pure function of stored chunks + group).
+///
+/// `out_prefix`: write under this store prefix instead of the
+/// shard's own (identity proofs compare without touching the
+/// live artifacts). None = in-place rebuild.
+pub async fn rebuild_records(
+    store: &dyn PhasecStore,
+    shard_id: &str,
+    group: usize,
+    out_prefix: Option<&str>,
+) -> Result<RebuildOutcome> {
+    let chunk_sets = load_chunk_sets(store, shard_id).await?;
+    let derived = derive_artifacts(&chunk_sets, shard_id, group);
+    let records_bytes = crate::store::jsonl_bytes(&derived.records)?;
+    let dedupe_bytes = crate::store::jsonl_bytes(&derived.dedupe)?;
+    let texts_bytes = crate::store::jsonl_bytes(&derived.texts)?;
+    let key_for = |file: &str| -> String {
+        match out_prefix {
+            Some(prefix) => {
+                let prefix = if prefix.ends_with('/') {
+                    prefix.to_string()
+                } else {
+                    format!("{prefix}/")
+                };
+                format!("{prefix}{file}")
+            }
+            None => shard_key(shard_id, file),
+        }
+    };
+    store.put(&key_for("records.jsonl"), records_bytes.clone()).await?;
+    store.put(&key_for("dedupe.jsonl"), dedupe_bytes.clone()).await?;
+    store.put(&key_for("texts.jsonl"), texts_bytes.clone()).await?;
+    Ok(RebuildOutcome {
+        records: derived.records.len() as u64,
+        dedupe: derived.dedupe.len() as u64,
+        texts: derived.texts.len() as u64,
+        chunks_total: derived.chunks_total,
+        records_sha256: full_content_hash(&records_bytes),
+        dedupe_sha256: full_content_hash(&dedupe_bytes),
+        texts_sha256: full_content_hash(&texts_bytes),
+    })
+}
+
+/// sha256 hex of a stored artifact's bytes (None when absent).
+pub async fn stored_file_sha256(store: &dyn PhasecStore, key: &str) -> Result<Option<String>> {
+    Ok(store.get(key).await?.map(|bytes| full_content_hash(&bytes)))
 }
 
 #[cfg(test)]
@@ -1354,6 +1463,98 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rebuild_identity_and_concurrency_determinism() {
+        use crate::store::LocalStore;
+        let mk_store = |tag: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "phasec-rebuild-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            (LocalStore::new(&dir), dir)
+        };
+        let body = |seed: &str| {
+            format!("The Court held that Section 86 of the {seed} Act applies. In view of the precedent the appeal is allowed in part and the respondent shall pay compensation as directed consequently. ").repeat(8)
+        };
+        let mut src = InMemoryDocSource::default();
+        src.add("b", "fam/a.txt", body("Alpha").into_bytes());
+        src.add("b", "fam/b.txt", body("Beta").into_bytes());
+        src.add("b", "fam/c.txt", body("Alpha").into_bytes()); // dup of a
+        src.add("b", "fam/scan.txt", b" \n".to_vec());
+
+        // Build twice: sequential vs concurrent fetch windows.
+        let mut hashes = Vec::new();
+        for (tag, conc) in [("seq", 1usize), ("par", 8usize)] {
+            let (store, dir) = mk_store(tag);
+            let mut manifest = ShardManifest::new(
+                "Trib-00007",
+                "Trib",
+                Scope { bucket: "b".into(), prefix: "fam/".into(), ..Default::default() },
+            );
+            crate::manifest::save_manifest(&store, &manifest).await.unwrap();
+            let cfg = BuildConfig {
+                group: 2,
+                chunk_size: 300,
+                chunk_overlap: 50,
+                fetch_concurrency: conc,
+                ..Default::default()
+            };
+            let outcome = build_shard_records(&store, &mut manifest, &cfg, &src).await.unwrap();
+            assert!(outcome.dup_copies >= 1, "dup doc c must dedupe: {outcome:?}");
+            let mut file_hashes = Vec::new();
+            for file in ["chunks.jsonl", "records.jsonl", "dedupe.jsonl", "texts.jsonl", "ocr_queue.jsonl"] {
+                file_hashes.push(
+                    stored_file_sha256(&store, &shard_key("Trib-00007", file)).await.unwrap(),
+                );
+            }
+            hashes.push(file_hashes);
+
+            // Identity: rebuild from stored chunks to a temp
+            // prefix must reproduce byte-identical artifacts.
+            let rebuilt = rebuild_records(&store, "Trib-00007", 2, Some("identity-check/"))
+                .await
+                .unwrap();
+            for (file, rebuilt_hash) in [
+                ("records.jsonl", &rebuilt.records_sha256),
+                ("dedupe.jsonl", &rebuilt.dedupe_sha256),
+                ("texts.jsonl", &rebuilt.texts_sha256),
+            ] {
+                let stored_hash =
+                    stored_file_sha256(&store, &shard_key("Trib-00007", file)).await.unwrap();
+                assert_eq!(stored_hash.as_deref(), Some(rebuilt_hash.as_str()), "{file} identity");
+                let tmp_hash =
+                    stored_file_sha256(&store, &format!("identity-check/{file}")).await.unwrap();
+                assert_eq!(tmp_hash.as_deref(), Some(rebuilt_hash.as_str()), "{file} temp copy");
+            }
+            // OCR second pass keeps identity too.
+            let ocr_rows = vec![crate::contracts::OcrTextRow {
+                doc_id: content_doc_id(b" \n"),
+                text: body("Scanned"),
+                pages: 3,
+                engine: "test".into(),
+            }];
+            let ocr_outcome =
+                build_ocr_second_pass(&store, &mut manifest, &cfg, &ocr_rows).await.unwrap();
+            assert_eq!(ocr_outcome.docs_resolved, 1);
+            let rebuilt2 = rebuild_records(&store, "Trib-00007", 2, Some("identity-check2/"))
+                .await
+                .unwrap();
+            let stored_hash =
+                stored_file_sha256(&store, &shard_key("Trib-00007", "records.jsonl"))
+                    .await
+                    .unwrap();
+            assert_eq!(stored_hash.as_deref(), Some(rebuilt2.records_sha256.as_str()));
+            let docs = load_documents(&store, "Trib-00007").await.unwrap();
+            let scanned = docs.iter().find(|d| d.doc_id == content_doc_id(b" \n")).unwrap();
+            assert_eq!(scanned.text_source, "ocr");
+            assert_eq!(scanned.ocr_status, "done");
+            assert!(scanned.chunk_count >= 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(hashes[0], hashes[1], "fetch concurrency must not change artifact bytes");
     }
 
     #[tokio::test]

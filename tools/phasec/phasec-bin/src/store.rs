@@ -43,6 +43,18 @@ pub async fn read_jsonl<T: DeserializeOwned>(store: &dyn PhasecStore, key: &str)
     Ok(out)
 }
 
+/// Serialize rows to JSONL bytes (one JSON object per line,
+/// trailing newline). Byte-deterministic for deterministic row
+/// order: struct field order is fixed by serde derive.
+pub fn jsonl_bytes<T: Serialize>(rows: &[T]) -> Result<Vec<u8>> {
+    let mut buf = String::new();
+    for row in rows {
+        buf.push_str(&serde_json::to_string(row)?);
+        buf.push('\n');
+    }
+    Ok(buf.into_bytes())
+}
+
 /// Write rows as JSONL (whole-file replace; stages rewrite their
 /// outputs atomically-by-replacement so re-runs are idempotent).
 pub async fn write_jsonl<T: Serialize>(
@@ -50,12 +62,7 @@ pub async fn write_jsonl<T: Serialize>(
     key: &str,
     rows: &[T],
 ) -> Result<()> {
-    let mut buf = String::new();
-    for row in rows {
-        buf.push_str(&serde_json::to_string(row)?);
-        buf.push('\n');
-    }
-    store.put(key, buf.into_bytes()).await
+    store.put(key, jsonl_bytes(rows)?).await
 }
 
 /// Filesystem-backed store (tests, local runs).

@@ -344,6 +344,7 @@ async fn cmd_build_records(args: &Args) -> Result<()> {
         chunk_size: args.usize_or("chunk-size", contracts::FROZEN_CHUNK_SIZE),
         chunk_overlap: args.usize_or("chunk-overlap", contracts::FROZEN_CHUNK_OVERLAP),
         max_docs_per_scope_list: args.usize_or("max-docs-per-scope-list", 10_000),
+        fetch_concurrency: args.usize_or("fetch-concurrency", 8),
     };
     // Chunker freeze (2026-12-03): production builds must run the
     // frozen parameters so stored chunks are exactly what the LLM
@@ -395,6 +396,58 @@ async fn cmd_build_records(args: &Args) -> Result<()> {
         "resumed": outcome.resumed,
     }))?);
     Ok(())
+}
+
+/// rebuild-records: regenerate records/dedupe/texts from stored
+/// chunk sets (no source fetch) and hash-compare against the
+/// stored artifacts. Exit 0 only when all three match.
+async fn cmd_rebuild_records(args: &Args) -> Result<i32> {
+    let (store, _source) = open_store_and_source(args).await?;
+    let shard_id = args.require("shard")?.to_string();
+    let manifest = load_manifest_opt(store.as_ref(), &shard_id)
+        .await?
+        .with_context(|| format!("no manifest for shard {shard_id}"))?;
+    let group = args.usize_or("group", manifest.record_group);
+    // Hash the stored artifacts BEFORE any in-place rewrite.
+    let mut stored = serde_json::Map::new();
+    for file in ["records.jsonl", "dedupe.jsonl", "texts.jsonl"] {
+        let hash =
+            phasec::records::stored_file_sha256(store.as_ref(), &contracts::shard_key(&shard_id, file))
+                .await?;
+        stored.insert(file.to_string(), serde_json::json!(hash));
+    }
+    let out_prefix = args.get("out-prefix");
+    let outcome =
+        phasec::records::rebuild_records(store.as_ref(), &shard_id, group, out_prefix).await?;
+    let rebuilt = serde_json::json!({
+        "records.jsonl": outcome.records_sha256,
+        "dedupe.jsonl": outcome.dedupe_sha256,
+        "texts.jsonl": outcome.texts_sha256,
+    });
+    let mut matches = serde_json::Map::new();
+    let mut all_match = true;
+    for file in ["records.jsonl", "dedupe.jsonl", "texts.jsonl"] {
+        let m = stored.get(file) == rebuilt.get(file);
+        all_match &= m;
+        matches.insert(file.to_string(), serde_json::json!(m));
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "shard": shard_id,
+            "group": group,
+            "out_prefix": out_prefix,
+            "records": outcome.records,
+            "dedupe": outcome.dedupe,
+            "texts": outcome.texts,
+            "chunks_total": outcome.chunks_total,
+            "stored_sha256": stored,
+            "rebuilt_sha256": rebuilt,
+            "match": matches,
+            "identity": if all_match { "PASS" } else { "FAIL" },
+        }))?
+    );
+    Ok(if all_match { 0 } else { 1 })
 }
 
 async fn cmd_apply(args: &Args) -> Result<()> {
@@ -463,7 +516,7 @@ async fn cmd_reconcile(args: &Args) -> Result<()> {
     Ok(())
 }
 
-const USAGE: &str = "usage: phasec <plan|build-records|apply|reconcile|guard-report|dry-run> [flags]\n  plan --queue-dir DIR (--local-dir DIR | --s3 [--store-bucket B] [--region R]) [--route spot|bedrock] [--price 2.03] [--target-records 50000] [--gate-measurements FILE] [--all-in-committed USD]\n  guard-report (--local-dir DIR | --s3) [--price 2.03] [--gate-measurements FILE]\n  build-records|apply|reconcile --shard ID (--local-dir DIR [--src-dir DIR] | --s3 --store-bucket B) [--family F --bucket B --prefix P]";
+const USAGE: &str = "usage: phasec <plan|build-records|rebuild-records|apply|reconcile|guard-report|dry-run> [flags]\n  plan --queue-dir DIR (--local-dir DIR | --s3 [--store-bucket B] [--region R]) [--route spot|bedrock] [--price 2.03] [--target-records 50000] [--gate-measurements FILE] [--all-in-committed USD]\n  guard-report (--local-dir DIR | --s3) [--price 2.03] [--gate-measurements FILE]\n  build-records|apply|reconcile --shard ID (--local-dir DIR [--src-dir DIR] | --s3 --store-bucket B) [--family F --bucket B --prefix P] [--fetch-concurrency N]\n  rebuild-records --shard ID (--local-dir DIR | --s3 --store-bucket B) [--out-prefix P] [--group N]";
 
 async fn run() -> Result<i32> {
     let argv: Vec<String> = std::env::args().collect();
@@ -477,6 +530,7 @@ async fn run() -> Result<i32> {
             cmd_build_records(&args).await?;
             Ok(0)
         }
+        "rebuild-records" => cmd_rebuild_records(&args).await,
         "apply" => {
             cmd_apply(&args).await?;
             Ok(0)
