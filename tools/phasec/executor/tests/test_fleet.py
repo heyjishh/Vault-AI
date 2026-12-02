@@ -251,7 +251,7 @@ class TestOcrConfig(unittest.TestCase):
         defaults = dict(family="SC", mode="ocr", itype="g5.12xlarge",
                         region="ap-south-1", max_concurrency=8,
                         dry_run=False, local=None, ledger_file=None,
-                        bucket=guard.BUCKET, iam_profile="hc-copy-role",
+                        bucket=guard.BUCKET, iam_profile="hc-copy-profile",
                         model_snapshot=None, ami_id=None, subnet_id=None,
                         security_group_id=None, key_name=None,
                         max_relaunches=5, poll_s=30.0, stuck_min=30.0,

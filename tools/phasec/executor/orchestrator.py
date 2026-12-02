@@ -76,7 +76,7 @@ class Config:
     local_root: str = None
     ledger_file: str = None
     bucket: str = guard.BUCKET
-    iam_profile: str = "hc-copy-role"
+    iam_profile: str = "hc-copy-profile"  # profile name (role: hc-copy-role)
     model_snapshot: str = None
     ami_id: str = None
     subnet_id: str = None
@@ -2326,7 +2326,7 @@ def main(argv=None):
                     help="local root DIR with {family}/{shard_id}/ shards")
     ap.add_argument("--ledger-file", default=None)
     ap.add_argument("--bucket", default=guard.BUCKET)
-    ap.add_argument("--iam-profile", default="hc-copy-role",
+    ap.add_argument("--iam-profile", default="hc-copy-profile",
                     help="IAM instance profile (SSM+S3); verify before launch")
     ap.add_argument("--model-snapshot", default=None,
                     help="EBS snapshot id holding the model (skips download)")

@@ -61,7 +61,7 @@ class TestLaunchSpec(unittest.TestCase):
         self.assertEqual(spot["MaxPrice"], "2.50")  # g5.12xlarge ceiling
         self.assertEqual(spot["SpotInstanceType"], "one-time")
         self.assertEqual(spot["InstanceInterruptionBehavior"], "terminate")
-        self.assertEqual(spec["IamInstanceProfile"], {"Name": "hc-copy-role"})
+        self.assertEqual(spec["IamInstanceProfile"], {"Name": "hc-copy-profile"})
         self.assertNotEqual(spec["IamInstanceProfile"], {})  # g8 defect
         tags = {t["Key"]: t["Value"]
                 for t in spec["TagSpecifications"][0]["Tags"]}
@@ -176,7 +176,7 @@ class TestDryRun(unittest.TestCase):
         self.assertEqual(rc, orch.EXIT_OK)
         self.assertIn("WOULD ec2.run_instances", text)
         self.assertIn('"MaxPrice": "2.50"', text)
-        self.assertIn('"Name": "hc-copy-role"', text)
+        self.assertIn('"Name": "hc-copy-profile"', text)
         self.assertIn("WOULD ec2.describe_spot_price_history", text)
         self.assertIn("guard: LAUNCH", text)
 
@@ -247,7 +247,7 @@ def _args(**kw):
     defaults = dict(family="HC", mode="extract", itype="g5.12xlarge",
                     region="ap-south-1", max_concurrency=8, dry_run=False,
                     local=None, ledger_file=None, bucket=guard.BUCKET,
-                    iam_profile="hc-copy-role", model_snapshot=None,
+                    iam_profile="hc-copy-profile", model_snapshot=None,
                     ami_id=None, subnet_id=None, security_group_id=None,
                     key_name=None, max_relaunches=5, poll_s=30.0,
                     stuck_min=30.0, reasoning_effort="low", group=5,
@@ -299,7 +299,7 @@ class TestMockedAwsRun(unittest.TestCase):
                 kwargs["InstanceMarketOptions"]["SpotOptions"]["MaxPrice"],
                 "2.50")
             self.assertEqual(kwargs["IamInstanceProfile"],
-                             {"Name": "hc-copy-role"})
+                             {"Name": "hc-copy-profile"})
             tags = {t["Key"]: t["Value"]
                     for t in kwargs["TagSpecifications"][0]["Tags"]}
             self.assertEqual(tags["phasec:shard"], "shard-0001")
