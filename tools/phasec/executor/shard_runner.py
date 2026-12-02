@@ -10,8 +10,10 @@ Two modes over one shard prefix
            byte-for-byte (see MERGED_SYSTEM / record_user below).
   embed    texts.jsonl (+ aux_texts.jsonl) -> embeddings/part-*.jsonl
            BAAI/bge-m3 (1024-dim) via sentence-transformers, fp16, GPU,
-           batch 256, L2-normalized — same encoder config as
-           tools/embed/bge_m3_embeddings_sidecar.py (PyTorchEncoder).
+           revision-pinned, 1024-token truncation, pack-budget
+           batching (256 texts / 262,144 chars per forward),
+           L2-normalized — interchangeable with the prod sidecar's
+           query-time embeds (tools/embed/bge_m3_embeddings_sidecar.py).
 
 Checkpointing: every batch is written as a part file and uploaded before
 the next batch starts. On (re)start, record/text ids already present in
@@ -62,6 +64,16 @@ BUCKET = "indian-tribunal-judgments-lex-149"
 DEFAULT_MODEL_DIR = "/opt/phasec/gpt-oss-120b"
 EMBED_MODEL = "BAAI/bge-m3"
 EMBED_DIM = 1024
+# Pinned embed wiring (chunk/embed-first mode, JISHAN 2026-12-03):
+# fleet vectors must be interchangeable with query-time embeds from
+# the prod sidecar (tools/embed/bge_m3_embeddings_sidecar.py on the
+# backend, EMBED_BATCH_MAX_TEXTS=256 / EMBED_BATCH_MAX_CHARS=262144).
+# The revision pin + 1024 truncation are part of the contract and
+# are recorded in every shard manifest (contracts::EMBED_*).
+EMBED_REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
+EMBED_MAX_LENGTH = 1024
+PACK_MAX_TEXTS = 256
+PACK_MAX_CHARS = 262_144
 
 EXIT_DONE = 0
 EXIT_INTERRUPTED = 3
@@ -539,26 +551,99 @@ class StubGenerator:
         return results
 
 
-class STEncoder:
-    """sentence-transformers BAAI/bge-m3, fp16 — mirrors the sidecar."""
+def make_packs(texts, max_texts=PACK_MAX_TEXTS, max_chars=PACK_MAX_CHARS):
+    """Length-sorted, budget-packed index groups for embed forwards.
 
-    def __init__(self, model_name=EMBED_MODEL, batch_size=256):
+    Mirrors the prod sidecar's make_packs exactly (same sort, same
+    budget rule: accumulate until 256 texts or 262,144 chars, then
+    encode). One GPU forward per pack instead of fixed-size slicing;
+    sorting keeps padding near zero on mixed-length chunk streams
+    and the char budget bounds activation memory on the 16GB T4
+    regardless of text length. Callers restore input order from the
+    returned indices. A single text longer than the char budget
+    forms its own pack (truncation at EMBED_MAX_LENGTH bounds it).
+    """
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    packs = []
+    pack = []
+    pack_chars = 0
+    for i in order:
+        n = len(texts[i])
+        if pack and (len(pack) >= max_texts or pack_chars + n > max_chars):
+            packs.append(pack)
+            pack = []
+            pack_chars = 0
+        pack.append(i)
+        pack_chars += n
+    if pack:
+        packs.append(pack)
+    return packs
+
+
+def _is_cuda_oom(exc):
+    msg = str(exc).lower()
+    return "out of memory" in msg or "failed to allocate" in msg
+
+
+class STEncoder:
+    """sentence-transformers BAAI/bge-m3, fp16 — pinned to match prod.
+
+    Pinning (all four must hold for fleet vectors to be
+    interchangeable with query-time embeds): revision=
+    EMBED_REVISION, max_seq_length=EMBED_MAX_LENGTH (1024
+    truncation, the sidecar's EMBED_MAX_LENGTH), CLS pooling (the
+    model's 1_Pooling config), L2-normalized output, fp16 weights.
+    Batching is pack-budget (make_packs), not fixed batch_size
+    slicing; --embed-batch survives as the pack text ceiling.
+    """
+
+    def __init__(self, model_name=EMBED_MODEL, batch_size=PACK_MAX_TEXTS,
+                 revision=EMBED_REVISION, max_length=EMBED_MAX_LENGTH):
         from sentence_transformers import SentenceTransformer  # lazy
 
-        self.batch_size = batch_size
-        print(f"loading embedding model {model_name} (fp16)", flush=True)
+        self.pack_max_texts = int(batch_size)
+        self.revision = revision
+        self.max_length = int(max_length)
+        print(f"loading embedding model {model_name}@{revision} (fp16, "
+              f"max_length={self.max_length})", flush=True)
         self.model = SentenceTransformer(
-            model_name, model_kwargs={"torch_dtype": "float16"})
+            model_name, revision=revision,
+            model_kwargs={"torch_dtype": "float16"})
+        self.model.max_seq_length = self.max_length
         self.dim = self.model.get_sentence_embedding_dimension()
         if self.dim != EMBED_DIM:
             raise FatalEngineError(
                 f"embedding dim {self.dim} != expected {EMBED_DIM}")
 
+    def _encode_pack(self, texts):
+        """One forward; on CUDA OOM release cache and retry halved
+        (the sidecar's guard — a single text that still OOMs raises)."""
+        try:
+            return self.model.encode(
+                texts, normalize_embeddings=True, batch_size=len(texts),
+                show_progress_bar=False)
+        except Exception as exc:
+            if not _is_cuda_oom(exc) or len(texts) == 1:
+                raise
+            import torch
+
+            torch.cuda.empty_cache()
+            mid = len(texts) // 2
+            print(f"OOM guard: pack {len(texts)} -> {mid}+"
+                  f"{len(texts) - mid}", flush=True)
+            left = self._encode_pack(texts[:mid])
+            right = self._encode_pack(texts[mid:])
+            import numpy as np
+
+            return np.concatenate([left, right], axis=0)
+
     def encode(self, texts):
-        vecs = self.model.encode(
-            texts, normalize_embeddings=True, batch_size=self.batch_size,
-            show_progress_bar=False)
-        return [[float(x) for x in v] for v in vecs]
+        out = [None] * len(texts)
+        for pack in make_packs(texts, max_texts=self.pack_max_texts):
+            vecs = self._encode_pack([texts[i] for i in pack])
+            for i, v in zip(pack, vecs):
+                out[i] = [float(x) for x in v]
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -638,18 +723,32 @@ def tesseract_triage(tsv_text):
 
 
 class SuryaOcrEngine:
-    """Surya (GPU) + Tesseract triage OCR over PDF/image bytes.
+    """Surya (GPU) OCR over PDF/image bytes, optional Tesseract triage.
 
     fetch_bytes(source_uri) -> bytes is injected (S3 or local).
-    ocr_doc(source_uri, data) -> {text, pages, engine,
+    ocr_doc(source_uri) -> {text, pages, engine,
     pages_tesseract, pages_surya} or raises OcrSkip for docs that
     cannot be OCRed (encrypted, unsupported type) — those stay
     queued and are counted, never silently dropped.
+
+    surya_only=True (JISHAN standing decision, chunk/embed-first
+    2026-12-03): every page goes through Surya; the Phase B
+    Tesseract triage (measured as a cost lever, NOT adopted) is
+    skipped entirely. surya_only=False restores triage.
+
+    Page rendering is CPU-parallel (render_workers threads, each
+    with its own PyMuPDF Document — fitz Documents are not
+    thread-safe to share). prepare()/ocr_prepared() split fetch+
+    render from GPU OCR so the runner can render the next doc
+    while Surya works the current one.
     """
 
-    def __init__(self, fetch_bytes, render_dpi=200):
+    def __init__(self, fetch_bytes, render_dpi=200, surya_only=True,
+                 render_workers=4):
         self.fetch_bytes = fetch_bytes
         self.render_dpi = render_dpi
+        self.surya_only = surya_only
+        self.render_workers = max(1, int(render_workers))
 
     def _render_pages(self, source_uri, data, workdir):
         """Return list of PNG paths (one per page)."""
@@ -666,13 +765,31 @@ class SuryaOcrEngine:
         doc = fitz.open(stream=data, filetype="pdf")
         if doc.needs_pass:
             raise OcrSkip("encrypted_pdf_no_password")
-        paths = []
+        n_pages = doc.page_count
+        doc.close()
+        paths = [os.path.join(workdir, f"page-{i:04d}.png")
+                 for i in range(n_pages)]
         zoom = self.render_dpi / 72.0
-        for i, page in enumerate(doc):
-            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
-            p = os.path.join(workdir, f"page-{i:04d}.png")
-            pix.save(p)
-            paths.append(p)
+
+        def render_one(i):
+            # Own Document per thread: fitz objects are not shared.
+            d = fitz.open(stream=data, filetype="pdf")
+            try:
+                pix = d.load_page(i).get_pixmap(
+                    matrix=fitz.Matrix(zoom, zoom))
+                pix.save(paths[i])
+            finally:
+                d.close()
+
+        if self.render_workers > 1 and n_pages > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(
+                    max_workers=min(self.render_workers, n_pages)) as pool:
+                list(pool.map(render_one, range(n_pages)))
+        else:
+            for i in range(n_pages):
+                render_one(i)
         return paths
 
     def _tesseract_page(self, png_path):
@@ -717,13 +834,33 @@ class SuryaOcrEngine:
                 out[orig] = by_stem.get(stem, "")
         return out
 
-    def ocr_doc(self, source_uri):
+    def prepare(self, source_uri):
+        """Fetch + render one doc. Returns a handle for ocr_prepared.
+
+        CPU/network work only — safe to run on a prefetch thread
+        while the GPU OCRs the previous doc. The handle owns its
+        temp dir; call release() when done.
+        """
         data = self.fetch_bytes(source_uri)
-        with tempfile.TemporaryDirectory(prefix="phasec-ocr-") as td:
-            pages = self._render_pages(source_uri, data, td)
-            texts = {}
-            need_surya = []
-            n_tess = 0
+        td = tempfile.TemporaryDirectory(prefix="phasec-ocr-")
+        try:
+            pages = self._render_pages(source_uri, data, td.name)
+        except Exception:
+            td.cleanup()
+            raise
+        return {"source_uri": source_uri, "pages": pages, "td": td}
+
+    def ocr_prepared(self, prep):
+        pages = prep["pages"]
+        td = prep["td"].name
+        texts = {}
+        need_surya = []
+        n_tess = 0
+        if self.surya_only:
+            # JISHAN standing decision: Surya-only. No Tesseract
+            # triage — every page gets Surya GPU time.
+            need_surya = list(pages)
+        else:
             for p in pages:
                 passes, text, _conf, _chars = self._tesseract_page(p)
                 if passes:
@@ -731,19 +868,32 @@ class SuryaOcrEngine:
                     n_tess += 1
                 else:
                     need_surya.append(p)
-            if need_surya:
-                texts.update(self._surya_pages(need_surya, td))
-            ordered = [texts.get(p, "") for p in pages]
-            n_surya = len(need_surya)
-            engine = ("tesseract" if n_surya == 0
-                      else "surya" if n_tess == 0 else "mixed")
-            return {
-                "text": "\n\n".join(t for t in ordered if t.strip()),
-                "pages": len(pages),
-                "engine": engine,
-                "pages_tesseract": n_tess,
-                "pages_surya": n_surya,
-            }
+        if need_surya:
+            texts.update(self._surya_pages(need_surya, td))
+        ordered = [texts.get(p, "") for p in pages]
+        n_surya = len(need_surya)
+        engine = ("tesseract" if n_surya == 0
+                  else "surya" if n_tess == 0 else "mixed")
+        return {
+            "text": "\n\n".join(t for t in ordered if t.strip()),
+            "pages": len(pages),
+            "engine": engine,
+            "pages_tesseract": n_tess,
+            "pages_surya": n_surya,
+        }
+
+    @staticmethod
+    def release(prep):
+        if prep and prep.get("td") is not None:
+            prep["td"].cleanup()
+            prep["td"] = None
+
+    def ocr_doc(self, source_uri):
+        prep = self.prepare(source_uri)
+        try:
+            return self.ocr_prepared(prep)
+        finally:
+            self.release(prep)
 
 
 class OcrSkip(Exception):
@@ -753,13 +903,34 @@ class OcrSkip(Exception):
 class StubOcrEngine:
     """Deterministic fake OCR for dry-runs/tests."""
 
-    def __init__(self, skip_doc_ids=()):
+    def __init__(self, skip_doc_ids=(), surya_only=True):
         self.skip_doc_ids = set(skip_doc_ids)
+        self.surya_only = surya_only
+
+    def prepare(self, source_uri):
+        return {"source_uri": source_uri}
+
+    def ocr_prepared(self, prep):
+        return self.ocr_doc(prep["source_uri"])
+
+    @staticmethod
+    def release(prep):
+        pass
 
     def ocr_doc(self, source_uri):
         doc_id = source_uri.rsplit("/", 1)[-1].rsplit(".", 1)[0]
         if doc_id in self.skip_doc_ids:
             raise OcrSkip("stub skip")
+        if self.surya_only:
+            return {
+                "text": (f"Stub OCR text for {doc_id}. The appeal is "
+                         f"allowed. Section 34 of the Act applies to "
+                         f"this matter."),
+                "pages": 2,
+                "engine": "stub",
+                "pages_tesseract": 0,
+                "pages_surya": 2,
+            }
         return {
             "text": (f"Stub OCR text for {doc_id}. The appeal is allowed. "
                      f"Section 34 of the Act applies to this matter."),
@@ -837,6 +1008,8 @@ class ShardRunner:
         payload = dict(self.stats)
         payload.update({"mode": self.mode, "tok_s": round(tok_s, 1),
                         "wall_s": round(wall, 1), "updated_at": _now_iso()})
+        if self.mode == "embed":
+            payload["texts_per_s"] = round(self.stats["records_done"] / wall, 2)
         write_json(self.store, "progress.json", payload)
 
     def write_done(self):
@@ -857,6 +1030,13 @@ class ShardRunner:
         if self.mode == "embed":
             payload["texts_per_s"] = round(self.stats["records_done"] / wall, 2)
             payload["dim"] = EMBED_DIM
+            # Embed wiring audit: the exact pins these vectors were
+            # computed under (must equal contracts::EMBED_*).
+            payload["embed_model"] = EMBED_MODEL
+            payload["embed_revision"] = EMBED_REVISION
+            payload["embed_max_length"] = EMBED_MAX_LENGTH
+            payload["pack_max_texts"] = PACK_MAX_TEXTS
+            payload["pack_max_chars"] = PACK_MAX_CHARS
         if self.mode == "ocr":
             payload["pages_total"] = self.stats.get("pages_total", 0)
             payload["pages_tesseract"] = self.stats.get("pages_tesseract", 0)
@@ -864,6 +1044,8 @@ class ShardRunner:
             payload["docs_skipped"] = self.stats.get("docs_skipped", 0)
             payload["pages_per_s"] = round(
                 self.stats.get("pages_total", 0) / wall, 3)
+            payload["surya_only"] = bool(
+                getattr(self.ocr_engine, "surya_only", False))
         write_json(self.store, "DONE.json", payload)
         return payload
 
@@ -1099,31 +1281,50 @@ class ShardRunner:
         for batch_idx, batch in enumerate(batches):
             rows = []
             failures = 0
-            for rec in batch:
-                try:
-                    res = self.ocr_engine.ocr_doc(rec["source_uri"])
-                except OcrSkip as exc:
-                    # Encrypted/unsupported: stays queued for operator
-                    # handling; counted, never silently dropped.
-                    self.stats["docs_skipped"] += 1
-                    print(f"[ocr] skip {rec['doc_id']}: {exc}", flush=True)
-                    continue
-                except FatalEngineError:
-                    raise
-                except Exception as exc:
-                    failures += 1
-                    print(f"[ocr] doc {rec['doc_id']} failed: {exc}; "
-                          f"stays pending", flush=True)
-                    continue
-                rows.append({
-                    "doc_id": rec["doc_id"],
-                    "text": res["text"],
-                    "pages": res["pages"],
-                    "engine": res["engine"],
-                })
-                self.stats["pages_total"] += res["pages"]
-                self.stats["pages_tesseract"] += res.get("pages_tesseract", 0)
-                self.stats["pages_surya"] += res.get("pages_surya", 0)
+            # Prefetch pipeline: fetch+render (CPU) runs ahead on
+            # worker threads while Surya (GPU) OCRs in doc order,
+            # so the GPU never waits on page rendering.
+            from concurrent.futures import ThreadPoolExecutor
+
+            engine = self.ocr_engine
+            prefetch = ThreadPoolExecutor(max_workers=2)
+            try:
+                futs = [prefetch.submit(engine.prepare, rec["source_uri"])
+                        for rec in batch]
+                for rec, fut in zip(batch, futs):
+                    prep = None
+                    try:
+                        prep = fut.result()
+                        res = engine.ocr_prepared(prep)
+                    except OcrSkip as exc:
+                        # Encrypted/unsupported: stays queued for
+                        # operator handling; counted, never dropped.
+                        self.stats["docs_skipped"] += 1
+                        print(f"[ocr] skip {rec['doc_id']}: {exc}",
+                              flush=True)
+                        continue
+                    except FatalEngineError:
+                        raise
+                    except Exception as exc:
+                        failures += 1
+                        print(f"[ocr] doc {rec['doc_id']} failed: {exc}; "
+                              f"stays pending", flush=True)
+                        continue
+                    finally:
+                        if prep is not None:
+                            engine.release(prep)
+                    rows.append({
+                        "doc_id": rec["doc_id"],
+                        "text": res["text"],
+                        "pages": res["pages"],
+                        "engine": res["engine"],
+                    })
+                    self.stats["pages_total"] += res["pages"]
+                    self.stats["pages_tesseract"] += res.get(
+                        "pages_tesseract", 0)
+                    self.stats["pages_surya"] += res.get("pages_surya", 0)
+            finally:
+                prefetch.shutdown(wait=False, cancel_futures=True)
             if failures == len(batch) and not rows:
                 raise FatalEngineError(
                     f"all {len(batch)} OCR docs in batch {batch_idx} "
@@ -1207,6 +1408,14 @@ def main(argv=None):
     ap.add_argument("--doc-root", default=None,
                     help="ocr local mode: directory holding source docs "
                          "(source_uri key -> path under this root)")
+    ap.add_argument("--surya-only", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="ocr: every page through Surya, no Tesseract "
+                         "triage (JISHAN standing decision; default ON; "
+                         "SURYA_ONLY=0 in env also disables)")
+    ap.add_argument("--render-workers", type=int, default=4,
+                    help="ocr: CPU threads rendering PDF pages ahead "
+                         "of the GPU")
     ap.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
     ap.add_argument("--tp", type=int, default=4)
     ap.add_argument("--max-tokens", type=int, default=4096)
@@ -1243,6 +1452,12 @@ def main(argv=None):
     if args.mode == "ocr" and args.batch_records == 1000:
         # OCR docs average ~17 pages; checkpoint every 20 docs.
         args.batch_records = 20
+    if args.mode == "embed" and args.batch_records == 1000:
+        # Embed checkpoint: one part file per 8192 texts (~64s of
+        # GPU work at the 128 texts/s budget rate) — part-file count
+        # stays manageable at corpus scale while a Spot interruption
+        # still loses at most ~1 minute of encodes.
+        args.batch_records = 8192
     if args.max_tokens != 4096:
         print(f"WARNING: --max-tokens {args.max_tokens} != gates MAX_TOKENS "
               f"4096; outputs will not be gate-comparable", flush=True)
@@ -1263,11 +1478,20 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, _signal_handler)
     signal.signal(signal.SIGINT, _signal_handler)
 
+    # SURYA_ONLY env (set by fleet user-data) overrides the flag
+    # default only when the flag was left at its default ON.
+    surya_only = args.surya_only
+    if surya_only and os.environ.get("SURYA_ONLY", "1") == "0":
+        surya_only = False
+    if args.mode == "ocr":
+        print(f"ocr engine: surya_only={surya_only} "
+              f"render_workers={args.render_workers}", flush=True)
+
     generator = encoder = ocr_engine = None
     try:
         if args.mode == "ocr":
             if args.stub:
-                ocr_engine = StubOcrEngine()
+                ocr_engine = StubOcrEngine(surya_only=surya_only)
             else:
                 if args.local:
                     doc_root = Path(args.doc_root or args.local)
@@ -1276,7 +1500,9 @@ def main(argv=None):
                         key = source_uri.split("://", 1)[-1].split("/", 1)[-1]
                         return (doc_root / key).read_bytes()
 
-                    ocr_engine = SuryaOcrEngine(fetch_local)
+                    ocr_engine = SuryaOcrEngine(
+                        fetch_local, surya_only=surya_only,
+                        render_workers=args.render_workers)
                 else:
                     import boto3  # lazy
 
@@ -1287,7 +1513,9 @@ def main(argv=None):
                         b, _, key = rest.partition("/")
                         return s3.get_object(Bucket=b, Key=key)["Body"].read()
 
-                    ocr_engine = SuryaOcrEngine(fetch_s3)
+                    ocr_engine = SuryaOcrEngine(
+                        fetch_s3, surya_only=surya_only,
+                        render_workers=args.render_workers)
         elif args.mode == "extract":
             if args.stub:
                 generator = StubGenerator(

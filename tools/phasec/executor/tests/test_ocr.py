@@ -114,6 +114,60 @@ class TestOcrRunner(unittest.TestCase):
             self.assertEqual(done["docs_skipped"], 1)
 
 
+class TestSuryaOnly(unittest.TestCase):
+    """JISHAN standing decision: Surya-only OCR, triage disabled."""
+
+    def _engine(self, surya_only):
+        engine = sr.SuryaOcrEngine(lambda uri: b"fake", surya_only=surya_only)
+        engine._render_pages = lambda uri, data, td: ["p0.png", "p1.png"]
+        engine._surya_pages = lambda paths, td: {p: f"surya {p}"
+                                                 for p in paths}
+        return engine
+
+    def test_surya_only_skips_tesseract(self):
+        engine = self._engine(surya_only=True)
+
+        def boom(path):
+            raise AssertionError("tesseract must not run in surya-only")
+
+        engine._tesseract_page = boom
+        res = engine.ocr_doc("s3://b/doc.pdf")
+        self.assertEqual(res["engine"], "surya")
+        self.assertEqual(res["pages_tesseract"], 0)
+        self.assertEqual(res["pages_surya"], 2)
+        self.assertIn("surya p0.png", res["text"])
+
+    def test_triage_path_when_not_surya_only(self):
+        engine = self._engine(surya_only=False)
+        engine._tesseract_page = lambda p: (True, f"tess {p}", 95.0, 300)
+        res = engine.ocr_doc("s3://b/doc.pdf")
+        self.assertEqual(res["engine"], "tesseract")
+        self.assertEqual(res["pages_tesseract"], 2)
+        self.assertEqual(res["pages_surya"], 0)
+
+    def test_stub_surya_only_stats(self):
+        res = StubOcrEngine(surya_only=True).ocr_doc("s3://b/doc-1.pdf")
+        self.assertEqual(res["pages_tesseract"], 0)
+        self.assertEqual(res["pages_surya"], 2)
+
+    def test_runner_done_records_surya_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(tmp)
+            sr.write_jsonl(store, "ocr_queue.jsonl", [
+                {"doc_id": "doc-000000000001",
+                 "source_uri": "s3://b/doc-000000000001.pdf",
+                 "reason": "no_extractable_text"}])
+            runner = ShardRunner(store, "ocr",
+                                 ocr_engine=StubOcrEngine(surya_only=True),
+                                 batch_records=10, watcher=SpotWatcher())
+            self.assertEqual(runner.run(), sr.EXIT_DONE)
+            done = sr.read_json(store, "DONE.json")
+            self.assertTrue(done["surya_only"])
+            self.assertEqual(done["pages_tesseract"], 0)
+            self.assertEqual(done["pages_surya"], 2)
+            self.assertGreater(done["pages_per_s"], 0)
+
+
 class TestGuardModes(unittest.TestCase):
     def _ledger(self, tmp):
         return guard.LocalLedger(os.path.join(tmp, "ledger.jsonl"))
