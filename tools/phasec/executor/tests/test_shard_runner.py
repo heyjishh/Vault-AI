@@ -62,8 +62,16 @@ class TestPromptFormat(unittest.TestCase):
         self.assertNotIn("`c1`–`c5`", s8)
 
     def test_group_other_rejected(self):
+        # Groups generalize (re-gate arms 5/3/2): any int >= 1 is a
+        # valid chunk count; nonsense still raises.
+        self.assertIn("up to 3 sequential chunks (`c1` to `c3`)",
+                      sr.system_prompt(3))
+        self.assertIn("Token budget (hard rules)",
+                      sr.system_prompt(5, trimmed=True))
         with self.assertRaises(ValueError):
-            sr.system_prompt(6)
+            sr.system_prompt(0)
+        with self.assertRaises(ValueError):
+            sr.system_prompt("six")
 
     def test_build_messages(self):
         rec = {"title": "X v. Y", "texts": ["a", "b", "c"]}

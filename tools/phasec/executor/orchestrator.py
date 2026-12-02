@@ -87,6 +87,7 @@ class Config:
     stuck_s: float = 30 * 60.0
     reasoning_effort: str = "low"
     group: int = 5
+    trimmed: bool = False
     batch_records: int = 1000
     max_tokens: int = 4096
     tp: int = 4
@@ -100,6 +101,19 @@ class Config:
     no_stub: bool = False
     force: bool = False
     retry_failed: bool = False
+    # Bedrock Batch fallback route (backend="bedrock"). Token means
+    # default to the G8 measurement; re-gate numbers replace them at
+    # trigger. Cap default is JISHAN's ~$12k fallback figure.
+    backend: str = "spot"
+    bedrock_model_id: str = "openai.gpt-oss-120b-1:0"
+    bedrock_role_arn: str = None
+    bedrock_cap_usd: float = guard.BEDROCK_INFERENCE_CAP
+    bedrock_max_jobs: int = 20
+    bedrock_mean_in_tokens: float = 1893.7
+    bedrock_mean_out_tokens: float = 994.7
+    bedrock_poll_s: float = 60.0
+    bedrock_max_records_per_job: int = 100_000
+    bedrock_max_input_bytes: int = 900_000_000
 
     @property
     def effective_concurrency(self):
@@ -306,7 +320,7 @@ if [ $$SETUP_RC -eq 0 ]; then
     --mode "$MODE" --model-dir "$MODEL_DIR" --tp $tp \\
     --max-tokens $max_tokens --batch-records $batch_records \\
     --group $group --reasoning-effort $reasoning_effort \\
-    --embed-batch $embed_batch
+    --embed-batch $embed_batch $trimmed_flag
   RC=$$?
 else
   printf '{"mode": "%s", "reason": "setup_failed", "setup_rc": %s, "instance_id": "%s"}' "$MODE" "$$SETUP_RC" "$$IID" | aws s3 cp - "s3://$BUCKET/$SHARD_PREFIX/FAILED.json" || true
@@ -333,6 +347,7 @@ def build_user_data(cfg, shard):
         group=cfg.group,
         reasoning_effort=cfg.reasoning_effort,
         embed_batch=cfg.embed_batch,
+        trimmed_flag="--trimmed" if cfg.trimmed else "",
     )
 
 
@@ -407,6 +422,13 @@ class Handle:
     region: str = "ap-south-1"
     proc: object = None
     log_f: object = None
+    # Bedrock backend state (unused on the Spot/local paths).
+    job_arn: str = None
+    collector: object = None
+    stop_requested: bool = False
+    attempt_input_tokens: int = 0
+    attempt_output_tokens: int = 0
+    attempt_records_done: int = 0
 
 
 CAPACITY_ERRORS = ("InsufficientInstanceCapacity", "SpotMaxPriceTooLow",
@@ -581,6 +603,8 @@ class LocalBackend:
                "--group", str(cfg.group),
                "--reasoning-effort", cfg.reasoning_effort,
                "--embed-batch", str(cfg.embed_batch)]
+        if cfg.trimmed:
+            cmd.append("--trimmed")
         if not cfg.no_stub:
             cmd.append("--stub")
         with self._lock:
@@ -622,6 +646,446 @@ class LocalBackend:
 
     def realized_price(self, handle, end_dt):
         return handle.price
+
+
+# ---------------------------------------------------------------------------
+# Bedrock Batch backend (fallback route)
+# ---------------------------------------------------------------------------
+
+BEDROCK_TERMINAL_OK = ("Completed", "PartiallyCompleted")
+BEDROCK_TERMINAL_BAD = ("Failed", "Stopped")
+BEDROCK_PAD_PREFIX = "pad-"
+BEDROCK_MIN_RECORDS = 100  # Bedrock Batch account minimum per job
+
+
+def _sanitize_record_id(raw):
+    return "".join(c if (c.isascii() and (c.isalnum() or c in "-_"))
+                   else "-" for c in str(raw))
+
+
+def bedrock_input_line(record, group, max_tokens, reasoning_effort,
+                       trimmed=False):
+    """One Bedrock Batch input line, OpenAI chat shape (the gpt-oss
+    batch deserializer rejects Converse content parts — pilot-proven
+    2026-12-01). Temperature 0.0 matches the Spot vLLM measurement
+    path so the re-gate quality ladder carries across routes."""
+    return {
+        "recordId": _sanitize_record_id(shard_runner.record_id_of(record)),
+        "modelInput": {
+            "messages": shard_runner.build_messages(record, group, trimmed),
+            "max_tokens": int(max_tokens),
+            "temperature": 0.0,
+            "reasoning_effort": reasoning_effort,
+        },
+    }
+
+
+def parse_bedrock_output_line(line):
+    """Parse one Bedrock Batch output line -> (record_id, text,
+    error, input_tokens, output_tokens, finish_reason) or None.
+    Mirrors the pilot driver's parser (OpenAI shape first, Converse
+    fallback)."""
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        v = json.loads(line)
+    except ValueError:
+        return None
+    rid = v.get("recordId")
+    if not rid:
+        return None
+    if v.get("error") is not None:
+        return rid, None, json.dumps(v["error"])[:300], 0, 0, "error"
+    out = v.get("modelOutput") or {}
+    text = None
+    finish = "stop"
+    choices = out.get("choices") or []
+    if choices:
+        text = (choices[0].get("message") or {}).get("content")
+        finish = choices[0].get("finish_reason") or "stop"
+    if text is None:
+        content = ((out.get("output") or {}).get("message") or {}) \
+            .get("content") or []
+        text = "".join(c.get("text", "") for c in content
+                       if isinstance(c, dict)) or None
+        finish = out.get("stopReason") or finish
+    usage = out.get("usage") or {}
+    in_tok = usage.get("prompt_tokens", usage.get("inputTokens", 0)) or 0
+    out_tok = usage.get("completion_tokens",
+                        usage.get("outputTokens", 0)) or 0
+    return rid, text, None, int(in_tok), int(out_tok), finish
+
+
+def chunk_bedrock_jobs(records, max_records, max_bytes, line_fn):
+    """Split records into (records, jsonl_bytes) jobs honoring both
+    Bedrock limits (<=100k records, <=1GB input per job; we cap
+    bytes below the service limit). Pads the final job to the
+    100-record account minimum with discardable filler."""
+    jobs = []
+    cur, cur_lines, cur_bytes = [], [], 0
+    for rec in records:
+        line = json.dumps(line_fn(rec)).encode() + b"\n"
+        if cur and (len(cur) >= max_records
+                    or cur_bytes + len(line) > max_bytes):
+            jobs.append((cur, b"".join(cur_lines)))
+            cur, cur_lines, cur_bytes = [], [], 0
+        cur.append(rec)
+        cur_lines.append(line)
+        cur_bytes += len(line)
+    if cur:
+        jobs.append((cur, b"".join(cur_lines)))
+    padded = []
+    for recs, blob in jobs:
+        if len(recs) < BEDROCK_MIN_RECORDS:
+            pads = []
+            for i in range(len(recs), BEDROCK_MIN_RECORDS):
+                pads.append(json.dumps({
+                    "recordId": f"{BEDROCK_PAD_PREFIX}{i}",
+                    "modelInput": {
+                        "messages": [{"role": "user", "content": "OK"}],
+                        "max_tokens": 8, "temperature": 0.0,
+                        "reasoning_effort": "low"},
+                }).encode() + b"\n")
+            blob = blob + b"".join(pads)
+        padded.append((recs, blob))
+    return padded
+
+
+class BedrockBackend:
+    """Phase C extract via Bedrock Batch Inference (fallback route).
+
+    Same shard contracts as the Spot path: records.jsonl in,
+    outputs/part-*.jsonl + DONE/FAILED/INTERRUPTED/progress/
+    heartbeat markers out, resume skips records already in part
+    files. A collector thread per shard submits Batch jobs
+    (<=100k records / <=1GB input each), polls to terminal, writes
+    one part file per completed job (checkpoint), and writes DONE
+    only when every pending record is accounted (output row or
+    explicit error row). A job that completes with zero successful
+    records fails the shard (pilot-hardened collect rule).
+    """
+
+    def __init__(self, cfg, bedrock, s3):
+        if cfg.mode != "extract":
+            raise ValueError("bedrock backend serves mode=extract only "
+                             "(embed/OCR stay on GPU shards)")
+        if not cfg.bedrock_role_arn:
+            raise ValueError("bedrock backend needs --bedrock-role-arn "
+                             "(LEGAL_RAG_BATCH_ROLE_ARN)")
+        self.cfg = cfg
+        self.bedrock = bedrock
+        self.s3 = s3
+        self._handles = {}
+        self._lock = threading.Lock()
+        self._counter = 0
+
+    # -- guard hook ----------------------------------------------------------
+
+    def _pending_records(self, shard):
+        records = shard_runner.read_jsonl(shard.store, "records.jsonl")
+        if records is None:
+            raise shard_runner.FatalEngineError(
+                "records.jsonl not found in shard prefix")
+        done = shard_runner.load_done_ids(shard.store, "outputs",
+                                          "record_id")
+        pending = [r for r in records
+                   if shard_runner.record_id_of(r) not in done]
+        return records, pending
+
+    def estimate_shard_cost(self, shard):
+        _, pending = self._pending_records(shard)
+        # Unrounded per-record cost: bedrock_cost() rounds to cents,
+        # which would zero a sub-cent per-record projection.
+        per_record = (
+            self.cfg.bedrock_mean_in_tokens
+            * guard.BEDROCK_BATCH_INPUT_USD_PER_MTOK
+            + self.cfg.bedrock_mean_out_tokens
+            * guard.BEDROCK_BATCH_OUTPUT_USD_PER_MTOK) / 1_000_000.0
+        return round(per_record * len(pending), 2), len(pending)
+
+    def guard_decision(self, ledger, shard):
+        est, n_pending = self.estimate_shard_cost(shard)
+        running = self.running_count()
+        decision, reason = guard.may_launch_bedrock(
+            ledger, shard.family, est, running,
+            self.cfg.bedrock_max_jobs, cap=self.cfg.bedrock_cap_usd)
+        return decision, f"{reason} (pending={n_pending})", \
+            self.cfg.region, est
+
+    # -- backend interface ---------------------------------------------------
+
+    def running_count(self):
+        with self._lock:
+            return sum(1 for h in self._handles.values()
+                       if h.collector is not None
+                       and h.collector.is_alive())
+
+    def price_and_az(self):
+        return self.cfg.region, 0.0, {}
+
+    def launch(self, shard, az, price):
+        cfg = self.cfg
+        with self._lock:
+            self._counter += 1
+            n = self._counter
+        handle = Handle(instance_id=f"bedrock-{shard.shard_id}-{n}",
+                        az=cfg.region, price=price,
+                        launch_dt=datetime.now(timezone.utc),
+                        region=cfg.region)
+        thread = threading.Thread(
+            target=self._collect, args=(shard, handle), daemon=True,
+            name=f"bedrock-collect-{shard.shard_id}-{n}")
+        handle.collector = thread
+        with self._lock:
+            self._handles[handle.instance_id] = handle
+        thread.start()
+        return handle
+
+    def state(self, handle):
+        if handle.collector is not None and handle.collector.is_alive():
+            return "running"
+        return "terminated"
+
+    def terminate(self, handle):
+        handle.stop_requested = True
+        if handle.job_arn:
+            try:
+                self.bedrock.stop_model_invocation_job(
+                    jobIdentifier=handle.job_arn)
+            except Exception as exc:
+                print(f"bedrock stop {handle.job_arn} failed: {exc}",
+                      flush=True)
+        if handle.collector is not None:
+            handle.collector.join(timeout=5)
+
+    def realized_price(self, handle, end_dt):
+        return None  # spend goes through record_attempt_cost
+
+    def record_attempt_cost(self, ledger, shard, handle, outcome):
+        event = {"DONE": "shard_complete", "FAILED": "shard_failed"}.get(
+            outcome, "shard_interrupted")
+        return guard.record_bedrock_spend(
+            ledger, shard.family, shard.shard_id, event,
+            handle.job_arn or handle.instance_id, handle.region,
+            handle.attempt_input_tokens, handle.attempt_output_tokens,
+            records_done=handle.attempt_records_done)
+
+    # -- collector -----------------------------------------------------------
+
+    def _write_heartbeat(self, shard, stats, job_idx):
+        shard_runner.write_json(shard.store, "heartbeat.json", {
+            "ts": time.time(),
+            "ts_iso": datetime.now(timezone.utc).isoformat(),
+            "mode": "extract",
+            "records_done": stats["records_done"],
+            "batch_idx": job_idx,
+        })
+
+    def _write_progress(self, shard, stats, started):
+        wall = max(time.time() - started, 1e-9)
+        payload = dict(stats)
+        payload.update({
+            "mode": "extract",
+            "tok_s": round((stats["input_tokens"]
+                            + stats["output_tokens"]) / wall, 1),
+            "wall_s": round(wall, 1),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "route": "bedrock",
+        })
+        shard_runner.write_json(shard.store, "progress.json", payload)
+
+    def _collect(self, shard, handle):
+        cfg = self.cfg
+        started = time.time()
+        stats = {"records_done": 0, "records_total": 0,
+                 "input_tokens": 0, "output_tokens": 0,
+                 "truncated": 0, "errors": 0,
+                 "batches_done": 0, "batches_total": 0}
+        try:
+            records, pending = self._pending_records(shard)
+            stats["records_total"] = len(records)
+            stats["records_done"] = len(records) - len(pending)
+            handle.attempt_records_done = stats["records_done"]
+            line_fn = lambda r: bedrock_input_line(  # noqa: E731
+                r, cfg.group, cfg.max_tokens, cfg.reasoning_effort,
+                cfg.trimmed)
+            jobs = chunk_bedrock_jobs(
+                pending, cfg.bedrock_max_records_per_job,
+                cfg.bedrock_max_input_bytes, line_fn)
+            stats["batches_total"] = len(jobs)
+            part_idx = shard_runner.next_part_index(shard.store, "outputs")
+            self._write_heartbeat(shard, stats, -1)
+            self._write_progress(shard, stats, started)
+            for job_idx, (job_records, blob) in enumerate(jobs):
+                if handle.stop_requested:
+                    self._write_interrupted(shard, stats)
+                    return
+                rows = self._run_one_job(shard, handle, stats, started,
+                                         job_idx, job_records, blob)
+                if rows is None:
+                    return  # marker already written (FAILED/INTERRUPTED)
+                shard_runner.write_jsonl(
+                    shard.store,
+                    shard_runner.part_name("outputs", part_idx), rows)
+                part_idx += 1
+                stats["batches_done"] += 1
+                handle.attempt_records_done = stats["records_done"]
+                self._write_heartbeat(shard, stats, job_idx)
+                self._write_progress(shard, stats, started)
+            wall = max(time.time() - started, 1e-9)
+            shard_runner.write_json(shard.store, "DONE.json", {
+                "mode": "extract",
+                "records_done": stats["records_done"],
+                "records_total": stats["records_total"],
+                "input_tokens": stats["input_tokens"],
+                "output_tokens": stats["output_tokens"],
+                "truncated": stats["truncated"],
+                "errors": stats["errors"],
+                "wall_s": round(wall, 1),
+                "tok_s": round((stats["input_tokens"]
+                                + stats["output_tokens"]) / wall, 1),
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "route": "bedrock",
+            })
+        except Exception as exc:  # noqa: BLE001 - marker, not a crash
+            print(f"[{shard.label}] bedrock collector failed: {exc}",
+                  flush=True)
+            try:
+                shard_runner.write_json(shard.store, "FAILED.json", {
+                    "mode": "extract", "reason": str(exc)[:500],
+                    "records_done": stats["records_done"],
+                    "records_total": stats["records_total"],
+                    "failed_at": datetime.now(timezone.utc).isoformat(),
+                    "route": "bedrock",
+                })
+            except Exception:
+                pass
+
+    def _write_interrupted(self, shard, stats):
+        shard_runner.write_json(shard.store, "INTERRUPTED.json", {
+            "mode": "extract",
+            "records_done": stats["records_done"],
+            "records_total": stats["records_total"],
+            "action": "stop_requested",
+            "interrupted_at": datetime.now(timezone.utc).isoformat(),
+            "route": "bedrock",
+        })
+
+    def _run_one_job(self, shard, handle, stats, started, job_idx,
+                     job_records, blob):
+        """Submit one Batch job, poll to terminal, return output rows
+        in shard_runner shape. Returns None when a terminal marker
+        (FAILED/INTERRUPTED) was written instead."""
+        cfg = self.cfg
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        job_name = (f"jv-phasec-{shard.family.lower()}-"
+                    f"{_sanitize_record_id(shard.shard_id).lower()}-"
+                    f"j{job_idx}-{ts}-{handle.instance_id.rsplit('-', 1)[-1]}")
+        input_key = f"{guard.PHASEC_PREFIX}/bedrock/input/{job_name}.jsonl"
+        output_prefix = f"{guard.PHASEC_PREFIX}/bedrock/output/{job_name}/"
+        self.s3.put_object(Bucket=cfg.bucket, Key=input_key, Body=blob)
+        resp = self.bedrock.create_model_invocation_job(
+            jobName=job_name,
+            modelId=cfg.bedrock_model_id,
+            roleArn=cfg.bedrock_role_arn,
+            inputDataConfig={"s3InputDataConfig": {
+                "s3Uri": f"s3://{cfg.bucket}/{input_key}"}},
+            outputDataConfig={"s3OutputDataConfig": {
+                "s3Uri": f"s3://{cfg.bucket}/{output_prefix}"}},
+        )
+        handle.job_arn = resp["jobArn"]
+        print(f"[{shard.label}] bedrock job {job_idx} submitted: "
+              f"{job_name} records={len(job_records)}", flush=True)
+        status, details = None, None
+        while True:
+            if handle.stop_requested:
+                self._write_interrupted(shard, stats)
+                return None
+            got = self.bedrock.get_model_invocation_job(
+                jobIdentifier=handle.job_arn)
+            status = got.get("status")
+            details = got.get("message") or got.get("statusDetails")
+            self._write_heartbeat(shard, stats, job_idx)
+            if status in BEDROCK_TERMINAL_OK + BEDROCK_TERMINAL_BAD:
+                break
+            time.sleep(cfg.bedrock_poll_s)
+        if status in BEDROCK_TERMINAL_BAD:
+            shard_runner.write_json(shard.store, "FAILED.json", {
+                "mode": "extract",
+                "reason": f"bedrock job {status}: {details}",
+                "records_done": stats["records_done"],
+                "records_total": stats["records_total"],
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+                "route": "bedrock",
+            })
+            return None
+        # Collect outputs (hardened: every submitted record must be
+        # accounted; zero successes on a completed job = driver
+        # failure, not a result).
+        by_id = {}
+        paginator = self.s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=cfg.bucket,
+                                       Prefix=output_prefix):
+            for obj in page.get("Contents", []):
+                key = obj["Key"]
+                if not (key.endswith(".jsonl")
+                        or key.endswith(".jsonl.out")):
+                    continue
+                body = self.s3.get_object(
+                    Bucket=cfg.bucket, Key=key)["Body"].read()
+                for line in body.decode("utf-8", "replace").splitlines():
+                    parsed = parse_bedrock_output_line(line)
+                    if parsed is None:
+                        continue
+                    rid, text, error, in_tok, out_tok, finish = parsed
+                    if rid.startswith(BEDROCK_PAD_PREFIX):
+                        continue
+                    by_id[rid] = (text, error, in_tok, out_tok, finish)
+        rows = []
+        successes = 0
+        for rec in job_records:
+            rid = _sanitize_record_id(shard_runner.record_id_of(rec))
+            got_row = by_id.get(rid)
+            if got_row is None:
+                rows.append({
+                    "record_id": shard_runner.record_id_of(rec),
+                    "text": "", "error": "missing_from_batch_output",
+                    "input_tokens": 0, "output_tokens": 0,
+                    "finish_reason": "error"})
+                stats["errors"] += 1
+                continue
+            text, error, in_tok, out_tok, finish = got_row
+            if error is None and text is not None:
+                successes += 1
+            rows.append({
+                "record_id": shard_runner.record_id_of(rec),
+                "text": text or "", "error": error,
+                "input_tokens": in_tok, "output_tokens": out_tok,
+                "finish_reason": finish})
+            stats["input_tokens"] += in_tok
+            stats["output_tokens"] += out_tok
+            handle.attempt_input_tokens += in_tok
+            handle.attempt_output_tokens += out_tok
+            if finish == "length":
+                stats["truncated"] += 1
+            if error:
+                stats["errors"] += 1
+        stats["records_done"] += len(rows)
+        if successes == 0 and job_records:
+            first_error = next((r["error"] for r in rows if r["error"]),
+                               "no outputs")
+            shard_runner.write_json(shard.store, "FAILED.json", {
+                "mode": "extract",
+                "reason": (f"bedrock job completed with 0 successful "
+                           f"records; first error: {first_error}"),
+                "records_done": stats["records_done"],
+                "records_total": stats["records_total"],
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+                "route": "bedrock",
+            })
+            return None
+        return rows
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +1138,16 @@ class Orchestrator:
     # -- spend ---------------------------------------------------------------
 
     def _record_attempt_spend(self, shard, handle, outcome):
+        # Route hook: the Bedrock backend bills per token, not per
+        # instance-hour; it records its own spend row from measured
+        # usage tokens.
+        record_cost = getattr(self.backend, "record_attempt_cost", None)
+        if record_cost is not None:
+            row = record_cost(self.ledger, shard, handle, outcome)
+            print(f"[{shard.label}] spend {row['event']}: bedrock "
+                  f"in={row['input_tokens']} out={row['output_tokens']} "
+                  f"= ${row['cost_usd']:.2f}", flush=True)
+            return row
         end_dt = datetime.now(timezone.utc)
         if self.cfg.simulated_hours is not None:
             hours = float(self.cfg.simulated_hours)
@@ -762,10 +1236,19 @@ class Orchestrator:
             attempt += 1
             shard._attempts = attempt - 1
             with self._launch_lock:
-                az, price, per_az = self.backend.price_and_az()
-                running = self.backend.running_count()
-                decision, reason = guard.may_launch(
-                    self.ledger, cfg.itype, price, shard.family, running)
+                # Route hook: backends with their own gate (Bedrock:
+                # per-token projection vs its cap) decide here; the
+                # Spot path keeps price_and_az + may_launch.
+                gate = getattr(self.backend, "guard_decision", None)
+                if gate is not None:
+                    decision, reason, az, price = gate(
+                        self.ledger, shard)
+                    per_az = {}
+                else:
+                    az, price, per_az = self.backend.price_and_az()
+                    running = self.backend.running_count()
+                    decision, reason = guard.may_launch(
+                        self.ledger, cfg.itype, price, shard.family, running)
                 print(f"[{shard.label}] guard {decision}: {reason} "
                       f"(az={az} prices={per_az})", flush=True)
                 if decision != guard.LAUNCH:
@@ -1003,6 +1486,7 @@ def build_config(args):
         key_name=args.key_name, max_relaunches=args.max_relaunches,
         poll_s=args.poll_s, stuck_s=args.stuck_min * 60.0,
         reasoning_effort=args.reasoning_effort, group=args.group,
+        trimmed=getattr(args, "trimmed", False),
         batch_records=args.batch_records, max_tokens=args.max_tokens,
         tp=args.tp, model_dir=args.model_dir, embed_batch=args.embed_batch,
         executor_prefix=args.executor_prefix,
@@ -1010,7 +1494,19 @@ def build_config(args):
         simulated_hours=args.simulated_hours,
         stub_interrupt_first=args.stub_interrupt_first,
         stub_hang_always=args.stub_hang_always, no_stub=args.no_stub,
-        force=args.force, retry_failed=args.retry_failed)
+        force=args.force, retry_failed=args.retry_failed,
+        backend=getattr(args, "backend", "spot"),
+        bedrock_model_id=getattr(args, "bedrock_model_id",
+                                 "openai.gpt-oss-120b-1:0"),
+        bedrock_role_arn=getattr(args, "bedrock_role_arn", None),
+        bedrock_cap_usd=getattr(args, "bedrock_cap_usd",
+                                guard.BEDROCK_INFERENCE_CAP),
+        bedrock_max_jobs=getattr(args, "bedrock_max_jobs", 20),
+        bedrock_mean_in_tokens=getattr(args, "bedrock_mean_in_tokens",
+                                       1893.7),
+        bedrock_mean_out_tokens=getattr(args, "bedrock_mean_out_tokens",
+                                        994.7),
+        bedrock_poll_s=getattr(args, "bedrock_poll_s", 60.0))
 
 
 def main(argv=None):
@@ -1042,7 +1538,10 @@ def main(argv=None):
     ap.add_argument("--stuck-min", type=float, default=30.0)
     ap.add_argument("--reasoning-effort", default="low",
                     choices=["low", "medium"])
-    ap.add_argument("--group", type=int, default=5, choices=[5, 8])
+    ap.add_argument("--group", type=int, default=5,
+                    help="chunks per record (re-gate arms: 5/3/2)")
+    ap.add_argument("--trimmed", action="store_true",
+                    help="append token-budget rules (re-gate arm 2)")
     ap.add_argument("--batch-records", type=int, default=1000)
     ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--tp", type=int, default=4)
@@ -1064,6 +1563,21 @@ def main(argv=None):
                     help="launch even if manifest stage is 'running'")
     ap.add_argument("--retry-failed", action="store_true",
                     help="--all-pending also picks up failed shards")
+    ap.add_argument("--backend", default="spot",
+                    choices=["spot", "bedrock"],
+                    help="execution route (bedrock = Batch fallback)")
+    ap.add_argument("--bedrock-model-id",
+                    default="openai.gpt-oss-120b-1:0")
+    ap.add_argument("--bedrock-role-arn", default=None,
+                    help="IAM role Bedrock assumes (LEGAL_RAG_BATCH_ROLE_ARN)")
+    ap.add_argument("--bedrock-cap-usd", type=float,
+                    default=guard.BEDROCK_INFERENCE_CAP)
+    ap.add_argument("--bedrock-max-jobs", type=int, default=20)
+    ap.add_argument("--bedrock-mean-in-tokens", type=float, default=1893.7,
+                    help="gate-measured mean input tokens/record")
+    ap.add_argument("--bedrock-mean-out-tokens", type=float, default=994.7,
+                    help="gate-measured mean output tokens/record")
+    ap.add_argument("--bedrock-poll-s", type=float, default=60.0)
     args = ap.parse_args(argv)
 
     if not args.shard_id and not args.all_pending:
@@ -1074,7 +1588,16 @@ def main(argv=None):
     except ValueError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    if cfg.itype not in guard.PRICE_CEILINGS:
+    if cfg.backend == "bedrock":
+        if cfg.mode != "extract":
+            print("config error: bedrock backend serves --mode extract "
+                  "only", file=sys.stderr)
+            return EXIT_USAGE
+        if not cfg.bedrock_role_arn:
+            print("config error: --bedrock-role-arn required for the "
+                  "bedrock backend", file=sys.stderr)
+            return EXIT_USAGE
+    elif cfg.itype not in guard.PRICE_CEILINGS:
         print(f"config error: no price ceiling for {cfg.itype} "
               f"(known: {', '.join(guard.PRICE_CEILINGS)})", file=sys.stderr)
         return EXIT_USAGE
@@ -1102,13 +1625,17 @@ def main(argv=None):
     else:
         import boto3  # lazy: AWS path only
 
-        ec2 = boto3.client("ec2", region_name=cfg.region)
         s3 = boto3.client("s3", region_name=cfg.region)
         ledger = guard.default_ledger(cfg.ledger_file, s3_client=s3,
                                       bucket=cfg.bucket, region=cfg.region)
-        ec2_by_region = {r: boto3.client("ec2", region_name=r)
-                         for r in cfg.regions}
-        backend = AwsBackend(cfg, ec2, ec2_by_region=ec2_by_region)
+        if cfg.backend == "bedrock":
+            bedrock = boto3.client("bedrock", region_name=cfg.region)
+            backend = BedrockBackend(cfg, bedrock, s3)
+        else:
+            ec2 = boto3.client("ec2", region_name=cfg.region)
+            ec2_by_region = {r: boto3.client("ec2", region_name=r)
+                             for r in cfg.regions}
+            backend = AwsBackend(cfg, ec2, ec2_by_region=ec2_by_region)
         shards = discover_shards(cfg, s3=s3, shard_ids=shard_ids)
 
     if not shards:

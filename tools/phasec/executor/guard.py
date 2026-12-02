@@ -85,6 +85,33 @@ HALT_KEY = f"{PHASEC_PREFIX}/HALT"  # operator kill switch: presence = HALT
 
 SPEND_EVENTS = {"shard_complete", "shard_interrupted", "shard_failed"}
 
+# --- Bedrock Batch fallback route (JISHAN 2026-12-02) -------------------
+# Insurance route if Spot proves impossible: gpt-oss-120b on Bedrock
+# Batch Inference, billed per token (Batch = 50% of on-demand:
+# $0.15/$0.60 per 1M in/out OD -> $0.075/$0.30 Batch). Its own cap
+# (~$12k per JISHAN's fallback decision; final number set at trigger
+# from re-gate measurements). Route-tagged rows (itype bedrock-*)
+# never count against the Spot cap/envelopes, and Spot rows never
+# count against the Bedrock cap — the hybrid route (Bedrock small
+# families + Spot HC) stays guardable. All-in spend still sums both.
+BEDROCK_ITYPE = "bedrock-gpt-oss-120b"
+BEDROCK_INFERENCE_CAP = 12000.0
+BEDROCK_BATCH_INPUT_USD_PER_MTOK = 0.075
+BEDROCK_BATCH_OUTPUT_USD_PER_MTOK = 0.30
+
+
+def route_of(row):
+    return "bedrock" if str(row.get("itype", "")).startswith("bedrock") \
+        else "spot"
+
+
+def bedrock_cost(input_tokens, output_tokens):
+    """Exact Bedrock Batch cost (USD) for measured token counts."""
+    return round(
+        (int(input_tokens or 0) * BEDROCK_BATCH_INPUT_USD_PER_MTOK
+         + int(output_tokens or 0) * BEDROCK_BATCH_OUTPUT_USD_PER_MTOK)
+        / 1_000_000.0, 2)
+
 LAUNCH = "LAUNCH"
 PAUSE = "PAUSE"
 HALT = "HALT"
@@ -261,14 +288,15 @@ def default_ledger(ledger_file=None, s3_client=None, bucket=BUCKET,
 # Spend accounting
 # ---------------------------------------------------------------------------
 
-def spend(ledger, family=None, mode="extract"):
+def spend(ledger, family=None, mode="extract", route=None):
     """Cumulative counted spend (USD), optionally for one family/mode.
 
     Default mode="extract": INFERENCE spend — the only spend counted
-    against the $6,700 cap and family envelopes. Embed/OCR spend
-    lives on the all-in cap lines ($116 / $915); pass mode=None for
-    all-in totals. Rows without a mode predate mode tracking and
-    count as extract.
+    against the inference cap and family envelopes. Embed/OCR spend
+    lives on the all-in cap lines; pass mode=None for all-in totals.
+    Rows without a mode predate mode tracking and count as extract.
+    route="spot"|"bedrock" restricts to one execution route (the
+    two routes carry separate caps); route=None sums both.
     """
     fam = canonical_family(family) if family is not None else None
     total = 0.0
@@ -276,6 +304,8 @@ def spend(ledger, family=None, mode="extract"):
         if row.get("event") not in SPEND_EVENTS:
             continue
         if mode is not None and row.get("mode", "extract") != mode:
+            continue
+        if route is not None and route_of(row) != route:
             continue
         if fam is not None and canonical_family(row.get("family")) != fam:
             continue
@@ -386,19 +416,19 @@ def may_launch(ledger, itype, price, family, running):
     if fam is None:
         return HALT, (f"HALT: no envelope for family {family!r} "
                       f"(known: {', '.join(FAMILY_ENVELOPES)})")
-    total = spend(ledger)
+    total = spend(ledger, route="spot")
     halt_line = INFERENCE_CAP * HALT_AT
     if total >= halt_line:
         return HALT, (f"HALT: cumulative ${total:,.2f} >= 90% of inference "
                       f"cap ${INFERENCE_CAP:,.0f} (halt line ${halt_line:,.2f})")
-    all_in = all_in_spend(ledger)
+    all_in = spend(ledger, mode=None, route="spot")
     all_in_halt = ALL_IN_CAP * HALT_AT
     if all_in >= all_in_halt:
         return HALT, (f"HALT: all-in spend ${all_in:,.2f} >= 90% of "
                       f"all-in cap ${ALL_IN_CAP:,.0f} "
                       f"(halt line ${all_in_halt:,.2f})")
     env = FAMILY_ENVELOPES[fam]
-    fam_spend = spend(ledger, fam)
+    fam_spend = spend(ledger, fam, route="spot")
     if fam_spend >= env:
         return HALT, (f"HALT: {fam} spend ${fam_spend:,.2f} >= envelope "
                       f"${env:,.0f} — envelope transfers need a JISHAN call")
@@ -416,6 +446,105 @@ def may_launch(ledger, itype, price, family, running):
                     f"(halt at ${halt_line:,.2f}), {fam} ${fam_spend:,.2f}/"
                     f"${env:,.0f}, price ${price:.2f}<=${ceiling:.2f}, "
                     f"running {running}/{MAX_CONCURRENCY}")
+
+
+# ---------------------------------------------------------------------------
+# Bedrock Batch route: per-token spend + launch gate
+# ---------------------------------------------------------------------------
+
+def record_bedrock_spend(ledger, family, shard_id, event, job_arn, region,
+                         input_tokens, output_tokens, records_done=0):
+    """Append one Bedrock spend row; cost from measured usage tokens.
+
+    A job that failed validation processed zero records and bills
+    $0 legitimately — cost 0 is accepted ONLY with 0 tokens on both
+    sides (the Spot path's never-$0 rule guards instance burn; here
+    the token counts are the evidence).
+    """
+    fam = canonical_family(family)
+    if fam is None:
+        raise ValueError(f"unknown family {family!r} — no envelope defined")
+    if event not in SPEND_EVENTS:
+        raise ValueError(f"event {event!r} is not a spend event {sorted(SPEND_EVENTS)}")
+    input_tokens = int(input_tokens or 0)
+    output_tokens = int(output_tokens or 0)
+    if input_tokens < 0 or output_tokens < 0:
+        raise ValueError("token counts must be >= 0")
+    cost = bedrock_cost(input_tokens, output_tokens)
+    row = {
+        "ts": _utcnow_iso(),
+        "family": fam,
+        "shard_id": shard_id,
+        "event": event,
+        "mode": "extract",
+        "instance_id": job_arn,
+        "itype": BEDROCK_ITYPE,
+        "az": region,
+        "hours": 0.0,
+        "price": 0.0,
+        "cost_usd": cost,
+        "records_done": int(records_done or 0),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "price_source": "bedrock_batch_tokens",
+    }
+    return ledger.append(row)
+
+
+def bedrock_family_envelope(fam, cap=None):
+    """Family share of the Bedrock cap, by the Spot envelope shares."""
+    cap = BEDROCK_INFERENCE_CAP if cap is None else float(cap)
+    return round(cap * FAMILY_ENVELOPES[fam] / INFERENCE_CAP, 2)
+
+
+def may_launch_bedrock(ledger, family, est_cost_usd, running_jobs,
+                       max_jobs, cap=None):
+    """Bedrock launch gate. est_cost_usd = projected shard cost at
+    gate-measured tokens/record (the projection must fit BEFORE the
+    job is submitted — Bedrock bills what it processes, so the
+    guard's job is to refuse a shard that cannot finish inside the
+    cap). HALT: halt file, 90% cap line, family envelope, or a
+    projection that breaches the cap. PAUSE: job concurrency full.
+    """
+    cap = BEDROCK_INFERENCE_CAP if cap is None else float(cap)
+    halt_check = getattr(ledger, "halt_file_present", None)
+    if halt_check is not None and halt_check():
+        return HALT, (f"HALT: operator halt file present "
+                      f"({HALT_KEY} / HALT next to the ledger) — remove it "
+                      "to resume launches")
+    fam = canonical_family(family)
+    if fam is None:
+        return HALT, (f"HALT: no envelope for family {family!r} "
+                      f"(known: {', '.join(FAMILY_ENVELOPES)})")
+    if est_cost_usd is None or float(est_cost_usd) < 0:
+        return HALT, "HALT: no cost projection for this shard — refusing blind"
+    est_cost_usd = float(est_cost_usd)
+    total = spend(ledger, route="bedrock")
+    halt_line = cap * HALT_AT
+    if total >= halt_line:
+        return HALT, (f"HALT: bedrock cumulative ${total:,.2f} >= 90% of "
+                      f"bedrock cap ${cap:,.0f} (halt line ${halt_line:,.2f})")
+    env = bedrock_family_envelope(fam, cap)
+    fam_spend = spend(ledger, fam, route="bedrock")
+    if fam_spend >= env:
+        return HALT, (f"HALT: {fam} bedrock spend ${fam_spend:,.2f} >= "
+                      f"bedrock envelope ${env:,.0f} — envelope transfers "
+                      "need a JISHAN call")
+    if total + est_cost_usd > cap:
+        return HALT, (f"HALT: projected ${total:,.2f} + shard "
+                      f"${est_cost_usd:,.2f} breaches bedrock cap "
+                      f"${cap:,.0f} — shard cannot finish inside the cap")
+    if fam_spend + est_cost_usd > env:
+        return HALT, (f"HALT: projected {fam} ${fam_spend:,.2f} + shard "
+                      f"${est_cost_usd:,.2f} breaches bedrock envelope "
+                      f"${env:,.0f}")
+    if int(running_jobs) >= int(max_jobs):
+        return PAUSE, (f"PAUSE: {running_jobs} bedrock jobs running = "
+                       f"max {max_jobs}")
+    return LAUNCH, (f"ok: bedrock total ${total:,.2f}/${cap:,.0f} "
+                    f"(halt at ${halt_line:,.2f}), {fam} "
+                    f"${fam_spend:,.2f}/${env:,.0f}, shard est "
+                    f"${est_cost_usd:,.2f}, jobs {running_jobs}/{max_jobs}")
 
 
 def report(ledger):

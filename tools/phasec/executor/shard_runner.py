@@ -94,21 +94,32 @@ OUTPUT JSON SCHEMA:
 {"items":[{"id":"c1","e":[["Name","TYPE"]],"r":[["Subj","PRED","Obj"]],"kw":["term1","term2"]}]}"""
 
 
-def system_prompt(group):
-    """System prompt for `group` chunks/record (5 production, 8 widened).
+TRIMMED_SUFFIX = (
+    "\n\nToken budget (hard rules): reasoning at most 8 words per chunk; "
+    "exactly 5 keywords per chunk; never restate the chunk text; use "
+    "the shortest canonical entity names.")
 
-    The group-8 widening is the gates' merged_system_group8() string
-    replacement, ported exactly: only the two chunk-count references change.
+
+def system_prompt(group, trimmed=False):
+    """System prompt for `group` chunks/record.
+
+    Only the two chunk-count references change with the group size
+    (the gates' merged_system_group8() replacement, generalized —
+    the G8 re-gate arms run groups 5/3/2 on either route). The
+    trimmed variant (re-gate arm 2) appends the token-budget rules.
     """
     if group == 5:
-        return MERGED_SYSTEM
-    if group == 8:
-        return (MERGED_SYSTEM
+        base = MERGED_SYSTEM
+    elif isinstance(group, int) and group >= 1:
+        base = (MERGED_SYSTEM
                 .replace("up to 5 sequential chunks (`c1` to `c5`)",
-                         "up to 8 sequential chunks (`c1` to `c8`)")
+                         f"up to {group} sequential chunks "
+                         f"(`c1` to `c{group}`)")
                 .replace("surrounding chunks (`c1`–`c5`)",
-                         "surrounding chunks (`c1`–`c8`)"))
-    raise ValueError(f"unsupported group {group!r} (expected 5 or 8)")
+                         f"surrounding chunks (`c1`–`c{group}`)"))
+    else:
+        raise ValueError(f"unsupported group {group!r} (expected int >= 1)")
+    return base + (TRIMMED_SUFFIX if trimmed else "")
 
 
 def record_user(title, texts):
@@ -124,9 +135,9 @@ def record_user(title, texts):
     return u
 
 
-def build_messages(record, group):
+def build_messages(record, group, trimmed=False):
     return [
-        {"role": "system", "content": system_prompt(group)},
+        {"role": "system", "content": system_prompt(group, trimmed)},
         {"role": "user", "content": record_user(record.get("title", ""),
                                                 record.get("texts", []))},
     ]
@@ -443,12 +454,14 @@ class FatalEngineError(RuntimeError):
 
 
 class VLLMGenerator:
-    def __init__(self, model_dir, tp, max_tokens, group, reasoning_effort):
+    def __init__(self, model_dir, tp, max_tokens, group, reasoning_effort,
+                 trimmed=False):
         from vllm import LLM, SamplingParams  # lazy: GPU box only
 
         self._SamplingParams = SamplingParams
         self.max_tokens = max_tokens
         self.group = group
+        self.trimmed = trimmed
         self.reasoning_effort = reasoning_effort
         print(f"loading vLLM model={model_dir} tp={tp}", flush=True)
         t0 = time.time()
@@ -462,7 +475,7 @@ class VLLMGenerator:
     def build_prompts(self, records):
         prompts = []
         for rec in records:
-            msgs = build_messages(rec, self.group)
+            msgs = build_messages(rec, self.group, self.trimmed)
             try:
                 prompts.append(self.tokenizer.apply_chat_template(
                     msgs, tokenize=False, add_generation_prompt=True,
@@ -1198,7 +1211,10 @@ def main(argv=None):
     ap.add_argument("--tp", type=int, default=4)
     ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--batch-records", type=int, default=1000)
-    ap.add_argument("--group", type=int, default=5, choices=[5, 8])
+    ap.add_argument("--group", type=int, default=5,
+                    help="chunks per record (re-gate arms: 5/3/2)")
+    ap.add_argument("--trimmed", action="store_true",
+                    help="append token-budget rules (re-gate arm 2)")
     ap.add_argument("--reasoning-effort", default="low",
                     choices=["low", "medium"],
                     help="medium is for SC shards only (orchestrator enforces)")
@@ -1288,7 +1304,8 @@ def main(argv=None):
                         f"(the HF id is not a valid --model-dir)")
                 generator = VLLMGenerator(args.model_dir, args.tp,
                                           args.max_tokens, args.group,
-                                          args.reasoning_effort)
+                                          args.reasoning_effort,
+                                          trimmed=args.trimmed)
         else:
             encoder = (StubEncoder(batch_size=args.embed_batch) if args.stub
                        else STEncoder(args.embed_model,
