@@ -270,7 +270,8 @@ class TestOcrConfig(unittest.TestCase):
         self.assertEqual(cfg.regions, ("ap-south-1",))
         self.assertEqual(cfg.effective_concurrency, 12)
         self.assertEqual(cfg.fallback_itypes,
-                         ("g4dn.2xlarge", "g6.xlarge", "g5.xlarge"))
+                         ("g4dn.2xlarge", "g6.xlarge", "g5.xlarge",
+                          "g6.2xlarge", "g5.2xlarge", "g6e.xlarge"))
         self.assertEqual(cfg.tp, 1)
         self.assertTrue(cfg.surya_only)
 

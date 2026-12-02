@@ -62,6 +62,14 @@ PRICE_CEILINGS = {  # $/h, launch only at/below
     "g4dn.2xlarge": 0.70,
     "g5.xlarge": 0.85,
     "g6.xlarge": 0.75,
+    # Deeper fallbacks for Spot-capacity droughts (2026-12-03:
+    # g4dn/g5/g6 xlarge dry in ap-south-1 + us-east-1). Ceilings
+    # sit below OD (g5.2xlarge $1.212, g6.2xlarge $0.978,
+    # g6e.xlarge $1.861); the mode line cap still bounds total
+    # spend whatever itype lands.
+    "g5.2xlarge": 1.00,
+    "g6.2xlarge": 0.85,
+    "g6e.xlarge": 1.40,
 }
 
 # Per-mode budget lines for the chunk/embed-first campaign
@@ -88,6 +96,9 @@ ITYPE_VCPU = {
     "g4dn.2xlarge": 8,
     "g5.xlarge": 4,
     "g6.xlarge": 4,
+    "g5.2xlarge": 8,
+    "g6.2xlarge": 8,
+    "g6e.xlarge": 4,
     "g5.12xlarge": 48,
     "g5.24xlarge": 96,
     "g6e.12xlarge": 48,

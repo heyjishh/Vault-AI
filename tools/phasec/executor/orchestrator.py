@@ -2369,7 +2369,8 @@ def build_config(args):
             # same-4-vCPU Spot GPU types hunted only when the whole
             # g4dn class is capacity-dry (2026-12-03 19:3x UTC:
             # InsufficientInstanceCapacity in all ap-south-1 AZs).
-            fallback_itypes = ("g4dn.2xlarge", "g6.xlarge", "g5.xlarge")
+            fallback_itypes = ("g4dn.2xlarge", "g6.xlarge", "g5.xlarge",
+                               "g6.2xlarge", "g5.2xlarge", "g6e.xlarge")
     return Config(
         family=fam, mode=args.mode, itype=itype, region=args.region,
         regions=regions,
