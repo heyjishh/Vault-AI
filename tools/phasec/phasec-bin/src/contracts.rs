@@ -873,7 +873,12 @@ pub fn parse_key_metadata(family: Family, key: &str) -> KeyMetadata {
     // Fleet "__" naming pattern.
     let parts: Vec<&str> = stem.split("__").collect();
     if parts.len() >= 3 {
-        meta.case_no = clean_key_part(parts[0]);
+        // Acts keys reuse the __ shape with a document slug in
+        // the case-number slot and a title in the party slot:
+        // the slug is not a case number, so leave it null there.
+        if family != Family::Acts {
+            meta.case_no = clean_key_part(parts[0]);
+        }
         let (app, resp) = split_parties(parts[1]);
         meta.appellant = app;
         meta.respondent = resp;
@@ -968,13 +973,25 @@ pub fn parse_key_metadata(family: Family, key: &str) -> KeyMetadata {
             }
         }
         Family::HC => {
-            // CNR: 16 alphanumerics, 4 leading letters.
-            let cnr_like = stem.len() == 16
-                && stem.chars().take(4).all(|c| c.is_ascii_alphabetic())
-                && stem.chars().all(|c| c.is_ascii_alphanumeric())
-                && stem.chars().skip(4).any(|c| c.is_ascii_digit());
-            if cnr_like {
-                meta.case_no = Some(stem.to_ascii_uppercase());
+            // eCourts shape: <CNR>_<seq>_<yyyy-mm-dd> (CNR = 16
+            // alphanumerics, 4 leading letters), or a bare CNR.
+            let cnr_like = |t: &str| {
+                t.len() == 16
+                    && t.chars().take(4).all(|c| c.is_ascii_alphabetic())
+                    && t.chars().all(|c| c.is_ascii_alphanumeric())
+                    && t.chars().skip(4).any(|c| c.is_ascii_digit())
+            };
+            let tokens: Vec<&str> = stem.split('_').collect();
+            if let Some(first) = tokens.first() {
+                if cnr_like(first) {
+                    meta.case_no = Some(first.to_ascii_uppercase());
+                }
+            }
+            for tok in &tokens {
+                if let Some(d) = parse_iso_date(tok) {
+                    meta.order_date = Some(d);
+                    break;
+                }
             }
         }
         Family::Acts | Family::Trib => {
@@ -1561,6 +1578,10 @@ mod tests {
         assert_eq!(m.bench, None);
         assert_eq!(m.case_no.as_deref(), Some("DLHC010012342024"));
         assert_eq!(m.appellant, None);
+        // eCourts shape <CNR>_<seq>_<date> (bucket-real example).
+        let e = parse_key_metadata(Family::HC, "Delhi/1960/DLHC010093211996_1_2023-07-04.pdf");
+        assert_eq!(e.case_no.as_deref(), Some("DLHC010093211996"));
+        assert_eq!(e.order_date.as_deref(), Some("2023-07-04"));
         // Non-CNR HC filename: no case number invented.
         let m2 = parse_key_metadata(Family::HC, "Delhi/2024/order-sheet-7.pdf");
         assert_eq!(m2.case_no, None);
@@ -1570,5 +1591,13 @@ mod tests {
         assert_eq!(a.bench, None);
         assert_eq!(a.case_no, None);
         assert_eq!(a.appellant, None);
+        // Acts __ shape: slug is not a case number; date parses.
+        let a2 = parse_key_metadata(
+            Family::Acts,
+            "AYUSH/Document/2026/order_dated_04.11.2026__Notification_regarding_appointment_of_Director_NEIAH__2026-11-04__2cbc5fb9.pdf",
+        );
+        assert_eq!(a2.case_no, None);
+        assert_eq!(a2.order_date.as_deref(), Some("2026-11-04"));
+        assert_eq!(a2.appellant, None);
     }
 }
