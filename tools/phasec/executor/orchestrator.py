@@ -655,7 +655,15 @@ class AwsBackend:
     def live_instances(self):
         insts = []
         for region, client in self.ec2_by_region.items():
-            for i in list_phasec_instances(client):
+            try:
+                region_insts = list_phasec_instances(client)
+            except Exception as exc:
+                # One region's endpoint timing out must not blind
+                # the whole fleet view (proxy bad stretches).
+                print(f"[fleet] live_instances {region} failed: {exc}",
+                      flush=True)
+                continue
+            for i in region_insts:
                 i["region"] = region
                 insts.append(i)
         return insts
@@ -1907,7 +1915,12 @@ class FleetSupervisor:
 
     def _guard_and_launch(self, family):
         cfg = self.cfg
-        az, price, per_az = self.backend.price_and_az()
+        try:
+            az, price, per_az = self.backend.price_and_az()
+        except Exception as exc:
+            print(f"[fleet] price probe transient failure: {exc}",
+                  flush=True)
+            return "TRANSIENT"
         live = self.backend.live_instances()
         workers = [i for i in live
                    if i["tags"].get("phasec:worker") == "1"
@@ -1989,9 +2002,21 @@ class FleetSupervisor:
                       f"{inst['itype']} {inst['az']}", flush=True)
         for iid, handle in list(self.known_workers.items()):
             if iid not in live_workers:
-                self.reconcile_dead_worker(handle)
+                try:
+                    self.reconcile_dead_worker(handle)
+                except Exception as exc:
+                    print(f"[fleet] reconcile {iid} failed: {exc}; "
+                          f"retrying next cycle", flush=True)
+                    continue
                 del self.known_workers[iid]
-        queues, pending = self.scan_queues()
+        try:
+            queues, pending = self.scan_queues()
+        except Exception as exc:
+            # Scan failure must not block launches: fall back to
+            # prewarm sizing this cycle.
+            print(f"[fleet] queue scan failed ({exc}); "
+                  f"prewarm sizing this cycle", flush=True)
+            queues, pending = {}, {"ocr": [], "embed": []}
         pending_ocr = len(pending["ocr"])
         running_ocr = sum(q["ocr"]["running"] for q in queues.values())
         pending_embed = len(pending["embed"])
@@ -2036,7 +2061,19 @@ class FleetSupervisor:
         live_workers = {i["instance_id"]: i for i in live
                         if i["tags"].get("phasec:worker") == "1"
                         and i["tags"].get("phasec:mode") == cfg.mode}
-        # Status snapshot.
+        # Status snapshot (best-effort: launches already happened).
+        try:
+            return self._status_snapshot(cfg, live, live_workers, queues,
+                                         pending_ocr, pending_embed,
+                                         running_ocr, running_embed,
+                                         desired, campaign_complete)
+        except Exception as exc:
+            print(f"[fleet] status snapshot failed: {exc}", flush=True)
+            return False
+
+    def _status_snapshot(self, cfg, live, live_workers, queues,
+                         pending_ocr, pending_embed, running_ocr,
+                         running_embed, desired, campaign_complete):
         heartbeats = self.worker_heartbeats()
         workers_status = []
         for iid, inst in sorted(live_workers.items()):
@@ -2104,12 +2141,11 @@ class FleetSupervisor:
                 print("[fleet] campaign complete — supervisor exit",
                       flush=True)
                 return EXIT_OK
-            if self.launch_hold and not self.ever_launched \
-                    and self.dry_cycles >= 3:
-                print("[fleet] STOP: Spot dry and no worker ever "
-                      "launched — alert written, OD needs JISHAN call",
-                      flush=True)
-                return EXIT_FAILED
+            # Spot-dry never exits the supervisor: capacity returns
+            # in waves and the fleet must grab it the minute it
+            # does. The alert file + operator report carry the
+            # OD-fallback decision; launches retry every 5 cycles
+            # while on hold.
             time.sleep(self.cfg.fleet_poll_s)
 
 
