@@ -181,3 +181,24 @@ Golden-set rehearsal: stub extract/embed/OCR through the real
 apply/reconcile code; proves resume, guard halt, reconciliation
 identities, and the F1 scorer hook. Report lands in
 `/tmp/phasec-dryrun/dry_run_report.md`.
+
+## Bedrock Batch fallback route (JISHAN 2026-12-02 15:31 IST)
+
+Insurance if Spot proves impossible. Trigger: Spot G/VT quota denied in
+both regions, OR no Spot capacity in either region after 24h of widened
+hunt from 2026-12-02 15:31 IST (check scheduled 2026-12-03 15:30 IST,
+cron `bedrock-fallback-trigger-check`; report immediately on a quota
+denial). At trigger: JISHAN re-enables Bedrock model access (console,
+~2 min), then gates phase=all + Bedrock launch.
+
+Backend: `orchestrator.py --backend bedrock --bedrock-role-arn <LEGAL_RAG_BATCH_ROLE_ARN>`
+(same shard contracts: records.jsonl -> outputs/part-*.jsonl + markers;
+jobs <=100k records / <=1GB input; per-job checkpoint part files;
+zero-success job fails the shard). Guard: per-token accounting
+(Batch $0.075/$0.30 per 1M in/out), bedrock cap $12,000 default
+(--bedrock-cap-usd, set from re-gate numbers at trigger), family
+envelopes = cap x Spot shares, projection must fit before submit.
+Cost framing: group-5 trimmed <=700 tok $12,580; group-5 @994.7
+~$15.5k; group-3 ~$16.8k; hybrid Bedrock SC+Acts+Trib ~$4,650 +
+Spot HC ~$5,100 = ~$9,750. Grouping/trimmed decided by re-gate arms
+(--group N --trimmed work on both routes).
