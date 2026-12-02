@@ -330,12 +330,20 @@ pub async fn run_dry_run(store: &dyn PhasecStore, cfg: &DryRunConfig) -> Result<
                     for (n, piece) in pieces.into_iter().enumerate() {
                         let child_id = format!("{chunk_id}#c{n}");
                         texts.push(TextRow { id: child_id.clone(), text: piece.clone() });
-                        children.push(ChildLite { chunk_id: child_id, parent_id: chunk_id.clone(), text: piece });
+                        children.push(ChildLite {
+                            chunk_id: child_id,
+                            parent_id: chunk_id.clone(),
+                            content_hash: crate::contracts::chunk_content_hash(&piece),
+                            char_count: piece.chars().count(),
+                            text: piece,
+                        });
                     }
                 }
                 chunks.push(ChunkLite {
                     chunk_id,
                     ordinal,
+                    content_hash: crate::contracts::chunk_content_hash(text),
+                    char_count: text.chars().count(),
                     text: text.clone(),
                     char_start: char_pos,
                     char_end: char_pos + text.len(),
@@ -364,6 +372,8 @@ pub async fn run_dry_run(store: &dyn PhasecStore, cfg: &DryRunConfig) -> Result<
                 chunks,
                 children,
                 stripped_ids,
+                // Pilot texts replayed, not frozen-chunker output.
+                chunker_version: "dry-run-pilot".to_string(),
             });
         }
 
@@ -387,6 +397,7 @@ pub async fn run_dry_run(store: &dyn PhasecStore, cfg: &DryRunConfig) -> Result<
                     chunks: Vec::new(),
                     children: Vec::new(),
                     stripped_ids: Vec::new(),
+                    chunker_version: "dry-run-pilot".to_string(),
                 });
             }
         }

@@ -223,6 +223,69 @@ pub const STRIP_RATE: f64 = 0.001519;
 pub const DEDUPE_RATE: f64 = 0.012424;
 /// Chunks per merged record (Appendix A design).
 pub const GROUP_DEFAULT: usize = 5;
+
+// ---------------------------------------------------------------------------
+// Chunker freeze (chunk/embed-first mode, JISHAN 2026-12-03)
+// ---------------------------------------------------------------------------
+
+/// Frozen chunker identity. Every chunk produced under the frozen
+/// parameters carries this version; the LLM stage later extracts
+/// over exactly these chunks, so the parameters below must never
+/// change under this version string — a parameter change mints a
+/// new CHUNKER_VERSION and re-chunks.
+pub const CHUNKER_VERSION: &str = "chunker-v1-1200x200";
+/// Git short hash of the commit the freeze was cut from (the
+/// freeze commit's parent), recorded in every manifest so the
+/// exact chunker/strip code is recoverable.
+pub const CHUNKER_FREEZE_GIT: &str = "d43e8b7";
+/// Frozen recursive-char chunker parameters (production defaults,
+/// crates/common env defaults LEGAL_RAG_CHUNK_SIZE/OVERLAP).
+pub const FROZEN_CHUNK_SIZE: usize = 1200;
+pub const FROZEN_CHUNK_OVERLAP: usize = 200;
+/// Frozen child match-unit target (pipeline LEGAL_RAG_CHILD_CHARS
+/// default). The strip classifier rules are frozen as the code at
+/// CHUNKER_FREEZE_GIT (records::StripRules).
+pub const FROZEN_CHILD_TARGET_CHARS: usize = 220;
+/// Records-stage schema version. v2 = freeze tagging (chunk
+/// content_hash/char_count, ChunkSet chunker_version) + per-shard
+/// documents.jsonl. A manifest below this version rebuilds its
+/// records stage instead of resuming stale-format artifacts.
+pub const RECORDS_SCHEMA_VERSION: u32 = 2;
+
+/// Pinned embedding configuration (chunk/embed-first mode: these
+/// embeddings are computed once and must join the later LLM stage
+/// unchanged, so model + revision + pooling are part of the
+/// contract, recorded in every manifest and documents row).
+pub const EMBED_MODEL: &str = "BAAI/bge-m3";
+pub const EMBED_MODEL_REVISION: &str = "5617a9f61b028005a4858fdac845db406aefb181";
+pub const EMBED_POOLING: &str = "cls";
+pub const EMBED_MAX_LENGTH: usize = 1024;
+pub const EMBED_DIM: usize = 1024;
+
+/// Chunker version tag for a parameter set: the frozen identity
+/// when the parameters match the freeze exactly, an explicit
+/// "unfrozen-…" tag otherwise (test builds at other sizes must
+/// never masquerade as frozen output).
+pub fn chunker_version_for(chunk_size: usize, chunk_overlap: usize, child_target: usize) -> String {
+    if chunk_size == FROZEN_CHUNK_SIZE
+        && chunk_overlap == FROZEN_CHUNK_OVERLAP
+        && child_target == FROZEN_CHILD_TARGET_CHARS
+    {
+        CHUNKER_VERSION.to_string()
+    } else {
+        format!("unfrozen-{chunk_size}x{chunk_overlap}-child{child_target}")
+    }
+}
+
+/// sha256 hex of a chunk's text — the stable per-chunk content
+/// identity the LLM stage joins on (chunk ids are positional;
+/// this hash survives any re-derivation check).
+pub fn chunk_content_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
 /// Extraction max_tokens (zero truncation required at this cap).
 pub const MAX_TOKENS: u32 = 4096;
 /// Production prompt identifier (Appendix A, verbatim).
@@ -471,6 +534,12 @@ pub struct ChunkLite {
     pub char_start: usize,
     #[serde(default)]
     pub char_end: usize,
+    /// sha256 hex of `text` (freeze v2; empty in pre-freeze rows).
+    #[serde(default)]
+    pub content_hash: String,
+    /// Character count of `text` (freeze v2; 0 in pre-freeze rows).
+    #[serde(default)]
+    pub char_count: usize,
     /// Some(reason) when the strip classifier excluded this chunk
     /// from LLM extraction. The chunk remains retrievable; strip
     /// only skips extraction (no e/r/kw, no #kw aux). Piece-B
@@ -486,6 +555,12 @@ pub struct ChildLite {
     pub chunk_id: String,
     pub parent_id: String,
     pub text: String,
+    /// sha256 hex of `text` (freeze v2; empty in pre-freeze rows).
+    #[serde(default)]
+    pub content_hash: String,
+    /// Character count of `text` (freeze v2; 0 in pre-freeze rows).
+    #[serde(default)]
+    pub char_count: usize,
 }
 
 /// Everything the records stage knows about one document.
@@ -509,6 +584,10 @@ pub struct ChunkSet {
     /// (piece-B additive).
     #[serde(default)]
     pub stripped_ids: Vec<String>,
+    /// Chunker identity that produced these chunks (freeze v2;
+    /// empty in pre-freeze rows). See [`CHUNKER_VERSION`].
+    #[serde(default)]
+    pub chunker_version: String,
 }
 
 fn default_family() -> Family {
@@ -758,6 +837,31 @@ pub struct ShardManifest {
     pub model: String,
     #[serde(default)]
     pub prompt_version: String,
+    /// Freeze pins (chunk/embed-first mode): chunker identity +
+    /// freeze git hash + pinned embedding configuration. Set by
+    /// [`ShardManifest::apply_freeze_pins`]; empty/0 in pre-freeze
+    /// manifests, which the records stage treats as stale-format.
+    #[serde(default)]
+    pub chunker_version: String,
+    #[serde(default)]
+    pub chunker_git_hash: String,
+    #[serde(default)]
+    pub records_schema_version: u32,
+    /// Chunks per merged record the records stage grouped with
+    /// (rebuild-records replays grouping from stored chunks, so
+    /// the group must be recoverable from the manifest).
+    #[serde(default = "default_group")]
+    pub record_group: usize,
+    #[serde(default)]
+    pub embed_model: String,
+    #[serde(default)]
+    pub embed_model_revision: String,
+    #[serde(default)]
+    pub embed_pooling: String,
+    #[serde(default)]
+    pub embed_max_length: usize,
+    #[serde(default)]
+    pub embed_dim: usize,
     #[serde(default)]
     pub reconciliation: Option<Reconciliation>,
     #[serde(default)]
@@ -785,10 +889,33 @@ impl ShardManifest {
             cost_usd: 0.0,
             model: String::new(),
             prompt_version: String::new(),
+            chunker_version: String::new(),
+            chunker_git_hash: String::new(),
+            records_schema_version: 0,
+            record_group: GROUP_DEFAULT,
+            embed_model: String::new(),
+            embed_model_revision: String::new(),
+            embed_pooling: String::new(),
+            embed_max_length: 0,
+            embed_dim: 0,
             reconciliation: None,
             created_at: now.clone(),
             updated_at: now,
         }
+    }
+
+    /// Stamp the freeze pins (chunker identity + embed contract)
+    /// onto the manifest. Called when a manifest is created and
+    /// whenever the records stage (re)builds.
+    pub fn apply_freeze_pins(&mut self) {
+        self.chunker_version = CHUNKER_VERSION.to_string();
+        self.chunker_git_hash = CHUNKER_FREEZE_GIT.to_string();
+        self.records_schema_version = RECORDS_SCHEMA_VERSION;
+        self.embed_model = EMBED_MODEL.to_string();
+        self.embed_model_revision = EMBED_MODEL_REVISION.to_string();
+        self.embed_pooling = EMBED_POOLING.to_string();
+        self.embed_max_length = EMBED_MAX_LENGTH;
+        self.embed_dim = EMBED_DIM;
     }
 
     pub fn stage_done(&self, stage: &str) -> bool {
@@ -1019,5 +1146,58 @@ mod tests {
     fn fnv_is_deterministic() {
         assert_eq!(fnv("phasec"), fnv("phasec"));
         assert_ne!(fnv("phasec"), fnv("phaseb"));
+    }
+
+    #[test]
+    fn freeze_pins_and_version_tagging() {
+        assert_eq!(CHUNKER_VERSION, "chunker-v1-1200x200");
+        assert_eq!(FROZEN_CHUNK_SIZE, 1200);
+        assert_eq!(FROZEN_CHUNK_OVERLAP, 200);
+        assert_eq!(FROZEN_CHILD_TARGET_CHARS, 220);
+        assert_eq!(chunker_version_for(1200, 200, 220), CHUNKER_VERSION);
+        assert_eq!(chunker_version_for(300, 50, 220), "unfrozen-300x50-child220");
+        assert_eq!(chunker_version_for(1200, 200, 100), "unfrozen-1200x200-child100");
+        // sha256("hello") full hex.
+        assert_eq!(
+            chunk_content_hash("hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(EMBED_MODEL, "BAAI/bge-m3");
+        assert_eq!(EMBED_MODEL_REVISION, "5617a9f61b028005a4858fdac845db406aefb181");
+        assert_eq!(EMBED_POOLING, "cls");
+        assert_eq!(EMBED_MAX_LENGTH, 1024);
+        assert_eq!(EMBED_DIM, 1024);
+    }
+
+    #[test]
+    fn manifest_freeze_pins_round_trip_and_old_rows_parse() {
+        let mut m = ShardManifest::new(
+            "SC-00001",
+            "SC",
+            Scope { bucket: "b".into(), prefix: "SC/".into(), ..Default::default() },
+        );
+        m.apply_freeze_pins();
+        assert_eq!(m.chunker_version, CHUNKER_VERSION);
+        assert_eq!(m.chunker_git_hash, CHUNKER_FREEZE_GIT);
+        assert_eq!(m.records_schema_version, RECORDS_SCHEMA_VERSION);
+        assert_eq!(m.embed_model, EMBED_MODEL);
+        assert_eq!(m.embed_dim, 1024);
+        let back: ShardManifest = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(m, back);
+        // Pre-freeze manifest JSON (no pin fields) still parses.
+        let old = r#"{"shard_id":"SC-00001","family":"SC"}"#;
+        let old: ShardManifest = serde_json::from_str(old).unwrap();
+        assert_eq!(old.records_schema_version, 0);
+        assert_eq!(old.record_group, GROUP_DEFAULT);
+        // Pre-freeze chunk rows still parse with empty hash tags.
+        let chunk: ChunkLite =
+            serde_json::from_str(r#"{"chunk_id":"doc-1#0","ordinal":0,"text":"abc"}"#).unwrap();
+        assert_eq!(chunk.content_hash, "");
+        assert_eq!(chunk.char_count, 0);
+        let cs: ChunkSet = serde_json::from_str(
+            r#"{"doc_id":"doc-1","source_uri":"s3://b/k","title":"t","chunks":[],"ocr_needed":false}"#,
+        )
+        .unwrap();
+        assert_eq!(cs.chunker_version, "");
     }
 }

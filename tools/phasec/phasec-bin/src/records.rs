@@ -34,8 +34,9 @@ use legal_rag_rag::parser::get_parser;
 use sha2::{Digest, Sha256};
 
 use crate::contracts::{
-    shard_key, ChildLite, ChunkLite, ChunkSet, DedupeRow, Family, OcrQueueRow, Record, Scope,
-    ShardManifest, TextRow,
+    chunk_content_hash, chunker_version_for, shard_key, ChildLite, ChunkLite, ChunkSet,
+    DedupeRow, Family, OcrQueueRow, Record, Scope, ShardManifest, TextRow, FROZEN_CHUNK_OVERLAP,
+    FROZEN_CHUNK_SIZE, RECORDS_SCHEMA_VERSION,
 };
 use crate::manifest::save_manifest;
 use crate::store::{read_jsonl, write_jsonl, PhasecStore};
@@ -225,8 +226,40 @@ pub fn split_children(text: &str, target: usize) -> Vec<String> {
 }
 
 /// Child target chars, matching the pipeline default
-/// (LEGAL_RAG_CHILD_CHARS default 220, clamped 80..=800).
-pub const CHILD_TARGET_CHARS: usize = 220;
+/// (LEGAL_RAG_CHILD_CHARS default 220, clamped 80..=800). Frozen:
+/// see contracts::FROZEN_CHILD_TARGET_CHARS.
+pub const CHILD_TARGET_CHARS: usize = crate::contracts::FROZEN_CHILD_TARGET_CHARS;
+
+/// Build a freeze-tagged parent chunk (content_hash + char_count
+/// computed from the text, never trusted from the caller).
+fn make_chunk_lite(
+    chunk_id: String,
+    ordinal: usize,
+    text: String,
+    char_start: usize,
+    char_end: usize,
+    stripped_reason: Option<String>,
+) -> ChunkLite {
+    let content_hash = chunk_content_hash(&text);
+    let char_count = text.chars().count();
+    ChunkLite {
+        chunk_id,
+        ordinal,
+        text,
+        char_start,
+        char_end,
+        content_hash,
+        char_count,
+        stripped_reason,
+    }
+}
+
+/// Build a freeze-tagged child match-unit.
+fn make_child_lite(chunk_id: String, parent_id: String, text: String) -> ChildLite {
+    let content_hash = chunk_content_hash(&text);
+    let char_count = text.chars().count();
+    ChildLite { chunk_id, parent_id, text, content_hash, char_count }
+}
 
 // ---------------------------------------------------------------------------
 // Document source
@@ -429,11 +462,23 @@ pub struct BuildConfig {
 impl Default for BuildConfig {
     fn default() -> Self {
         Self {
-            group: 5,
-            chunk_size: 1200,
-            chunk_overlap: 200,
+            group: crate::contracts::GROUP_DEFAULT,
+            chunk_size: FROZEN_CHUNK_SIZE,
+            chunk_overlap: FROZEN_CHUNK_OVERLAP,
             max_docs_per_scope_list: 10_000,
         }
+    }
+}
+
+impl BuildConfig {
+    /// The chunker version tag this config's output carries
+    /// (frozen identity iff the parameters match the freeze).
+    pub fn chunker_version(&self) -> String {
+        chunker_version_for(self.chunk_size, self.chunk_overlap, CHILD_TARGET_CHARS)
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.chunker_version() == crate::contracts::CHUNKER_VERSION
     }
 }
 
@@ -576,7 +621,13 @@ pub async fn build_shard_records(
 ) -> Result<BuildOutcome> {
     let shard_id = manifest.shard_id.clone();
     let chunks_key = shard_key(&shard_id, "chunks.jsonl");
-    if manifest.stage_done("records") && store.exists(&chunks_key).await? {
+    // Resume only a current-schema records stage: a pre-freeze
+    // manifest (records_schema_version < RECORDS_SCHEMA_VERSION)
+    // rebuilds so its artifacts gain freeze tagging + documents.
+    if manifest.stage_done("records")
+        && manifest.records_schema_version >= RECORDS_SCHEMA_VERSION
+        && store.exists(&chunks_key).await?
+    {
         return Ok(BuildOutcome {
             docs_in: manifest.count("docs_in"),
             docs_ocr: manifest.count("docs_ocr"),
@@ -589,6 +640,8 @@ pub async fn build_shard_records(
         });
     }
     manifest.set_stage("records", "running");
+    manifest.apply_freeze_pins();
+    manifest.record_group = cfg.group;
     save_manifest(store, manifest).await?;
 
     // Expand every planned scope (planner shards carry many
@@ -671,6 +724,7 @@ pub async fn build_shard_records(
                 chunks: Vec::new(),
                 children: Vec::new(),
                 stripped_ids: Vec::new(),
+                chunker_version: cfg.chunker_version(),
             });
             continue;
         };
@@ -696,22 +750,18 @@ pub async fn build_shard_records(
                 for (n, piece) in pieces.into_iter().enumerate() {
                     let child_id = format!("{chunk_id}#c{n}");
                     texts.push(TextRow { id: child_id.clone(), text: piece.clone() });
-                    children.push(ChildLite {
-                        chunk_id: child_id,
-                        parent_id: chunk_id.clone(),
-                        text: piece,
-                    });
+                    children.push(make_child_lite(child_id, chunk_id.clone(), piece));
                     outcome.children_total += 1;
                 }
             }
-            chunks.push(ChunkLite {
+            chunks.push(make_chunk_lite(
                 chunk_id,
-                ordinal: raw.ordinal,
-                text: raw.text.clone(),
-                char_start: raw.char_start,
-                char_end: raw.char_end,
+                raw.ordinal,
+                raw.text.clone(),
+                raw.char_start,
+                raw.char_end,
                 stripped_reason,
-            });
+            ));
         }
 
         let records = group_doc_records(
@@ -734,6 +784,7 @@ pub async fn build_shard_records(
             chunks,
             children,
             stripped_ids,
+            chunker_version: cfg.chunker_version(),
         });
     }
 
@@ -866,21 +917,17 @@ pub async fn build_ocr_second_pass(
                 for (n, piece) in pieces.into_iter().enumerate() {
                     let child_id = format!("{chunk_id}#c{n}");
                     texts.push(TextRow { id: child_id.clone(), text: piece.clone() });
-                    children.push(ChildLite {
-                        chunk_id: child_id,
-                        parent_id: chunk_id.clone(),
-                        text: piece,
-                    });
+                    children.push(make_child_lite(child_id, chunk_id.clone(), piece));
                 }
             }
-            chunks.push(ChunkLite {
+            chunks.push(make_chunk_lite(
                 chunk_id,
-                ordinal: raw.ordinal,
-                text: raw.text.clone(),
-                char_start: raw.char_start,
-                char_end: raw.char_end,
+                raw.ordinal,
+                raw.text.clone(),
+                raw.char_start,
+                raw.char_end,
                 stripped_reason,
-            });
+            ));
         }
         outcome.chunks_added += chunks.len() as u64;
         // doc_seq = position in chunk_sets order (stable across passes).
@@ -922,6 +969,7 @@ pub async fn build_ocr_second_pass(
             chunks,
             children,
             stripped_ids,
+            chunker_version: cfg.chunker_version(),
         };
         resolved.insert(doc_id);
         outcome.docs_resolved += 1;
@@ -1025,14 +1073,14 @@ mod tests {
 
     fn chunk(i: usize, stripped: bool) -> ChunkLite {
         let text = format!("text {i}");
-        ChunkLite {
-            chunk_id: format!("doc-x#{i}"),
-            ordinal: i,
-            char_start: i * 100,
-            char_end: i * 100 + text.chars().count(),
-            text,
-            stripped_reason: if stripped { Some("adjournment".into()) } else { None },
-        }
+        make_chunk_lite(
+            format!("doc-x#{i}"),
+            i,
+            text.clone(),
+            i * 100,
+            i * 100 + text.chars().count(),
+            if stripped { Some("adjournment".into()) } else { None },
+        )
     }
 
     #[test]
@@ -1086,6 +1134,26 @@ mod tests {
         let text = "First sentence here. Second sentence follows with more words to fill. Third sentence adds even more content to the piece. Fourth sentence keeps going with additional legal reasoning and analysis.";
         let pieces = split_children(text, 60);
         assert!(pieces.len() >= 2, "{pieces:?}");
+    }
+
+    #[test]
+    fn freeze_tagging_hashes_and_counts() {
+        let c = make_chunk_lite("doc-x#0".into(), 0, "hello".into(), 0, 5, None);
+        assert_eq!(
+            c.content_hash,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(c.char_count, 5);
+        // Char count is characters, not bytes.
+        let uni = make_child_lite("doc-x#0#c0".into(), "doc-x#0".into(), "धारा 86".into());
+        assert_eq!(uni.char_count, 7);
+        assert_eq!(uni.content_hash, chunk_content_hash("धारा 86"));
+        let frozen = BuildConfig::default();
+        assert!(frozen.is_frozen());
+        assert_eq!(frozen.chunker_version(), crate::contracts::CHUNKER_VERSION);
+        let small = BuildConfig { chunk_size: 300, chunk_overlap: 50, ..Default::default() };
+        assert!(!small.is_frozen());
+        assert_eq!(small.chunker_version(), "unfrozen-300x50-child220");
     }
 
     #[tokio::test]

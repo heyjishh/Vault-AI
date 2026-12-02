@@ -58,7 +58,7 @@ pub fn new_manifest(plan: &ShardPlan) -> ShardManifest {
     for stage in STAGES {
         stages.insert(stage.to_string(), StageState::pending());
     }
-    ShardManifest {
+    let mut manifest = ShardManifest {
         shard_id: plan.shard_id.clone(),
         family: plan.family,
         bucket: plan.bucket.clone(),
@@ -72,10 +72,21 @@ pub fn new_manifest(plan: &ShardPlan) -> ShardManifest {
         cost_usd: 0.0,
         model: String::new(),
         prompt_version: crate::contracts::PROMPT_VERSION.to_string(),
+        chunker_version: String::new(),
+        chunker_git_hash: String::new(),
+        records_schema_version: 0,
+        record_group: crate::contracts::GROUP_DEFAULT,
+        embed_model: String::new(),
+        embed_model_revision: String::new(),
+        embed_pooling: String::new(),
+        embed_max_length: 0,
+        embed_dim: 0,
         reconciliation: None,
         created_at: now.clone(),
         updated_at: now,
-    }
+    };
+    manifest.apply_freeze_pins();
+    manifest
 }
 
 fn set_stage_state(

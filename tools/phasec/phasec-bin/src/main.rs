@@ -340,11 +340,25 @@ async fn cmd_build_records(args: &Args) -> Result<()> {
     let (store, source) = open_store_and_source(args).await?;
     let mut manifest = load_or_create_manifest(store.as_ref(), args).await?;
     let cfg = BuildConfig {
-        group: args.usize_or("group", 5),
-        chunk_size: args.usize_or("chunk-size", 1200),
-        chunk_overlap: args.usize_or("chunk-overlap", 200),
+        group: args.usize_or("group", contracts::GROUP_DEFAULT),
+        chunk_size: args.usize_or("chunk-size", contracts::FROZEN_CHUNK_SIZE),
+        chunk_overlap: args.usize_or("chunk-overlap", contracts::FROZEN_CHUNK_OVERLAP),
         max_docs_per_scope_list: args.usize_or("max-docs-per-scope-list", 10_000),
     };
+    // Chunker freeze (2026-12-03): production builds must run the
+    // frozen parameters so stored chunks are exactly what the LLM
+    // stage later extracts over. Non-frozen builds need an
+    // explicit opt-out and tag their output "unfrozen-…".
+    if !cfg.is_frozen() && !args.has("allow-unfrozen-chunker") {
+        bail!(
+            "chunker freeze: chunk-size {} / chunk-overlap {} differ from frozen {}x{} ({}); pass --allow-unfrozen-chunker for a non-production build",
+            cfg.chunk_size,
+            cfg.chunk_overlap,
+            contracts::FROZEN_CHUNK_SIZE,
+            contracts::FROZEN_CHUNK_OVERLAP,
+            contracts::CHUNKER_VERSION,
+        );
+    }
     if let Some(ocr_path) = args.get("ocr-texts") {
         // OCR second pass: consume executor OCR results for queued docs.
         let text = std::fs::read_to_string(ocr_path)
