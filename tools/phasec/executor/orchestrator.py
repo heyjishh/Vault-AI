@@ -1821,6 +1821,14 @@ class FleetSupervisor:
         try:
             handle = self.backend.launch_worker(name)
         except Exception as exc:
+            text = str(exc)
+            if any(s in text for s in ("Failed to connect", "Connection",
+                                       "timed out", "Timeout",
+                                       "EndpointConnectionError")):
+                # Egress/network transient: not Spot dryness.
+                print(f"[fleet] worker launch transient network "
+                      f"failure: {exc}", flush=True)
+                return "TRANSIENT"
             print(f"[fleet] worker launch failed (capacity?): {exc}",
                   flush=True)
             return "CAPACITY"
@@ -1892,6 +1900,8 @@ class FleetSupervisor:
                     self.launch_hold = True
                     self._write_spot_dry_alert()
                 break
+            elif outcome == "TRANSIENT":
+                break  # retry next cycle; not Spot dryness
             else:  # PAUSE/HALT from guard
                 break
         if launched == 0 and len(live_workers) >= desired:
