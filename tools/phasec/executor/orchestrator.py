@@ -2505,17 +2505,23 @@ def main(argv=None):
                                              config=ec2_cfg)
                              for r in cfg.regions}
             backend = AwsBackend(cfg, ec2, ec2_by_region=ec2_by_region)
+        if cfg.fleet:
+            # Fleet mode needs no shard discovery (workers claim
+            # from S3); skip it so a flaky S3 list cannot crash
+            # the supervisor before its first cycle.
+            supervisor = FleetSupervisor(cfg, backend, ledger, s3)
+            rc = supervisor.run()
+            try:
+                print(guard.report(ledger))
+            except Exception as exc:
+                print(f"ledger report unavailable: {exc}", flush=True)
+            return rc
         shards = discover_shards(cfg, s3=s3, shard_ids=shard_ids)
 
     if cfg.fleet:
-        if cfg.local_root or cfg.backend != "spot":
-            print("config error: --fleet needs the AWS Spot backend",
-                  file=sys.stderr)
-            return EXIT_USAGE
-        supervisor = FleetSupervisor(cfg, backend, ledger, s3)
-        rc = supervisor.run()
-        print(guard.report(ledger))
-        return rc
+        print("config error: --fleet needs the AWS Spot backend",
+              file=sys.stderr)
+        return EXIT_USAGE
 
     if not shards:
         print("no shards to run", flush=True)
