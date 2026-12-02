@@ -494,8 +494,9 @@ def build_launch_spec(cfg, shard, az, subnet_id, ami_id, snapshot_size=None,
     itype = itype or cfg.itype
     ceiling = guard.PRICE_CEILINGS[itype]
     tags = shard_tags(cfg, shard)
-    iface = {"DeviceIndex": 0, "SubnetId": subnet_id,
-             "AssociatePublicIpAddress": True}
+    iface = {"DeviceIndex": 0, "AssociatePublicIpAddress": True}
+    if subnet_id:
+        iface["SubnetId"] = subnet_id
     if cfg.security_group_id:
         iface["Groups"] = [cfg.security_group_id]
     # Extract needs room for the 63GB model; ocr/embed/fleet boxes
@@ -556,8 +557,9 @@ def build_worker_launch_spec(cfg, worker_name, subnet_id, ami_id, itype,
         {"Key": "phasec:fleet", "Value": "chunkfirst"},
         {"Key": "phasec:mode", "Value": cfg.mode},
     ]
-    iface = {"DeviceIndex": 0, "SubnetId": subnet_id,
-             "AssociatePublicIpAddress": True}
+    iface = {"DeviceIndex": 0, "AssociatePublicIpAddress": True}
+    if subnet_id:
+        iface["SubnetId"] = subnet_id
     if cfg.security_group_id:
         iface["Groups"] = [cfg.security_group_id]
     spec = {
@@ -702,15 +704,25 @@ class AwsBackend:
                                         key=lambda kv: kv[1]):
                     if price <= ceiling:
                         out.append((region, itype, az, price))
+                # Last resort per itype: let EC2 pick the AZ (AWS
+                # capacity errors sometimes clear when no AZ is
+                # pinned). Priced at the max AZ price for guard
+                # conservatism; the realized AZ/price come from
+                # the launch response.
+                if per_az and max(per_az.values()) <= ceiling:
+                    out.append((region, itype, None,
+                                max(per_az.values())))
         return out
 
     def _launch_in(self, shard, region, az, price, itype=None):
         cfg = self.cfg
         itype = itype or cfg.itype
         ec2 = self._client(region)
-        subnet_id, az = pick_subnet(ec2, az,
-                                    cfg.subnet_id if region == cfg.region
-                                    else None)
+        if az is None:
+            subnet_id = None  # EC2 picks AZ + default subnet
+        else:
+            subnet_id, az = pick_subnet(
+                ec2, az, cfg.subnet_id if region == cfg.region else None)
         if cfg.subnet_id and region == cfg.region:
             # Override pins the AZ: re-price in that AZ for the guard record.
             _, _, per_az = cheapest_az_price(ec2, itype)
@@ -732,6 +744,10 @@ class AwsBackend:
         resp = ec2.run_instances(**spec)
         inst = resp["Instances"][0]
         launch_dt = inst.get("LaunchTime") or datetime.now(timezone.utc)
+        if az is None:
+            az = inst.get("Placement", {}).get("AvailabilityZone", "unknown")
+            _, _, per_az = cheapest_az_price(ec2, itype)
+            price = per_az.get(az, price)
         return Handle(instance_id=inst["InstanceId"], az=az, price=price,
                       launch_dt=launch_dt, region=region, itype=itype)
 
@@ -829,9 +845,12 @@ class AwsBackend:
         for region, itype, az, price in candidates:
             ec2 = self._client(region)
             try:
-                subnet_id, az = pick_subnet(
-                    ec2, az, self.cfg.subnet_id
-                    if region == self.cfg.region else None)
+                if az is None:
+                    subnet_id = None
+                else:
+                    subnet_id, az = pick_subnet(
+                        ec2, az, self.cfg.subnet_id
+                        if region == self.cfg.region else None)
                 ami_id = (self.cfg.ami_id if region == self.cfg.region
                           else None) or latest_ami(ec2)
                 spec = build_worker_launch_spec(
@@ -840,6 +859,11 @@ class AwsBackend:
                 inst = resp["Instances"][0]
                 launch_dt = inst.get("LaunchTime") \
                     or datetime.now(timezone.utc)
+                if az is None:
+                    az = inst.get("Placement", {}).get(
+                        "AvailabilityZone", "unknown")
+                    _, _, per_az = cheapest_az_price(ec2, itype)
+                    price = per_az.get(az, price)
                 return Handle(instance_id=inst["InstanceId"], az=az,
                               price=price, launch_dt=launch_dt,
                               region=region, itype=itype)
