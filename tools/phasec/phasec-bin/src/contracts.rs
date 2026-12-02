@@ -22,6 +22,7 @@
 //!   _bootstrap/jv-phasec/{family}/{shard_id}/dedupe.jsonl        DedupeRow (dup -> canonical)
 //!   _bootstrap/jv-phasec/{family}/{shard_id}/ocr_queue.jsonl     OcrQueueRow
 //!   _bootstrap/jv-phasec/{family}/{shard_id}/texts.jsonl         TextRow (parent + child)
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/documents.jsonl     DocumentRow (one per doc)
 //!   _bootstrap/jv-phasec/{family}/{shard_id}/outputs.jsonl       ExtractOutput (extract stage)
 //!   _bootstrap/jv-phasec/{family}/{shard_id}/outputs/part-*.jsonl
 //!   _bootstrap/jv-phasec/{family}/{shard_id}/fallback_records.jsonl
@@ -719,6 +720,212 @@ pub struct FailedRow {
     pub reason: String,
 }
 
+/// One row of documents.jsonl: the per-document metadata ledger
+/// the records stage writes for EVERY doc in the shard (including
+/// OCR-queued docs). This is the audit surface for chunk/embed-
+/// first mode: file identity (size + full sha256), key-parsed case
+/// metadata (nulls where the key does not carry it — never
+/// invented), chunk counts under the frozen chunker, and the
+/// stage statuses the OCR/embed/LLM fleets advance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DocumentRow {
+    pub doc_id: String,
+    pub bucket: String,
+    pub s3_key: String,
+    /// Byte length of the fetched object (actual bytes, not a
+    /// listing estimate).
+    pub file_size_bytes: u64,
+    /// Full sha256 hex of the file bytes (doc_id is its 12-hex
+    /// prefix form).
+    pub content_hash: String,
+    pub family: Family,
+    pub tribunal: Option<String>,
+    pub bench: Option<String>,
+    pub case_no: Option<String>,
+    pub appellant: Option<String>,
+    pub respondent: Option<String>,
+    /// ISO yyyy-mm-dd when the key carries a parseable date.
+    pub order_date: Option<String>,
+    /// PDF page count when parseable; null for non-PDF/unparseable.
+    pub page_count: Option<u64>,
+    /// Parent chunk count under the frozen chunker (0 for OCR docs
+    /// until their OCR second pass lands).
+    pub chunk_count: u64,
+    pub children_count: u64,
+    pub chunker_version: String,
+    /// "native" | "ocr" | "none".
+    pub text_source: String,
+    /// "not_needed" | "queued" | "done" | "failed".
+    pub ocr_status: String,
+    /// "pending" | "done".
+    pub embed_status: String,
+    /// "pending" | "done".
+    pub llm_status: String,
+    /// Pinned embedding contract (see EMBED_* consts).
+    pub embed_model: String,
+    pub embed_model_revision: String,
+    pub embed_pooling: String,
+    pub embed_max_length: usize,
+    pub embed_dim: usize,
+    /// RFC 3339 UTC build timestamp. The only timestamp in the
+    /// records-stage outputs; excluded from identity compares.
+    pub ingested_at: String,
+}
+
+/// Case metadata parsed from an S3 key (best-effort; every field
+/// is None unless the key actually carries it).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyMetadata {
+    pub tribunal: Option<String>,
+    pub bench: Option<String>,
+    pub case_no: Option<String>,
+    pub appellant: Option<String>,
+    pub respondent: Option<String>,
+    pub order_date: Option<String>,
+}
+
+fn clean_key_part(s: &str) -> Option<String> {
+    let cleaned = s.replace('_', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Validate + normalize an ISO yyyy-mm-dd date at the start of `s`.
+fn parse_iso_date(s: &str) -> Option<String> {
+    let head: String = s.chars().take(10).collect();
+    let b = head.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |a: usize, z: usize| head[a..z].parse::<u32>().ok();
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    if !(1900..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(head)
+}
+
+fn month_number(name: &str) -> Option<u32> {
+    match name.to_ascii_lowercase().as_str() {
+        "january" | "jan" => Some(1),
+        "february" | "feb" => Some(2),
+        "march" | "mar" => Some(3),
+        "april" | "apr" => Some(4),
+        "may" => Some(5),
+        "june" | "jun" => Some(6),
+        "july" | "jul" => Some(7),
+        "august" | "aug" => Some(8),
+        "september" | "sep" | "sept" => Some(9),
+        "october" | "oct" => Some(10),
+        "november" | "nov" => Some(11),
+        "december" | "dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Split "A_vs_B" (case-insensitive `_vs_`) into cleaned parties.
+fn split_parties(s: &str) -> (Option<String>, Option<String>) {
+    let lower = s.to_ascii_lowercase();
+    if let Some(pos) = lower.find("_vs_") {
+        (clean_key_part(&s[..pos]), clean_key_part(&s[pos + 4..]))
+    } else {
+        (None, None)
+    }
+}
+
+/// Parse case metadata from a corpus S3 key, per family key
+/// conventions:
+///
+/// - Fleet naming rule: `<Tribunal>/<Bench>/<Year>/<CaseNo>__<Appellant>_vs_<Respondent>__<OrderDate>__<shortid>.<ext>`
+///   (Tribunals; also renamed SC/HC keys where present).
+/// - SC Kanoon name-first: `SC/<year>/<Appellant>_vs_<Respondent>_on_<d>_<Month>_<yyyy>.<ext>`.
+/// - HC CNR keys: `<Court>/<year>/<CNR>.<ext>` — the CNR is the
+///   case number; parties are not in the key.
+/// - Acts keys are title/collection-named: tribunal/bench/case
+///   stay null unless a `_vs_` party pair is literally present.
+///
+/// Anything not literally in the key stays None.
+pub fn parse_key_metadata(family: Family, key: &str) -> KeyMetadata {
+    let mut meta = KeyMetadata::default();
+    let segments: Vec<&str> = key.split('/').filter(|s| !s.is_empty()).collect();
+    let file = segments.last().copied().unwrap_or(key);
+    let stem = match file.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) => stem,
+        _ => file,
+    };
+
+    // Tribunal / bench from path segments (Acts: collections, not
+    // tribunals — leave null).
+    if family != Family::Acts && segments.len() >= 2 {
+        meta.tribunal = clean_key_part(segments[0]);
+        if family != Family::SC && segments.len() >= 3 {
+            let seg1 = segments[1];
+            let is_year = seg1.len() == 4 && seg1.chars().all(|c| c.is_ascii_digit());
+            if !is_year {
+                meta.bench = clean_key_part(seg1);
+            }
+        }
+    }
+
+    // Fleet "__" naming pattern.
+    let parts: Vec<&str> = stem.split("__").collect();
+    if parts.len() >= 3 {
+        meta.case_no = clean_key_part(parts[0]);
+        let (app, resp) = split_parties(parts[1]);
+        meta.appellant = app;
+        meta.respondent = resp;
+        meta.order_date = parse_iso_date(parts[2]);
+        return meta;
+    }
+
+    match family {
+        Family::SC => {
+            // Kanoon: <Appellant>_vs_<Respondent>_on_<d>_<Month>_<yyyy>
+            let lower = stem.to_ascii_lowercase();
+            let (party_part, date_part) = match lower.rfind("_on_") {
+                Some(pos) => (&stem[..pos], Some(&stem[pos + 4..])),
+                None => (stem, None),
+            };
+            let (app, resp) = split_parties(party_part);
+            meta.appellant = app;
+            meta.respondent = resp;
+            if let Some(dp) = date_part {
+                let toks: Vec<&str> = dp.split('_').collect();
+                if toks.len() >= 3 {
+                    if let (Ok(d), Some(m), Ok(y)) = (
+                        toks[0].parse::<u32>(),
+                        month_number(toks[1]),
+                        toks[2].parse::<u32>(),
+                    ) {
+                        if (1..=31).contains(&d) && (1900..=2100).contains(&y) {
+                            meta.order_date = Some(format!("{y:04}-{m:02}-{d:02}"));
+                        }
+                    }
+                }
+            }
+        }
+        Family::HC => {
+            // CNR: 16 alphanumerics, 4 leading letters.
+            let cnr_like = stem.len() == 16
+                && stem.chars().take(4).all(|c| c.is_ascii_alphabetic())
+                && stem.chars().all(|c| c.is_ascii_alphanumeric())
+                && stem.chars().skip(4).any(|c| c.is_ascii_digit());
+            if cnr_like {
+                meta.case_no = Some(stem.to_ascii_uppercase());
+            }
+        }
+        Family::Acts | Family::Trib => {
+            let (app, resp) = split_parties(stem);
+            meta.appellant = app;
+            meta.respondent = resp;
+        }
+    }
+    meta
+}
+
 /// One applied document (applied_docs.jsonl) — the idempotency
 /// log. Piece-B type.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1199,5 +1406,71 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cs.chunker_version, "");
+    }
+
+    #[test]
+    fn key_metadata_fleet_naming_rule() {
+        let m = parse_key_metadata(
+            Family::Trib,
+            "CESTAT/Delhi/2024/ST_123_2024__Acme_Ltd_vs_Commissioner_of_Customs__2024-03-14__a1b2c3.pdf",
+        );
+        assert_eq!(m.tribunal.as_deref(), Some("CESTAT"));
+        assert_eq!(m.bench.as_deref(), Some("Delhi"));
+        assert_eq!(m.case_no.as_deref(), Some("ST 123 2024"));
+        assert_eq!(m.appellant.as_deref(), Some("Acme Ltd"));
+        assert_eq!(m.respondent.as_deref(), Some("Commissioner of Customs"));
+        assert_eq!(m.order_date.as_deref(), Some("2024-03-14"));
+        // Year as second segment -> no bench.
+        let m2 = parse_key_metadata(
+            Family::Trib,
+            "ITAT/2023/ITA_9_2023__X_vs_Y__2023-01-02__zz.pdf",
+        );
+        assert_eq!(m2.tribunal.as_deref(), Some("ITAT"));
+        assert_eq!(m2.bench, None);
+        // Bad date stays null; parties still parse.
+        let m3 = parse_key_metadata(
+            Family::Trib,
+            "NGT/Pune/2024/OA_1_2024__A_vs_B__2024-13-40__zz.pdf",
+        );
+        assert_eq!(m3.order_date, None);
+        assert_eq!(m3.appellant.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn key_metadata_sc_kanoon_and_stem() {
+        let m = parse_key_metadata(
+            Family::SC,
+            "SC/1973/Kesavananda_Bharati_vs_State_Of_Kerala_on_24_April_1973.PDF",
+        );
+        assert_eq!(m.tribunal.as_deref(), Some("SC"));
+        assert_eq!(m.bench, None);
+        assert_eq!(m.case_no, None);
+        assert_eq!(m.appellant.as_deref(), Some("Kesavananda Bharati"));
+        assert_eq!(m.respondent.as_deref(), Some("State Of Kerala"));
+        assert_eq!(m.order_date.as_deref(), Some("1973-04-24"));
+        // Stem-form key: nothing invented.
+        let s = parse_key_metadata(Family::SC, "SC/2024/12345678.pdf");
+        assert_eq!(s.appellant, None);
+        assert_eq!(s.respondent, None);
+        assert_eq!(s.order_date, None);
+        assert_eq!(s.case_no, None);
+    }
+
+    #[test]
+    fn key_metadata_hc_cnr_and_acts() {
+        let m = parse_key_metadata(Family::HC, "Delhi/2024/DLHC010012342024.pdf");
+        assert_eq!(m.tribunal.as_deref(), Some("Delhi"));
+        assert_eq!(m.bench, None);
+        assert_eq!(m.case_no.as_deref(), Some("DLHC010012342024"));
+        assert_eq!(m.appellant, None);
+        // Non-CNR HC filename: no case number invented.
+        let m2 = parse_key_metadata(Family::HC, "Delhi/2024/order-sheet-7.pdf");
+        assert_eq!(m2.case_no, None);
+        // Acts: collection segments are not tribunals.
+        let a = parse_key_metadata(Family::Acts, "AYUSH/Document/Some_Act_2020.pdf");
+        assert_eq!(a.tribunal, None);
+        assert_eq!(a.bench, None);
+        assert_eq!(a.case_no, None);
+        assert_eq!(a.appellant, None);
     }
 }

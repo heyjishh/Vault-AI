@@ -34,9 +34,10 @@ use legal_rag_rag::parser::get_parser;
 use sha2::{Digest, Sha256};
 
 use crate::contracts::{
-    chunk_content_hash, chunker_version_for, shard_key, ChildLite, ChunkLite, ChunkSet,
-    DedupeRow, Family, OcrQueueRow, Record, Scope, ShardManifest, TextRow, FROZEN_CHUNK_OVERLAP,
-    FROZEN_CHUNK_SIZE, RECORDS_SCHEMA_VERSION,
+    chunk_content_hash, chunker_version_for, now_rfc3339, parse_key_metadata, shard_key,
+    ChildLite, ChunkLite, ChunkSet, DedupeRow, DocumentRow, Family, OcrQueueRow, Record, Scope,
+    ShardManifest, TextRow, EMBED_DIM, EMBED_MAX_LENGTH, EMBED_MODEL, EMBED_MODEL_REVISION,
+    EMBED_POOLING, FROZEN_CHUNK_OVERLAP, FROZEN_CHUNK_SIZE, RECORDS_SCHEMA_VERSION,
 };
 use crate::manifest::save_manifest;
 use crate::store::{read_jsonl, write_jsonl, PhasecStore};
@@ -157,6 +158,79 @@ pub fn content_doc_id(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("doc-{:x}", hasher.finalize())[..16].to_string()
+}
+
+/// Full sha256 hex of the file bytes (documents.jsonl identity;
+/// doc_id is its 12-hex prefix form).
+pub fn full_content_hash(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// PDF page count via lopdf (same reader parser.rs uses for its
+/// page-count fallback). None for non-PDF bytes or any parse
+/// failure/panic — page count is metadata, never a build blocker.
+pub fn pdf_page_count(bytes: &[u8]) -> Option<u64> {
+    if !bytes.starts_with(b"%PDF") {
+        return None;
+    }
+    let owned = bytes.to_vec();
+    let result = std::panic::catch_unwind(move || {
+        lopdf::Document::load_mem(&owned).ok().map(|doc| doc.get_pages().len() as u64)
+    });
+    match result {
+        Ok(Some(n)) if n > 0 => Some(n),
+        _ => None,
+    }
+}
+
+/// Assemble one documents.jsonl row. Key metadata is parsed from
+/// the S3 key (nulls where unparseable); statuses reflect the
+/// records-stage outcome for this doc.
+#[allow(clippy::too_many_arguments)]
+fn make_document_row(
+    manifest: &ShardManifest,
+    bucket: &str,
+    key: &str,
+    doc_id: &str,
+    bytes: &[u8],
+    chunker_version: &str,
+    chunk_count: u64,
+    children_count: u64,
+    text_source: &str,
+    ocr_status: &str,
+    ingested_at: &str,
+) -> DocumentRow {
+    let meta = parse_key_metadata(manifest.family, key);
+    DocumentRow {
+        doc_id: doc_id.to_string(),
+        bucket: bucket.to_string(),
+        s3_key: key.to_string(),
+        file_size_bytes: bytes.len() as u64,
+        content_hash: full_content_hash(bytes),
+        family: manifest.family,
+        tribunal: meta.tribunal,
+        bench: meta.bench,
+        case_no: meta.case_no,
+        appellant: meta.appellant,
+        respondent: meta.respondent,
+        order_date: meta.order_date,
+        page_count: pdf_page_count(bytes),
+        chunk_count,
+        children_count,
+        chunker_version: chunker_version.to_string(),
+        text_source: text_source.to_string(),
+        ocr_status: ocr_status.to_string(),
+        embed_status: "pending".to_string(),
+        llm_status: "pending".to_string(),
+        embed_model: EMBED_MODEL.to_string(),
+        embed_model_revision: EMBED_MODEL_REVISION.to_string(),
+        embed_pooling: EMBED_POOLING.to_string(),
+        embed_max_length: EMBED_MAX_LENGTH,
+        embed_dim: EMBED_DIM,
+        ingested_at: ingested_at.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +565,8 @@ pub struct BuildOutcome {
     pub records_built: u64,
     pub dup_copies: u64,
     pub children_total: u64,
+    /// documents.jsonl rows written (= docs_in; one per doc).
+    pub documents: u64,
     /// True when a completed records stage was found and reused.
     pub resumed: bool,
 }
@@ -636,6 +712,7 @@ pub async fn build_shard_records(
             records_built: manifest.count("records_built"),
             dup_copies: manifest.count("dup_copies"),
             children_total: manifest.count("children_total"),
+            documents: manifest.count("documents"),
             resumed: true,
         });
     }
@@ -674,7 +751,13 @@ pub async fn build_shard_records(
     let mut all_records: Vec<Record> = Vec::new();
     let mut ocr_queue: Vec<OcrQueueRow> = Vec::new();
     let mut texts: Vec<TextRow> = Vec::new();
+    let mut documents: Vec<DocumentRow> = Vec::new();
     let mut outcome = BuildOutcome::default();
+    // One build timestamp for every documents row (the only
+    // timestamp in records-stage output; identity compares
+    // exclude documents.jsonl).
+    let ingested_at = now_rfc3339();
+    let chunker_version = cfg.chunker_version();
 
     for (doc_seq, (bucket, key)) in keys.iter().enumerate() {
         outcome.docs_in += 1;
@@ -715,6 +798,19 @@ pub async fn build_shard_records(
                 source_uri: source_uri.clone(),
                 reason: reason.to_string(),
             });
+            documents.push(make_document_row(
+                manifest,
+                bucket,
+                key,
+                &doc_id,
+                &bytes,
+                &chunker_version,
+                0,
+                0,
+                "none",
+                "queued",
+                &ingested_at,
+            ));
             chunk_sets.push(ChunkSet {
                 doc_id,
                 source_uri,
@@ -724,7 +820,7 @@ pub async fn build_shard_records(
                 chunks: Vec::new(),
                 children: Vec::new(),
                 stripped_ids: Vec::new(),
-                chunker_version: cfg.chunker_version(),
+                chunker_version: chunker_version.clone(),
             });
             continue;
         };
@@ -775,6 +871,19 @@ pub async fn build_shard_records(
             doc_seq,
         );
         all_records.extend(records);
+        documents.push(make_document_row(
+            manifest,
+            bucket,
+            key,
+            &doc_id,
+            &bytes,
+            &chunker_version,
+            chunks.len() as u64,
+            children.len() as u64,
+            "native",
+            "not_needed",
+            &ingested_at,
+        ));
         chunk_sets.push(ChunkSet {
             doc_id,
             source_uri,
@@ -784,9 +893,10 @@ pub async fn build_shard_records(
             chunks,
             children,
             stripped_ids,
-            chunker_version: cfg.chunker_version(),
+            chunker_version: chunker_version.clone(),
         });
     }
+    outcome.documents = documents.len() as u64;
 
     // Dedupe across the shard: first record with a given text hash
     // is canonical; later copies are recorded, not executed.
@@ -818,7 +928,9 @@ pub async fn build_shard_records(
     write_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl"), &dedupe_rows).await?;
     write_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl"), &ocr_queue).await?;
     write_jsonl(store, &shard_key(&shard_id, "texts.jsonl"), &texts).await?;
+    write_jsonl(store, &shard_key(&shard_id, "documents.jsonl"), &documents).await?;
 
+    manifest.set_count("documents", outcome.documents);
     manifest.set_count("docs_in", outcome.docs_in);
     manifest.set_count("docs_ocr", outcome.docs_ocr);
     manifest.set_count("chunks_total", outcome.chunks_total);
@@ -838,6 +950,10 @@ pub async fn load_records(store: &dyn PhasecStore, shard_id: &str) -> Result<Vec
 
 pub async fn load_chunk_sets(store: &dyn PhasecStore, shard_id: &str) -> Result<Vec<ChunkSet>> {
     read_jsonl(store, &shard_key(shard_id, "chunks.jsonl")).await
+}
+
+pub async fn load_documents(store: &dyn PhasecStore, shard_id: &str) -> Result<Vec<DocumentRow>> {
+    read_jsonl(store, &shard_key(shard_id, "documents.jsonl")).await
 }
 
 /// Outcome of an OCR second pass over a shard.
@@ -980,6 +1096,26 @@ pub async fn build_ocr_second_pass(
         .filter(|r| !resolved.contains(&r.doc_id))
         .collect();
     outcome.docs_still_queued = remaining_queue.len() as u64;
+
+    // Advance documents.jsonl rows for resolved docs (text now
+    // OCR-sourced, chunks under the same frozen chunker).
+    let documents_key = shard_key(&shard_id, "documents.jsonl");
+    if store.exists(&documents_key).await? {
+        let mut documents: Vec<DocumentRow> = read_jsonl(store, &documents_key).await?;
+        for row in documents.iter_mut() {
+            if resolved.contains(&row.doc_id) {
+                if let Some(cs) = chunk_sets.iter().find(|cs| cs.doc_id == row.doc_id) {
+                    row.chunk_count = cs.chunks.len() as u64;
+                    row.children_count = cs.children.len() as u64;
+                }
+                row.text_source = "ocr".to_string();
+                row.ocr_status = "done".to_string();
+                row.chunker_version = cfg.chunker_version();
+            }
+        }
+        write_jsonl(store, &documents_key, &documents).await?;
+        manifest.set_count("documents", documents.len() as u64);
+    }
 
     write_jsonl(store, &shard_key(&shard_id, "chunks.jsonl"), &chunk_sets).await?;
     write_jsonl(store, &shard_key(&shard_id, "records.jsonl"), &records).await?;
@@ -1154,6 +1290,70 @@ mod tests {
         let small = BuildConfig { chunk_size: 300, chunk_overlap: 50, ..Default::default() };
         assert!(!small.is_frozen());
         assert_eq!(small.chunker_version(), "unfrozen-300x50-child220");
+    }
+
+    #[tokio::test]
+    async fn build_writes_documents_rows() {
+        use crate::store::LocalStore;
+        let dir = std::env::temp_dir().join(format!(
+            "phasec-docs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let store = LocalStore::new(&dir);
+        let mut manifest = ShardManifest::new(
+            "Trib-00001",
+            "Trib",
+            Scope { bucket: "b".into(), prefix: "CESTAT/".into(), ..Default::default() },
+        );
+        crate::manifest::save_manifest(&store, &manifest).await.unwrap();
+        let mut src = InMemoryDocSource::default();
+        let body = "The Court held that Section 86 applies. In view of the precedent the appeal is allowed in part and the respondent shall pay compensation as directed consequently. ".repeat(10);
+        src.add(
+            "b",
+            "CESTAT/Delhi/2024/ST_1_2024__Acme_vs_Commissioner__2024-03-14__ab12.txt",
+            body.clone().into_bytes(),
+        );
+        src.add("b", "CESTAT/Delhi/2024/scan.txt", b"  \n ".to_vec());
+        let cfg = BuildConfig { group: 5, chunk_size: 300, chunk_overlap: 50, ..Default::default() };
+        let outcome = build_shard_records(&store, &mut manifest, &cfg, &src).await.unwrap();
+        assert_eq!(outcome.documents, 2);
+        assert_eq!(manifest.count("documents"), 2);
+        let docs = load_documents(&store, "Trib-00001").await.unwrap();
+        assert_eq!(docs.len(), 2);
+        let native = docs.iter().find(|d| d.text_source == "native").unwrap();
+        assert_eq!(native.file_size_bytes, body.len() as u64);
+        assert_eq!(native.content_hash, full_content_hash(body.as_bytes()));
+        assert_eq!(native.doc_id, content_doc_id(body.as_bytes()));
+        assert_eq!(native.case_no.as_deref(), Some("ST 1 2024"));
+        assert_eq!(native.appellant.as_deref(), Some("Acme"));
+        assert_eq!(native.order_date.as_deref(), Some("2024-03-14"));
+        assert_eq!(native.tribunal.as_deref(), Some("CESTAT"));
+        assert_eq!(native.bench.as_deref(), Some("Delhi"));
+        assert_eq!(native.ocr_status, "not_needed");
+        assert_eq!(native.embed_status, "pending");
+        assert_eq!(native.llm_status, "pending");
+        assert_eq!(native.embed_model, EMBED_MODEL);
+        assert_eq!(native.embed_dim, 1024);
+        assert_eq!(native.page_count, None); // .txt, not PDF
+        assert!(native.chunk_count >= 1);
+        let queued = docs.iter().find(|d| d.ocr_status == "queued").unwrap();
+        assert_eq!(queued.text_source, "none");
+        assert_eq!(queued.chunk_count, 0);
+        assert_eq!(queued.file_size_bytes, 4);
+        // Chunk counts agree with the stored chunk sets.
+        let sets = load_chunk_sets(&store, "Trib-00001").await.unwrap();
+        for d in &docs {
+            let cs = sets.iter().find(|cs| cs.doc_id == d.doc_id).unwrap();
+            assert_eq!(d.chunk_count, cs.chunks.len() as u64);
+            assert_eq!(d.children_count, cs.children.len() as u64);
+            assert_eq!(d.chunker_version, cs.chunker_version);
+            for c in &cs.chunks {
+                assert_eq!(c.content_hash, chunk_content_hash(&c.text));
+                assert_eq!(c.char_count, c.text.chars().count());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

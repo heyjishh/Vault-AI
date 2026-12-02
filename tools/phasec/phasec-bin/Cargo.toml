@@ -25,6 +25,7 @@ legal-rag-ingest = { path = "../../../crates/ingest" }
 legal-rag-rag = { path = "../../../crates/rag" }
 regex = "1"
 reqwest = { version = "0.12", features = ["json", "rustls-tls-native-roots"] }
+lopdf = "0.34"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

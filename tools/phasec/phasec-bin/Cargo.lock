@@ -2486,6 +2486,7 @@ dependencies = [
  "legal-rag-common",
  "legal-rag-ingest",
  "legal-rag-rag",
+ "lopdf",
  "regex",
  "reqwest",
  "serde",

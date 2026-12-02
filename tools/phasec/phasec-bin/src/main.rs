@@ -390,6 +390,8 @@ async fn cmd_build_records(args: &Args) -> Result<()> {
         "records_built": outcome.records_built,
         "dup_copies": outcome.dup_copies,
         "children_total": outcome.children_total,
+        "documents": outcome.documents,
+        "chunker_version": manifest.chunker_version,
         "resumed": outcome.resumed,
     }))?);
     Ok(())
