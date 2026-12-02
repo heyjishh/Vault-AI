@@ -1,0 +1,41 @@
+name: Phase C runner CI
+
+# Tests for the corpus-scale Phase C runner (tools/phasec). Kept separate
+# from ci-cd.yml so runner work never blocks or triggers prod deploys.
+# The server apply endpoint (crates/server/src/routes/phasec.rs) is covered
+# by the main CI/CD cargo test run; this workflow covers the detached
+# phasec-bin crate and the Python Spot executor.
+
+on:
+  push:
+    paths:
+      - "tools/phasec/**"
+      - ".github/workflows/phasec-ci.yml"
+  pull_request:
+    paths:
+      - "tools/phasec/**"
+      - ".github/workflows/phasec-ci.yml"
+  workflow_dispatch:
+
+jobs:
+  phasec-bin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test (phasec-bin)
+        working-directory: tools/phasec/phasec-bin
+        run: cargo test --locked
+
+  executor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install test deps
+        run: pip install boto3 pytest
+      - name: python tests (executor)
+        working-directory: tools/phasec/executor
+        run: python -m pytest -q

@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Phase C budget guard — Spot shard launch gate + spend ledger.
+
+Port of ~/workspace/tools/g8_spot_vllm/budget_guard.py with the Phase C
+contracts applied:
+
+  * Hard caps (JISHAN, 2026-12-02): inference <= $6,700, all-in <= $8,500.
+    New shard launches HALT at >= 90% of the inference cap.
+  * Per-family envelopes (shares of the $6,700 by measured chunk volume):
+    SC $75 / Acts $303 / Trib $1,480 / HC $4,844. A family HALTs at its
+    envelope; unused envelope does not auto-transfer (report + JISHAN call).
+  * Spot price ceilings per instance type — launch only at/below ceiling;
+    above it: PAUSE + report (never chase price).
+  * Max 8 concurrent shards.
+
+Decisions: may_launch() returns (decision, reason) with decision in
+{"LAUNCH", "PAUSE", "HALT"}. PAUSE is transient (price above ceiling,
+concurrency full, price unknown) — retry later. HALT is terminal until a
+human intervenes (cap/envelope reached, or unknown itype/family config).
+
+Ledger: append-only JSONL, one row per shard event:
+  {ts, family, shard_id, event, instance_id, itype, az, hours, price,
+   cost_usd, records_done}
+Default location is S3:
+  s3://indian-tribunal-judgments-lex-149/_bootstrap/jv-phasec/spend_ledger.jsonl
+A local-file ledger (--ledger-file / LocalLedger) backs tests and dry-runs.
+
+Spend accounting: rows with event in SPEND_EVENTS count toward the caps.
+Interrupted/failed shards still burned instance-hours, so their partial
+spend counts too — otherwise repeated Spot interruptions could burn past
+the cap without ever completing a shard. Launch bookkeeping rows (cost 0)
+never count.
+
+boto3 is imported lazily: importing this module never requires boto3, so
+tests and dry-runs work with injected fake clients.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
+INFERENCE_CAP = 6700.0
+ALL_IN_CAP = 8500.0
+HALT_AT = 0.90
+MAX_CONCURRENCY = 8
+
+PRICE_CEILINGS = {  # $/h, launch only at/below
+    "g5.12xlarge": 2.50,
+    "g6e.12xlarge": 5.00,
+    "g6e.24xlarge": 7.00,
+    "g5.24xlarge": 4.00,
+    "p5.48xlarge": 22.00,
+}
+
+FAMILY_ENVELOPES = {  # measured chunk shares of the $6,700 inference cap
+    "SC": 75.0,
+    "Acts": 303.0,
+    "Trib": 1480.0,
+    "HC": 4844.0,
+}
+
+# Accepted spellings -> canonical envelope key. The S3 layout and the
+# phasec-bin contracts use the canonical keys (SC/Acts/Trib/HC).
+FAMILY_ALIASES = {
+    "sc": "SC",
+    "supreme": "SC",
+    "acts": "Acts",
+    "act": "Acts",
+    "trib": "Trib",
+    "tribunals": "Trib",
+    "tribunal": "Trib",
+    "hc": "HC",
+    "highcourt": "HC",
+    "high_court": "HC",
+}
+
+BUCKET = "indian-tribunal-judgments-lex-149"
+PHASEC_PREFIX = "_bootstrap/jv-phasec"
+LEDGER_KEY = f"{PHASEC_PREFIX}/spend_ledger.jsonl"
+HALT_KEY = f"{PHASEC_PREFIX}/HALT"  # operator kill switch: presence = HALT
+
+SPEND_EVENTS = {"shard_complete", "shard_interrupted", "shard_failed"}
+
+LAUNCH = "LAUNCH"
+PAUSE = "PAUSE"
+HALT = "HALT"
+
+
+def canonical_family(family):
+    """Return the canonical envelope key for `family`, or None if unknown."""
+    if family is None:
+        return None
+    if family in FAMILY_ENVELOPES:
+        return family
+    return FAMILY_ALIASES.get(str(family).strip().lower())
+
+
+def _utcnow_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _row_cost(row):
+    try:
+        return float(row.get("cost_usd") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _row_price(row):
+    # Spec field is `price`; tolerate the g8 toolkit's `price_usd_h` on read.
+    if row.get("price") is not None:
+        return row["price"]
+    return row.get("price_usd_h")
+
+
+# ---------------------------------------------------------------------------
+# Ledgers
+# ---------------------------------------------------------------------------
+
+class LocalLedger:
+    """Append-only JSONL ledger on the local filesystem (tests / dry-run)."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def read_rows(self):
+        if not self.path.exists():
+            return []
+        rows = []
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+        return rows
+
+    def append(self, row):
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+        return row
+
+    def describe(self):
+        return f"file://{self.path}"
+
+    def halt_file_present(self):
+        return (self.path.parent / "HALT").exists()
+
+
+class S3Ledger:
+    """Append-only JSONL ledger in S3 via read-modify-write.
+
+    S3 has no append; append = GET + PUT with an IfMatch ETag guard and a
+    small retry loop so a concurrent writer cannot silently clobber a row.
+    The orchestrator additionally serializes ledger writes in-process.
+    Running two orchestrator processes against one ledger is still racy
+    (last-writer retry converges, but ordering is not guaranteed) — run a
+    single orchestrator. See README.
+    """
+
+    def __init__(self, s3_client, bucket=BUCKET, key=LEDGER_KEY):
+        self.s3 = s3_client
+        self.bucket = bucket
+        self.key = key
+        self._lock = threading.Lock()
+
+    def _get(self):
+        """Return (rows, etag). Missing object -> ([], None)."""
+        try:
+            resp = self.s3.get_object(Bucket=self.bucket, Key=self.key)
+        except Exception as exc:  # NoSuchKey / 404 shapes vary by client
+            if _is_not_found(exc):
+                return [], None
+            raise
+        body = resp["Body"].read()
+        if isinstance(body, bytes):
+            body = body.decode("utf-8")
+        rows = [json.loads(l) for l in body.splitlines() if l.strip()]
+        return rows, resp.get("ETag")
+
+    def read_rows(self):
+        rows, _ = self._get()
+        return rows
+
+    def append(self, row):
+        with self._lock:
+            last_exc = None
+            for _ in range(5):
+                rows, etag = self._get()
+                rows.append(row)
+                payload = "".join(json.dumps(r) + "\n" for r in rows)
+                kwargs = {"Bucket": self.bucket, "Key": self.key,
+                          "Body": payload.encode("utf-8")}
+                if etag:
+                    kwargs["IfMatch"] = etag
+                try:
+                    self.s3.put_object(**kwargs)
+                    return row
+                except TypeError:
+                    # Client without IfMatch support (older botocore/fakes):
+                    # fall back to a plain put.
+                    kwargs.pop("IfMatch", None)
+                    self.s3.put_object(**kwargs)
+                    return row
+                except Exception as exc:
+                    if _is_precondition_failed(exc):
+                        last_exc = exc
+                        continue
+                    raise
+            raise RuntimeError(f"ledger append kept losing ETag races: {last_exc}")
+
+    def describe(self):
+        return f"s3://{self.bucket}/{self.key}"
+
+    def halt_file_present(self):
+        try:
+            self.s3.head_object(Bucket=self.bucket, Key=HALT_KEY)
+            return True
+        except Exception as exc:
+            if _is_not_found(exc):
+                return False
+            raise
+
+
+def _is_not_found(exc):
+    code = ""
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        code = str(resp.get("Error", {}).get("Code", ""))
+    text = f"{code} {exc}"
+    return "NoSuchKey" in text or "NotFound" in text or "404" in text
+
+
+def _is_precondition_failed(exc):
+    code = ""
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        code = str(resp.get("Error", {}).get("Code", ""))
+    text = f"{code} {exc}"
+    return "PreconditionFailed" in text or "412" in text
+
+
+def default_ledger(ledger_file=None, s3_client=None, bucket=BUCKET,
+                   key=LEDGER_KEY, region="ap-south-1"):
+    """Local ledger if a file is given, else the S3 ledger (lazy boto3)."""
+    if ledger_file:
+        return LocalLedger(ledger_file)
+    if s3_client is None:
+        import boto3  # lazy: only the live S3 path needs boto3
+
+        s3_client = boto3.client("s3", region_name=region)
+    return S3Ledger(s3_client, bucket=bucket, key=key)
+
+
+# ---------------------------------------------------------------------------
+# Spend accounting
+# ---------------------------------------------------------------------------
+
+def spend(ledger, family=None):
+    """Cumulative counted spend (USD), optionally for one family."""
+    fam = canonical_family(family) if family is not None else None
+    total = 0.0
+    for row in ledger.read_rows():
+        if row.get("event") not in SPEND_EVENTS:
+            continue
+        if fam is not None and canonical_family(row.get("family")) != fam:
+            continue
+        total += _row_cost(row)
+    return round(total, 2)
+
+
+def record_spend(ledger, family, shard_id, event, instance_id, itype, az,
+                 hours, price, records_done=0, price_source=None):
+    """Append one spend row; returns the row. cost = hours * price.
+
+    Fails loud on nonsense inputs: a real instance burn must never be
+    recorded as $0 by accident. Callers that cannot determine a realized
+    price must pass their launch-time price explicitly.
+    """
+    fam = canonical_family(family)
+    if fam is None:
+        raise ValueError(f"unknown family {family!r} — no envelope defined")
+    if event not in SPEND_EVENTS:
+        raise ValueError(f"event {event!r} is not a spend event {sorted(SPEND_EVENTS)}")
+    hours = float(hours)
+    if hours < 0:
+        raise ValueError(f"hours must be >= 0, got {hours}")
+    if price is None:
+        raise ValueError("price is required (pass realized or launch price)")
+    price = float(price)
+    if price <= 0:
+        raise ValueError(f"price must be > 0, got {price}")
+    row = {
+        "ts": _utcnow_iso(),
+        "family": fam,
+        "shard_id": shard_id,
+        "event": event,
+        "instance_id": instance_id,
+        "itype": itype,
+        "az": az,
+        "hours": round(hours, 4),
+        "price": round(price, 4),
+        "cost_usd": round(hours * price, 2),
+        "records_done": int(records_done or 0),
+    }
+    if price_source:
+        row["price_source"] = price_source
+    return ledger.append(row)
+
+
+def realized_price(ec2, itype, az, start, end):
+    """Average Spot price ($/h) for itype in az over [start, end], or None.
+
+    Uses describe_spot_price_history (paginated). Returns None when AWS
+    reports no price points in the window — callers fall back to the
+    launch-time price and label the row accordingly.
+    """
+    prices = []
+    kwargs = {
+        "InstanceTypes": [itype],
+        "ProductDescriptions": ["Linux/UNIX"],
+        "AvailabilityZone": az,
+        "StartTime": start,
+        "EndTime": end,
+    }
+    while True:
+        resp = ec2.describe_spot_price_history(**kwargs)
+        for entry in resp.get("SpotPriceHistory", []):
+            try:
+                prices.append(float(entry["SpotPrice"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        token = resp.get("NextToken")
+        if not token:
+            break
+        kwargs["NextToken"] = token
+    if not prices:
+        return None
+    return sum(prices) / len(prices)
+
+
+# ---------------------------------------------------------------------------
+# Launch gate
+# ---------------------------------------------------------------------------
+
+def may_launch(ledger, itype, price, family, running):
+    """Return (decision, reason) for launching one more shard.
+
+    HALT conditions (halt file, caps, envelopes, unknown config) are
+    checked before PAUSE conditions (price, concurrency) so a capped-out
+    run reports the terminal reason instead of inviting a retry loop.
+    """
+    halt_check = getattr(ledger, "halt_file_present", None)
+    if halt_check is not None and halt_check():
+        return HALT, ("HALT: operator halt file present "
+                      f"({HALT_KEY} / HALT next to the ledger) — remove it "
+                      "to resume launches")
+    ceiling = PRICE_CEILINGS.get(itype)
+    if ceiling is None:
+        return HALT, (f"HALT: no price ceiling defined for {itype} — "
+                      f"define one before launch")
+    fam = canonical_family(family)
+    if fam is None:
+        return HALT, (f"HALT: no envelope for family {family!r} "
+                      f"(known: {', '.join(FAMILY_ENVELOPES)})")
+    total = spend(ledger)
+    halt_line = INFERENCE_CAP * HALT_AT
+    if total >= halt_line:
+        return HALT, (f"HALT: cumulative ${total:,.2f} >= 90% of inference "
+                      f"cap ${INFERENCE_CAP:,.0f} (halt line ${halt_line:,.2f})")
+    env = FAMILY_ENVELOPES[fam]
+    fam_spend = spend(ledger, fam)
+    if fam_spend >= env:
+        return HALT, (f"HALT: {fam} spend ${fam_spend:,.2f} >= envelope "
+                      f"${env:,.0f} — envelope transfers need a JISHAN call")
+    if price is None:
+        return PAUSE, (f"PAUSE: no Spot price available for {itype} — "
+                       f"refusing to launch blind against ceiling ${ceiling:.2f}/h")
+    price = float(price)
+    if price > ceiling:
+        return PAUSE, (f"PAUSE: {itype} at ${price:.2f}/h above ceiling "
+                       f"${ceiling:.2f}/h — never chase price")
+    if int(running) >= MAX_CONCURRENCY:
+        return PAUSE, (f"PAUSE: {running} shards running = max concurrency "
+                       f"{MAX_CONCURRENCY}")
+    return LAUNCH, (f"ok: total ${total:,.2f}/${INFERENCE_CAP:,.0f} "
+                    f"(halt at ${halt_line:,.2f}), {fam} ${fam_spend:,.2f}/"
+                    f"${env:,.0f}, price ${price:.2f}<=${ceiling:.2f}, "
+                    f"running {running}/{MAX_CONCURRENCY}")
+
+
+def report(ledger):
+    rows = ledger.read_rows()
+    total = spend(ledger)
+    halt_line = INFERENCE_CAP * HALT_AT
+    lines = [
+        f"Ledger: {ledger.describe()} ({len(rows)} rows)",
+        f"Inference spend: ${total:,.2f} / cap ${INFERENCE_CAP:,.0f} "
+        f"({total / INFERENCE_CAP * 100:.1f}%, halt new shards at "
+        f"{HALT_AT * 100:.0f}% = ${halt_line:,.2f})",
+        f"All-in cap: ${ALL_IN_CAP:,.0f} (non-inference headroom "
+        f"${ALL_IN_CAP - INFERENCE_CAP:,.0f} for OCR + Spot embed + buffer; "
+        f"this ledger tracks inference instance-hours only)",
+    ]
+    for fam, env in FAMILY_ENVELOPES.items():
+        s = spend(ledger, fam)
+        lines.append(f"  {fam}: ${s:,.2f} / ${env:,.0f} ({s / env * 100:.1f}%)")
+    by_event = {}
+    for row in rows:
+        by_event[row.get("event", "?")] = by_event.get(row.get("event", "?"), 0) + 1
+    if by_event:
+        lines.append("Rows by event: " + ", ".join(
+            f"{k}={v}" for k, v in sorted(by_event.items())))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Phase C budget guard")
+    ap.add_argument("--ledger-file", default=None,
+                    help="local ledger JSONL (default: S3 ledger)")
+    ap.add_argument("--bucket", default=BUCKET)
+    ap.add_argument("--ledger-key", default=LEDGER_KEY)
+    ap.add_argument("--region", default="ap-south-1")
+    sub = ap.add_subparsers(dest="cmd")
+
+    chk = sub.add_parser("check", help="may_launch gate for one shard")
+    chk.add_argument("itype_pos", nargs="?", default=None)
+    chk.add_argument("price_pos", nargs="?", default=None)
+    chk.add_argument("family_pos", nargs="?", default=None)
+    chk.add_argument("running_pos", nargs="?", default=None)
+    chk.add_argument("--itype", default=None)
+    chk.add_argument("--price", type=float, default=None)
+    chk.add_argument("--family", default=None)
+    chk.add_argument("--running", type=int, default=None)
+
+    sub.add_parser("report", help="spend report against caps/envelopes")
+
+    args = ap.parse_args(argv)
+    if args.cmd not in ("check", "report"):
+        ap.print_help()
+        return 2
+    ledger = default_ledger(args.ledger_file, bucket=args.bucket,
+                            key=args.ledger_key, region=args.region)
+    if args.cmd == "report":
+        print(report(ledger))
+        return 0
+    itype = args.itype or args.itype_pos
+    price = args.price if args.price is not None else (
+        float(args.price_pos) if args.price_pos is not None else None)
+    family = args.family or args.family_pos
+    running = args.running if args.running is not None else (
+        int(args.running_pos) if args.running_pos is not None else 0)
+    if not itype or price is None or not family:
+        print("usage: guard.py check <itype> <price> <family> [running] "
+              "(or --itype/--price/--family/--running)", file=sys.stderr)
+        return 2
+    decision, reason = may_launch(ledger, itype, price, family, running)
+    print(decision, reason)
+    return 0 if decision == LAUNCH else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

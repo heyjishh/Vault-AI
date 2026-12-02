@@ -1,0 +1,988 @@
+#!/usr/bin/env python3
+"""Phase C shard runner — runs ON the Spot instance (or locally with --stub).
+
+Two modes over one shard prefix
+(s3://indian-tribunal-judgments-lex-149/_bootstrap/jv-phasec/{family}/{shard_id}/):
+
+  extract  records.jsonl -> outputs/part-*.jsonl
+           gpt-oss-120b MXFP4 via vLLM offline batch, TP=4, temperature 0,
+           max_tokens 4096. Prompt format matches the Phase B gates
+           byte-for-byte (see MERGED_SYSTEM / record_user below).
+  embed    texts.jsonl (+ aux_texts.jsonl) -> embeddings/part-*.jsonl
+           BAAI/bge-m3 (1024-dim) via sentence-transformers, fp16, GPU,
+           batch 256, L2-normalized — same encoder config as
+           tools/embed/bge_m3_embeddings_sidecar.py (PyTorchEncoder).
+
+Checkpointing: every batch is written as a part file and uploaded before
+the next batch starts. On (re)start, record/text ids already present in
+part files are skipped, so a Spot interruption loses at most the batch in
+flight. Part numbering continues after the highest existing part — an
+existing part is never overwritten.
+
+Spot interruption: a background thread polls the IMDS spot/instance-action
+endpoint (IMDSv2 token flow) every --poll-s seconds. On notice (or
+SIGTERM/SIGINT) the runner finishes the current batch's part upload, writes
+INTERRUPTED.json, and exits 3. The orchestrator relaunches; resume skips
+finished records. Exit codes: 0 DONE, 3 interrupted, 4 fatal, 2 usage.
+
+The runner never terminates the instance — the orchestrator owns the
+lifecycle (user-data shutdown is the backstop; see orchestrator.py).
+
+Local mode (--local DIR): every S3 operation becomes a filesystem
+operation under DIR, so the full loop runs offline. --stub swaps vLLM /
+sentence-transformers for deterministic fakes (dry-runs and tests).
+
+boto3 / vllm / torch are imported lazily — this module imports cleanly on
+a box with none of them installed.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+BUCKET = "indian-tribunal-judgments-lex-149"
+DEFAULT_MODEL_DIR = "/opt/phasec/gpt-oss-120b"
+EMBED_MODEL = "BAAI/bge-m3"
+EMBED_DIM = 1024
+
+EXIT_DONE = 0
+EXIT_INTERRUPTED = 3
+EXIT_FATAL = 4
+EXIT_USAGE = 2
+
+# ---------------------------------------------------------------------------
+# Prompt — VERBATIM from tools/batch_gates/gates-bin/src/main.rs
+# (MERGED_SYSTEM, and record_user()). Do not edit without re-running the
+# Phase B gates: Phase C outputs must stay comparable to gate outputs.
+# Note the en-dashes in "5–8" and "c1–c5" — they are part of the prompt.
+# ---------------------------------------------------------------------------
+
+MERGED_SYSTEM = """You are an expert Indian legal knowledge-graph and search-augmentation extractor.
+You will receive up to 5 sequential chunks (`c1` to `c5`) from a single legal document.
+
+TASK:
+For EACH chunk independently, extract:
+1. `e`: Legal entities (Parties, Judges, Courts, Statutes, Sections, Articles, Precedents, Legal Doctrines).
+2. `r`: Directed legal relationships `[subject, predicate, object]` grounded strictly in that chunk (e.g., `CITES`, `OVERRULES`, `INTERPRETS`, `APPLIES_SECTION`, `HELD_AGAINST`, `AMENDS`).
+3. `kw`: 5–8 high-signal search keywords/phrases (`#kw`) capturing legal issues, statutory provisions, and ratio decidendi for hybrid retrieval.
+
+STRICT RULES:
+- Use surrounding chunks (`c1`–`c5`) ONLY to resolve pronouns/abbreviations (e.g., "the Appellant", "the said Act"), but attribute every entity, relation, and `#kw` strictly to the `id` where it appears.
+- Return ONLY valid JSON matching the exact schema below. No markdown, no explanations.
+- Omit empty arrays (`e`, `r`, `kw`) if a chunk has no substantive legal content.
+- Keep reasoning brief and direct; do not restate chunk text in reasoning.
+
+OUTPUT JSON SCHEMA:
+{"items":[{"id":"c1","e":[["Name","TYPE"]],"r":[["Subj","PRED","Obj"]],"kw":["term1","term2"]}]}"""
+
+
+def system_prompt(group):
+    """System prompt for `group` chunks/record (5 production, 8 widened).
+
+    The group-8 widening is the gates' merged_system_group8() string
+    replacement, ported exactly: only the two chunk-count references change.
+    """
+    if group == 5:
+        return MERGED_SYSTEM
+    if group == 8:
+        return (MERGED_SYSTEM
+                .replace("up to 5 sequential chunks (`c1` to `c5`)",
+                         "up to 8 sequential chunks (`c1` to `c8`)")
+                .replace("surrounding chunks (`c1`–`c5`)",
+                         "surrounding chunks (`c1`–`c8`)"))
+    raise ValueError(f"unsupported group {group!r} (expected 5 or 8)")
+
+
+def record_user(title, texts):
+    """User message — gates record_user() byte-for-byte.
+
+    "Document: {title}\\n\\n" then per chunk "c{i}:\\n{text}\\n\\n"
+    (cN is positional: texts[N-1]; trailing blank line after every chunk,
+    including the last).
+    """
+    u = f"Document: {title}\n\n"
+    for i, t in enumerate(texts):
+        u += f"c{i + 1}:\n{t}\n\n"
+    return u
+
+
+def build_messages(record, group):
+    return [
+        {"role": "system", "content": system_prompt(group)},
+        {"role": "user", "content": record_user(record.get("title", ""),
+                                                record.get("texts", []))},
+    ]
+
+
+def record_id_of(record):
+    return record.get("rid") or record.get("record_id") or record.get("id")
+
+
+# ---------------------------------------------------------------------------
+# Storage: S3 or local filesystem behind one interface.
+# Names are shard-relative: "records.jsonl", "outputs/part-00000.jsonl",
+# "progress.json", "heartbeat.json", "DONE.json", ...
+# ---------------------------------------------------------------------------
+
+class LocalStore:
+    def __init__(self, root):
+        self.root = Path(root)
+
+    def _path(self, name):
+        return self.root / name
+
+    def exists(self, name):
+        return self._path(name).is_file()
+
+    def read_text(self, name):
+        p = self._path(name)
+        if not p.is_file():
+            return None
+        return p.read_text(encoding="utf-8")
+
+    def write_text(self, name, text):
+        p = self._path(name)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(p)  # atomic: a part is fully present or absent
+
+    def list_names(self, prefix=""):
+        base = self.root / prefix
+        if not base.is_dir():
+            return []
+        return sorted(
+            str(p.relative_to(self.root))
+            for p in base.rglob("*") if p.is_file()
+        )
+
+    def delete(self, name):
+        p = self._path(name)
+        if p.is_file():
+            p.unlink()
+
+    def describe(self):
+        return f"file://{self.root}"
+
+
+class S3Store:
+    """S3-backed shard store. Uses only get/put/list/head/delete object."""
+
+    def __init__(self, s3_client, bucket, prefix):
+        self.s3 = s3_client
+        self.bucket = bucket
+        self.prefix = prefix.strip("/")
+
+    def _key(self, name):
+        return f"{self.prefix}/{name}" if self.prefix else name
+
+    def exists(self, name):
+        try:
+            self.s3.head_object(Bucket=self.bucket, Key=self._key(name))
+            return True
+        except Exception as exc:
+            if _is_not_found(exc):
+                return False
+            raise
+
+    def read_text(self, name):
+        try:
+            resp = self.s3.get_object(Bucket=self.bucket, Key=self._key(name))
+        except Exception as exc:
+            if _is_not_found(exc):
+                return None
+            raise
+        body = resp["Body"].read()
+        return body.decode("utf-8") if isinstance(body, bytes) else body
+
+    def write_text(self, name, text):
+        self.s3.put_object(Bucket=self.bucket, Key=self._key(name),
+                           Body=text.encode("utf-8"))
+
+    def list_names(self, prefix=""):
+        full = self._key(prefix) if prefix else self.prefix
+        names = []
+        kwargs = {"Bucket": self.bucket, "Prefix": full}
+        while True:
+            resp = self.s3.list_objects_v2(**kwargs)
+            for obj in resp.get("Contents", []):
+                key = obj["Key"]
+                rel = key[len(self.prefix) + 1:] if self.prefix else key
+                names.append(rel)
+            if not resp.get("IsTruncated"):
+                break
+            kwargs["ContinuationToken"] = resp["NextContinuationToken"]
+        return sorted(names)
+
+    def delete(self, name):
+        self.s3.delete_object(Bucket=self.bucket, Key=self._key(name))
+
+    def describe(self):
+        return f"s3://{self.bucket}/{self.prefix}"
+
+
+def _is_not_found(exc):
+    code = ""
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        code = str(resp.get("Error", {}).get("Code", ""))
+    text = f"{code} {exc}"
+    return "NoSuchKey" in text or "NotFound" in text or "404" in text
+
+
+def read_jsonl(store, name):
+    text = store.read_text(name)
+    if text is None:
+        return None
+    return [json.loads(l) for l in text.splitlines() if l.strip()]
+
+
+def write_jsonl(store, name, rows):
+    store.write_text(name, "".join(json.dumps(r) + "\n" for r in rows))
+
+
+def write_json(store, name, payload):
+    store.write_text(name, json.dumps(payload, indent=1) + "\n")
+
+
+def read_json(store, name):
+    text = store.read_text(name)
+    return json.loads(text) if text is not None else None
+
+
+# ---------------------------------------------------------------------------
+# Part files: resume skip-set, numbering, merge/dedupe helpers.
+# ---------------------------------------------------------------------------
+
+def part_names(store, subdir):
+    return [n for n in store.list_names(subdir)
+            if n.startswith(f"{subdir}/part-") and n.endswith(".jsonl")]
+
+
+def next_part_index(store, subdir):
+    idx = -1
+    for name in part_names(store, subdir):
+        stem = Path(name).stem  # part-00007
+        try:
+            idx = max(idx, int(stem.split("-", 1)[1]))
+        except (IndexError, ValueError):
+            continue
+    return idx + 1
+
+
+def load_done_ids(store, subdir, id_field):
+    """Ids already present in part files (the resume skip-set)."""
+    done = set()
+    for name in part_names(store, subdir):
+        for row in read_jsonl(store, name) or []:
+            rid = row.get(id_field)
+            if rid is not None:
+                done.add(rid)
+    return done
+
+
+def merge_part_rows(rows):
+    """Dedupe part rows by record_id/id (last wins). Returns (merged, dupes).
+
+    Parts should never overlap (resume skips finished ids), but a manual
+    rerun or a duplicated upload can create overlap; the apply driver
+    merges with this rule so a record is applied exactly once.
+    """
+    merged = {}
+    dupes = 0
+    for row in rows:
+        rid = row.get("record_id", row.get("id"))
+        if rid is None:
+            continue
+        if rid in merged:
+            dupes += 1
+        merged[rid] = row
+    return merged, dupes
+
+
+def merge_parts(store, subdir):
+    rows = []
+    for name in part_names(store, subdir):
+        rows.extend(read_jsonl(store, name) or [])
+    return merge_part_rows(rows)
+
+
+def part_name(subdir, idx):
+    return f"{subdir}/part-{idx:05d}.jsonl"
+
+
+# ---------------------------------------------------------------------------
+# Spot interruption watcher (IMDSv2).
+# ---------------------------------------------------------------------------
+
+IMDS_BASE = "http://169.254.169.254/latest"
+
+
+def _http(method, url, headers=None, timeout=2.0, opener=None):
+    req = urllib.request.Request(url, method=method, headers=headers or {})
+    open_fn = opener or urllib.request.urlopen
+    with open_fn(req, timeout=timeout) as resp:
+        return resp.status, resp.read()
+
+
+def fetch_imds_token(opener=None, timeout=2.0):
+    status, body = _http(
+        "PUT", f"{IMDS_BASE}/api/token",
+        headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600"},
+        timeout=timeout, opener=opener)
+    if status != 200:
+        raise RuntimeError(f"IMDS token PUT returned {status}")
+    return body.decode("utf-8") if isinstance(body, bytes) else body
+
+
+def fetch_spot_action(token=None, opener=None, timeout=2.0):
+    """Return the spot instance-action dict, or None if no action pending.
+
+    GET .../meta-data/spot/instance-action: 404 = no interruption notice,
+    200 = {"action": "terminate"|"stop"|"hibernate", "time": ...}.
+    Raises on transport errors / unexpected statuses (caller retries).
+    """
+    if token is None:
+        token = fetch_imds_token(opener=opener, timeout=timeout)
+    try:
+        status, body = _http(
+            "GET", f"{IMDS_BASE}/meta-data/spot/instance-action",
+            headers={"X-aws-ec2-metadata-token": token},
+            timeout=timeout, opener=opener)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    if status == 404:
+        return None
+    if status != 200:
+        raise RuntimeError(f"spot/instance-action returned {status}")
+    text = body.decode("utf-8") if isinstance(body, bytes) else body
+    return json.loads(text)
+
+
+class SpotWatcher:
+    """Polls IMDS for a Spot interruption notice; sets `event` when seen."""
+
+    def __init__(self, poll_s=5.0, fetch=None):
+        self.poll_s = poll_s
+        self.fetch = fetch or fetch_spot_action
+        self.event = threading.Event()
+        self.action = None
+        self._stop = threading.Event()
+        self._thread = None
+        self._token = None
+
+    def poll_once(self):
+        """One poll. Returns True if an interruption action is pending."""
+        try:
+            action = self.fetch(token=self._token)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):  # token expired: refresh once
+                self._token = None
+                action = self.fetch(token=None)
+            else:
+                raise
+        if action:
+            self.action = action
+            self.event.set()
+            return True
+        return False
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                if self.poll_once():
+                    return
+            except Exception as exc:  # IMDS blip: keep polling, never die
+                print(f"[watcher] IMDS poll failed: {exc}", flush=True)
+            self._stop.wait(self.poll_s)
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="spot-watcher")
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+
+    def trigger(self, action):
+        """Set the interruption flag directly (signals / stub simulation)."""
+        self.action = action
+        self.event.set()
+
+
+# ---------------------------------------------------------------------------
+# Generators (extract) and encoders (embed).
+# generate_records(records, batch_idx) -> list of result dicts:
+#   {text, input_tokens, output_tokens, finish_reason}
+# Tests monkeypatch / inject fakes through this seam.
+# ---------------------------------------------------------------------------
+
+class FatalEngineError(RuntimeError):
+    """Engine-level failure: abort the shard (exit 4), do not write rows."""
+
+
+class VLLMGenerator:
+    def __init__(self, model_dir, tp, max_tokens, group, reasoning_effort):
+        from vllm import LLM, SamplingParams  # lazy: GPU box only
+
+        self._SamplingParams = SamplingParams
+        self.max_tokens = max_tokens
+        self.group = group
+        self.reasoning_effort = reasoning_effort
+        print(f"loading vLLM model={model_dir} tp={tp}", flush=True)
+        t0 = time.time()
+        self.llm = LLM(model=model_dir, tensor_parallel_size=tp,
+                       gpu_memory_utilization=0.92, max_model_len=16384,
+                       enable_prefix_caching=True)
+        self.load_s = time.time() - t0
+        self.tokenizer = self.llm.get_tokenizer()
+        print(f"model loaded in {self.load_s:.0f}s", flush=True)
+
+    def build_prompts(self, records):
+        prompts = []
+        for rec in records:
+            msgs = build_messages(rec, self.group)
+            try:
+                prompts.append(self.tokenizer.apply_chat_template(
+                    msgs, tokenize=False, add_generation_prompt=True,
+                    reasoning_effort=self.reasoning_effort))
+            except TypeError as exc:
+                # A tokenizer that cannot take reasoning_effort would
+                # silently change effort (quality + cost). Fail loud.
+                raise FatalEngineError(
+                    f"chat template rejected reasoning_effort="
+                    f"{self.reasoning_effort!r}: {exc}") from exc
+        return prompts
+
+    def generate_records(self, records, batch_idx=0):
+        prompts = self.build_prompts(records)
+        sp = self._SamplingParams(temperature=0.0, max_tokens=self.max_tokens)
+        outs = self.llm.generate(prompts, sp)
+        results = []
+        for o in outs:
+            comp = o.outputs[0]
+            results.append({
+                "text": comp.text,
+                "input_tokens": len(o.prompt_token_ids),
+                "output_tokens": len(comp.token_ids),
+                "finish_reason": comp.finish_reason,
+            })
+        return results
+
+
+class StubGenerator:
+    """Deterministic fake generator for dry-runs/tests (no GPU, no vLLM)."""
+
+    def __init__(self, group=5, fail_batches=(), fail_records=(),
+                 fail_all=False):
+        self.group = group
+        self.fail_batches = set(fail_batches)
+        self.fail_records = set(fail_records)
+        self.fail_all = fail_all
+        self.load_s = 0.0
+
+    def generate_records(self, records, batch_idx=0):
+        if self.fail_all:
+            raise RuntimeError("stub engine failure (fail_all)")
+        if len(records) > 1 and batch_idx in self.fail_batches:
+            raise RuntimeError(f"stub batch failure (batch {batch_idx})")
+        results = []
+        for rec in records:
+            rid = record_id_of(rec)
+            if rid in self.fail_records:
+                raise RuntimeError(f"stub record failure ({rid})")
+            items = [{"id": f"c{i + 1}", "e": [["Stub Entity", "ORG"]],
+                      "r": [], "kw": ["stub"]}
+                     for i in range(len(rec.get("texts", [])))]
+            text = json.dumps({"items": items})
+            user = record_user(rec.get("title", ""), rec.get("texts", []))
+            results.append({
+                "text": text,
+                "input_tokens": max(1, len(user) // 4),
+                "output_tokens": max(1, len(text) // 4),
+                "finish_reason": "stop",
+            })
+        return results
+
+
+class STEncoder:
+    """sentence-transformers BAAI/bge-m3, fp16 — mirrors the sidecar."""
+
+    def __init__(self, model_name=EMBED_MODEL, batch_size=256):
+        from sentence_transformers import SentenceTransformer  # lazy
+
+        self.batch_size = batch_size
+        print(f"loading embedding model {model_name} (fp16)", flush=True)
+        self.model = SentenceTransformer(
+            model_name, model_kwargs={"torch_dtype": "float16"})
+        self.dim = self.model.get_sentence_embedding_dimension()
+        if self.dim != EMBED_DIM:
+            raise FatalEngineError(
+                f"embedding dim {self.dim} != expected {EMBED_DIM}")
+
+    def encode(self, texts):
+        vecs = self.model.encode(
+            texts, normalize_embeddings=True, batch_size=self.batch_size,
+            show_progress_bar=False)
+        return [[float(x) for x in v] for v in vecs]
+
+
+class StubEncoder:
+    """Deterministic 1024-dim fake embeddings (hash-seeded, normalized)."""
+
+    dim = EMBED_DIM
+
+    def __init__(self, batch_size=256):
+        self.batch_size = batch_size
+
+    def encode(self, texts):
+        out = []
+        for t in texts:
+            seed = int.from_bytes(
+                hashlib.sha256(t.encode("utf-8")).digest()[:8], "big")
+            rng = random.Random(seed)
+            vec = [rng.gauss(0.0, 1.0) for _ in range(EMBED_DIM)]
+            norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+            out.append([x / norm for x in vec])
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Runner core
+# ---------------------------------------------------------------------------
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class ShardRunner:
+    def __init__(self, store, mode, generator=None, encoder=None,
+                 batch_records=1000, group=5, watcher=None,
+                 stub_interrupt_after_batches=None,
+                 stub_hang_after_batches=None, stub_batch_delay_s=0.0):
+        self.store = store
+        self.mode = mode
+        self.generator = generator
+        self.encoder = encoder
+        self.batch_records = batch_records
+        self.group = group
+        self.watcher = watcher or SpotWatcher()
+        self.stub_interrupt_after_batches = stub_interrupt_after_batches
+        self.stub_hang_after_batches = stub_hang_after_batches
+        self.stub_batch_delay_s = stub_batch_delay_s
+        self.started = time.time()
+        self.stats = {
+            "records_done": 0, "records_total": 0, "input_tokens": 0,
+            "output_tokens": 0, "truncated": 0, "errors": 0,
+            "batches_done": 0, "batches_total": 0,
+        }
+
+    # -- markers -----------------------------------------------------------
+
+    def write_heartbeat(self, batch_idx):
+        write_json(self.store, "heartbeat.json", {
+            "ts": time.time(), "ts_iso": _now_iso(), "mode": self.mode,
+            "records_done": self.stats["records_done"],
+            "batch_idx": batch_idx,
+        })
+
+    def write_progress(self):
+        wall = max(time.time() - self.started, 1e-9)
+        tok_s = (self.stats["input_tokens"] + self.stats["output_tokens"]) / wall
+        payload = dict(self.stats)
+        payload.update({"mode": self.mode, "tok_s": round(tok_s, 1),
+                        "wall_s": round(wall, 1), "updated_at": _now_iso()})
+        write_json(self.store, "progress.json", payload)
+
+    def write_done(self):
+        wall = max(time.time() - self.started, 1e-9)
+        tok_s = (self.stats["input_tokens"] + self.stats["output_tokens"]) / wall
+        payload = {
+            "mode": self.mode,
+            "records_done": self.stats["records_done"],
+            "records_total": self.stats["records_total"],
+            "input_tokens": self.stats["input_tokens"],
+            "output_tokens": self.stats["output_tokens"],
+            "truncated": self.stats["truncated"],
+            "errors": self.stats["errors"],
+            "wall_s": round(wall, 1),
+            "tok_s": round(tok_s, 1),
+            "finished_at": _now_iso(),
+        }
+        if self.mode == "embed":
+            payload["texts_per_s"] = round(self.stats["records_done"] / wall, 2)
+            payload["dim"] = EMBED_DIM
+        write_json(self.store, "DONE.json", payload)
+        return payload
+
+    def write_interrupted(self):
+        payload = {
+            "mode": self.mode,
+            "records_done": self.stats["records_done"],
+            "records_total": self.stats["records_total"],
+            "action": self.watcher.action,
+            "interrupted_at": _now_iso(),
+        }
+        write_json(self.store, "INTERRUPTED.json", payload)
+        return payload
+
+    def write_failed(self, reason):
+        payload = {
+            "mode": self.mode, "reason": str(reason),
+            "records_done": self.stats["records_done"],
+            "records_total": self.stats["records_total"],
+            "failed_at": _now_iso(),
+        }
+        write_json(self.store, "FAILED.json", payload)
+        return payload
+
+    # -- batch loop plumbing -------------------------------------------------
+
+    def _after_batch(self, batch_idx):
+        """Post-upload bookkeeping; returns an exit code or None to continue."""
+        self.stats["batches_done"] += 1
+        self.write_progress()
+        self.write_heartbeat(batch_idx)
+        if self.stub_batch_delay_s:
+            time.sleep(self.stub_batch_delay_s)
+        if (self.stub_hang_after_batches is not None
+                and self.stats["batches_done"] >= self.stub_hang_after_batches):
+            print("[stub] hanging (simulating a stuck runner)", flush=True)
+            while True:  # orchestrator stuck-detection must kill us
+                time.sleep(3600)
+        if (self.stub_interrupt_after_batches is not None
+                and self.stats["batches_done"] >= self.stub_interrupt_after_batches):
+            self.watcher.trigger({"action": "terminate", "simulated": True,
+                                  "time": _now_iso()})
+        if self.watcher.event.is_set():
+            self.write_interrupted()
+            print(f"interrupted after batch {batch_idx}: "
+                  f"{self.stats['records_done']} done", flush=True)
+            return EXIT_INTERRUPTED
+        return None
+
+    def _batches(self, pending):
+        for i in range(0, len(pending), self.batch_records):
+            yield pending[i:i + self.batch_records]
+
+    # -- extract -------------------------------------------------------------
+
+    def run_extract(self):
+        records = read_jsonl(self.store, "records.jsonl")
+        if records is None:
+            raise FatalEngineError("records.jsonl not found in shard prefix")
+        done = load_done_ids(self.store, "outputs", "record_id")
+        pending = [r for r in records if record_id_of(r) not in done]
+        self.stats["records_total"] = len(records)
+        self.stats["records_done"] = len(records) - len(pending)
+        batches = list(self._batches(pending))
+        self.stats["batches_total"] = len(batches)
+        print(f"extract: {len(records)} records, {len(done)} already done, "
+              f"{len(pending)} pending in {len(batches)} batches", flush=True)
+        self.write_heartbeat(-1)
+        self.write_progress()
+        part_idx = next_part_index(self.store, "outputs")
+        for batch_idx, batch in enumerate(batches):
+            rows = self._generate_batch_rows(batch, batch_idx)
+            write_jsonl(self.store, part_name("outputs", part_idx), rows)
+            part_idx += 1
+            for row in rows:
+                self.stats["input_tokens"] += row["input_tokens"]
+                self.stats["output_tokens"] += row["output_tokens"]
+                if row["finish_reason"] == "length":
+                    self.stats["truncated"] += 1
+                if row["error"]:
+                    self.stats["errors"] += 1
+            self.stats["records_done"] += len(rows)
+            rc = self._after_batch(batch_idx)
+            if rc is not None:
+                return rc
+        self.write_done()
+        print(f"extract DONE: {self.stats}", flush=True)
+        return EXIT_DONE
+
+    def _generate_batch_rows(self, batch, batch_idx):
+        """Generate one batch; batch failure falls back to per-record.
+
+        Error rows are written for records that fail individually (they
+        count as done for resume — a poison record must not loop forever;
+        the apply driver can requeue error rows). If EVERY record in the
+        batch fails, the engine is presumed dead: raise FatalEngineError
+        and write nothing, leaving the batch pending for a fresh instance.
+        """
+        try:
+            results = self.generator.generate_records(batch, batch_idx)
+            return [self._output_row(rec, res, None)
+                    for rec, res in zip(batch, results)]
+        except FatalEngineError:
+            raise
+        except Exception as batch_exc:
+            print(f"[batch {batch_idx}] generate failed ({batch_exc}); "
+                  f"falling back to per-record", flush=True)
+        rows = []
+        failures = 0
+        for rec in batch:
+            try:
+                res = self.generator.generate_records([rec], batch_idx)[0]
+                rows.append(self._output_row(rec, res, None))
+            except FatalEngineError:
+                raise
+            except Exception as exc:
+                failures += 1
+                rows.append(self._output_row(rec, None, str(exc)))
+        if failures == len(batch):
+            raise FatalEngineError(
+                f"all {len(batch)} records in batch {batch_idx} failed; "
+                f"engine presumed dead, batch left pending")
+        return rows
+
+    @staticmethod
+    def _output_row(record, result, error):
+        if result is None:
+            return {"record_id": record_id_of(record), "text": "",
+                    "error": error, "input_tokens": 0, "output_tokens": 0,
+                    "finish_reason": "error"}
+        return {"record_id": record_id_of(record), "text": result["text"],
+                "error": None,
+                "input_tokens": int(result["input_tokens"]),
+                "output_tokens": int(result["output_tokens"]),
+                "finish_reason": result["finish_reason"]}
+
+    # -- embed ---------------------------------------------------------------
+
+    def run_embed(self):
+        texts = read_jsonl(self.store, "texts.jsonl")
+        if texts is None:
+            raise FatalEngineError("texts.jsonl not found in shard prefix")
+        aux = read_jsonl(self.store, "aux_texts.jsonl") or []
+        by_id = {}
+        for row in texts + aux:  # aux ids are distinct; last wins on clash
+            by_id[row["id"]] = row
+        all_rows = list(by_id.values())
+        done = load_done_ids(self.store, "embeddings", "id")
+        pending = [r for r in all_rows if r["id"] not in done]
+        self.stats["records_total"] = len(all_rows)
+        self.stats["records_done"] = len(all_rows) - len(pending)
+        batches = list(self._batches(pending))
+        self.stats["batches_total"] = len(batches)
+        print(f"embed: {len(all_rows)} texts ({len(texts)} + {len(aux)} aux), "
+              f"{len(done)} already done, {len(pending)} pending", flush=True)
+        self.write_heartbeat(-1)
+        self.write_progress()
+        part_idx = next_part_index(self.store, "embeddings")
+        for batch_idx, batch in enumerate(batches):
+            rows = self._encode_batch_rows(batch, batch_idx)
+            write_jsonl(self.store, part_name("embeddings", part_idx), rows)
+            part_idx += 1
+            self.stats["records_done"] += len(rows)
+            rc = self._after_batch(batch_idx)
+            if rc is not None:
+                return rc
+        self.write_done()
+        print(f"embed DONE: {self.stats} "
+              f"(apply driver merges embeddings/part-*.jsonl)", flush=True)
+        return EXIT_DONE
+
+    def _encode_batch_rows(self, batch, batch_idx):
+        try:
+            vecs = self.encoder.encode([r["text"] for r in batch])
+            return self._embedding_rows(batch, vecs)
+        except FatalEngineError:
+            raise
+        except Exception as batch_exc:
+            print(f"[batch {batch_idx}] encode failed ({batch_exc}); "
+                  f"falling back to per-text", flush=True)
+        rows = []
+        failures = 0
+        for rec in batch:
+            try:
+                vec = self.encoder.encode([rec["text"]])[0]
+                rows.append({"id": rec["id"], "embedding": vec})
+            except FatalEngineError:
+                raise
+            except Exception:
+                failures += 1  # no error-row shape for embeddings: skip+count
+        if failures == len(batch):
+            raise FatalEngineError(
+                f"all {len(batch)} texts in batch {batch_idx} failed to "
+                f"encode; batch left pending")
+        if failures:
+            self.stats["errors"] += failures
+            print(f"[batch {batch_idx}] {failures} texts failed to encode; "
+                  f"they stay pending for the next run", flush=True)
+        return rows
+
+    def _embedding_rows(self, batch, vecs):
+        rows = []
+        for rec, vec in zip(batch, vecs):
+            if len(vec) != EMBED_DIM:
+                raise FatalEngineError(
+                    f"embedding for {rec['id']} has dim {len(vec)} "
+                    f"!= {EMBED_DIM}")
+            rows.append({"id": rec["id"],
+                         "embedding": [float(x) for x in vec]})
+        return rows
+
+    # -- entry ---------------------------------------------------------------
+
+    def run(self):
+        if self.mode == "extract":
+            return self.run_extract()
+        if self.mode == "embed":
+            return self.run_embed()
+        raise FatalEngineError(f"unknown mode {self.mode!r}")
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def parse_s3_prefix(prefix, bucket):
+    """Accept 's3://bucket/key', 'key', or 'bucket/key' shard prefixes."""
+    if prefix.startswith("s3://"):
+        rest = prefix[len("s3://"):]
+        b, _, key = rest.partition("/")
+        return b, key
+    return bucket, prefix
+
+
+def build_store(args):
+    if args.local:
+        return LocalStore(args.local)
+    if not args.shard_prefix:
+        raise SystemExit("--shard-prefix is required unless --local is given")
+    import boto3  # lazy
+
+    bucket, key = parse_s3_prefix(args.shard_prefix, args.bucket)
+    s3 = boto3.client("s3", region_name=args.region)
+    return S3Store(s3, bucket, key)
+
+
+def infer_family(args, store):
+    """Best-effort family from the shard path (for the medium-effort guard)."""
+    text = args.local or args.shard_prefix or ""
+    for fam in ("SC", "Acts", "Trib", "HC"):
+        if f"/{fam}/" in text or text.endswith(f"/{fam}"):
+            return fam
+    return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Phase C shard runner")
+    ap.add_argument("--shard-prefix", default=None,
+                    help="S3 prefix (key or s3://bucket/key) of the shard")
+    ap.add_argument("--local", default=None,
+                    help="local shard directory (filesystem mode)")
+    ap.add_argument("--bucket", default=BUCKET)
+    ap.add_argument("--region", default="ap-south-1")
+    ap.add_argument("--mode", required=True, choices=["extract", "embed"])
+    ap.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
+    ap.add_argument("--tp", type=int, default=4)
+    ap.add_argument("--max-tokens", type=int, default=4096)
+    ap.add_argument("--batch-records", type=int, default=1000)
+    ap.add_argument("--group", type=int, default=5, choices=[5, 8])
+    ap.add_argument("--reasoning-effort", default="low",
+                    choices=["low", "medium"],
+                    help="medium is for SC shards only (orchestrator enforces)")
+    ap.add_argument("--embed-model", default=EMBED_MODEL)
+    ap.add_argument("--embed-batch", type=int, default=256)
+    ap.add_argument("--poll-s", type=float, default=5.0,
+                    help="IMDS spot-action poll interval")
+    ap.add_argument("--stub", action="store_true",
+                    help="deterministic fake generator/encoder (dry-run)")
+    ap.add_argument("--stub-fail-batches", default="",
+                    help="stub: comma batch indexes whose batch generate fails")
+    ap.add_argument("--stub-fail-records", default="",
+                    help="stub: comma record ids that always fail")
+    ap.add_argument("--stub-fail-all", action="store_true",
+                    help="stub: every generate fails (fatal path)")
+    ap.add_argument("--stub-interrupt-after-batches", type=int, default=None,
+                    help="stub: simulate Spot notice after N batches")
+    ap.add_argument("--stub-hang-after-batches", type=int, default=None,
+                    help="stub: hang after N batches (stuck-detection test)")
+    ap.add_argument("--stub-batch-delay-s", type=float, default=0.0)
+    args = ap.parse_args(argv)
+
+    if args.batch_records < 1:
+        print("--batch-records must be >= 1", file=sys.stderr)
+        return EXIT_USAGE
+    if args.max_tokens != 4096:
+        print(f"WARNING: --max-tokens {args.max_tokens} != gates MAX_TOKENS "
+              f"4096; outputs will not be gate-comparable", flush=True)
+
+    store = build_store(args)
+    family = infer_family(args, store)
+    if args.reasoning_effort == "medium" and family not in (None, "SC"):
+        print(f"WARNING: reasoning-effort medium on non-SC shard "
+              f"(family={family}); medium is reserved for SC", flush=True)
+
+    watcher = SpotWatcher(poll_s=args.poll_s)
+    if not args.local and not args.stub:
+        watcher.start()
+
+    def _signal_handler(signum, frame):
+        watcher.trigger({"action": "terminate", "signal": signum,
+                         "time": _now_iso()})
+    signal.signal(signal.SIGTERM, _signal_handler)
+    signal.signal(signal.SIGINT, _signal_handler)
+
+    generator = encoder = None
+    try:
+        if args.mode == "extract":
+            if args.stub:
+                generator = StubGenerator(
+                    group=args.group,
+                    fail_batches=[int(x) for x in
+                                  args.stub_fail_batches.split(",") if x],
+                    fail_records=[x for x in
+                                  args.stub_fail_records.split(",") if x],
+                    fail_all=args.stub_fail_all)
+            else:
+                if not os.path.isdir(args.model_dir):
+                    raise FatalEngineError(
+                        f"model dir {args.model_dir} not found — run setup.sh "
+                        f"(the HF id is not a valid --model-dir)")
+                generator = VLLMGenerator(args.model_dir, args.tp,
+                                          args.max_tokens, args.group,
+                                          args.reasoning_effort)
+        else:
+            encoder = (StubEncoder(batch_size=args.embed_batch) if args.stub
+                       else STEncoder(args.embed_model,
+                                      batch_size=args.embed_batch))
+        runner = ShardRunner(
+            store, args.mode, generator=generator, encoder=encoder,
+            batch_records=args.batch_records, group=args.group,
+            watcher=watcher,
+            stub_interrupt_after_batches=args.stub_interrupt_after_batches,
+            stub_hang_after_batches=args.stub_hang_after_batches,
+            stub_batch_delay_s=args.stub_batch_delay_s)
+        return runner.run()
+    except FatalEngineError as exc:
+        print(f"FATAL: {exc}", file=sys.stderr, flush=True)
+        try:
+            ShardRunner(store, args.mode, watcher=watcher).write_failed(exc)
+        except Exception as marker_exc:
+            print(f"could not write FAILED marker: {marker_exc}",
+                  file=sys.stderr, flush=True)
+        return EXIT_FATAL
+    finally:
+        watcher.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
