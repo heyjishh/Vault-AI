@@ -45,7 +45,6 @@ if [ "$PHASE" = "diag" ]; then
   echo "--- listeners ---"; ss -ltnp 2>/dev/null | grep -E ':3000|:8083|:8081|:7890' || echo "none of 3000/8083/8081/7890 listening"
   echo "--- processes ---"; ps aux | grep -E 'legal-rag|embed|rerank|serene' | grep -v grep | head -12
   echo "--- memory ---"; free -m | head -3
-  echo "--- server.log tail ---"; tail -30 server.log 2>/dev/null || echo "no server.log in cwd"
   echo "--- embed health ---"; curl -s -m 5 http://127.0.0.1:8083/health || echo "embed unreachable"
   echo; echo "--- rerank health ---"; curl -s -m 5 http://127.0.0.1:8081/health || echo "rerank unreachable"
   echo
@@ -74,6 +73,7 @@ try:
 except ImportError:
     print("boto3 unavailable")
 PY
+  echo "--- server.log tail ---"; tail -5 server.log 2>/dev/null | cut -c1-200 || echo "no server.log in cwd"
   exit 0
 fi
 
