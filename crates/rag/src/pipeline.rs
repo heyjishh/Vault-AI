@@ -110,6 +110,14 @@ pub struct DocMeta {
     /// documents prepared under an older prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_version: Option<String>,
+    /// Chunk-first apply marker (chunk/embed-first mode): chunks +
+    /// embeddings are stored and retrievable, but LLM extraction
+    /// (entities/relations/#kw augmentation) has not run yet. A
+    /// later full apply of the same doc_id enriches the document
+    /// and clears this flag. `false` for pilot-ingested and fully
+    /// extracted documents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub llm_pending: bool,
 }
 
 impl DocMeta {
@@ -294,6 +302,15 @@ pub struct PreparedDocument {
     pub model: String,
     /// The prompt version (stored as `DocMeta::prompt_version`).
     pub prompt_version: String,
+    /// Chunk-first apply (chunk/embed-first mode, JISHAN
+    /// 2026-12-03): chunks + embeddings only, LLM extraction still
+    /// pending. A pending document is stored Ready (retrievable
+    /// immediately) with `DocMeta::llm_pending` set; a later
+    /// non-pending apply of the same doc_id enriches it (chunks
+    /// replaced idempotently, graph merged) instead of skipping.
+    /// Pending payloads must carry no graph and no aug chunks —
+    /// those arrive with the LLM stage.
+    pub llm_pending: bool,
     pub chunks: Vec<PreparedChunk>,
     pub entities: Vec<PreparedEntity>,
     pub relations: Vec<PreparedRelation>,
@@ -306,6 +323,9 @@ pub struct PreparedApplyReport {
     /// True when the document was already Ready and nothing was
     /// stored (idempotent re-apply).
     pub skipped: bool,
+    /// True when this apply enriched a chunk-first (llm_pending)
+    /// document: chunks replaced, graph merged, pending cleared.
+    pub enriched: bool,
     /// Vector records stored (parents + children + aux + hyperedge
     /// units); 0 when skipped.
     pub chunks_stored: usize,
@@ -1676,12 +1696,22 @@ impl RagAnything {
     ///
     /// Semantics:
     /// - Validation failures are `BadRequest` and store nothing.
-    /// - A document already Ready is skipped (idempotent re-apply).
+    /// - A document already Ready is skipped (idempotent re-apply),
+    ///   with one exception: a Ready document still marked
+    ///   `llm_pending` (chunk-first apply) is *enriched* by a
+    ///   non-pending apply — the stored chunks are replaced
+    ///   idempotently (frozen chunker: same chunk ids) and the
+    ///   graph merges in, clearing the pending flag. A pending
+    ///   re-apply over a pending or enriched document skips, so a
+    ///   chunk-first replay can never downgrade an enriched doc.
     /// - A partial document (registered/stored but not Ready) is
     ///   removed through the full cascade first, then applied.
     /// - A failure mid-apply removes every trace of the document
     ///   (vectors, graph provenance, citator edges, registry) and
     ///   leaves a Failed status record; the error is `Storage`.
+    ///   For a failed enrich this also removes the previously
+    ///   stored chunk-first state — the document is Failed and
+    ///   retryable (re-apply either form), never half-enriched.
     pub async fn apply_prepared_document(
         &self,
         doc: PreparedDocument,
@@ -1703,15 +1733,30 @@ impl RagAnything {
             rag: self,
             doc_id: doc.doc_id.clone(),
         };
+        let mut enriched = false;
         if self.is_indexed(&doc.doc_id) {
-            info!(doc_id = %doc.doc_id, shard = %doc.shard_id, "phasec document already ready, skipping");
-            return Ok(PreparedApplyReport {
-                doc_id: doc.doc_id.clone(),
-                skipped: true,
-                chunks_stored: 0,
-                entities: 0,
-                relations: 0,
-            });
+            let existing_pending = self
+                .doc_info(&doc.doc_id)
+                .map(|info| info.meta.llm_pending)
+                .unwrap_or(false);
+            if !(existing_pending && !doc.llm_pending) {
+                info!(doc_id = %doc.doc_id, shard = %doc.shard_id, "phasec document already ready, skipping");
+                return Ok(PreparedApplyReport {
+                    doc_id: doc.doc_id.clone(),
+                    skipped: true,
+                    enriched: false,
+                    chunks_stored: 0,
+                    entities: 0,
+                    relations: 0,
+                });
+            }
+            // Chunk-first document meeting its LLM extraction:
+            // fall through to the cascade-replace below. The
+            // frozen chunker guarantees the incoming chunk ids are
+            // the stored ones, so replacement is idempotent and
+            // the graph provenance joins by chunk id.
+            enriched = true;
+            info!(doc_id = %doc.doc_id, shard = %doc.shard_id, "phasec enriching llm_pending document");
         }
         // Partial state from an earlier interrupted apply/ingest:
         // remove it through the cascade before applying, so no
@@ -1719,7 +1764,10 @@ impl RagAnything {
         self.cleanup_existing_document(&doc.doc_id).await?;
         let parent_ordinals = plan.parent_ordinals.clone();
         match self.apply_prepared_inner(&doc, plan).await {
-            Ok(report) => Ok(report),
+            Ok(mut report) => {
+                report.enriched = enriched;
+                Ok(report)
+            }
             Err(e) => {
                 // No partial state may remain: remove vectors,
                 // graph provenance, citator edges and the registry
@@ -1779,6 +1827,32 @@ impl RagAnything {
         }
         if doc.chunks.is_empty() {
             return Err(bad("chunks must not be empty".to_string()));
+        }
+        // Chunk-first contract: a pending payload is chunks +
+        // embeddings only. Graph, aug chunks and keyword stamps
+        // are LLM-stage products; accepting them here would store
+        // extraction output under a pending flag that a later
+        // enrich would silently replace.
+        if doc.llm_pending {
+            if !doc.entities.is_empty() || !doc.relations.is_empty() {
+                return Err(bad(
+                    "llm_pending payload must carry no entities/relations".to_string(),
+                ));
+            }
+            if doc.chunks.iter().any(|c| c.pc == "aug") {
+                return Err(bad(
+                    "llm_pending payload must carry no aug chunks".to_string(),
+                ));
+            }
+            if doc
+                .chunks
+                .iter()
+                .any(|c| c.aug_keywords.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false))
+            {
+                return Err(bad(
+                    "llm_pending payload must carry no aug_keywords".to_string(),
+                ));
+            }
         }
         // Embeddings must fit the configured store dimension (the
         // same dims the pilot embedder produces). A dims of 0 means
@@ -2074,6 +2148,7 @@ impl RagAnything {
             ingest_shard: Some(doc.shard_id.clone()),
             extraction_model: Some(doc.model.clone()),
             prompt_version: Some(doc.prompt_version.clone()),
+            llm_pending: doc.llm_pending,
             ..Default::default()
         };
         if inferred_meta.forum != citator_v2::Forum::Unknown {
@@ -2262,6 +2337,7 @@ impl RagAnything {
         Ok(PreparedApplyReport {
             doc_id: doc.doc_id.clone(),
             skipped: false,
+            enriched: false,
             chunks_stored,
             entities,
             relations,
@@ -3353,6 +3429,7 @@ mod tests {
             route: "spot-vllm".to_string(),
             model: "gpt-oss-120b".to_string(),
             prompt_version: "v3".to_string(),
+            llm_pending: false,
             chunks: vec![p0, c0, c1, q0, kw, p1],
             entities: vec![
                 PreparedEntity {
@@ -3524,6 +3601,87 @@ mod tests {
         let info = rag.doc_info("doc-0123456789ab").unwrap();
         assert_eq!(info.chunk_ids, vec!["v2-p0".to_string(), "v2-p1".to_string()]);
         assert!(rag.is_indexed("doc-0123456789ab"));
+    }
+
+    /// Chunk-first form of phasec_doc(): same parents/children,
+    /// no aug chunks, no graph, llm_pending set.
+    fn phasec_doc_chunk_first() -> PreparedDocument {
+        let mut doc = phasec_doc();
+        doc.route = "chunk-first".to_string();
+        doc.model = "BAAI/bge-m3".to_string();
+        doc.prompt_version = "chunker-v1-1200x200".to_string();
+        doc.llm_pending = true;
+        doc.chunks.retain(|c| c.pc != "aug");
+        for chunk in &mut doc.chunks {
+            chunk.aug_keywords = None;
+        }
+        doc.entities.clear();
+        doc.relations.clear();
+        doc
+    }
+
+    #[tokio::test]
+    async fn phasec_chunk_first_then_enrich() {
+        let rag = rag();
+        // Chunk-first apply: chunks stored, no graph, pending set.
+        let report = rag
+            .apply_prepared_document(phasec_doc_chunk_first())
+            .await
+            .unwrap();
+        assert!(!report.skipped && !report.enriched);
+        assert_eq!(report.chunks_stored, 4, "2 parents + 2 children");
+        assert_eq!(report.entities, 0);
+        assert!(rag.is_indexed("doc-0123456789ab"));
+        let info = rag.doc_info("doc-0123456789ab").unwrap();
+        assert!(info.meta.llm_pending);
+        assert_eq!(info.meta.extraction_model.as_deref(), Some("BAAI/bge-m3"));
+        let (_e, store, graph, _l) = rag.backends();
+        assert_eq!(store.len().await, 4);
+        assert_eq!(graph.entity_count().await, 0);
+
+        // Pending re-apply skips.
+        let report = rag
+            .apply_prepared_document(phasec_doc_chunk_first())
+            .await
+            .unwrap();
+        assert!(report.skipped && !report.enriched);
+
+        // Full apply enriches: aug chunks + graph land, pending clears.
+        let report = rag.apply_prepared_document(phasec_doc()).await.unwrap();
+        assert!(!report.skipped && report.enriched);
+        assert_eq!(report.chunks_stored, 6);
+        assert_eq!(report.entities, 2);
+        assert_eq!(report.relations, 1);
+        assert_eq!(store.len().await, 6, "replaced, not duplicated");
+        assert_eq!(graph.entity_count().await, 2);
+        let info = rag.doc_info("doc-0123456789ab").unwrap();
+        assert!(!info.meta.llm_pending);
+        assert_eq!(info.meta.extraction_model.as_deref(), Some("gpt-oss-120b"));
+
+        // Either form re-applied now skips (no downgrade path).
+        let report = rag.apply_prepared_document(phasec_doc()).await.unwrap();
+        assert!(report.skipped && !report.enriched);
+        let report = rag
+            .apply_prepared_document(phasec_doc_chunk_first())
+            .await
+            .unwrap();
+        assert!(report.skipped && !report.enriched);
+        assert_eq!(graph.entity_count().await, 2, "graph survives replay");
+    }
+
+    #[tokio::test]
+    async fn phasec_pending_payload_with_graph_is_rejected() {
+        let rag = rag();
+        let mut doc = phasec_doc_chunk_first();
+        doc.entities = phasec_doc().entities;
+        let err = rag.apply_prepared_document(doc).await.unwrap_err();
+        assert!(err.to_string().contains("llm_pending"), "{err}");
+        let mut doc = phasec_doc_chunk_first();
+        doc.chunks = phasec_doc().chunks; // carries aug chunks + keywords
+        let err = rag.apply_prepared_document(doc).await.unwrap_err();
+        assert!(err.to_string().contains("llm_pending"), "{err}");
+        let (_e, store, _g, _l) = rag.backends();
+        assert_eq!(store.len().await, 0);
     }
 
     #[tokio::test]

@@ -39,6 +39,12 @@ pub struct ApplyDocRequest {
     pub route: String,
     pub model: String,
     pub prompt_version: String,
+    /// Chunk-first apply: chunks + embeddings only, LLM extraction
+    /// pending. Stored Ready + retrievable; a later non-pending
+    /// apply of the same doc_id enriches it (see
+    /// `apply_prepared_document`). Absent = false (full apply).
+    #[serde(default)]
+    pub llm_pending: bool,
     pub chunks: Vec<ApplyChunk>,
     #[serde(default)]
     pub entities: Vec<ApplyEntity>,
@@ -84,6 +90,9 @@ pub struct ApplyRelation {
 pub struct ApplyDocResponse {
     pub doc_id: String,
     pub skipped: bool,
+    /// True when this apply enriched a chunk-first (llm_pending)
+    /// document instead of skipping it.
+    pub enriched: bool,
     pub chunks_stored: usize,
     pub entities: usize,
     pub relations: usize,
@@ -134,6 +143,7 @@ fn to_prepared(body: ApplyDocRequest) -> PreparedDocument {
         route: body.route,
         model: body.model,
         prompt_version: body.prompt_version,
+        llm_pending: body.llm_pending,
         chunks: body
             .chunks
             .into_iter()
@@ -198,6 +208,7 @@ pub async fn apply_doc(
         Ok(report) => Json(ApplyDocResponse {
             doc_id: report.doc_id,
             skipped: report.skipped,
+            enriched: report.enriched,
             chunks_stored: report.chunks_stored,
             entities: report.entities,
             relations: report.relations,
@@ -540,5 +551,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    fn chunk_first_body() -> serde_json::Value {
+        // Same chunks as apply_body(), no graph: the chunk/embed-
+        // first form of the same document.
+        let mut body = apply_body();
+        body["route"] = serde_json::json!("chunk-first");
+        body["model"] = serde_json::json!("BAAI/bge-m3");
+        body["prompt_version"] = serde_json::json!("chunker-v1-1200x200");
+        body["llm_pending"] = serde_json::json!(true);
+        body["entities"] = serde_json::json!([]);
+        body["relations"] = serde_json::json!([]);
+        body
+    }
+
+    /// Chunk-first lifecycle: pending apply stores + marks pending;
+    /// pending re-apply skips; the full apply enriches (graph lands,
+    /// chunks replaced, enriched=true); further applies of either
+    /// form skip — a chunk-first replay never downgrades.
+    #[tokio::test]
+    async fn chunk_first_then_enrich() {
+        let (state, token) = test_state(true);
+        let base = serve(state).await;
+        let client = reqwest::Client::new();
+        let post = |body: serde_json::Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let token = token.clone();
+            async move {
+                let resp = client
+                    .post(format!("{base}/api/v1/admin/phasec/apply-doc"))
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let v: serde_json::Value = resp.json().await.unwrap();
+                (status, v)
+            }
+        };
+
+        // 1. Chunk-first apply: stored, not enriched, no graph.
+        let (status, v) = post(chunk_first_body()).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{v}");
+        assert_eq!(v["skipped"], false);
+        assert_eq!(v["enriched"], false);
+        assert_eq!(v["chunks_stored"], 2);
+        assert_eq!(v["entities"], 0);
+        assert_eq!(v["relations"], 0);
+
+        // 2. Pending re-apply: idempotent skip.
+        let (_, v) = post(chunk_first_body()).await;
+        assert_eq!(v["skipped"], true);
+        assert_eq!(v["enriched"], false);
+
+        // 3. Full apply enriches: graph lands on the same chunks.
+        let (status, v) = post(apply_body()).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{v}");
+        assert_eq!(v["skipped"], false);
+        assert_eq!(v["enriched"], true);
+        assert_eq!(v["chunks_stored"], 2);
+        assert_eq!(v["entities"], 1);
+        assert_eq!(v["relations"], 1);
+
+        // 4. Full re-apply skips; chunk-first replay cannot downgrade.
+        let (_, v) = post(apply_body()).await;
+        assert_eq!(v["skipped"], true);
+        let (_, v) = post(chunk_first_body()).await;
+        assert_eq!(v["skipped"], true);
+        assert_eq!(v["enriched"], false);
+
+        // 5. A pending payload carrying graph is a 400.
+        let mut bad = chunk_first_body();
+        bad["doc_id"] = serde_json::json!("doc-eeeeeeeeeeee");
+        bad["entities"] = serde_json::json!([{"name": "X", "kind": "party", "chunk_ids": ["p0"]}]);
+        let (status, _) = post(bad).await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
     }
 }

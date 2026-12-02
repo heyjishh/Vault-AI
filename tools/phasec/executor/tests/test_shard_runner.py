@@ -265,6 +265,108 @@ class TestEmbedRun(RunnerTestBase):
         b = sr.StubEncoder().encode(["hello"])[0]
         self.assertEqual(a, b)
 
+    def test_embed_done_carries_wiring_pins(self):
+        self.write_texts(2, aux=0)
+        self.assertEqual(self.make_embed_runner().run(), sr.EXIT_DONE)
+        done = sr.read_json(self.store, "DONE.json")
+        self.assertEqual(done["embed_model"], "BAAI/bge-m3")
+        self.assertEqual(done["embed_revision"], sr.EMBED_REVISION)
+        self.assertEqual(done["embed_max_length"], 1024)
+        self.assertEqual(done["pack_max_texts"], 256)
+        self.assertEqual(done["pack_max_chars"], 262_144)
+
+
+class TestMakePacks(unittest.TestCase):
+    """Pack-budget batching must mirror the prod sidecar exactly:
+    length-sorted groups, <=256 texts and <=262,144 chars per pack,
+    every index covered exactly once."""
+
+    def test_budgets_and_coverage(self):
+        texts = ["x" * n for n in (10, 5000, 100, 200_000, 50, 70_000)]
+        packs = sr.make_packs(texts)
+        flat = [i for pack in packs for i in pack]
+        self.assertEqual(sorted(flat), list(range(len(texts))))
+        for pack in packs:
+            self.assertLessEqual(len(pack), sr.PACK_MAX_TEXTS)
+            total = sum(len(texts[i]) for i in pack)
+            # A lone oversize text may exceed the char budget; a
+            # multi-text pack never does.
+            if len(pack) > 1:
+                self.assertLessEqual(total, sr.PACK_MAX_CHARS)
+
+    def test_length_sorted(self):
+        texts = ["aaa", "b", "ccccc", "dd"]
+        packs = sr.make_packs(texts)
+        self.assertEqual(packs, [[1, 3, 0, 2]])  # 1,2,3,5 chars
+
+    def test_text_ceiling_splits(self):
+        texts = ["x"] * 600
+        packs = sr.make_packs(texts)
+        self.assertEqual([len(p) for p in packs], [256, 256, 88])
+
+    def test_char_budget_splits(self):
+        texts = ["x" * 100_000] * 5
+        packs = sr.make_packs(texts)
+        self.assertEqual([len(p) for p in packs], [2, 2, 1])
+
+    def test_empty(self):
+        self.assertEqual(sr.make_packs([]), [])
+
+
+class TestSTEncoderPinning(unittest.TestCase):
+    """STEncoder must construct SentenceTransformer with the pinned
+    revision + fp16 and cap max_seq_length at 1024, and encode via
+    pack-budget forwards restoring input order."""
+
+    def _fake_st_module(self, calls):
+        import types
+
+        class FakeModel:
+            def __init__(self, name, revision=None, model_kwargs=None):
+                calls["name"] = name
+                calls["revision"] = revision
+                calls["model_kwargs"] = model_kwargs
+                self.max_seq_length = 8192  # model default; encoder caps it
+
+            def get_sentence_embedding_dimension(self):
+                return 1024
+
+            def encode(self, texts, normalize_embeddings=False,
+                       batch_size=None, show_progress_bar=True):
+                calls.setdefault("forwards", []).append(
+                    (list(texts), normalize_embeddings, batch_size))
+                # Vector = [len(text)] * 1024 marker for order checks.
+                return [[float(len(t))] * 1024 for t in texts]
+
+        mod = types.ModuleType("sentence_transformers")
+        mod.SentenceTransformer = FakeModel
+        return mod
+
+    def test_pinned_construction_and_pack_encode(self):
+        import sys
+        from unittest import mock
+
+        calls = {}
+        with mock.patch.dict(sys.modules,
+                             {"sentence_transformers":
+                              self._fake_st_module(calls)}):
+            enc = sr.STEncoder()
+        self.assertEqual(calls["name"], "BAAI/bge-m3")
+        self.assertEqual(calls["revision"],
+                         "5617a9f61b028005a4858fdac845db406aefb181")
+        self.assertEqual(calls["model_kwargs"], {"torch_dtype": "float16"})
+        self.assertEqual(enc.model.max_seq_length, 1024)
+        texts = ["aaaa", "b", "ccc"]
+        vecs = enc.encode(texts)
+        # Order restored: vec[i][0] == len(texts[i]).
+        self.assertEqual([v[0] for v in vecs], [4.0, 1.0, 3.0])
+        # One pack, length-sorted forward, normalized, batch=len(pack).
+        self.assertEqual(len(calls["forwards"]), 1)
+        fwd_texts, normalized, batch_size = calls["forwards"][0]
+        self.assertEqual(fwd_texts, ["b", "ccc", "aaaa"])
+        self.assertTrue(normalized)
+        self.assertEqual(batch_size, 3)
+
 
 class FakeIMDSResponse:
     def __init__(self, status, body=b""):
