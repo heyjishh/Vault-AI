@@ -80,14 +80,14 @@ impl Family {
         }
     }
 
-    /// Per-family share of the $6,700 inference cap (plan §3).
+    /// Per-family share of the $9,000 inference cap (plan §3).
     /// A family breaching its envelope pauses the programme.
     pub fn envelope_usd(&self) -> f64 {
         match self {
-            Family::SC => 75.0,
-            Family::Acts => 303.0,
-            Family::Trib => 1480.0,
-            Family::HC => 4844.0,
+            Family::SC => 99.0,
+            Family::Acts => 405.0,
+            Family::Trib => 1989.0,
+            Family::HC => 6507.0,
         }
     }
 
@@ -156,9 +156,9 @@ impl fmt::Display for Family {
 // ---------------------------------------------------------------------------
 
 /// Hard inference-compute cap (plan §8).
-pub const INFERENCE_CAP_USD: f64 = 6700.0;
+pub const INFERENCE_CAP_USD: f64 = 9000.0;
 /// Hard all-in programme cap: inference + OCR + embed + buffer.
-pub const ALL_IN_CAP_USD: f64 = 8500.0;
+pub const ALL_IN_CAP_USD: f64 = 10800.0;
 /// Runner stops launching new shards at this fraction of the
 /// inference cap (plan §8: 90%).
 pub const HALT_FRACTION: f64 = 0.90;
@@ -794,10 +794,10 @@ mod tests {
         assert_eq!(Family::Acts.bucket(), "lexagent-acts");
         assert_eq!(Family::Trib.bucket(), "indian-tribunal-judgments-lex-149");
         assert_eq!(Family::HC.bucket(), "indian-high-court-judgments-lex-149");
-        assert_eq!(Family::SC.envelope_usd(), 75.0);
-        assert_eq!(Family::Acts.envelope_usd(), 303.0);
-        assert_eq!(Family::Trib.envelope_usd(), 1480.0);
-        assert_eq!(Family::HC.envelope_usd(), 4844.0);
+        assert_eq!(Family::SC.envelope_usd(), 99.0);
+        assert_eq!(Family::Acts.envelope_usd(), 405.0);
+        assert_eq!(Family::Trib.envelope_usd(), 1989.0);
+        assert_eq!(Family::HC.envelope_usd(), 6507.0);
         assert_eq!(Family::HC.corpus_chunks(), 124_117_990.0);
         assert_eq!(Family::from_name("Tribunals"), Some(Family::Trib));
         assert_eq!(Family::from_name("hc"), Some(Family::HC));

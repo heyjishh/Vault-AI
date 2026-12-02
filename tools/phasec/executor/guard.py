@@ -43,8 +43,8 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-INFERENCE_CAP = 6700.0
-ALL_IN_CAP = 8500.0
+INFERENCE_CAP = 9000.0
+ALL_IN_CAP = 10800.0
 HALT_AT = 0.90
 MAX_CONCURRENCY = 8
 
@@ -56,11 +56,11 @@ PRICE_CEILINGS = {  # $/h, launch only at/below
     "p5.48xlarge": 22.00,
 }
 
-FAMILY_ENVELOPES = {  # measured chunk shares of the $6,700 inference cap
-    "SC": 75.0,
-    "Acts": 303.0,
-    "Trib": 1480.0,
-    "HC": 4844.0,
+FAMILY_ENVELOPES = {  # measured record shares of the $9,000 inference cap
+    "SC": 99.0,
+    "Acts": 405.0,
+    "Trib": 1989.0,
+    "HC": 6507.0,
 }
 
 # Accepted spellings -> canonical envelope key. The S3 layout and the

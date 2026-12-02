@@ -141,7 +141,7 @@ class TestGuardModes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             led = self._ledger(tmp)
             guard.record_spend(led, "HC", "HC-00001", "shard_complete",
-                               "i-1", "g5.12xlarge", "ap-south-1a", 4000.0, 2.0,
+                               "i-1", "g5.12xlarge", "ap-south-1a", 5000.0, 2.0,
                                mode="ocr")
             decision, reason = guard.may_launch(led, "g5.12xlarge", 2.03,
                                                 "SC", 0)

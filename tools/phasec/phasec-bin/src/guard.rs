@@ -491,20 +491,20 @@ mod tests {
 
     #[test]
     fn ninety_percent_halt() {
-        // HC 4800 + Trib 1400 = 6200 >= 6030 (90% of 6700): even an
+        // HC 6500 + Trib 1700 = 8200 >= 8100 (90% of 9000): even an
         // untouched family (SC) halts on the cumulative line.
         let ledger = vec![
-            row("HC", "shard_complete", 4800.0, 0),
-            row("Trib", "shard_complete", 1400.0, 0),
+            row("HC", "shard_complete", 6500.0, 0),
+            row("Trib", "shard_complete", 1700.0, 0),
         ];
         assert!(matches!(
             may_launch_shard("g5.12xlarge", 2.03, Family::SC, 0, &ledger),
             LaunchDecision::Halt(_)
         ));
-        // Just under the line: 6000 < 6030 -> Allow.
+        // Just under the line: 8000 < 8100 -> Allow.
         let ledger = vec![
-            row("HC", "shard_complete", 4700.0, 0),
-            row("Trib", "shard_complete", 1300.0, 0),
+            row("HC", "shard_complete", 6400.0, 0),
+            row("Trib", "shard_complete", 1600.0, 0),
         ];
         assert_eq!(
             may_launch_shard("g5.12xlarge", 2.03, Family::SC, 0, &ledger),
@@ -514,9 +514,9 @@ mod tests {
 
     #[test]
     fn envelope_halt() {
-        // HC at its envelope (4844) halts HC while the cumulative
-        // line (6030) is not yet reached.
-        let ledger = vec![row("HC", "shard_complete", 4844.0, 0)];
+        // HC at its envelope (6507) halts HC while the cumulative
+        // line (8100) is not yet reached.
+        let ledger = vec![row("HC", "shard_complete", 6507.0, 0)];
         assert!(matches!(
             may_launch_shard("g5.12xlarge", 2.03, Family::HC, 0, &ledger),
             LaunchDecision::Halt(_)
@@ -590,8 +590,8 @@ mod tests {
     #[test]
     fn burn_down_reports_halt_and_families() {
         let ledger = vec![
-            row("HC", "shard_complete", 4800.0, 1_000_000),
-            row("Trib", "shard_complete", 1400.0, 500_000),
+            row("HC", "shard_complete", 6500.0, 1_000_000),
+            row("Trib", "shard_complete", 1700.0, 500_000),
         ];
         let mut m = ShardManifest::new(
             "HC-00001",

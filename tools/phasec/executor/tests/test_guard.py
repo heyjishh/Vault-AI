@@ -62,7 +62,7 @@ class TestMayLaunch(GuardTestBase):
         self.assertEqual(decision, guard.LAUNCH)
 
     def test_family_envelope_halt(self):
-        self.seed_spend("HC", 4844.0)
+        self.seed_spend("HC", 6507.0)
         decision, reason = guard.may_launch(
             self.ledger, "g5.12xlarge", 2.00, "HC", 0)
         self.assertEqual(decision, guard.HALT)
@@ -74,9 +74,9 @@ class TestMayLaunch(GuardTestBase):
 
     def test_envelope_values_match_spec(self):
         self.assertEqual(guard.FAMILY_ENVELOPES,
-                         {"SC": 75.0, "Acts": 303.0, "Trib": 1480.0,
-                          "HC": 4844.0})
-        self.assertEqual(sum(guard.FAMILY_ENVELOPES.values()), 6702.0)
+                         {"SC": 99.0, "Acts": 405.0, "Trib": 1989.0,
+                          "HC": 6507.0})
+        self.assertEqual(sum(guard.FAMILY_ENVELOPES.values()), 9000.0)
 
     def test_concurrency_pause(self):
         decision, reason = guard.may_launch(
@@ -165,8 +165,8 @@ class TestSpendMath(GuardTestBase):
     def test_report_mentions_caps(self):
         self.seed_spend("SC", 10.0)
         text = guard.report(self.ledger)
-        self.assertIn("$6,700", text)
-        self.assertIn("$8,500", text)
+        self.assertIn("$9,000", text)
+        self.assertIn("$10,800", text)
         self.assertIn("SC:", text)
 
 

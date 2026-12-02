@@ -203,7 +203,7 @@ class TestRefusals(LocalOrchTestBase):
         ledger.append({"ts": "t", "family": "HC", "shard_id": "seed",
                        "event": "shard_complete", "instance_id": "i",
                        "itype": "g5.12xlarge", "az": "a", "hours": 1,
-                       "price": 6030.0, "cost_usd": 6030.0,
+                       "price": 8100.0, "cost_usd": 8100.0,
                        "records_done": 0})
         shards = orch.discover_shards(cfg, shard_ids=["shard-0001"])
         result = o.run_shard(shards[0])

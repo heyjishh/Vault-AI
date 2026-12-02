@@ -581,12 +581,12 @@ pub async fn run_dry_run(store: &dyn PhasecStore, cfg: &DryRunConfig) -> Result<
     let ledger89 = vec![LedgerRow {
         ts: "dry-run".into(), family: "HC".into(), shard_id: "HC-00001".into(),
         event: "shard_complete".into(), mode: "extract".into(), instance_id: None, itype: None, az: None,
-        hours: 0.0, price: 0.0, cost_usd: 0.895 * 6700.0, records_done: 0,
+        hours: 0.0, price: 0.0, cost_usd: 0.895 * 9000.0, records_done: 0,
     }];
     let d89 = may_launch_shard("g5.12xlarge", cfg.price, Family::SC, 0, &ledger89);
     check!(d89.is_allow(), "shard launch Allow at 89.5% of cap");
     let mut ledger90 = ledger89.clone();
-    ledger90.push(LedgerRow { cost_usd: 0.02 * 6700.0, ..ledger89[0].clone() });
+    ledger90.push(LedgerRow { cost_usd: 0.02 * 9000.0, ..ledger89[0].clone() });
     let d90 = may_launch_shard("g5.12xlarge", cfg.price, Family::SC, 0, &ledger90);
     check!(matches!(d90, LaunchDecision::Halt(_)), "shard launch Halt at ≥90% of cap");
 
