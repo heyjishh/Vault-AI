@@ -368,7 +368,39 @@ class OnnxEncoder:
 
         print(f"loading ONNX session ({backend}): {graph} ...", flush=True)
         t0 = time.time()
-        self.session = ort.InferenceSession(graph, opts, providers=providers)
+        try:
+            self.session = ort.InferenceSession(graph, opts, providers=providers)
+        except Exception as e:
+            if backend != "onnx-trt":
+                raise
+            # Bench run 6: engine creation died in tactic cost
+            # computation (computeCosts at LayerNorm) while the GPU
+            # was saturated by co-tenant work. Retry once with a
+            # reduced build envelope (smaller profile, builder
+            # level 2, half workspace): shapes outside the profile
+            # get a second cached engine on first sight, so the
+            # smaller envelope still serves every pack.
+            print(
+                f"TRT engine build failed ({e}); retrying with "
+                "reduced envelope (profile max 128x512, builder "
+                "level 2)",
+                flush=True,
+            )
+            trt_opts = dict(providers[0][1])
+            trt_opts["trt_builder_optimization_level"] = 2
+            trt_opts["trt_profile_max_shapes"] = (
+                "input_ids:128x512,attention_mask:128x512"
+            )
+            trt_opts["trt_max_workspace_size"] = max(
+                256 * 1024 * 1024, TRT_WORKSPACE_BYTES // 2
+            )
+            providers = [
+                ("TensorrtExecutionProvider", trt_opts),
+                "CUDAExecutionProvider",
+                "CPUExecutionProvider",
+            ]
+            self.session = ort.InferenceSession(graph, opts, providers=providers)
+            print("TRT session created with reduced envelope", flush=True)
         active = self.session.get_providers()
         print(f"ONNX session ready in {time.time() - t0:.1f}s, providers={active}", flush=True)
         if backend == "onnx-trt" and active[0] != "TensorrtExecutionProvider":
