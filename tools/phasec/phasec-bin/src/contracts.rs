@@ -1,0 +1,878 @@
+//! Shared Phase C contracts: the on-store JSON/JSONL shapes every
+//! stage agrees on, plus the measured corpus/cost constants from
+//! the approved plan (`~/workspace/your_files/batch-inference-10k-plan.md`
+//! §3 measured numbers, §8 caps, Appendix A prompt).
+//!
+//! Piece A owns this file. Piece B's additive row types
+//! (`ChildLite`, `DedupeRow`, `OcrQueueRow`, `FailedRow`,
+//! `AppliedRow`, `ExtractOutput`) and a few additive fields on the
+//! shared structs (`Record::shard_id`, `ChunkLite::stripped_reason`,
+//! `ChunkSet::family/children/stripped_ids`, `Scope::bucket`,
+//! `ShardManifest::scope/counts/cost_usd/model/prompt_version`)
+//! are retained with serde defaults so both pieces compile against
+//! one contract; integration may prune them once the pipeline is
+//! unified.
+//!
+//! Store layout (keys relative to the PhasecStore root):
+//!   _bootstrap/jv-phasec/ledger.jsonl            LedgerRow (JSONL)
+//!   _bootstrap/jv-phasec/{family}/plan.json      Vec<ShardPlan>
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/manifest.json
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/chunks.jsonl        ChunkSet per doc
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/records.jsonl       canonical Records only
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/dedupe.jsonl        DedupeRow (dup -> canonical)
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/ocr_queue.jsonl     OcrQueueRow
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/texts.jsonl         TextRow (parent + child)
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/outputs.jsonl       ExtractOutput (extract stage)
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/outputs/part-*.jsonl
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/fallback_records.jsonl
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/fallback_outputs.jsonl (+ part files)
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/embeddings.jsonl    EmbeddingRow
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/aux_texts.jsonl     TextRow (#kw, apply stage)
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/aux_embeddings.jsonl
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/payloads.jsonl      file-mode apply output
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/applied_docs.jsonl  AppliedRow
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/failed.jsonl        FailedRow
+//!   _bootstrap/jv-phasec/{family}/{shard_id}/apply_report.json
+//!
+//! Shard ids minted by the planner are `"{family}-{seq:05}"`
+//! (e.g. `SC-00001`), so [`shard_key`] can derive the family
+//! segment from the id. Ids that do not parse as a family fall
+//! back to the legacy `shards/{shard_id}/` prefix (piece-B test
+//! shards); production ids always parse.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Families + measured corpus shape (plan §1/§3)
+// ---------------------------------------------------------------------------
+
+/// Corpus family. Sequence order for Phase C execution is
+/// SC -> Acts -> Trib -> HC (plan §9); [`Family::all`] returns
+/// that order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Family {
+    SC,
+    Acts,
+    Trib,
+    HC,
+}
+
+impl Family {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Family::SC => "SC",
+            Family::Acts => "Acts",
+            Family::Trib => "Trib",
+            Family::HC => "HC",
+        }
+    }
+
+    /// Source bucket holding the family's corpus objects.
+    pub fn bucket(&self) -> &'static str {
+        match self {
+            Family::SC => "supreme-court-order-lex",
+            Family::Acts => "lexagent-acts",
+            Family::Trib => "indian-tribunal-judgments-lex-149",
+            Family::HC => "indian-high-court-judgments-lex-149",
+        }
+    }
+
+    /// Per-family share of the $6,700 inference cap (plan §3).
+    /// A family breaching its envelope pauses the programme.
+    pub fn envelope_usd(&self) -> f64 {
+        match self {
+            Family::SC => 75.0,
+            Family::Acts => 303.0,
+            Family::Trib => 1480.0,
+            Family::HC => 4844.0,
+        }
+    }
+
+    /// Measured corpus chunks (pilot chunks/doc x corpus docs).
+    pub fn corpus_chunks(&self) -> f64 {
+        match self {
+            Family::SC => 1_921_832.0,
+            Family::Acts => 7_750_751.0,
+            Family::Trib => 38_693_279.0,
+            Family::HC => 124_117_990.0,
+        }
+    }
+
+    /// Measured chunks per document (pilot, 2026-12-02).
+    pub fn chunks_per_doc(&self) -> f64 {
+        match self {
+            Family::SC => 44.0,
+            Family::Acts => 26.9,
+            Family::Trib => 12.3,
+            Family::HC => 6.4,
+        }
+    }
+
+    /// Measured corpus documents (corpus_chunks / chunks_per_doc).
+    pub fn corpus_docs(&self) -> f64 {
+        self.corpus_chunks() / self.chunks_per_doc()
+    }
+
+    /// Share of chunk groups routed away from the LLM by the regex
+    /// pre-filter (pure boilerplate/structural groups), measured
+    /// per family in Phase B.
+    pub fn routing_rate(&self) -> f64 {
+        match self {
+            Family::Trib => 0.0163,
+            Family::HC => 0.00132,
+            Family::SC | Family::Acts => 0.0,
+        }
+    }
+
+    /// Execution sequence: SC -> Acts -> Trib -> HC.
+    pub fn all() -> [Family; 4] {
+        [Family::SC, Family::Acts, Family::Trib, Family::HC]
+    }
+
+    /// Parse a family name ("SC" | "Acts" | "Trib" | "HC";
+    /// "Tribunals" accepted as an alias, case-insensitive).
+    pub fn from_name(s: &str) -> Option<Family> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sc" => Some(Family::SC),
+            "acts" => Some(Family::Acts),
+            "trib" | "tribunals" => Some(Family::Trib),
+            "hc" => Some(Family::HC),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Family {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Caps + measured cost-model constants (plan §3/§8)
+// ---------------------------------------------------------------------------
+
+/// Hard inference-compute cap (plan §8).
+pub const INFERENCE_CAP_USD: f64 = 6700.0;
+/// Hard all-in programme cap: inference + OCR + embed + buffer.
+pub const ALL_IN_CAP_USD: f64 = 8500.0;
+/// Runner stops launching new shards at this fraction of the
+/// inference cap (plan §8: 90%).
+pub const HALT_FRACTION: f64 = 0.90;
+/// Fixed max concurrent Spot instances (plan §8).
+pub const MAX_CONCURRENCY: usize = 8;
+/// Measured boilerplate-strip rate (Phase B: ~0.15% pooled).
+pub const STRIP_RATE: f64 = 0.001519;
+/// Measured exact-duplicate rate (Phase B: ~1.24%).
+pub const DEDUPE_RATE: f64 = 0.012424;
+/// Chunks per merged record (Appendix A design).
+pub const GROUP_DEFAULT: usize = 5;
+/// Extraction max_tokens (zero truncation required at this cap).
+pub const MAX_TOKENS: u32 = 4096;
+/// Production prompt identifier (Appendix A, verbatim).
+pub const PROMPT_VERSION: &str = "appendix-a-v1";
+/// Token-model throughput for cost projection (Spot vLLM planning
+/// rates; G8 measures realized tok/s).
+pub const PREFILL_TOK_S: f64 = 35000.0;
+pub const DECODE_TOK_S: f64 = 7000.0;
+/// Non-inference all-in lines (plan §3 measured): OCR $915,
+/// Spot embed $116, buffer $786.
+pub const OCR_USD: f64 = 915.0;
+pub const EMBED_USD: f64 = 116.0;
+pub const BUFFER_USD: f64 = 786.0;
+/// Default Spot instance type for launch checks (CLI default price
+/// $2.03/h is this type's planning price).
+pub const DEFAULT_ITYPE: &str = "g5.12xlarge";
+
+/// Spot price ceiling ($/h) per instance type: shards launch only
+/// at or below the ceiling; above it the fleet pauses (plan §8).
+pub fn price_ceiling(itype: &str) -> Option<f64> {
+    match itype {
+        "g5.12xlarge" => Some(2.50),
+        "g6e.12xlarge" => Some(5.00),
+        "g6e.24xlarge" => Some(7.00),
+        "g5.24xlarge" => Some(4.00),
+        "p5.48xlarge" => Some(22.00),
+        _ => None,
+    }
+}
+
+/// Production system prompt — Appendix A, verbatim (JISHAN's
+/// design; identical to gates-bin MERGED_SYSTEM).
+pub const MERGED_SYSTEM: &str = r#"You are an expert Indian legal knowledge-graph and search-augmentation extractor.
+You will receive up to 5 sequential chunks (`c1` to `c5`) from a single legal document.
+
+TASK:
+For EACH chunk independently, extract:
+1. `e`: Legal entities (Parties, Judges, Courts, Statutes, Sections, Articles, Precedents, Legal Doctrines).
+2. `r`: Directed legal relationships `[subject, predicate, object]` grounded strictly in that chunk (e.g., `CITES`, `OVERRULES`, `INTERPRETS`, `APPLIES_SECTION`, `HELD_AGAINST`, `AMENDS`).
+3. `kw`: 5–8 high-signal search keywords/phrases (`#kw`) capturing legal issues, statutory provisions, and ratio decidendi for hybrid retrieval.
+
+STRICT RULES:
+- Use surrounding chunks (`c1`–`c5`) ONLY to resolve pronouns/abbreviations (e.g., "the Appellant", "the said Act"), but attribute every entity, relation, and `#kw` strictly to the `id` where it appears.
+- Return ONLY valid JSON matching the exact schema below. No markdown, no explanations.
+- Omit empty arrays (`e`, `r`, `kw`) if a chunk has no substantive legal content.
+- Keep reasoning brief and direct; do not restate chunk text in reasoning.
+
+OUTPUT JSON SCHEMA:
+{"items":[{"id":"c1","e":[["Name","TYPE"]],"r":[["Subj","PRED","Obj"]],"kw":["term1","term2"]}]}"#;
+
+/// FNV-1a 64-bit hash (same constants as gates-bin `fnv`); used
+/// for deterministic ordering/sampling, never for identity.
+pub fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Current UTC time as RFC 3339 (seconds precision, `Z` suffix).
+pub fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+// ---------------------------------------------------------------------------
+// Cost model
+// ---------------------------------------------------------------------------
+
+/// Gate-measured token anatomy per merged record. The Phase B
+/// gate measurement replaces the placeholder before any corpus
+/// spend (plan §5 gate 3 / §8 launch gate).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GateMeasurements {
+    pub input_tokens_mean: f64,
+    pub output_tokens_mean: f64,
+    pub output_tokens_p95: f64,
+    pub source: String,
+    pub measured_at: String,
+}
+
+impl GateMeasurements {
+    /// Plan placeholder (1950 in / 700 out mean / 1400 p95) used
+    /// until the gate arms report. Any projection computed from
+    /// this is provisional; the CLI warns loudly when it is used.
+    pub fn placeholder() -> Self {
+        Self {
+            input_tokens_mean: 1950.0,
+            output_tokens_mean: 700.0,
+            output_tokens_p95: 1400.0,
+            source: "plan-placeholder-2026-12-02".to_string(),
+            measured_at: "2026-12-02T00:00:00Z".to_string(),
+        }
+    }
+
+    pub fn is_placeholder(&self) -> bool {
+        self.source.starts_with("plan-placeholder")
+    }
+
+    /// Token-model seconds per record: prefill at PREFILL_TOK_S,
+    /// decode at DECODE_TOK_S. Mean output drives cost; p95 is a
+    /// truncation-risk signal against MAX_TOKENS, not a cost input.
+    pub fn sec_per_record(&self) -> f64 {
+        self.input_tokens_mean / PREFILL_TOK_S + self.output_tokens_mean / DECODE_TOK_S
+    }
+
+    /// Projected USD per record at a Spot price ($/hour).
+    pub fn usd_per_record(&self, price_per_hour: f64) -> f64 {
+        self.sec_per_record() * price_per_hour / 3600.0
+    }
+}
+
+/// Estimated merged records for `docs` documents of a family:
+/// chunks/doc x (1 - strip) x (1 - routing) x (1 - dedupe) / group.
+pub fn est_records(family: Family, docs: f64) -> f64 {
+    docs * family.chunks_per_doc()
+        * (1.0 - STRIP_RATE)
+        * (1.0 - family.routing_rate())
+        * (1.0 - DEDUPE_RATE)
+        / GROUP_DEFAULT as f64
+}
+
+/// Estimated merged records for the family's whole corpus.
+pub fn corpus_est_records(family: Family) -> f64 {
+    est_records(family, family.corpus_docs())
+}
+
+// ---------------------------------------------------------------------------
+// Store layout helpers
+// ---------------------------------------------------------------------------
+
+/// Root prefix for all Phase C state in the store.
+pub fn phasec_root() -> String {
+    "_bootstrap/jv-phasec/".to_string()
+}
+
+/// Prefix holding one shard's artifacts.
+pub fn shard_prefix(family: Family, shard_id: &str) -> String {
+    format!("_bootstrap/jv-phasec/{}/{}/", family.name(), shard_id)
+}
+
+/// Spend-ledger key (JSONL of LedgerRow).
+pub fn ledger_key() -> String {
+    "_bootstrap/jv-phasec/ledger.jsonl".to_string()
+}
+
+/// Per-family shard-plan key (JSON array of ShardPlan).
+pub fn plan_key(family: Family) -> String {
+    format!("_bootstrap/jv-phasec/{}/plan.json", family.name())
+}
+
+/// Family encoded in a planner shard id ("{family}-{seq:05}").
+pub fn family_of_shard_id(shard_id: &str) -> Option<Family> {
+    shard_id.split('-').next().and_then(Family::from_name)
+}
+
+/// Store key for a shard file. Planner ids resolve under
+/// [`shard_prefix`]; ids without a family prefix (piece-B test
+/// shards) fall back to `shards/{shard_id}/`.
+pub fn shard_key(shard_id: &str, file: &str) -> String {
+    match family_of_shard_id(shard_id) {
+        Some(family) => format!("{}{}", shard_prefix(family, shard_id), file),
+        None => format!("shards/{shard_id}/{file}"),
+    }
+}
+
+pub fn manifest_key(shard_id: &str) -> String {
+    shard_key(shard_id, "manifest.json")
+}
+
+// ---------------------------------------------------------------------------
+// Records / chunks / stage rows
+// ---------------------------------------------------------------------------
+
+/// One merged extraction record: GROUP_DEFAULT sequential chunks
+/// of one document (Appendix A; chunk ids c1..cN map positionally
+/// to `chunk_ids`/`texts`/`ordinals`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Record {
+    pub rid: String,
+    pub family: Family,
+    /// Owning shard (piece-B additive; empty in legacy rows).
+    #[serde(default)]
+    pub shard_id: String,
+    pub doc_id: String,
+    /// Source object URI (`s3://{bucket}/{key}`).
+    #[serde(default)]
+    pub source_uri: String,
+    pub title: String,
+    pub chunk_ids: Vec<String>,
+    pub texts: Vec<String>,
+    /// Parent-chunk ordinals, parallel to `chunk_ids`.
+    #[serde(default)]
+    pub ordinals: Vec<usize>,
+}
+
+/// One parent chunk of a document.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChunkLite {
+    pub chunk_id: String,
+    pub ordinal: usize,
+    pub text: String,
+    /// Char offsets into the document text (production chunker).
+    #[serde(default)]
+    pub char_start: usize,
+    #[serde(default)]
+    pub char_end: usize,
+    /// Some(reason) when the strip classifier excluded this chunk
+    /// from LLM extraction. The chunk remains retrievable; strip
+    /// only skips extraction (no e/r/kw, no #kw aux). Piece-B
+    /// additive field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripped_reason: Option<String>,
+}
+
+/// One child match-unit of a parent chunk (pipeline parent-child
+/// chunking: id "{parent}#c{n}"). Piece-B additive type.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChildLite {
+    pub chunk_id: String,
+    pub parent_id: String,
+    pub text: String,
+}
+
+/// Everything the records stage knows about one document.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChunkSet {
+    pub doc_id: String,
+    pub source_uri: String,
+    pub title: String,
+    /// Owning family (piece-B additive; derivable from the shard).
+    #[serde(default = "default_family")]
+    pub family: Family,
+    pub chunks: Vec<ChunkLite>,
+    /// True when the doc produced no extractable text (scanned
+    /// PDF, parse failure, encrypted PDF): chunks is empty and
+    /// the doc is queued for the OCR stage instead of extraction.
+    pub ocr_needed: bool,
+    /// Child match-units (piece-B additive).
+    #[serde(default)]
+    pub children: Vec<ChildLite>,
+    /// Chunk ids excluded from extraction by the strip classifier
+    /// (piece-B additive).
+    #[serde(default)]
+    pub stripped_ids: Vec<String>,
+}
+
+fn default_family() -> Family {
+    Family::Trib
+}
+
+/// Extract-stage output row (executor -> apply). `text` is the
+/// raw model output; parse.rs turns it into per-chunk items.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OutputRow {
+    pub record_id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+}
+
+/// Extract-stage output row as written by the executor today.
+/// Shape matches score_outputs.py's outputs.jsonl
+/// ({record_id, text, error, input_tokens, output_tokens}) so the
+/// gate scorer consumes Phase C outputs unchanged. Retained
+/// alongside [`OutputRow`] (which adds `finish_reason`);
+/// integration should unify on OutputRow.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExtractOutput {
+    pub record_id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+impl From<&ExtractOutput> for OutputRow {
+    fn from(o: &ExtractOutput) -> Self {
+        OutputRow {
+            record_id: o.record_id.clone(),
+            text: o.text.clone(),
+            error: o.error.clone(),
+            input_tokens: o.input_tokens,
+            output_tokens: o.output_tokens,
+            finish_reason: None,
+        }
+    }
+}
+
+impl From<&OutputRow> for ExtractOutput {
+    fn from(o: &OutputRow) -> Self {
+        ExtractOutput {
+            record_id: o.record_id.clone(),
+            text: o.text.clone(),
+            error: o.error.clone(),
+            input_tokens: o.input_tokens,
+            output_tokens: o.output_tokens,
+        }
+    }
+}
+
+/// Embed-stage output row (embeddings.jsonl / aux_embeddings.jsonl).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EmbeddingRow {
+    pub id: String,
+    pub embedding: Vec<f32>,
+}
+
+/// Embed-stage input row (texts.jsonl / aux_texts.jsonl).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TextRow {
+    pub id: String,
+    pub text: String,
+}
+
+/// A duplicate record: its texts hash-identical to the canonical
+/// record's, so it is never executed; at apply time it inherits
+/// the canonical record's extraction positionally. Piece-B type.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DedupeRow {
+    pub dup_rid: String,
+    pub canonical_rid: String,
+    pub doc_id: String,
+    pub chunk_ids: Vec<String>,
+}
+
+/// A document queued for the OCR stage. Piece-B type.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OcrQueueRow {
+    pub doc_id: String,
+    pub source_uri: String,
+    pub reason: String,
+}
+
+/// One row of the failed ledger (failed.jsonl). Exactly one of
+/// doc_id / record_id is set for record-level failures; doc-level
+/// failures set doc_id (and record_id when a record caused them).
+/// Piece-B type.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FailedRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
+    pub stage: String,
+    pub reason: String,
+}
+
+/// One applied document (applied_docs.jsonl) — the idempotency
+/// log. Piece-B type.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppliedRow {
+    pub doc_id: String,
+    /// "stored" | "skipped" (server already had it).
+    pub status: String,
+}
+
+// ---------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------
+
+/// One unit of shard scope: either a listing prefix or one exact
+/// object key, with queue-measured size estimates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Scope {
+    /// Source bucket (piece-B additive; planner sets it from the
+    /// queue's bucket).
+    #[serde(default)]
+    pub bucket: String,
+    pub prefix: String,
+    /// True when `prefix` is one exact object key (per-file queue
+    /// entry), not a listing prefix.
+    #[serde(default)]
+    pub exact_key: bool,
+    #[serde(default)]
+    pub est_docs: u64,
+    #[serde(default)]
+    pub est_bytes: u64,
+    /// Estimated records exceed the shard target: the scope gets
+    /// its own shard and the records stage splits it by listing.
+    #[serde(default)]
+    pub needs_split: bool,
+}
+
+/// One planned shard: a set of scopes sized to the target record
+/// count, with projected cost at the planning price.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardPlan {
+    pub shard_id: String,
+    pub family: Family,
+    pub bucket: String,
+    pub scopes: Vec<Scope>,
+    pub est_docs: u64,
+    /// Pre-filter corpus chunks (est_docs x chunks/doc).
+    pub est_chunks: f64,
+    /// Post-filter merged records (see [`est_records`]).
+    pub est_records: f64,
+    pub projected_cost_usd: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Manifests + reconciliation + ledger
+// ---------------------------------------------------------------------------
+
+/// State of one pipeline stage within a shard manifest.
+/// `state` is "pending" | "running" | "done" | "failed".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StageState {
+    pub state: String,
+    #[serde(default)]
+    pub counts: serde_json::Value,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl StageState {
+    pub fn pending() -> Self {
+        Self {
+            state: "pending".to_string(),
+            counts: serde_json::json!({}),
+            updated_at: now_rfc3339(),
+            note: None,
+        }
+    }
+}
+
+/// Per-shard manifest: planned scope, stage states, reconciled
+/// counts, projected vs actual cost. Stage order for resume:
+/// records -> extract -> embed -> apply -> reconcile
+/// (see manifest::STAGES; piece B additionally tracks an
+/// auxiliary "fallback" stage inside apply).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardManifest {
+    pub shard_id: String,
+    pub family: Family,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default)]
+    pub scopes: Vec<Scope>,
+    /// Primary scope (piece-B compat: `scopes[0]` when planned;
+    /// the records stage expands every entry of `scopes`, falling
+    /// back to this when `scopes` is empty).
+    #[serde(default)]
+    pub scope: Scope,
+    #[serde(default)]
+    pub est_docs: u64,
+    #[serde(default)]
+    pub est_records: f64,
+    #[serde(default)]
+    pub projected_cost_usd: f64,
+    #[serde(default)]
+    pub stages: BTreeMap<String, StageState>,
+    /// Flat stage counters (piece-B additive; mark_done mirrors
+    /// numeric stage counts here for reconciliation cross-checks).
+    #[serde(default)]
+    pub counts: BTreeMap<String, u64>,
+    /// Cumulative ledger cost for this shard (USD), maintained by
+    /// the executor/ledger piece; reconciliation reads it.
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub prompt_version: String,
+    #[serde(default)]
+    pub reconciliation: Option<Reconciliation>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl ShardManifest {
+    /// Single-scope constructor (piece-B compat). The planner
+    /// path uses manifest::new_manifest(&ShardPlan) instead.
+    pub fn new(shard_id: &str, family: &str, scope: Scope) -> Self {
+        let now = now_rfc3339();
+        Self {
+            shard_id: shard_id.to_string(),
+            family: Family::from_name(family).unwrap_or(Family::Trib),
+            bucket: scope.bucket.clone(),
+            scopes: vec![scope.clone()],
+            scope,
+            est_docs: 0,
+            est_records: 0.0,
+            projected_cost_usd: 0.0,
+            stages: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            cost_usd: 0.0,
+            model: String::new(),
+            prompt_version: String::new(),
+            reconciliation: None,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    pub fn stage_done(&self, stage: &str) -> bool {
+        self.stages.get(stage).map(|s| s.state == "done").unwrap_or(false)
+    }
+
+    /// Set a stage's state string, preserving any counts/note
+    /// already recorded for it.
+    pub fn set_stage(&mut self, stage: &str, status: &str) {
+        let now = now_rfc3339();
+        let entry = self.stages.entry(stage.to_string()).or_insert_with(|| StageState {
+            state: status.to_string(),
+            counts: serde_json::json!({}),
+            updated_at: now.clone(),
+            note: None,
+        });
+        entry.state = status.to_string();
+        entry.updated_at = now.clone();
+        self.updated_at = now;
+    }
+
+    pub fn set_count(&mut self, key: &str, value: u64) {
+        self.counts.insert(key.to_string(), value);
+    }
+
+    pub fn count(&self, key: &str) -> u64 {
+        self.counts.get(key).copied().unwrap_or(0)
+    }
+}
+
+/// Reconciled per-shard accounting (plan §9: records in =
+/// records out + fallbacks; docs in = stored + failed +
+/// OCR-pending). Written into the manifest by the reconcile
+/// stage; `reconcile::Reconciliation` is the recomputed report
+/// shape and converts into this one (manifest::contracts_reconciliation).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Reconciliation {
+    pub records_built: u64,
+    pub records_executed: u64,
+    pub dup_copies: u64,
+    pub stored: u64,
+    pub fallback_resolved: u64,
+    pub failed: u64,
+    pub docs_in: u64,
+    pub docs_stored: u64,
+    pub docs_failed: u64,
+    pub docs_ocr_pending: u64,
+    pub cost_actual_usd: f64,
+}
+
+/// One spend-ledger row (JSONL at [`ledger_key`]). Spend is
+/// instance-hours x realized Spot price per shard event; the
+/// guard sums rows with cost_usd > 0 except event "projection".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LedgerRow {
+    pub ts: String,
+    /// Family name (Family::name()).
+    pub family: String,
+    pub shard_id: String,
+    /// e.g. "shard_complete" | "embed_complete" | "projection".
+    pub event: String,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub itype: Option<String>,
+    #[serde(default)]
+    pub az: Option<String>,
+    #[serde(default)]
+    pub hours: f64,
+    /// Realized Spot price, USD/hour.
+    #[serde(default)]
+    pub price: f64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub records_done: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn family_facts_match_plan() {
+        assert_eq!(Family::all(), [Family::SC, Family::Acts, Family::Trib, Family::HC]);
+        assert_eq!(Family::SC.bucket(), "supreme-court-order-lex");
+        assert_eq!(Family::Acts.bucket(), "lexagent-acts");
+        assert_eq!(Family::Trib.bucket(), "indian-tribunal-judgments-lex-149");
+        assert_eq!(Family::HC.bucket(), "indian-high-court-judgments-lex-149");
+        assert_eq!(Family::SC.envelope_usd(), 75.0);
+        assert_eq!(Family::Acts.envelope_usd(), 303.0);
+        assert_eq!(Family::Trib.envelope_usd(), 1480.0);
+        assert_eq!(Family::HC.envelope_usd(), 4844.0);
+        assert_eq!(Family::HC.corpus_chunks(), 124_117_990.0);
+        assert_eq!(Family::from_name("Tribunals"), Some(Family::Trib));
+        assert_eq!(Family::from_name("hc"), Some(Family::HC));
+        assert_eq!(Family::from_name("nope"), None);
+    }
+
+    #[test]
+    fn price_ceilings_match_plan() {
+        assert_eq!(price_ceiling("g5.12xlarge"), Some(2.50));
+        assert_eq!(price_ceiling("g6e.12xlarge"), Some(5.00));
+        assert_eq!(price_ceiling("g6e.24xlarge"), Some(7.00));
+        assert_eq!(price_ceiling("g5.24xlarge"), Some(4.00));
+        assert_eq!(price_ceiling("p5.48xlarge"), Some(22.00));
+        assert_eq!(price_ceiling("t3.micro"), None);
+    }
+
+    #[test]
+    fn est_records_matches_measured_totals() {
+        // Plan §3 measured: HC 24.45M / Trib 7.47M / Acts 1.53M /
+        // SC 0.38M = 33.83M records.
+        let hc = corpus_est_records(Family::HC);
+        assert!((hc - 24.45e6).abs() / 24.45e6 < 0.02, "HC {hc}");
+        let trib = corpus_est_records(Family::Trib);
+        assert!((trib - 7.47e6).abs() / 7.47e6 < 0.02, "Trib {trib}");
+        let acts = corpus_est_records(Family::Acts);
+        assert!((acts - 1.53e6).abs() / 1.53e6 < 0.02, "Acts {acts}");
+        let sc = corpus_est_records(Family::SC);
+        assert!((sc - 0.38e6).abs() / 0.38e6 < 0.02, "SC {sc}");
+        let total: f64 = Family::all().iter().map(|f| corpus_est_records(*f)).sum();
+        assert!((total - 33.83e6).abs() / 33.83e6 < 0.01, "total {total}");
+    }
+
+    #[test]
+    fn placeholder_cost_model_matches_plan_table() {
+        let gm = GateMeasurements::placeholder();
+        assert!(gm.is_placeholder());
+        assert_eq!(gm.source, "plan-placeholder-2026-12-02");
+        // Plan §3: Spot at 700 out-tokens ~ $6,290 (token model at
+        // $4.25/h); at 1,250 ~ $9,410.
+        let total: f64 = Family::all().iter().map(|f| corpus_est_records(*f)).sum();
+        let at700 = total * gm.usd_per_record(4.25);
+        assert!((6000.0..6500.0).contains(&at700), "at700 {at700}");
+        let mut gm1250 = gm.clone();
+        gm1250.output_tokens_mean = 1250.0;
+        let at1250 = total * gm1250.usd_per_record(4.25);
+        assert!((9000.0..9800.0).contains(&at1250), "at1250 {at1250}");
+    }
+
+    #[test]
+    fn store_keys_follow_layout() {
+        assert_eq!(shard_prefix(Family::SC, "SC-00001"), "_bootstrap/jv-phasec/SC/SC-00001/");
+        assert_eq!(ledger_key(), "_bootstrap/jv-phasec/ledger.jsonl");
+        assert_eq!(plan_key(Family::HC), "_bootstrap/jv-phasec/HC/plan.json");
+        assert_eq!(
+            manifest_key("Trib-00042"),
+            "_bootstrap/jv-phasec/Trib/Trib-00042/manifest.json"
+        );
+        assert_eq!(shard_key("hc-shard-00001", "records.jsonl"), "_bootstrap/jv-phasec/HC/hc-shard-00001/records.jsonl");
+        // Non-family ids fall back to the legacy prefix.
+        assert_eq!(shard_key("test-1", "x.jsonl"), "shards/test-1/x.jsonl");
+        assert_eq!(family_of_shard_id("Acts-00123"), Some(Family::Acts));
+    }
+
+    #[test]
+    fn manifest_serde_round_trip_and_stage_helpers() {
+        let mut m = ShardManifest::new(
+            "SC-00001",
+            "SC",
+            Scope { bucket: "b".into(), prefix: "SC/".into(), ..Default::default() },
+        );
+        m.set_stage("records", "done");
+        m.set_count("records_built", 42);
+        assert!(m.stage_done("records"));
+        assert!(!m.stage_done("extract"));
+        assert_eq!(m.count("records_built"), 42);
+        let json = serde_json::to_string(&m).unwrap();
+        let back: ShardManifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(m, back);
+        assert_eq!(back.family, Family::SC);
+    }
+
+    #[test]
+    fn record_serde_round_trip() {
+        let r = Record {
+            rid: "p-SC-00001-000000-0".into(),
+            family: Family::SC,
+            shard_id: "SC-00001".into(),
+            doc_id: "doc-1".into(),
+            source_uri: "s3://supreme-court-order-lex/SC/2024/x.pdf".into(),
+            title: "x".into(),
+            chunk_ids: vec!["doc-1#0".into()],
+            texts: vec!["text".into()],
+            ordinals: vec![0],
+        };
+        let back: Record = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(r, back);
+    }
+
+    #[test]
+    fn fnv_is_deterministic() {
+        assert_eq!(fnv("phasec"), fnv("phasec"));
+        assert_ne!(fnv("phasec"), fnv("phaseb"));
+    }
+}

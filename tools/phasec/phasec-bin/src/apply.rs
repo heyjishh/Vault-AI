@@ -1,0 +1,872 @@
+//! Apply driver: extraction outputs + embeddings -> per-document
+//! apply payloads -> server (POST /api/v1/admin/phasec/apply-doc)
+//! or file mode (payloads.jsonl).
+//!
+//! Payload JSON shape (shared with the server piece by shape only;
+//! schema at tools/phasec/payload.schema.json):
+//! {
+//!   "doc_id": str, "source_uri": str, "title": str,
+//!   "shard_id": str, "route": "spot-vllm", "model": str,
+//!   "prompt_version": str,
+//!   "chunks": [{ "chunk_id": str, "ordinal": int, "text": str,
+//!     "embedding": [f32], "pc": "parent"|"child"|"aug"|null,
+//!     "parent_id": str|null, "aug_kind": str|null,
+//!     "source_id": str|null, "metadata": {str: str} }],
+//!   "entities": [{ "name": str, "kind": str, "chunk_ids": [str] }],
+//!   "relations": [{ "from": str, "to": str, "predicate": str,
+//!     "chunk_ids": [str] }]
+//! }
+//! Chunk metadata mirrors pipeline ChunkRecord.metadata exactly
+//! (pc / parent_id / aug_kind / source_id / aug_keywords stamp), so
+//! the server can build ChunkRecords without re-deriving anything.
+//! Relations carry the extracted predicate; the server maps it to
+//! graph::Relation (whose description field takes the predicate).
+//!
+//! Fallback loop: chunks whose extraction is unknown after the main
+//! pass (parse::ChunkDisposition::NeedsFallback) are written as
+//! single-chunk fallback records; the executor runs them; apply is
+//! called again and resolves from fallback outputs. Rounds are
+//! bounded by max_fallback_rounds; records still unresolved after
+//! the last round fail their document into the failed ledger. A doc
+//! is never partially stored: missing embeddings or failed records
+//! fail the whole doc.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::contracts::{
+    shard_key, AppliedRow, ChunkSet, DedupeRow, EmbeddingRow, ExtractOutput, FailedRow, Record,
+    ShardManifest, TextRow,
+};
+use crate::manifest::save_manifest;
+use crate::parse::{dispositions, parse_merged_output, ChunkDisposition, ParsedItem};
+use crate::records::{load_chunk_sets, load_records};
+use crate::store::{read_jsonl, write_jsonl, PhasecStore};
+
+#[derive(Debug, Clone)]
+pub struct ApplyConfig {
+    /// None = file mode (payloads.jsonl via store).
+    pub server_url: Option<String>,
+    pub admin_token: Option<String>,
+    pub max_fallback_rounds: usize,
+    pub model: String,
+    pub prompt_version: String,
+}
+
+impl Default for ApplyConfig {
+    fn default() -> Self {
+        Self {
+            server_url: None,
+            admin_token: None,
+            max_fallback_rounds: 2,
+            model: "gpt-oss-120b".to_string(),
+            prompt_version: "appendix-a-v1".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApplyCounts {
+    pub records_executed: u64,
+    pub records_stored: u64,
+    pub records_fallback_resolved: u64,
+    pub records_failed: u64,
+    pub records_pending_fallback: u64,
+    pub outputs_duplicates: u64,
+    pub fallback_records_written: u64,
+    pub docs_stored: u64,
+    pub docs_skipped: u64,
+    pub docs_failed: u64,
+    pub docs_ocr_pending: u64,
+    pub aux_pending: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApplyOutcome {
+    /// Every doc is terminal (stored / skipped / failed / OCR-queued).
+    Applied(ApplyCounts),
+    /// Fallback records are written and await the executor.
+    NeedsFallback { records: usize, counts: ApplyCounts },
+    /// #kw aux texts are written and await the embed stage's second
+    /// pass (aux_embeddings.jsonl), then apply must be re-run.
+    NeedsAuxEmbed { aux_texts: usize, counts: ApplyCounts },
+}
+
+impl ApplyOutcome {
+    pub fn counts(&self) -> &ApplyCounts {
+        match self {
+            ApplyOutcome::Applied(c)
+            | ApplyOutcome::NeedsFallback { counts: c, .. }
+            | ApplyOutcome::NeedsAuxEmbed { counts: c, .. } => c,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Payload types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PayloadChunk {
+    pub chunk_id: String,
+    pub ordinal: usize,
+    pub text: String,
+    pub embedding: Vec<f32>,
+    pub pc: Option<String>,
+    pub parent_id: Option<String>,
+    pub aug_kind: Option<String>,
+    pub source_id: Option<String>,
+    pub metadata: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PayloadEntity {
+    pub name: String,
+    pub kind: String,
+    pub chunk_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PayloadRelation {
+    pub from: String,
+    pub to: String,
+    pub predicate: String,
+    pub chunk_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApplyPayload {
+    pub doc_id: String,
+    pub source_uri: String,
+    pub title: String,
+    pub shard_id: String,
+    pub route: String,
+    pub model: String,
+    pub prompt_version: String,
+    pub chunks: Vec<PayloadChunk>,
+    pub entities: Vec<PayloadEntity>,
+    pub relations: Vec<PayloadRelation>,
+}
+
+// ---------------------------------------------------------------------------
+// Extraction resolution (shared with reconcile.rs recomputation)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChunkExtraction {
+    pub e: Vec<(String, String)>,
+    pub r: Vec<(String, String, String)>,
+    pub kw: Vec<String>,
+}
+
+impl From<&ParsedItem> for ChunkExtraction {
+    fn from(item: &ParsedItem) -> Self {
+        Self { e: item.e.clone(), r: item.r.clone(), kw: item.kw.clone() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordStatus {
+    /// Resolved in the main pass (no fallback needed).
+    Stored,
+    /// Needed fallback; every chunk resolved via fallback outputs.
+    FallbackResolved,
+    /// Unresolved after the final fallback round.
+    Failed,
+    /// Fallback in flight (awaiting executor outputs or next round).
+    PendingFallback,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordResolution {
+    pub rid: String,
+    pub doc_id: String,
+    pub status: RecordStatus,
+    /// Resolved extraction per chunk id (complete unless Failed /
+    /// PendingFallback).
+    pub extractions: HashMap<String, ChunkExtraction>,
+    /// Chunk indexes (into record.chunk_ids) that needed fallback.
+    pub fallback_chunks: Vec<usize>,
+    pub failure_reasons: Vec<String>,
+    /// True when apply should write the next fallback attempt for
+    /// this record's unresolved chunks.
+    pub write_next_attempt: bool,
+}
+
+/// Merge extract outputs from outputs.jsonl + outputs/part-*.jsonl
+/// (or the fallback equivalents). First occurrence of a record_id
+/// wins; later duplicates are counted.
+pub async fn load_outputs(
+    store: &dyn PhasecStore,
+    shard_id: &str,
+    base: &str,
+) -> Result<(HashMap<String, ExtractOutput>, u64)> {
+    let mut rows: Vec<ExtractOutput> =
+        read_jsonl(store, &shard_key(shard_id, &format!("{base}.jsonl"))).await?;
+    let part_prefix = shard_key(shard_id, &format!("{base}/"));
+    let mut parts: Vec<String> = store
+        .list(&part_prefix)
+        .await?
+        .into_iter()
+        .filter(|k| k.ends_with(".jsonl"))
+        .collect();
+    parts.sort();
+    for part in parts {
+        rows.extend(read_jsonl::<ExtractOutput>(store, &part).await?);
+    }
+    let mut map: HashMap<String, ExtractOutput> = HashMap::new();
+    let mut duplicates = 0u64;
+    for row in rows {
+        if map.contains_key(&row.record_id) {
+            duplicates += 1;
+        } else {
+            map.insert(row.record_id.clone(), row);
+        }
+    }
+    Ok((map, duplicates))
+}
+
+/// Fallback record id for chunk index `i` of `rid` at `attempt`.
+/// Must match records::fallback_records.
+pub fn fallback_rid(rid: &str, attempt: usize, i: usize) -> String {
+    format!("{rid}-fb{attempt}-{i}")
+}
+
+/// Resolve one fallback chunk from its fallback outputs across
+/// attempts. Returns Some(extraction) when any attempt produced a
+/// usable single-chunk result (Ok, or Salvaged carrying c1).
+fn resolve_fallback_chunk(
+    rid: &str,
+    chunk_index: usize,
+    latest_attempt: usize,
+    fallback_outputs: &HashMap<String, ExtractOutput>,
+) -> Option<ChunkExtraction> {
+    for attempt in 1..=latest_attempt {
+        let Some(out) = fallback_outputs.get(&fallback_rid(rid, attempt, chunk_index)) else {
+            continue;
+        };
+        if out.error.as_deref().map(|e| !e.is_empty()).unwrap_or(false) {
+            continue;
+        }
+        let outcome = parse_merged_output(&out.text, 1);
+        let d = dispositions(&outcome, 1);
+        match &d[0].1 {
+            ChunkDisposition::Extracted(item) => return Some(ChunkExtraction::from(item)),
+            ChunkDisposition::Empty => return Some(ChunkExtraction::default()),
+            ChunkDisposition::NeedsFallback(_) => continue,
+        }
+    }
+    None
+}
+
+/// Compute every canonical record's resolution from stage files.
+/// `fallback_round` is the number of fallback attempts written so
+/// far (manifest count); `max_rounds` bounds them.
+pub fn compute_record_resolutions(
+    records: &[Record],
+    outputs: &HashMap<String, ExtractOutput>,
+    fallback_outputs: &HashMap<String, ExtractOutput>,
+    fallback_round: usize,
+    max_rounds: usize,
+) -> Vec<RecordResolution> {
+    records
+        .iter()
+        .map(|record| {
+            let mut extractions: HashMap<String, ChunkExtraction> = HashMap::new();
+            let mut fallback_chunks: Vec<usize> = Vec::new();
+            let mut failure_reasons: Vec<String> = Vec::new();
+
+            let main_dispositions = match outputs.get(&record.rid) {
+                Some(out) if out.error.as_deref().map(|e| !e.is_empty()).unwrap_or(false) => {
+                    failure_reasons.push(format!(
+                        "extract error: {}",
+                        out.error.clone().unwrap_or_default()
+                    ));
+                    dispositions(
+                        &crate::parse::ParseOutcome::Failed("extract error".into()),
+                        record.chunk_ids.len(),
+                    )
+                }
+                Some(out) => {
+                    let outcome = parse_merged_output(&out.text, record.chunk_ids.len());
+                    if let crate::parse::ParseOutcome::Failed(reason) = &outcome {
+                        failure_reasons.push(format!("parse failed: {reason}"));
+                    }
+                    dispositions(&outcome, record.chunk_ids.len())
+                }
+                None => {
+                    failure_reasons.push("no extract output".to_string());
+                    dispositions(
+                        &crate::parse::ParseOutcome::Failed("no output".into()),
+                        record.chunk_ids.len(),
+                    )
+                }
+            };
+
+            let mut unresolved: Vec<usize> = Vec::new();
+            for (i, (_cid, disp)) in main_dispositions.iter().enumerate() {
+                match disp {
+                    ChunkDisposition::Extracted(item) => {
+                        extractions
+                            .insert(record.chunk_ids[i].clone(), ChunkExtraction::from(item));
+                    }
+                    ChunkDisposition::Empty => {
+                        extractions
+                            .insert(record.chunk_ids[i].clone(), ChunkExtraction::default());
+                    }
+                    ChunkDisposition::NeedsFallback(reason) => {
+                        fallback_chunks.push(i);
+                        failure_reasons.push(format!("chunk {}: {reason}", record.chunk_ids[i]));
+                        match resolve_fallback_chunk(
+                            &record.rid,
+                            i,
+                            fallback_round,
+                            fallback_outputs,
+                        ) {
+                            Some(extraction) => {
+                                extractions.insert(record.chunk_ids[i].clone(), extraction);
+                            }
+                            None => unresolved.push(i),
+                        }
+                    }
+                }
+            }
+
+            let (status, write_next_attempt) = if unresolved.is_empty() {
+                if fallback_chunks.is_empty() {
+                    (RecordStatus::Stored, false)
+                } else {
+                    (RecordStatus::FallbackResolved, false)
+                }
+            } else if fallback_round >= max_rounds {
+                (RecordStatus::Failed, false)
+            } else {
+                // Pending. Write the next attempt only when the
+                // latest written attempt has actually been executed
+                // (its outputs exist but were unusable) — otherwise
+                // we are still awaiting the executor.
+                let latest_executed = fallback_round == 0
+                    || unresolved.iter().any(|&i| {
+                        fallback_outputs
+                            .contains_key(&fallback_rid(&record.rid, fallback_round, i))
+                    });
+                (RecordStatus::PendingFallback, latest_executed)
+            };
+
+            RecordResolution {
+                rid: record.rid.clone(),
+                doc_id: record.doc_id.clone(),
+                status,
+                extractions,
+                fallback_chunks,
+                failure_reasons,
+                write_next_attempt,
+            }
+        })
+        .collect()
+}
+
+/// The fallback records to write for the next attempt: one per
+/// unresolved chunk of every record flagged write_next_attempt,
+/// plus the still-awaited records of the current attempt (so the
+/// executor's work file is always the complete pending set).
+pub fn pending_fallback_records(
+    records: &[Record],
+    resolutions: &[RecordResolution],
+    fallback_round: usize,
+    fallback_outputs: &HashMap<String, ExtractOutput>,
+) -> Vec<Record> {
+    let mut out = Vec::new();
+    for (record, res) in records.iter().zip(resolutions.iter()) {
+        if res.status != RecordStatus::PendingFallback {
+            continue;
+        }
+        let attempt = if res.write_next_attempt { fallback_round + 1 } else { fallback_round };
+        if attempt == 0 {
+            continue;
+        }
+        for &i in &res.fallback_chunks {
+            if res.extractions.contains_key(&record.chunk_ids[i]) {
+                continue;
+            }
+            // Awaited records whose output already arrived unusable
+            // are superseded by the next attempt; records still
+            // awaiting output stay in the file.
+            let _ = fallback_outputs;
+            out.push(Record {
+                rid: fallback_rid(&record.rid, attempt, i),
+                family: record.family,
+                shard_id: record.shard_id.clone(),
+                doc_id: record.doc_id.clone(),
+                source_uri: record.source_uri.clone(),
+                title: record.title.clone(),
+                chunk_ids: vec![record.chunk_ids[i].clone()],
+                texts: vec![record.texts[i].clone()],
+                ordinals: vec![record.ordinals.get(i).copied().unwrap_or(i)],
+            });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Payload construction
+// ---------------------------------------------------------------------------
+
+/// Build one doc's apply payload. Returns Err(reason) when the doc
+/// cannot be stored whole (missing embedding). Aux (#kw) chunks are
+/// included only when their embeddings exist; missing aux embeddings
+/// are reported via the returned aux_missing list instead of
+/// failing the doc.
+pub fn build_doc_payload(
+    chunk_set: &ChunkSet,
+    extractions: &HashMap<String, ChunkExtraction>,
+    embeddings: &HashMap<String, Vec<f32>>,
+    shard_id: &str,
+    cfg: &ApplyConfig,
+) -> std::result::Result<(ApplyPayload, Vec<TextRow>), String> {
+    let parents_with_children: HashSet<&str> =
+        chunk_set.children.iter().map(|c| c.parent_id.as_str()).collect();
+    let mut chunks: Vec<PayloadChunk> = Vec::new();
+    let mut aux_missing: Vec<TextRow> = Vec::new();
+
+    for parent in &chunk_set.chunks {
+        let embedding = embeddings
+            .get(&parent.chunk_id)
+            .cloned()
+            .ok_or_else(|| format!("missing_embedding:{}", parent.chunk_id))?;
+        let extraction = extractions.get(&parent.chunk_id);
+        let mut metadata: HashMap<String, String> = HashMap::new();
+        let has_children = parents_with_children.contains(parent.chunk_id.as_str());
+        if has_children {
+            metadata.insert("pc".to_string(), "parent".to_string());
+        }
+        if let Some(ext) = extraction {
+            if !ext.kw.is_empty() {
+                metadata.insert("aug_keywords".to_string(), ext.kw.join(", "));
+            }
+        }
+        chunks.push(PayloadChunk {
+            chunk_id: parent.chunk_id.clone(),
+            ordinal: parent.ordinal,
+            text: parent.text.clone(),
+            embedding,
+            pc: if has_children { Some("parent".to_string()) } else { None },
+            parent_id: None,
+            aug_kind: None,
+            source_id: None,
+            metadata,
+        });
+        // #kw aux chunk (pipeline: id "{parent}#kw", text kw.join(" "),
+        // metadata pc=aug / aug_kind=keywords / source_id=parent).
+        if let Some(ext) = extraction {
+            if !ext.kw.is_empty() {
+                let aux_id = format!("{}#kw", parent.chunk_id);
+                let aux_text = ext.kw.join(" ");
+                match embeddings.get(&aux_id) {
+                    Some(emb) => {
+                        let mut meta: HashMap<String, String> = HashMap::new();
+                        meta.insert("pc".to_string(), "aug".to_string());
+                        meta.insert("aug_kind".to_string(), "keywords".to_string());
+                        meta.insert("source_id".to_string(), parent.chunk_id.clone());
+                        chunks.push(PayloadChunk {
+                            chunk_id: aux_id,
+                            ordinal: parent.ordinal,
+                            text: aux_text,
+                            embedding: emb.clone(),
+                            pc: Some("aug".to_string()),
+                            parent_id: None,
+                            aug_kind: Some("keywords".to_string()),
+                            source_id: Some(parent.chunk_id.clone()),
+                            metadata: meta,
+                        });
+                    }
+                    None => aux_missing.push(TextRow { id: aux_id, text: aux_text }),
+                }
+            }
+        }
+    }
+    for child in &chunk_set.children {
+        let embedding = embeddings
+            .get(&child.chunk_id)
+            .cloned()
+            .ok_or_else(|| format!("missing_embedding:{}", child.chunk_id))?;
+        let ordinal = chunk_set
+            .chunks
+            .iter()
+            .find(|c| c.chunk_id == child.parent_id)
+            .map(|c| c.ordinal)
+            .unwrap_or(0);
+        let mut meta: HashMap<String, String> = HashMap::new();
+        meta.insert("pc".to_string(), "child".to_string());
+        meta.insert("parent_id".to_string(), child.parent_id.clone());
+        chunks.push(PayloadChunk {
+            chunk_id: child.chunk_id.clone(),
+            ordinal,
+            text: child.text.clone(),
+            embedding,
+            pc: Some("child".to_string()),
+            parent_id: Some(child.parent_id.clone()),
+            aug_kind: None,
+            source_id: None,
+            metadata: meta,
+        });
+    }
+
+    // Aggregate entities/relations per doc with chunk provenance.
+    let mut entities: Vec<PayloadEntity> = Vec::new();
+    let mut ent_index: HashMap<String, usize> = HashMap::new();
+    let mut relations: Vec<PayloadRelation> = Vec::new();
+    let mut rel_index: HashMap<(String, String, String), usize> = HashMap::new();
+    for parent in &chunk_set.chunks {
+        let Some(ext) = extractions.get(&parent.chunk_id) else { continue };
+        for (name, kind) in &ext.e {
+            let key = name.to_lowercase();
+            match ent_index.get(&key) {
+                Some(&i) => {
+                    if entities[i].kind == "unknown" && !kind.is_empty() {
+                        entities[i].kind = kind.clone();
+                    }
+                    if !entities[i].chunk_ids.contains(&parent.chunk_id) {
+                        entities[i].chunk_ids.push(parent.chunk_id.clone());
+                    }
+                }
+                None => {
+                    ent_index.insert(key, entities.len());
+                    entities.push(PayloadEntity {
+                        name: name.clone(),
+                        kind: if kind.is_empty() { "unknown".into() } else { kind.clone() },
+                        chunk_ids: vec![parent.chunk_id.clone()],
+                    });
+                }
+            }
+        }
+        for (from, predicate, to) in &ext.r {
+            let key = (from.to_lowercase(), predicate.to_lowercase(), to.to_lowercase());
+            match rel_index.get(&key) {
+                Some(&i) => {
+                    if !relations[i].chunk_ids.contains(&parent.chunk_id) {
+                        relations[i].chunk_ids.push(parent.chunk_id.clone());
+                    }
+                }
+                None => {
+                    rel_index.insert(key, relations.len());
+                    relations.push(PayloadRelation {
+                        from: from.clone(),
+                        to: to.clone(),
+                        predicate: predicate.clone(),
+                        chunk_ids: vec![parent.chunk_id.clone()],
+                    });
+                }
+            }
+        }
+    }
+
+    Ok((
+        ApplyPayload {
+            doc_id: chunk_set.doc_id.clone(),
+            source_uri: chunk_set.source_uri.clone(),
+            title: chunk_set.title.clone(),
+            shard_id: shard_id.to_string(),
+            route: "spot-vllm".to_string(),
+            model: cfg.model.clone(),
+            prompt_version: cfg.prompt_version.clone(),
+            chunks,
+            entities,
+            relations,
+        },
+        aux_missing,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Apply driver
+// ---------------------------------------------------------------------------
+
+async fn load_embeddings(
+    store: &dyn PhasecStore,
+    shard_id: &str,
+) -> Result<HashMap<String, Vec<f32>>> {
+    let mut map: HashMap<String, Vec<f32>> = HashMap::new();
+    for file in ["embeddings.jsonl", "aux_embeddings.jsonl"] {
+        let rows: Vec<EmbeddingRow> = read_jsonl(store, &shard_key(shard_id, file)).await?;
+        for row in rows {
+            map.insert(row.id, row.embedding);
+        }
+    }
+    Ok(map)
+}
+
+async fn post_payload(
+    client: &reqwest::Client,
+    server_url: &str,
+    admin_token: Option<&str>,
+    payload: &ApplyPayload,
+) -> std::result::Result<String, String> {
+    let url = format!("{}/api/v1/admin/phasec/apply-doc", server_url.trim_end_matches('/'));
+    let mut req = client.post(&url).json(payload);
+    if let Some(token) = admin_token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.map_err(|e| format!("http_transport:{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("http_{}", status.as_u16()));
+    }
+    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    let reported = body.get("status").and_then(|v| v.as_str()).unwrap_or("stored");
+    Ok(if reported == "skipped" { "skipped".into() } else { "stored".into() })
+}
+
+pub async fn apply_shard(
+    store: &dyn PhasecStore,
+    manifest: &mut ShardManifest,
+    cfg: &ApplyConfig,
+) -> Result<ApplyOutcome> {
+    let shard_id = manifest.shard_id.clone();
+    let records = load_records(store, &shard_id).await?;
+    let chunk_sets = load_chunk_sets(store, &shard_id).await?;
+    let dedupe: Vec<DedupeRow> = read_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl")).await?;
+    let (outputs, out_dups) = load_outputs(store, &shard_id, "outputs").await?;
+    let (fallback_outputs, fb_dups) = load_outputs(store, &shard_id, "fallback_outputs").await?;
+    let embeddings = load_embeddings(store, &shard_id).await?;
+    let mut applied: Vec<AppliedRow> =
+        read_jsonl(store, &shard_key(&shard_id, "applied_docs.jsonl")).await?;
+    let applied_docs: HashSet<String> = applied.iter().map(|r| r.doc_id.clone()).collect();
+    let mut failed: Vec<FailedRow> =
+        read_jsonl(store, &shard_key(&shard_id, "failed.jsonl")).await?;
+
+    let fallback_round = manifest.count("fallback_round") as usize;
+    let resolutions = compute_record_resolutions(
+        &records,
+        &outputs,
+        &fallback_outputs,
+        fallback_round,
+        cfg.max_fallback_rounds,
+    );
+    let res_by_rid: HashMap<&str, &RecordResolution> =
+        resolutions.iter().map(|r| (r.rid.as_str(), r)).collect();
+
+    let mut counts = ApplyCounts {
+        records_executed: records.len() as u64,
+        outputs_duplicates: out_dups + fb_dups,
+        ..Default::default()
+    };
+    for res in &resolutions {
+        match res.status {
+            RecordStatus::Stored => counts.records_stored += 1,
+            RecordStatus::FallbackResolved => counts.records_fallback_resolved += 1,
+            RecordStatus::Failed => counts.records_failed += 1,
+            RecordStatus::PendingFallback => counts.records_pending_fallback += 1,
+        }
+    }
+
+    // Write the pending fallback work file; advance the round when
+    // a new attempt was written.
+    let pending_fb = pending_fallback_records(&records, &resolutions, fallback_round, &fallback_outputs);
+    let wrote_new_attempt = resolutions.iter().any(|r| r.write_next_attempt);
+    if !pending_fb.is_empty() {
+        write_jsonl(store, &shard_key(&shard_id, "fallback_records.jsonl"), &pending_fb).await?;
+        counts.fallback_records_written = pending_fb.len() as u64;
+        if wrote_new_attempt {
+            manifest.set_count("fallback_round", (fallback_round + 1) as u64);
+        }
+        manifest.set_stage("fallback", "running");
+    } else if counts.records_pending_fallback == 0 {
+        manifest.set_stage("fallback", "done");
+    }
+
+    // Per-doc extraction assembly: canonical records of the doc plus
+    // dup copies inheriting their canonical's extraction positionally.
+    let mut doc_extractions: HashMap<String, HashMap<String, ChunkExtraction>> = HashMap::new();
+    let mut doc_blockers: HashMap<String, String> = HashMap::new(); // doc -> reason (failed/pending)
+    for (record, res) in records.iter().zip(resolutions.iter()) {
+        match res.status {
+            RecordStatus::Stored | RecordStatus::FallbackResolved => {
+                let entry = doc_extractions.entry(record.doc_id.clone()).or_default();
+                for (cid, ext) in &res.extractions {
+                    entry.insert(cid.clone(), ext.clone());
+                }
+            }
+            RecordStatus::Failed => {
+                doc_blockers.insert(
+                    record.doc_id.clone(),
+                    format!("record_failed:{}:{}", record.rid, res.failure_reasons.join("; ")),
+                );
+            }
+            RecordStatus::PendingFallback => {
+                doc_blockers
+                    .entry(record.doc_id.clone())
+                    .or_insert_with(|| format!("fallback_pending:{}", record.rid));
+            }
+        }
+    }
+    let record_by_rid: HashMap<&str, &Record> =
+        records.iter().map(|r| (r.rid.as_str(), r)).collect();
+    for dup in &dedupe {
+        let Some(canonical) = record_by_rid.get(dup.canonical_rid.as_str()) else { continue };
+        let Some(res) = res_by_rid.get(dup.canonical_rid.as_str()) else { continue };
+        match res.status {
+            RecordStatus::Stored | RecordStatus::FallbackResolved => {
+                let entry = doc_extractions.entry(dup.doc_id.clone()).or_default();
+                for (pos, dup_cid) in dup.chunk_ids.iter().enumerate() {
+                    if let Some(canon_cid) = canonical.chunk_ids.get(pos) {
+                        if let Some(ext) = res.extractions.get(canon_cid) {
+                            entry.insert(dup_cid.clone(), ext.clone());
+                        }
+                    }
+                }
+            }
+            RecordStatus::Failed => {
+                doc_blockers.insert(
+                    dup.doc_id.clone(),
+                    format!("record_failed:{} (dup of {})", dup.dup_rid, dup.canonical_rid),
+                );
+            }
+            RecordStatus::PendingFallback => {
+                doc_blockers
+                    .entry(dup.doc_id.clone())
+                    .or_insert_with(|| format!("fallback_pending:{}", dup.canonical_rid));
+            }
+        }
+    }
+
+    // Build and apply payloads for unblocked, unapplied docs.
+    let client = reqwest::Client::new();
+    let mut new_payloads: Vec<ApplyPayload> = Vec::new();
+    let mut aux_needed: Vec<TextRow> = Vec::new();
+    let mut newly_failed_docs: HashSet<String> = HashSet::new();
+    for chunk_set in &chunk_sets {
+        if chunk_set.ocr_needed {
+            counts.docs_ocr_pending += 1;
+            continue;
+        }
+        if applied_docs.contains(&chunk_set.doc_id) {
+            continue;
+        }
+        if let Some(reason) = doc_blockers.get(&chunk_set.doc_id) {
+            if reason.starts_with("record_failed:") {
+                newly_failed_docs.insert(chunk_set.doc_id.clone());
+                failed.push(FailedRow {
+                    doc_id: Some(chunk_set.doc_id.clone()),
+                    record_id: None,
+                    stage: "apply".into(),
+                    reason: reason.clone(),
+                });
+            }
+            continue; // fallback_pending docs wait for the next round
+        }
+        let extractions = doc_extractions.get(&chunk_set.doc_id).cloned().unwrap_or_default();
+        match build_doc_payload(chunk_set, &extractions, &embeddings, &shard_id, cfg) {
+            Err(reason) => {
+                newly_failed_docs.insert(chunk_set.doc_id.clone());
+                failed.push(FailedRow {
+                    doc_id: Some(chunk_set.doc_id.clone()),
+                    record_id: None,
+                    stage: "apply".into(),
+                    reason,
+                });
+            }
+            Ok((payload, aux_missing)) => {
+                if !aux_missing.is_empty() {
+                    aux_needed.extend(aux_missing);
+                    continue; // waits for the aux embed pass
+                }
+                match &cfg.server_url {
+                    None => {
+                        new_payloads.push(payload);
+                        applied.push(AppliedRow {
+                            doc_id: chunk_set.doc_id.clone(),
+                            status: "stored".into(),
+                        });
+                    }
+                    Some(url) => {
+                        match post_payload(&client, url, cfg.admin_token.as_deref(), &payload)
+                            .await
+                        {
+                            Ok(status) => {
+                                applied.push(AppliedRow {
+                                    doc_id: chunk_set.doc_id.clone(),
+                                    status,
+                                });
+                            }
+                            Err(reason) => {
+                                newly_failed_docs.insert(chunk_set.doc_id.clone());
+                                failed.push(FailedRow {
+                                    doc_id: Some(chunk_set.doc_id.clone()),
+                                    record_id: None,
+                                    stage: "apply".into(),
+                                    reason,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !aux_needed.is_empty() {
+        write_jsonl(store, &shard_key(&shard_id, "aux_texts.jsonl"), &aux_needed).await?;
+        counts.aux_pending = aux_needed.len() as u64;
+    }
+
+    // Persist ledgers. Failed rows for docs that are now applied
+    // (e.g. an HTTP retry that succeeded) are dropped; duplicate
+    // failure rows are deduped.
+    let applied_now: HashSet<String> = applied.iter().map(|r| r.doc_id.clone()).collect();
+    let mut seen_failures: HashSet<(Option<String>, Option<String>, String)> = HashSet::new();
+    failed.retain(|row| {
+        if let Some(doc_id) = &row.doc_id {
+            if applied_now.contains(doc_id) {
+                return false;
+            }
+        }
+        seen_failures.insert((row.doc_id.clone(), row.record_id.clone(), row.reason.clone()))
+    });
+    write_jsonl(store, &shard_key(&shard_id, "failed.jsonl"), &failed).await?;
+    write_jsonl(store, &shard_key(&shard_id, "applied_docs.jsonl"), &applied).await?;
+    if cfg.server_url.is_none() && !new_payloads.is_empty() {
+        let mut payloads: Vec<ApplyPayload> =
+            read_jsonl(store, &shard_key(&shard_id, "payloads.jsonl")).await?;
+        payloads.extend(new_payloads);
+        write_jsonl(store, &shard_key(&shard_id, "payloads.jsonl"), &payloads).await?;
+    }
+
+    counts.docs_stored = applied.iter().filter(|r| r.status == "stored").count() as u64;
+    counts.docs_skipped = applied.iter().filter(|r| r.status == "skipped").count() as u64;
+    counts.docs_failed = failed
+        .iter()
+        .filter_map(|r| r.doc_id.clone())
+        .collect::<HashSet<_>>()
+        .len() as u64;
+    let _ = newly_failed_docs;
+
+    let report = serde_json::to_vec_pretty(&counts)?;
+    store.put(&shard_key(&shard_id, "apply_report.json"), report).await?;
+
+    manifest.set_count("records_executed", counts.records_executed);
+    manifest.set_count("records_stored", counts.records_stored);
+    manifest.set_count("records_fallback_resolved", counts.records_fallback_resolved);
+    manifest.set_count("records_failed", counts.records_failed);
+    manifest.set_count("records_pending_fallback", counts.records_pending_fallback);
+    manifest.set_count("docs_stored", counts.docs_stored);
+    manifest.set_count("docs_skipped", counts.docs_skipped);
+    manifest.set_count("docs_failed", counts.docs_failed);
+    manifest.set_count("aux_pending", counts.aux_pending);
+
+    let outcome = if counts.records_pending_fallback > 0 {
+        manifest.set_stage("apply", "running");
+        ApplyOutcome::NeedsFallback { records: pending_fb.len(), counts }
+    } else if counts.aux_pending > 0 {
+        manifest.set_stage("apply", "running");
+        ApplyOutcome::NeedsAuxEmbed { aux_texts: aux_needed.len(), counts }
+    } else {
+        manifest.set_stage("apply", "done");
+        ApplyOutcome::Applied(counts)
+    };
+    save_manifest(store, manifest).await?;
+    Ok(outcome)
+}

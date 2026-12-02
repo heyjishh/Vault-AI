@@ -1,0 +1,32 @@
+[package]
+name = "phasec"
+version = "0.1.0"
+edition = "2021"
+
+# Detached from the repo workspace, like tools/batch_gates/gates-bin:
+# the Phase C corpus runner is a fleet tool, not a shipped crate. It
+# path-depends on the workspace crates so record building exercises
+# the exact production parser/chunker/S3 code paths.
+[workspace]
+
+[lib]
+name = "phasec"
+path = "src/lib.rs"
+
+[[bin]]
+name = "phasec"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+legal-rag-common = { path = "../../../crates/common" }
+legal-rag-ingest = { path = "../../../crates/ingest" }
+legal-rag-rag = { path = "../../../crates/rag" }
+regex = "1"
+reqwest = { version = "0.12", features = ["json", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+chrono = { version = "0.4", features = ["serde"] }

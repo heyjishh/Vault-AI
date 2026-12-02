@@ -1,0 +1,936 @@
+//! Record builder: shard scope -> documents -> chunks -> merged
+//! extraction records.
+//!
+//! Ported / replicated from production code (cited at each site):
+//! - MERGED_SYSTEM / merged_system_group8 / record_user / StripRules:
+//!   tools/batch_gates/gates-bin/src/main.rs.
+//! - content_doc_id: crates/rag/src/pipeline.rs:768 (private;
+//!   replicated exactly — "doc-" + first 12 hex of sha256 via the
+//!   [..16] slice on format!("doc-{:x}")).
+//! - split_children / split_sentences: crates/rag/src/pipeline.rs
+//!   :1873 / :1589 (pub(crate); replicated until integration makes
+//!   them pub).
+//! - Parser call: get_parser("auto", ..) + separate_content, the
+//!   same entry process_inner uses (pipeline.rs:933), except OCR is
+//!   disabled in the parser config: Phase C runs OCR as its own
+//!   stage, so a no-text PDF must surface here as ocr_needed rather
+//!   than OCRing inline inside the records stage.
+//! - Chunker: crates/ingest/src/chunk.rs (1200/200 defaults). Chunk
+//!   ids are made deterministic ("{doc_id}#{ordinal}") instead of
+//!   the chunker's random UUIDs: Phase C re-runs and resume must
+//!   reproduce identical ids for embeddings/outputs to join up.
+//!   Children keep the pipeline id scheme ("{parent}#c{n}").
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use legal_rag_ingest::chunk::Chunker;
+use legal_rag_ingest::s3::S3Source;
+use legal_rag_rag::config::RagAnythingConfig;
+use legal_rag_rag::content::separate_content;
+use legal_rag_rag::parser::get_parser;
+use sha2::{Digest, Sha256};
+
+use crate::contracts::{
+    shard_key, ChildLite, ChunkLite, ChunkSet, DedupeRow, Family, OcrQueueRow, Record, Scope,
+    ShardManifest, TextRow,
+};
+use crate::manifest::save_manifest;
+use crate::store::{read_jsonl, write_jsonl, PhasecStore};
+
+/// Appendix A production prompt, verbatim (batch-inference-10k-plan.md;
+/// copied from gates MERGED_SYSTEM, gates-bin/src/main.rs:53).
+/// Single source of truth: contracts::MERGED_SYSTEM.
+pub const MERGED_SYSTEM: &str = crate::contracts::MERGED_SYSTEM;
+
+/// The system prompt for a record of `group` chunks. Group 5 is
+/// Appendix A verbatim; other groups widen mechanically exactly as
+/// gates merged_system_group8 does (only the chunk-count references
+/// change).
+pub fn merged_system(group: usize) -> String {
+    if group == 5 {
+        return MERGED_SYSTEM.to_string();
+    }
+    MERGED_SYSTEM
+        .replace(
+            "up to 5 sequential chunks (`c1` to `c5`)",
+            &format!("up to {group} sequential chunks (`c1` to `c{group}`)"),
+        )
+        .replace(
+            "surrounding chunks (`c1`–`c5`)",
+            &format!("surrounding chunks (`c1`–`c{group}`)"),
+        )
+}
+
+/// Record user prompt, gates format (record_user, gates-bin:318):
+/// "Document: {title}\n\nc1:\n{text}\n\nc2:\n...".
+pub fn record_user(title: &str, texts: &[String]) -> String {
+    let mut u = format!("Document: {title}\n\n");
+    for (i, t) in texts.iter().enumerate() {
+        u.push_str(&format!("c{}:\n{t}\n\n", i + 1));
+    }
+    u
+}
+
+// ---------------------------------------------------------------------------
+// Strip classifier (ported from gates StripRules, gates-bin:548-601)
+// ---------------------------------------------------------------------------
+
+struct StripRules {
+    appearance: regex::Regex,
+    counsel_line: regex::Regex,
+    cause_list: regex::Regex,
+    roster: regex::Regex,
+    adjourn: regex::Regex,
+    case_no: regex::Regex,
+    substantive: regex::Regex,
+}
+
+impl StripRules {
+    fn new() -> Self {
+        let re = |p: &str| regex::Regex::new(p).expect("strip regex compiles");
+        Self {
+            appearance: re(r"(?i)\b(for the (appellant|respondent|petitioner|applicant|plaintiff|defendant|accused|state|union)|appearing for|appearances?\s*:|counsel for|advocate for)\b"),
+            counsel_line: re(r"(?i)\b(sr\.?\s*adv\.?|adv\.|aor|senior advocate|advocate-on-record)\b"),
+            cause_list: re(r"(?i)\bcause list\b"),
+            roster: re(r"(?i)\b(coram|before\s*:|hon'?ble\s+(mr\.?|mrs\.?|ms\.?|dr\.?)?\s*justice)\b"),
+            adjourn: re(r"(?i)\b(list on|listed on|post on|posted on|adjourned to|stand over|next date|put up on|re-?notify|mention on|heard in part)\b"),
+            case_no: re(r"(?i)\b(w\.?p\.?|crl\.?|civil|criminal|s\.?l\.?p\.?|appeal|petition|application|case|no\.)\s*(no\.?)?\s*\d{1,6}\s*(/|of)\s*(19|20)\d{2}\b"),
+            substantive: re(r"(?i)\b(held|holds|section|article|appeal (is )?(allowed|dismissed)|petition (is )?(allowed|dismissed)|penalty|compensation|directed|direction|liable|liability|convict|acquit|sentence|injunction|stay (is )?(granted|vacated)|prima facie|ratio|precedent|overrul|distinguish|follow(ed|s)?|in view of|we are of the opinion|consequently|therefore|order(ed)? that|shall pay|shall deposit|dismissed as|allowed in part)\b"),
+        }
+    }
+
+    fn classify(&self, text: &str) -> Option<&'static str> {
+        let t = text.trim();
+        let chars = t.chars().count();
+        let substantive_hits = self.substantive.find_iter(t).count();
+        if self.cause_list.is_match(t) && self.case_no.find_iter(t).count() >= 3 {
+            return Some("cause_list");
+        }
+        if substantive_hits >= 2 {
+            return None;
+        }
+        if self.appearance.is_match(t)
+            && self.counsel_line.find_iter(t).count() >= 2
+            && substantive_hits == 0
+        {
+            return Some("appearance_block");
+        }
+        if self.roster.is_match(t) && chars < 600 && substantive_hits == 0 {
+            return Some("bench_roster");
+        }
+        if self.adjourn.is_match(t) && chars < 800 && substantive_hits <= 1 {
+            return Some("adjournment");
+        }
+        None
+    }
+}
+
+/// Some(reason) = strip this chunk from LLM extraction (the chunk
+/// itself remains retrievable; strip skips extraction only).
+pub fn classify_strip(text: &str) -> Option<&'static str> {
+    static RULES: OnceLock<StripRules> = OnceLock::new();
+    RULES.get_or_init(StripRules::new).classify(text)
+}
+
+/// Exact-duplicate key for a record's texts: sha256 hex of the
+/// whitespace-collapsed lowercase joined texts. Stronger than the
+/// gates' FNV sampling hash; semantics stay lossless-exact (only
+/// whitespace/case variants of identical text collide).
+pub fn record_dedupe_key(texts: &[String]) -> String {
+    let joined = texts
+        .iter()
+        .map(|t| t.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut hasher = Sha256::new();
+    hasher.update(joined.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Content doc id, replicated from pipeline.rs:768:
+/// format!("doc-{:x}", sha256(bytes))[..16] — "doc-" + 12 hex chars.
+pub fn content_doc_id(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("doc-{:x}", hasher.finalize())[..16].to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Child splitting (replicated from pipeline.rs split_children:1873
+// and split_sentences:1589 — pub(crate) there; replace with the
+// originals if integration makes them pub)
+// ---------------------------------------------------------------------------
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut sentences: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        cur.push(c);
+        if matches!(c, '.' | '!' | '?' | '।') {
+            if chars.peek() == Some(&' ') || chars.peek().is_none() {
+                sentences.push(std::mem::take(&mut cur));
+            }
+        } else if c == '\n' {
+            sentences.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.trim().is_empty() {
+        sentences.push(cur);
+    }
+    sentences
+}
+
+pub fn split_children(text: &str, target: usize) -> Vec<String> {
+    let text = text.trim();
+    if text.chars().count() <= target {
+        return vec![text.to_string()];
+    }
+    let sentences = split_sentences(text);
+    let mut pieces: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    for s in sentences {
+        let s = s.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.chars().count() > target * 2 {
+            if !buf.is_empty() {
+                pieces.push(std::mem::take(&mut buf));
+            }
+            let sc: Vec<char> = s.chars().collect();
+            for w in sc.chunks(target) {
+                pieces.push(w.iter().collect::<String>().trim().to_string());
+            }
+            continue;
+        }
+        if !buf.is_empty() && buf.chars().count() + s.chars().count() > target {
+            pieces.push(std::mem::take(&mut buf));
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(s);
+        if buf.chars().count() >= target {
+            pieces.push(std::mem::take(&mut buf));
+        }
+    }
+    if !buf.trim().is_empty() {
+        pieces.push(buf.trim().to_string());
+    }
+    pieces.into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+/// Child target chars, matching the pipeline default
+/// (LEGAL_RAG_CHILD_CHARS default 220, clamped 80..=800).
+pub const CHILD_TARGET_CHARS: usize = 220;
+
+// ---------------------------------------------------------------------------
+// Document source
+// ---------------------------------------------------------------------------
+
+/// Source of corpus documents for a shard scope.
+#[async_trait]
+pub trait DocSource: Send + Sync {
+    /// All keys under the scope (pagination handled inside the impl).
+    async fn list_keys(&self, scope: &Scope) -> Result<Vec<String>>;
+    async fn fetch(&self, bucket: &str, key: &str) -> Result<Vec<u8>>;
+}
+
+/// Production source over S3Source. Note: S3Source::list_keys
+/// materializes every key under the prefix in memory (paginated
+/// internally); the recursive scope splitting below bounds the
+/// working set per sub-scope but a pathological flat prefix still
+/// materializes once at the top level — acceptable for v1, noted
+/// for the executor piece to revisit if a family scope explodes.
+pub struct S3DocSource {
+    source: S3Source,
+}
+
+impl S3DocSource {
+    pub fn new(source: S3Source) -> Self {
+        Self { source }
+    }
+}
+
+#[async_trait]
+impl DocSource for S3DocSource {
+    async fn list_keys(&self, scope: &Scope) -> Result<Vec<String>> {
+        let src = self.source.with_bucket(&scope.bucket);
+        Ok(src.list_keys(&scope.prefix).await?)
+    }
+
+    async fn fetch(&self, bucket: &str, key: &str) -> Result<Vec<u8>> {
+        let src = self.source.with_bucket(bucket);
+        Ok(src.download(key).await?)
+    }
+}
+
+/// In-memory source for tests: bucket -> key -> bytes.
+#[derive(Debug, Default)]
+pub struct InMemoryDocSource {
+    pub docs: HashMap<(String, String), Vec<u8>>,
+}
+
+impl InMemoryDocSource {
+    pub fn add(&mut self, bucket: &str, key: &str, bytes: Vec<u8>) {
+        self.docs.insert((bucket.to_string(), key.to_string()), bytes);
+    }
+}
+
+#[async_trait]
+impl DocSource for InMemoryDocSource {
+    async fn list_keys(&self, scope: &Scope) -> Result<Vec<String>> {
+        let mut keys: Vec<String> = self
+            .docs
+            .keys()
+            .filter(|(b, k)| b == &scope.bucket && k.starts_with(&scope.prefix))
+            .map(|(_, k)| k.clone())
+            .collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    async fn fetch(&self, bucket: &str, key: &str) -> Result<Vec<u8>> {
+        self.docs
+            .get(&(bucket.to_string(), key.to_string()))
+            .cloned()
+            .with_context(|| format!("no such doc {bucket}/{key}"))
+    }
+}
+
+/// Filesystem source for local runs: {root}/{bucket}/{key}.
+#[derive(Debug, Clone)]
+pub struct LocalDocSource {
+    pub root: std::path::PathBuf,
+}
+
+#[async_trait]
+impl DocSource for LocalDocSource {
+    async fn list_keys(&self, scope: &Scope) -> Result<Vec<String>> {
+        let base = self.root.join(&scope.bucket).join(&scope.prefix);
+        // Exact-key scope: the prefix is a file, not a directory.
+        if base.is_file() {
+            return Ok(vec![scope.prefix.clone()]);
+        }
+        let mut out = Vec::new();
+        collect_doc_keys(&base, &self.root.join(&scope.bucket), &mut out).await?;
+        out.sort();
+        Ok(out)
+    }
+
+    async fn fetch(&self, bucket: &str, key: &str) -> Result<Vec<u8>> {
+        let path = self.root.join(bucket).join(key);
+        tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("read {}", path.display()))
+    }
+}
+
+async fn collect_doc_keys(
+    dir: &std::path::Path,
+    bucket_root: &std::path::Path,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let mut rd = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    while let Some(entry) = rd.next_entry().await? {
+        let path = entry.path();
+        if path.is_dir() {
+            Box::pin(collect_doc_keys(&path, bucket_root, out)).await?;
+        } else if let Ok(rel) = path.strip_prefix(bucket_root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+/// Enumerate a scope's keys with recursive splitting: when a scope
+/// lists more than `bound` keys, split by the next character after
+/// the prefix and recurse per sub-scope. The result is the full
+/// sorted key list either way; splitting bounds the per-listing
+/// working set on the source side.
+pub async fn expand_scope_keys(
+    source: &dyn DocSource,
+    scope: &Scope,
+    bound: usize,
+) -> Result<Vec<String>> {
+    let keys = source.list_keys(scope).await?;
+    // Exact-key scope: prefix listing also matches sibling keys
+    // ("x.pdf" matches "x.pdf.bak"); keep only the exact object.
+    if scope.exact_key {
+        let mut keys: Vec<String> =
+            keys.into_iter().filter(|k| k == &scope.prefix).collect();
+        keys.sort();
+        keys.dedup();
+        return Ok(keys);
+    }
+    if keys.len() <= bound.max(1) {
+        let mut keys = keys;
+        keys.sort();
+        return Ok(keys);
+    }
+    // Group by the next char after the prefix; keys equal to the
+    // prefix itself (or shorter) stay in this level's result.
+    let mut next_chars: Vec<char> = Vec::new();
+    let mut direct: Vec<String> = Vec::new();
+    for key in &keys {
+        match key[scope.prefix.len()..].chars().next() {
+            Some(c) => {
+                if !next_chars.contains(&c) {
+                    next_chars.push(c);
+                }
+            }
+            None => direct.push(key.clone()),
+        }
+    }
+    if next_chars.is_empty() {
+        let mut keys = keys;
+        keys.sort();
+        return Ok(keys);
+    }
+    let mut out = direct;
+    for c in next_chars {
+        let sub = Scope {
+            bucket: scope.bucket.clone(),
+            prefix: format!("{}{c}", scope.prefix),
+            exact_key: false,
+            est_docs: 0,
+            est_bytes: 0,
+            needs_split: false,
+        };
+        let sub_keys = Box::pin(expand_scope_keys(source, &sub, bound)).await?;
+        out.extend(sub_keys);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Build
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct BuildConfig {
+    pub group: usize,
+    pub chunk_size: usize,
+    pub chunk_overlap: usize,
+    /// Scope-listing bound that triggers recursive splitting.
+    pub max_docs_per_scope_list: usize,
+}
+
+impl Default for BuildConfig {
+    fn default() -> Self {
+        Self {
+            group: 5,
+            chunk_size: 1200,
+            chunk_overlap: 200,
+            max_docs_per_scope_list: 10_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BuildOutcome {
+    pub docs_in: u64,
+    pub docs_ocr: u64,
+    pub chunks_total: u64,
+    pub chunks_stripped: u64,
+    pub records_built: u64,
+    pub dup_copies: u64,
+    pub children_total: u64,
+    /// True when a completed records stage was found and reused.
+    pub resumed: bool,
+}
+
+/// Parse the numeric shard sequence out of a shard id (last digit
+/// run wins); falls back to a stable hash so rids stay unique.
+pub fn shard_seq(shard_id: &str) -> u64 {
+    let mut last_run: Option<u64> = None;
+    let mut cur = String::new();
+    for c in shard_id.chars() {
+        if c.is_ascii_digit() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            last_run = cur.parse().ok().or(last_run);
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        last_run = cur.parse().ok().or(last_run);
+    }
+    last_run.unwrap_or_else(|| {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in shard_id.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h % 100_000
+    })
+}
+
+fn sanitize_rid(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect()
+}
+
+/// Group one doc's non-stripped chunks into records. Stripped chunks
+/// are excluded from grouping (they get no extraction) but remain in
+/// the ChunkSet as retrievable chunks.
+pub fn group_doc_records(
+    family: &str,
+    shard_id: &str,
+    doc_id: &str,
+    source_uri: &str,
+    title: &str,
+    chunks: &[ChunkLite],
+    group: usize,
+    doc_seq: usize,
+) -> Vec<Record> {
+    let seq = shard_seq(shard_id);
+    let family_enum =
+        Family::from_name(family).expect("group_doc_records family must be a Family name");
+    let live: Vec<&ChunkLite> = chunks.iter().filter(|c| c.stripped_reason.is_none()).collect();
+    live.chunks(group.max(1))
+        .enumerate()
+        .map(|(gi, grp)| Record {
+            rid: sanitize_rid(&format!("p-{family}-{seq:05}-{doc_seq:06}-{gi}")),
+            family: family_enum,
+            shard_id: shard_id.to_string(),
+            doc_id: doc_id.to_string(),
+            source_uri: source_uri.to_string(),
+            title: title.to_string(),
+            chunk_ids: grp.iter().map(|c| c.chunk_id.clone()).collect(),
+            texts: grp.iter().map(|c| c.text.clone()).collect(),
+            ordinals: grp.iter().map(|c| c.ordinal).collect(),
+        })
+        .collect()
+}
+
+/// Single-chunk fallback records for a record whose chunks need
+/// re-extraction: one record per chunk, rid "{rid}-fb{attempt}-{i}"
+/// (the -fb{attempt} suffix plus the chunk index for uniqueness).
+pub fn fallback_records(record: &Record, attempt: usize) -> Vec<Record> {
+    record
+        .chunk_ids
+        .iter()
+        .zip(record.texts.iter())
+        .enumerate()
+        .map(|(i, (chunk_id, text))| Record {
+            rid: format!("{}-fb{}-{}", record.rid, attempt, i),
+            family: record.family,
+            shard_id: record.shard_id.clone(),
+            doc_id: record.doc_id.clone(),
+            source_uri: record.source_uri.clone(),
+            title: record.title.clone(),
+            chunk_ids: vec![chunk_id.clone()],
+            texts: vec![text.clone()],
+            ordinals: vec![record.ordinals.get(i).copied().unwrap_or(i)],
+        })
+        .collect()
+}
+
+/// Parse one document's bytes to text via the production parser
+/// entry (get_parser + separate_content, as process_inner does).
+/// Returns Ok(None) for "no extractable text" (OCR candidate).
+async fn parse_doc_text(file_name: &str, bytes: &[u8]) -> Result<Option<String>> {
+    let mut config = RagAnythingConfig::default();
+    // Phase C OCR is its own stage; never OCR inline here.
+    config.ocr_enabled = false;
+    config.display_content_stats = false;
+    let parser = get_parser(&config.parser, file_name, &config)?;
+    let file_name_owned = file_name.to_string();
+    let bytes_owned = bytes.to_vec();
+    let blocks = tokio::task::spawn_blocking(move || parser.parse(&file_name_owned, &bytes_owned))
+        .await
+        .map_err(|e| anyhow::anyhow!("parser task failed: {e}"))?;
+    let blocks = match blocks {
+        Ok(b) => b,
+        // "no extractable text" parse failures are OCR candidates,
+        // not build failures.
+        Err(_) => return Ok(None),
+    };
+    let (text, _modal, _intervals) = separate_content(&blocks);
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}
+
+/// Build records/chunks/texts for one shard. Resume: a completed
+/// records stage with its files present is reused as-is.
+pub async fn build_shard_records(
+    store: &dyn PhasecStore,
+    manifest: &mut ShardManifest,
+    cfg: &BuildConfig,
+    source: &dyn DocSource,
+) -> Result<BuildOutcome> {
+    let shard_id = manifest.shard_id.clone();
+    let chunks_key = shard_key(&shard_id, "chunks.jsonl");
+    if manifest.stage_done("records") && store.exists(&chunks_key).await? {
+        return Ok(BuildOutcome {
+            docs_in: manifest.count("docs_in"),
+            docs_ocr: manifest.count("docs_ocr"),
+            chunks_total: manifest.count("chunks_total"),
+            chunks_stripped: manifest.count("chunks_stripped"),
+            records_built: manifest.count("records_built"),
+            dup_copies: manifest.count("dup_copies"),
+            children_total: manifest.count("children_total"),
+            resumed: true,
+        });
+    }
+    manifest.set_stage("records", "running");
+    save_manifest(store, manifest).await?;
+
+    // Expand every planned scope (planner shards carry many
+    // scopes; single-scope manifests fall back to `scope`).
+    let effective_scopes: Vec<Scope> = if manifest.scopes.is_empty() {
+        vec![manifest.scope.clone()]
+    } else {
+        manifest.scopes.clone()
+    };
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for scope in &effective_scopes {
+        let bucket = if scope.bucket.is_empty() {
+            manifest.bucket.clone()
+        } else {
+            scope.bucket.clone()
+        };
+        let mut scope_with_bucket = scope.clone();
+        scope_with_bucket.bucket = bucket.clone();
+        for key in
+            expand_scope_keys(source, &scope_with_bucket, cfg.max_docs_per_scope_list).await?
+        {
+            keys.push((bucket.clone(), key));
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    let chunker = Chunker::new(cfg.chunk_size, cfg.chunk_overlap);
+
+    let mut chunk_sets: Vec<ChunkSet> = Vec::new();
+    let mut all_records: Vec<Record> = Vec::new();
+    let mut ocr_queue: Vec<OcrQueueRow> = Vec::new();
+    let mut texts: Vec<TextRow> = Vec::new();
+    let mut outcome = BuildOutcome::default();
+
+    for (doc_seq, (bucket, key)) in keys.iter().enumerate() {
+        outcome.docs_in += 1;
+        let source_uri = format!("s3://{bucket}/{key}");
+        let bytes = source
+            .fetch(bucket, key)
+            .await
+            .with_context(|| format!("fetch {source_uri}"))?;
+        let file_name = key.rsplit('/').next().unwrap_or(key);
+        let title = file_name
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(file_name)
+            .to_string();
+
+        // Encrypted PDFs: the corpus carries no passwords, so these
+        // cannot be decrypted here (pipeline decrypts only with a
+        // caller-supplied password). Queue for OCR/handling with the
+        // reason recorded; doc_id is computed on the raw bytes.
+        let encrypted = file_name.to_lowercase().ends_with(".pdf")
+            && legal_rag_ingest::pdf_password::is_encrypted_pdf(&bytes);
+        let doc_id = content_doc_id(&bytes);
+
+        let parsed_text = if encrypted {
+            None
+        } else {
+            parse_doc_text(file_name, &bytes).await?
+        };
+        let Some(text) = parsed_text else {
+            outcome.docs_ocr += 1;
+            let reason = if encrypted {
+                "encrypted_pdf_no_password"
+            } else {
+                "no_extractable_text"
+            };
+            ocr_queue.push(OcrQueueRow {
+                doc_id: doc_id.clone(),
+                source_uri: source_uri.clone(),
+                reason: reason.to_string(),
+            });
+            chunk_sets.push(ChunkSet {
+                doc_id,
+                source_uri,
+                title,
+                family: manifest.family.clone(),
+                ocr_needed: true,
+                chunks: Vec::new(),
+                children: Vec::new(),
+                stripped_ids: Vec::new(),
+            });
+            continue;
+        };
+
+        let raw_chunks = chunker.chunk(&doc_id, &text);
+        let mut chunks: Vec<ChunkLite> = Vec::new();
+        let mut children: Vec<ChildLite> = Vec::new();
+        let mut stripped_ids: Vec<String> = Vec::new();
+        for raw in &raw_chunks {
+            // Deterministic chunk id (see module docs).
+            let chunk_id = format!("{doc_id}#{}", raw.ordinal);
+            let stripped_reason = classify_strip(&raw.text).map(|r| r.to_string());
+            if stripped_reason.is_some() {
+                stripped_ids.push(chunk_id.clone());
+                outcome.chunks_stripped += 1;
+            }
+            outcome.chunks_total += 1;
+            texts.push(TextRow { id: chunk_id.clone(), text: raw.text.clone() });
+            // Children only when the parent actually splits (>= 2
+            // pieces), matching process_inner.
+            let pieces = split_children(&raw.text, CHILD_TARGET_CHARS);
+            if pieces.len() >= 2 {
+                for (n, piece) in pieces.into_iter().enumerate() {
+                    let child_id = format!("{chunk_id}#c{n}");
+                    texts.push(TextRow { id: child_id.clone(), text: piece.clone() });
+                    children.push(ChildLite {
+                        chunk_id: child_id,
+                        parent_id: chunk_id.clone(),
+                        text: piece,
+                    });
+                    outcome.children_total += 1;
+                }
+            }
+            chunks.push(ChunkLite {
+                chunk_id,
+                ordinal: raw.ordinal,
+                text: raw.text.clone(),
+                char_start: raw.char_start,
+                char_end: raw.char_end,
+                stripped_reason,
+            });
+        }
+
+        let records = group_doc_records(
+            manifest.family.name(),
+            &shard_id,
+            &doc_id,
+            &source_uri,
+            &title,
+            &chunks,
+            cfg.group,
+            doc_seq,
+        );
+        all_records.extend(records);
+        chunk_sets.push(ChunkSet {
+            doc_id,
+            source_uri,
+            title,
+            family: manifest.family.clone(),
+            ocr_needed: false,
+            chunks,
+            children,
+            stripped_ids,
+        });
+    }
+
+    // Dedupe across the shard: first record with a given text hash
+    // is canonical; later copies are recorded, not executed.
+    let mut canonical_by_key: HashMap<String, String> = HashMap::new();
+    let mut canonical_records: Vec<Record> = Vec::new();
+    let mut dedupe_rows: Vec<DedupeRow> = Vec::new();
+    for record in all_records {
+        let key = record_dedupe_key(&record.texts);
+        match canonical_by_key.get(&key) {
+            Some(canonical_rid) => {
+                outcome.dup_copies += 1;
+                dedupe_rows.push(DedupeRow {
+                    dup_rid: record.rid.clone(),
+                    canonical_rid: canonical_rid.clone(),
+                    doc_id: record.doc_id.clone(),
+                    chunk_ids: record.chunk_ids.clone(),
+                });
+            }
+            None => {
+                canonical_by_key.insert(key, record.rid.clone());
+                canonical_records.push(record);
+            }
+        }
+    }
+    outcome.records_built = canonical_records.len() as u64;
+
+    write_jsonl(store, &chunks_key, &chunk_sets).await?;
+    write_jsonl(store, &shard_key(&shard_id, "records.jsonl"), &canonical_records).await?;
+    write_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl"), &dedupe_rows).await?;
+    write_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl"), &ocr_queue).await?;
+    write_jsonl(store, &shard_key(&shard_id, "texts.jsonl"), &texts).await?;
+
+    manifest.set_count("docs_in", outcome.docs_in);
+    manifest.set_count("docs_ocr", outcome.docs_ocr);
+    manifest.set_count("chunks_total", outcome.chunks_total);
+    manifest.set_count("chunks_stripped", outcome.chunks_stripped);
+    manifest.set_count("records_built", outcome.records_built);
+    manifest.set_count("dup_copies", outcome.dup_copies);
+    manifest.set_count("children_total", outcome.children_total);
+    manifest.set_stage("records", "done");
+    save_manifest(store, manifest).await?;
+    Ok(outcome)
+}
+
+/// Load the shard's canonical records (helper for apply/reconcile).
+pub async fn load_records(store: &dyn PhasecStore, shard_id: &str) -> Result<Vec<Record>> {
+    read_jsonl(store, &shard_key(shard_id, "records.jsonl")).await
+}
+
+pub async fn load_chunk_sets(store: &dyn PhasecStore, shard_id: &str) -> Result<Vec<ChunkSet>> {
+    read_jsonl(store, &shard_key(shard_id, "chunks.jsonl")).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_system_group5_is_verbatim() {
+        assert_eq!(merged_system(5), MERGED_SYSTEM);
+        assert!(MERGED_SYSTEM.contains("up to 5 sequential chunks (`c1` to `c5`)"));
+        assert!(MERGED_SYSTEM.contains("c1`–`c5"));
+    }
+
+    #[test]
+    fn merged_system_group8_widens_like_gates() {
+        let g8 = merged_system(8);
+        assert!(g8.contains("up to 8 sequential chunks (`c1` to `c8`)"));
+        assert!(g8.contains("surrounding chunks (`c1`–`c8`)"));
+        assert!(!g8.contains("c1` to `c5`"));
+        // Only the count references change: narrowing them back
+        // reproduces Appendix A verbatim.
+        let narrowed = g8
+            .replace("up to 8 sequential chunks (`c1` to `c8`)", "up to 5 sequential chunks (`c1` to `c5`)")
+            .replace("surrounding chunks (`c1`–`c8`)", "surrounding chunks (`c1`–`c5`)");
+        assert_eq!(narrowed, MERGED_SYSTEM);
+    }
+
+    #[test]
+    fn record_user_format_matches_gates() {
+        let texts = vec!["alpha".to_string(), "beta".to_string()];
+        assert_eq!(record_user("T", &texts), "Document: T\n\nc1:\nalpha\n\nc2:\nbeta\n\n");
+    }
+
+    #[test]
+    fn strip_adjournment_sample_strips() {
+        let text = "List on 14.03.2026. Adjourned to next date. Put up on the next date of hearing.";
+        assert_eq!(classify_strip(text), Some("adjournment"));
+    }
+
+    #[test]
+    fn strip_substantive_judgment_chunk_does_not_strip() {
+        let text = "We are of the opinion that Section 86 of the Act applies. The appeal is allowed in part; the respondent shall pay compensation as directed. Consequently the penalty is set aside, the ratio in the precedent being followed.";
+        assert_eq!(classify_strip(text), None);
+    }
+
+    #[test]
+    fn strip_appearance_block() {
+        let text = "Appearances: For the appellant, Sr. Adv. A. Counsel; for the respondent, Adv. B., Advocate-on-Record. Counsel for the State present.";
+        assert_eq!(classify_strip(text), Some("appearance_block"));
+    }
+
+    #[test]
+    fn dedupe_key_whitespace_and_case_variants_equal() {
+        let a = vec!["The  Court\nHeld   Section 86".to_string()];
+        let b = vec!["the court held section 86".to_string()];
+        assert_eq!(record_dedupe_key(&a), record_dedupe_key(&b));
+        let c = vec!["the court held section 87".to_string()];
+        assert_ne!(record_dedupe_key(&a), record_dedupe_key(&c));
+    }
+
+    #[test]
+    fn content_doc_id_shape() {
+        // Mirror of pipeline.rs:768: "doc-" + 12 hex chars.
+        let id = content_doc_id(b"hello");
+        assert_eq!(id.len(), 16);
+        assert!(id.starts_with("doc-"));
+        // sha256("hello") starts 2cf24dba5fb0...
+        assert_eq!(id, "doc-2cf24dba5fb0");
+    }
+
+    fn chunk(i: usize, stripped: bool) -> ChunkLite {
+        let text = format!("text {i}");
+        ChunkLite {
+            chunk_id: format!("doc-x#{i}"),
+            ordinal: i,
+            char_start: i * 100,
+            char_end: i * 100 + text.chars().count(),
+            text,
+            stripped_reason: if stripped { Some("adjournment".into()) } else { None },
+        }
+    }
+
+    #[test]
+    fn grouping_12_chunks_5_5_2() {
+        let chunks: Vec<ChunkLite> = (0..12).map(|i| chunk(i, false)).collect();
+        let records =
+            group_doc_records("HC", "hc-shard-00007", "doc-x", "s3://b/doc-x", "T", &chunks, 5, 3);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].chunk_ids.len(), 5);
+        assert_eq!(records[1].chunk_ids.len(), 5);
+        assert_eq!(records[2].chunk_ids.len(), 2);
+        assert_eq!(records[0].rid, "p-HC-00007-000003-0");
+        assert_eq!(records[2].rid, "p-HC-00007-000003-2");
+    }
+
+    #[test]
+    fn grouping_excludes_stripped_but_chunkset_keeps_them() {
+        let mut chunks: Vec<ChunkLite> = (0..6).map(|i| chunk(i, false)).collect();
+        chunks[2].stripped_reason = Some("adjournment".into());
+        let records = group_doc_records("SC", "sc-1", "doc-x", "s3://b/doc-x", "T", &chunks, 5, 0);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].chunk_ids.len(), 5);
+        assert!(!records[0].chunk_ids.contains(&"doc-x#2".to_string()));
+        // The stripped chunk is still in the chunk list (retrievable).
+        assert_eq!(chunks.len(), 6);
+    }
+
+    #[test]
+    fn fallback_builder_one_record_per_chunk() {
+        let record = Record {
+            rid: "p-HC-00001-000000-0".into(),
+            family: Family::HC,
+            shard_id: "hc-1".into(),
+            doc_id: "doc-x".into(),
+            source_uri: "s3://b/doc-x".into(),
+            title: "T".into(),
+            chunk_ids: vec!["doc-x#0".into(), "doc-x#1".into()],
+            texts: vec!["a".into(), "b".into()],
+            ordinals: vec![0, 1],
+        };
+        let fb = fallback_records(&record, 1);
+        assert_eq!(fb.len(), 2);
+        assert_eq!(fb[0].rid, "p-HC-00001-000000-0-fb1-0");
+        assert_eq!(fb[1].chunk_ids, vec!["doc-x#1".to_string()]);
+        assert_eq!(fb[1].texts, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn split_children_replication() {
+        assert_eq!(split_children("Short text.", 220).len(), 1);
+        let text = "First sentence here. Second sentence follows with more words to fill. Third sentence adds even more content to the piece. Fourth sentence keeps going with additional legal reasoning and analysis.";
+        let pieces = split_children(text, 60);
+        assert!(pieces.len() >= 2, "{pieces:?}");
+    }
+
+    #[tokio::test]
+    async fn expand_scope_splits_recursively() {
+        let mut src = InMemoryDocSource::default();
+        for i in 0..30 {
+            src.add("b", &format!("fam/doc-{i:02}.txt"), b"x".to_vec());
+        }
+        let scope = Scope { bucket: "b".into(), prefix: "fam/".into(), ..Default::default() };
+        let keys = expand_scope_keys(&src, &scope, 5).await.unwrap();
+        assert_eq!(keys.len(), 30);
+        assert_eq!(keys[0], "fam/doc-00.txt");
+    }
+}
