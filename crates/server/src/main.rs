@@ -670,7 +670,11 @@ async fn main() -> anyhow::Result<()> {
         dyn_llm,
         default_llm_model: config.llm.model.clone(),
         boot_embedding_model: boot_embedding_model.clone(),
+        phasec_apply_enabled: env::var("LEGAL_RAG_PHASEC_APPLY").map(|v| v == "1").unwrap_or(false),
     };
+    if state.phasec_apply_enabled {
+        info!("phasec apply endpoint enabled (LEGAL_RAG_PHASEC_APPLY=1)");
+    }
     // Workspace alerts (Piece 79): re-check watches whose last check is
     // older than 6 hours (or has never run — the first check sets the
     // baseline). Sequential on purpose: checks spend provider calls,

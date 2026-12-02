@@ -22,7 +22,7 @@ use crate::config::RagAnythingConfig;
 use crate::content::separate_content;
 use crate::context::ContextExtractor;
 use crate::embeddings::Embeddings;
-use crate::graph::{extract_graph_elements, Entity, GraphStore};
+use crate::graph::{extract_graph_elements, Entity, GraphStore, Relation};
 use crate::llm::LlmClient;
 use crate::parser::get_parser;
 use crate::processors::{
@@ -95,6 +95,21 @@ pub struct DocMeta {
     /// For AAR / AAAR rulings: the applicant the ruling binds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applicant: Option<String>,
+    /// Phase C provenance: the off-box shard that prepared this
+    /// document (chunking / embedding / extraction ran there; the
+    /// server only applied the result). `None` for pilot-ingested
+    /// documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_shard: Option<String>,
+    /// Phase C provenance: the extraction model that produced this
+    /// document's entities/relations and augmentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_model: Option<String>,
+    /// Phase C provenance: the extraction/augmentation prompt
+    /// version the shard ran, so a later prompt change can find the
+    /// documents prepared under an older prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_version: Option<String>,
 }
 
 impl DocMeta {
@@ -205,6 +220,139 @@ pub struct ProcessReport {
     pub v2_treatments: usize,
 }
 
+/// One chunk of a Phase C prepared document: text + embedding were
+/// computed off-box (Spot shard); the server stores them verbatim.
+/// `pc` is `"parent"` | `"child"` | `"aug"`, mirroring the pilot
+/// ingest metadata conventions: a parent that has children becomes
+/// a context-only unit (`pc=parent`), an unsplit parent stays
+/// searchable (no `pc` key), children carry `parent_id`, and aux
+/// units carry `aug_kind` + `source_id`.
+#[derive(Debug, Clone)]
+pub struct PreparedChunk {
+    pub chunk_id: String,
+    pub ordinal: usize,
+    pub text: String,
+    pub embedding: Vec<f32>,
+    pub pc: String,
+    /// Child chunks only: the parent chunk id.
+    pub parent_id: Option<String>,
+    /// Aux units only: `"question"` | `"keywords"`.
+    pub aug_kind: Option<String>,
+    /// Aux units only: the parent chunk id this unit maps back to.
+    pub source_id: Option<String>,
+    /// Parents only: the augmentation keyword stamp
+    /// (`aug_keywords` metadata), when the shard produced one.
+    pub aug_keywords: Option<String>,
+}
+
+/// One extracted entity of a Phase C prepared document. The merged
+/// off-box extraction carries no descriptions (the graph merge
+/// keeps the longer description, so pilot-ingested descriptions
+/// survive).
+#[derive(Debug, Clone)]
+pub struct PreparedEntity {
+    pub name: String,
+    /// Empty becomes `"unknown"`, like the live extraction mapping.
+    pub kind: String,
+    /// Parent chunk ids this entity was extracted from.
+    pub chunk_ids: Vec<String>,
+}
+
+/// One extracted relation of a Phase C prepared document. The
+/// predicate is stored as the relation description (lossless: the
+/// live path's descriptions are free-text predicates of the same
+/// shape).
+#[derive(Debug, Clone)]
+pub struct PreparedRelation {
+    pub from: String,
+    pub to: String,
+    pub predicate: String,
+    /// Parent chunk ids this relation was extracted from.
+    pub chunk_ids: Vec<String>,
+}
+
+/// A fully-prepared corpus document for
+/// [`RagAnything::apply_prepared_document`]: chunking, embeddings
+/// and LLM extraction already happened off-box; applying stores it
+/// exactly as the pilot ingest path would, minus LLM calls.
+#[derive(Debug, Clone)]
+pub struct PreparedDocument {
+    /// Content-derived id: `"doc-"` + 12 hex chars, like
+    /// `content_doc_id`.
+    pub doc_id: String,
+    /// Corpus provenance: the `s3://bucket/key` source object.
+    pub source_uri: String,
+    pub title: String,
+    /// The shard that prepared the document (stored as
+    /// `DocMeta::ingest_shard`).
+    pub shard_id: String,
+    /// The extraction route the shard ran (recorded in logs; the
+    /// registry keeps shard/model/prompt-version provenance).
+    pub route: String,
+    /// The extraction model (stored as
+    /// `DocMeta::extraction_model`).
+    pub model: String,
+    /// The prompt version (stored as `DocMeta::prompt_version`).
+    pub prompt_version: String,
+    pub chunks: Vec<PreparedChunk>,
+    pub entities: Vec<PreparedEntity>,
+    pub relations: Vec<PreparedRelation>,
+}
+
+/// Report for one [`RagAnything::apply_prepared_document`] call.
+#[derive(Debug, Clone)]
+pub struct PreparedApplyReport {
+    pub doc_id: String,
+    /// True when the document was already Ready and nothing was
+    /// stored (idempotent re-apply).
+    pub skipped: bool,
+    /// Vector records stored (parents + children + aux + hyperedge
+    /// units); 0 when skipped.
+    pub chunks_stored: usize,
+    /// Entities upserted; 0 when skipped.
+    pub entities: usize,
+    /// Relations upserted; 0 when skipped.
+    pub relations: usize,
+}
+
+/// A validated prepared document, ready to store. Built by
+/// `plan_prepared` without touching any store.
+struct PreparedPlan {
+    parent_records: Vec<ChunkRecord>,
+    child_records: Vec<ChunkRecord>,
+    aux_records: Vec<ChunkRecord>,
+    entities: Vec<Entity>,
+    relations: Vec<Relation>,
+    parent_ordinals: Vec<usize>,
+    parent_ids: Vec<String>,
+    chars: usize,
+    inferred_meta: crate::citator_v2::InferredMeta,
+    doc_meta: DocMeta,
+}
+
+/// RAII release of a Phase C in-flight marker.
+struct PhasecInflightGuard<'a> {
+    rag: &'a RagAnything,
+    doc_id: String,
+}
+
+impl Drop for PhasecInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.rag
+            .phasec_inflight
+            .write()
+            .expect("lock poisoned")
+            .remove(&self.doc_id);
+    }
+}
+
+/// The status record's file reference for a corpus document: the
+/// source object's file name (the pilot batch path records the S3
+/// key the same way).
+fn phasec_file_ref(source_uri: &str) -> String {
+    source_uri.rsplit('/').next().unwrap_or(source_uri).to_string()
+}
+
 /// The RAG-Anything pipeline orchestrator.
 pub struct RagAnything {
     config: RagAnythingConfig,
@@ -232,6 +380,12 @@ pub struct RagAnything {
     /// configured; `None` keeps the live LLM ingest path. A failed
     /// batch run falls back to the live path per document.
     batch: RwLock<Option<Arc<crate::bedrock_batch::BatchClient>>>,
+    /// Phase C applies currently in flight, by doc id. Two applies
+    /// of the same document must never interleave (the second would
+    /// observe the first's partial state); a concurrent duplicate
+    /// is refused with Conflict and the caller retries into the
+    /// Ready-skip path. Applies of different documents run freely.
+    phasec_inflight: RwLock<std::collections::HashSet<String>>,
 }
 
 impl RagAnything {
@@ -292,6 +446,7 @@ impl RagAnything {
             v2_treatments: Arc::new(crate::citator_v2::V2EdgeStore::new()),
             manifest_hook: RwLock::new(None),
             batch: RwLock::new(None),
+            phasec_inflight: RwLock::new(std::collections::HashSet::new()),
         }
     }
 
@@ -1460,6 +1615,15 @@ impl RagAnything {
                 if meta.applicant.is_some() {
                     m.applicant = meta.applicant;
                 }
+                if meta.ingest_shard.is_some() {
+                    m.ingest_shard = meta.ingest_shard;
+                }
+                if meta.extraction_model.is_some() {
+                    m.extraction_model = meta.extraction_model;
+                }
+                if meta.prompt_version.is_some() {
+                    m.prompt_version = meta.prompt_version;
+                }
                 true
             }
             None => false,
@@ -1500,6 +1664,662 @@ impl RagAnything {
         self.doc_status.write().expect("lock poisoned").remove(doc_id);
         self.documents.write().expect("lock poisoned").remove(doc_id);
         Ok(removed)
+    }
+
+    /// Phase C: store one fully-prepared corpus document (chunked,
+    /// embedded and extracted off-box) exactly as the pilot ingest
+    /// path would, minus LLM calls. The server stays the single
+    /// writer: vectors, graph, citator edges, manifest events and
+    /// the registry entry all land through the same stores
+    /// `process_inner` writes, so the next snapshot includes the
+    /// document like any pilot-ingested one.
+    ///
+    /// Semantics:
+    /// - Validation failures are `BadRequest` and store nothing.
+    /// - A document already Ready is skipped (idempotent re-apply).
+    /// - A partial document (registered/stored but not Ready) is
+    ///   removed through the full cascade first, then applied.
+    /// - A failure mid-apply removes every trace of the document
+    ///   (vectors, graph provenance, citator edges, registry) and
+    ///   leaves a Failed status record; the error is `Storage`.
+    pub async fn apply_prepared_document(
+        &self,
+        doc: PreparedDocument,
+    ) -> Result<PreparedApplyReport> {
+        let plan = self.plan_prepared(&doc)?;
+        // Refuse a concurrent apply of the same document: it would
+        // observe this apply's partial state. The caller retries
+        // and lands on the Ready-skip below.
+        {
+            let mut inflight = self.phasec_inflight.write().expect("lock poisoned");
+            if !inflight.insert(doc.doc_id.clone()) {
+                return Err(legal_rag_common::Error::Conflict(format!(
+                    "phasec apply already in flight for {}",
+                    doc.doc_id
+                )));
+            }
+        }
+        let _guard = PhasecInflightGuard {
+            rag: self,
+            doc_id: doc.doc_id.clone(),
+        };
+        if self.is_indexed(&doc.doc_id) {
+            info!(doc_id = %doc.doc_id, shard = %doc.shard_id, "phasec document already ready, skipping");
+            return Ok(PreparedApplyReport {
+                doc_id: doc.doc_id.clone(),
+                skipped: true,
+                chunks_stored: 0,
+                entities: 0,
+                relations: 0,
+            });
+        }
+        // Partial state from an earlier interrupted apply/ingest:
+        // remove it through the cascade before applying, so no
+        // stale chunks or graph provenance survive the replace.
+        self.cleanup_existing_document(&doc.doc_id).await?;
+        let parent_ordinals = plan.parent_ordinals.clone();
+        match self.apply_prepared_inner(&doc, plan).await {
+            Ok(report) => Ok(report),
+            Err(e) => {
+                // No partial state may remain: remove vectors,
+                // graph provenance, citator edges and the registry
+                // entry, then record the failure like the pilot
+                // path does. Cleanup is best-effort — the original
+                // error is what the caller ledgers.
+                self.cleanup_prepared_failure(&doc).await;
+                let msg = e.to_string();
+                self.emit_manifest_all(&doc.doc_id, &parent_ordinals, |d, i| {
+                    crate::manifest::ManifestEvent::Failed {
+                        doc_id: d,
+                        chunk_index: i,
+                        error: msg.clone(),
+                    }
+                });
+                self.set_status(
+                    &doc.doc_id,
+                    &phasec_file_ref(&doc.source_uri),
+                    DocStatus::Failed,
+                    Some(msg),
+                    0,
+                    0,
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Validate a prepared document and build its store records.
+    /// Pure: no store is touched, so a rejection stores nothing.
+    fn plan_prepared(&self, doc: &PreparedDocument) -> Result<PreparedPlan> {
+        let bad = |msg: String| legal_rag_common::Error::BadRequest(msg);
+        // Corpus only: this path never creates vault/user documents.
+        if !doc.source_uri.starts_with("s3://") || doc.source_uri.len() <= "s3://".len() {
+            return Err(bad(format!(
+                "source_uri must be an s3:// corpus URI, got '{}'",
+                doc.source_uri
+            )));
+        }
+        let hex = doc.doc_id.strip_prefix("doc-").unwrap_or_default();
+        if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(bad(format!(
+                "doc_id must be 'doc-' + 12 hex chars, got '{}'",
+                doc.doc_id
+            )));
+        }
+        for (field, value) in [
+            ("title", &doc.title),
+            ("shard_id", &doc.shard_id),
+            ("route", &doc.route),
+            ("model", &doc.model),
+            ("prompt_version", &doc.prompt_version),
+        ] {
+            if value.trim().is_empty() {
+                return Err(bad(format!("{field} must not be empty")));
+            }
+        }
+        if doc.chunks.is_empty() {
+            return Err(bad("chunks must not be empty".to_string()));
+        }
+        // Embeddings must fit the configured store dimension (the
+        // same dims the pilot embedder produces). A dims of 0 means
+        // the provider does not declare one; then every embedding
+        // must at least share one non-zero length.
+        let dims = self.embeddings.dims();
+        let expected_dims = if dims > 0 {
+            dims
+        } else {
+            doc.chunks[0].embedding.len()
+        };
+        if expected_dims == 0 {
+            return Err(bad("embeddings must not be empty".to_string()));
+        }
+        let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for chunk in &doc.chunks {
+            if chunk.chunk_id.trim().is_empty() {
+                return Err(bad("chunk_id must not be empty".to_string()));
+            }
+            if !seen_ids.insert(chunk.chunk_id.as_str()) {
+                return Err(bad(format!("duplicate chunk_id '{}'", chunk.chunk_id)));
+            }
+            if chunk.text.trim().is_empty() {
+                return Err(bad(format!("chunk '{}' has empty text", chunk.chunk_id)));
+            }
+            if chunk.embedding.len() != expected_dims {
+                return Err(bad(format!(
+                    "chunk '{}' embedding has {} dimensions; expected {}",
+                    chunk.chunk_id,
+                    chunk.embedding.len(),
+                    expected_dims
+                )));
+            }
+            if chunk.embedding.iter().any(|v| !v.is_finite()) {
+                return Err(bad(format!(
+                    "chunk '{}' embedding contains a non-finite value",
+                    chunk.chunk_id
+                )));
+            }
+            if !matches!(chunk.pc.as_str(), "parent" | "child" | "aug") {
+                return Err(bad(format!(
+                    "chunk '{}' pc must be parent|child|aug, got '{}'",
+                    chunk.chunk_id, chunk.pc
+                )));
+            }
+        }
+        let parents: Vec<&PreparedChunk> =
+            doc.chunks.iter().filter(|c| c.pc == "parent").collect();
+        if parents.is_empty() {
+            return Err(bad("document has no parent chunks".to_string()));
+        }
+        let parent_ids: std::collections::HashSet<&str> =
+            parents.iter().map(|c| c.chunk_id.as_str()).collect();
+        let mut parent_ordinals: Vec<usize> = Vec::with_capacity(parents.len());
+        for parent in &parents {
+            if parent.parent_id.is_some()
+                || parent.aug_kind.is_some()
+                || parent.source_id.is_some()
+            {
+                return Err(bad(format!(
+                    "parent chunk '{}' must not carry parent_id/aug_kind/source_id",
+                    parent.chunk_id
+                )));
+            }
+            if parent_ordinals.contains(&parent.ordinal) {
+                return Err(bad(format!(
+                    "duplicate parent ordinal {}",
+                    parent.ordinal
+                )));
+            }
+            parent_ordinals.push(parent.ordinal);
+        }
+        // Children and aux units must attach to a parent in this
+        // payload — the same provenance the pilot path builds.
+        let mut split_parents: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut questions_by_parent: HashMap<String, Vec<String>> = HashMap::new();
+        for chunk in &doc.chunks {
+            match chunk.pc.as_str() {
+                "child" => {
+                    let Some(parent_id) = chunk.parent_id.as_deref() else {
+                        return Err(bad(format!(
+                            "child chunk '{}' is missing parent_id",
+                            chunk.chunk_id
+                        )));
+                    };
+                    if !parent_ids.contains(parent_id) {
+                        return Err(bad(format!(
+                            "child chunk '{}' references unknown parent '{parent_id}'",
+                            chunk.chunk_id
+                        )));
+                    }
+                    if chunk.aug_kind.is_some()
+                        || chunk.source_id.is_some()
+                        || chunk.aug_keywords.is_some()
+                    {
+                        return Err(bad(format!(
+                            "child chunk '{}' must not carry aug fields",
+                            chunk.chunk_id
+                        )));
+                    }
+                    split_parents.insert(parent_id);
+                }
+                "aug" => {
+                    let Some(source_id) = chunk.source_id.as_deref() else {
+                        return Err(bad(format!(
+                            "aug chunk '{}' is missing source_id",
+                            chunk.chunk_id
+                        )));
+                    };
+                    if !parent_ids.contains(source_id) {
+                        return Err(bad(format!(
+                            "aug chunk '{}' references unknown source '{source_id}'",
+                            chunk.chunk_id
+                        )));
+                    }
+                    match chunk.aug_kind.as_deref() {
+                        Some("question") => {
+                            questions_by_parent
+                                .entry(source_id.to_string())
+                                .or_default()
+                                .push(chunk.text.clone());
+                        }
+                        Some("keywords") => {}
+                        other => {
+                            return Err(bad(format!(
+                                "aug chunk '{}' aug_kind must be question|keywords, got {:?}",
+                                chunk.chunk_id, other
+                            )));
+                        }
+                    }
+                    if chunk.parent_id.is_some() || chunk.aug_keywords.is_some() {
+                        return Err(bad(format!(
+                            "aug chunk '{}' must not carry parent_id/aug_keywords",
+                            chunk.chunk_id
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Graph provenance attaches to parents only — the pilot
+        // path extracts per parent chunk, and retrieval expands
+        // graph hits through parent ids.
+        let check_provenance = |owner: &str, ids: &[String]| -> Result<Vec<String>> {
+            if ids.is_empty() {
+                return Err(bad(format!("{owner} has no chunk_ids")));
+            }
+            let mut out: Vec<String> = Vec::with_capacity(ids.len());
+            for id in ids {
+                if !parent_ids.contains(id.as_str()) {
+                    let kind = doc
+                        .chunks
+                        .iter()
+                        .find(|c| &c.chunk_id == id)
+                        .map(|c| c.pc.as_str())
+                        .unwrap_or("unknown");
+                    return Err(bad(format!(
+                        "{owner} references chunk '{id}' ({kind}); graph provenance must reference parent chunks"
+                    )));
+                }
+                if !out.contains(id) {
+                    out.push(id.clone());
+                }
+            }
+            Ok(out)
+        };
+        let mut entities: Vec<Entity> = Vec::with_capacity(doc.entities.len());
+        for e in &doc.entities {
+            if e.name.trim().is_empty() {
+                return Err(bad("entity name must not be empty".to_string()));
+            }
+            entities.push(Entity {
+                name: e.name.clone(),
+                kind: if e.kind.trim().is_empty() {
+                    "unknown".to_string()
+                } else {
+                    e.kind.clone()
+                },
+                description: String::new(),
+                chunk_ids: check_provenance(&format!("entity '{}'", e.name), &e.chunk_ids)?,
+            });
+        }
+        let mut relations: Vec<Relation> = Vec::with_capacity(doc.relations.len());
+        for r in &doc.relations {
+            if r.from.trim().is_empty() || r.to.trim().is_empty() {
+                return Err(bad("relation from/to must not be empty".to_string()));
+            }
+            relations.push(Relation {
+                from: r.from.clone(),
+                to: r.to.clone(),
+                description: r.predicate.clone(),
+                chunk_ids: check_provenance(
+                    &format!("relation '{}' -> '{}'", r.from, r.to),
+                    &r.chunk_ids,
+                )?,
+            });
+        }
+        // Records, with pilot metadata conventions: split parents
+        // are context-only (pc=parent), unsplit parents stay
+        // searchable (no pc key), children/aux carry their
+        // provenance keys, and parents keep the augmentation
+        // stamps the Vault Indexing view reads.
+        let ordinal_of: HashMap<&str, usize> =
+            parents.iter().map(|c| (c.chunk_id.as_str(), c.ordinal)).collect();
+        let mut sorted_parents: Vec<&PreparedChunk> = parents.clone();
+        sorted_parents.sort_by_key(|c| c.ordinal);
+        let mut parent_records: Vec<ChunkRecord> = Vec::with_capacity(parents.len());
+        for parent in &sorted_parents {
+            let mut metadata = HashMap::new();
+            if split_parents.contains(parent.chunk_id.as_str()) {
+                metadata.insert("pc".to_string(), "parent".to_string());
+            }
+            if let Some(keywords) = parent
+                .aug_keywords
+                .as_ref()
+                .filter(|k| !k.trim().is_empty())
+            {
+                metadata.insert("aug_keywords".to_string(), keywords.clone());
+            }
+            if let Some(questions) = questions_by_parent.get(&parent.chunk_id) {
+                if !questions.is_empty() {
+                    let joined = questions.join(" ;; ");
+                    metadata.insert(
+                        "aug_questions".to_string(),
+                        joined.chars().take(1000).collect(),
+                    );
+                }
+            }
+            parent_records.push(ChunkRecord {
+                id: parent.chunk_id.clone(),
+                doc_id: doc.doc_id.clone(),
+                ordinal: parent.ordinal,
+                text: parent.text.clone(),
+                embedding: parent.embedding.clone(),
+                metadata,
+            });
+        }
+        let mut child_records: Vec<ChunkRecord> = Vec::new();
+        let mut aux_records: Vec<ChunkRecord> = Vec::new();
+        for chunk in &doc.chunks {
+            match chunk.pc.as_str() {
+                "child" => {
+                    let parent_id = chunk.parent_id.clone().expect("validated");
+                    let mut metadata = HashMap::new();
+                    metadata.insert("pc".to_string(), "child".to_string());
+                    metadata.insert("parent_id".to_string(), parent_id.clone());
+                    child_records.push(ChunkRecord {
+                        id: chunk.chunk_id.clone(),
+                        doc_id: doc.doc_id.clone(),
+                        // Pilot children share their parent's ordinal.
+                        ordinal: ordinal_of[parent_id.as_str()],
+                        text: chunk.text.clone(),
+                        embedding: chunk.embedding.clone(),
+                        metadata,
+                    });
+                }
+                "aug" => {
+                    let source_id = chunk.source_id.clone().expect("validated");
+                    let mut metadata = HashMap::new();
+                    metadata.insert("pc".to_string(), "aug".to_string());
+                    metadata.insert(
+                        "aug_kind".to_string(),
+                        chunk.aug_kind.clone().expect("validated"),
+                    );
+                    metadata.insert("source_id".to_string(), source_id.clone());
+                    aux_records.push(ChunkRecord {
+                        id: chunk.chunk_id.clone(),
+                        doc_id: doc.doc_id.clone(),
+                        ordinal: ordinal_of[source_id.as_str()],
+                        text: chunk.text.clone(),
+                        embedding: chunk.embedding.clone(),
+                        metadata,
+                    });
+                }
+                _ => {}
+            }
+        }
+        // Citator V2 inference reads the title + judgment header
+        // (first 4000 chars); feed it the parents' head in reading
+        // order, as the pilot path feeds the document text.
+        let mut header = String::new();
+        for parent in &sorted_parents {
+            if header.chars().count() >= 4000 {
+                break;
+            }
+            if !header.is_empty() {
+                header.push_str("\n\n");
+            }
+            header.push_str(&parent.text);
+        }
+        let inferred_meta = crate::citator_v2::infer_doc_meta(&doc.title, &header);
+        let mut doc_meta = DocMeta {
+            ingest_shard: Some(doc.shard_id.clone()),
+            extraction_model: Some(doc.model.clone()),
+            prompt_version: Some(doc.prompt_version.clone()),
+            ..Default::default()
+        };
+        if inferred_meta.forum != citator_v2::Forum::Unknown {
+            doc_meta.forum = Some(
+                crate::citator_v2::forum_to_stored(inferred_meta.forum).to_string(),
+            );
+        }
+        doc_meta.state = inferred_meta.state.clone();
+        doc_meta.decided_on = inferred_meta
+            .date
+            .clone()
+            .map(crate::citator_v2::format_decided_on);
+        Ok(PreparedPlan {
+            parent_records,
+            child_records,
+            aux_records,
+            entities,
+            relations,
+            parent_ordinals,
+            parent_ids: sorted_parents.iter().map(|c| c.chunk_id.clone()).collect(),
+            chars: sorted_parents.iter().map(|c| c.text.chars().count()).sum(),
+            inferred_meta,
+            doc_meta,
+        })
+    }
+
+    /// The store sequence of a prepared apply, mirroring
+    /// `process_inner`: hyperedges → one vector upsert → graph →
+    /// citator (V1 + V2 per parent) → registry → Ready.
+    async fn apply_prepared_inner(
+        &self,
+        doc: &PreparedDocument,
+        mut plan: PreparedPlan,
+    ) -> Result<PreparedApplyReport> {
+        let file_ref = phasec_file_ref(&doc.source_uri);
+        self.set_status(&doc.doc_id, &file_ref, DocStatus::Processing, None, 0, 0);
+        self.emit_manifest_all(&doc.doc_id, &plan.parent_ordinals, |d, i| {
+            crate::manifest::ManifestEvent::Pending { doc_id: d, chunk_index: i }
+        });
+        // Hyperedges (same builder + kill switch as the pilot
+        // path): one retrievable unit per (Act, section), embedded
+        // with the live embedder. A failed hyperedge embedding
+        // skips that unit, never the document.
+        let mut hyper_records: Vec<ChunkRecord> = Vec::new();
+        if std::env::var("LEGAL_RAG_HYPEREDGES").map(|v| v != "0").unwrap_or(true) {
+            let hyper = build_hyperedges(&doc.doc_id, Some(&doc.title), &mut plan.parent_records);
+            for (hid, text, members, act, section) in hyper {
+                match self.embeddings.embed(&[text.clone()]).await {
+                    Ok(mut v) if v.len() == 1 => {
+                        let mut metadata = HashMap::new();
+                        metadata.insert("pc".to_string(), "hyper".to_string());
+                        metadata.insert("hyper_act".to_string(), act);
+                        metadata.insert("hyper_section".to_string(), section);
+                        metadata.insert("members".to_string(), members.join(","));
+                        hyper_records.push(ChunkRecord {
+                            id: hid,
+                            doc_id: doc.doc_id.clone(),
+                            ordinal: 0,
+                            text,
+                            embedding: v.remove(0),
+                            metadata,
+                        });
+                    }
+                    _ => warn!(doc_id = %doc.doc_id, "phasec hyperedge embedding failed; skipping one unit"),
+                }
+            }
+        }
+        self.emit_manifest_all(&doc.doc_id, &plan.parent_ordinals, |d, i| {
+            crate::manifest::ManifestEvent::Processing { doc_id: d, chunk_index: i }
+        });
+        let mut all_records = plan.parent_records.clone();
+        all_records.extend(plan.child_records.iter().cloned());
+        all_records.extend(plan.aux_records.iter().cloned());
+        all_records.extend(hyper_records);
+        let chunks_stored = all_records.len();
+        self.store.upsert(all_records).await.map_err(|e| {
+            legal_rag_common::Error::Storage(format!("phasec vector upsert failed: {e}"))
+        })?;
+        self.emit_manifest_all(&doc.doc_id, &plan.parent_ordinals, |d, i| {
+            crate::manifest::ManifestEvent::Done { doc_id: d, chunk_index: i }
+        });
+        let entities = plan.entities.len();
+        let relations = plan.relations.len();
+        if !plan.entities.is_empty() {
+            self.graph.upsert_entities(plan.entities.clone()).await.map_err(|e| {
+                legal_rag_common::Error::Storage(format!("phasec graph entity upsert failed: {e}"))
+            })?;
+        }
+        if !plan.relations.is_empty() {
+            self.graph.upsert_relations(plan.relations.clone()).await.map_err(|e| {
+                legal_rag_common::Error::Storage(format!("phasec graph relation upsert failed: {e}"))
+            })?;
+        }
+        // Citator V1 + V2 per parent, exactly as process_inner:
+        // candidates are the registry as it stands before this
+        // document registers; the source judgment carries the
+        // inferred forum/state/date.
+        if crate::citator::citator_enabled() {
+            let registry_meta: HashMap<String, DocMeta> = self
+                .documents
+                .read()
+                .expect("lock poisoned")
+                .iter()
+                .map(|(id, info)| (id.clone(), info.meta.clone()))
+                .collect();
+            let candidates: Vec<citator_v2::Judgment> = self
+                .documents
+                .read()
+                .expect("lock poisoned")
+                .iter()
+                .map(|(id, info)| {
+                    crate::citator_v2::judgment_from_meta(id, &info.title, &registry_meta)
+                })
+                .collect();
+            let mut source_meta_map: HashMap<String, DocMeta> = HashMap::new();
+            let mut source_doc_meta = DocMeta::default();
+            if plan.inferred_meta.forum != citator_v2::Forum::Unknown {
+                source_doc_meta.forum = Some(
+                    crate::citator_v2::forum_to_stored(plan.inferred_meta.forum).to_string(),
+                );
+            }
+            source_doc_meta.state = plan.inferred_meta.state.clone();
+            source_doc_meta.decided_on = plan
+                .inferred_meta
+                .date
+                .clone()
+                .map(crate::citator_v2::format_decided_on);
+            source_meta_map.insert(doc.doc_id.clone(), source_doc_meta);
+            let source_judgment = crate::citator_v2::judgment_from_meta(
+                &doc.doc_id,
+                &doc.title,
+                &source_meta_map,
+            );
+            for record in &plan.parent_records {
+                let edges = crate::citator::detect_treatments(
+                    &record.text,
+                    &doc.doc_id,
+                    &record.id,
+                    Some(&doc.title),
+                );
+                self.treatments.add(edges);
+                let v2_edges = crate::citator_v2::detect_v2_edges_for_chunk(
+                    &record.text,
+                    &source_judgment,
+                    &candidates,
+                    &record.id,
+                    Some(&doc.title),
+                );
+                self.v2_treatments.add(v2_edges);
+            }
+        }
+        let parent_count = plan.parent_records.len();
+        self.documents.write().expect("lock poisoned").insert(
+            doc.doc_id.clone(),
+            DocumentInfo {
+                id: doc.doc_id.clone(),
+                title: doc.title.clone(),
+                source_uri: doc.source_uri.clone(),
+                chars: plan.chars,
+                chunks: parent_count,
+                chunk_ids: plan.parent_ids.clone(),
+                ingested_at: Utc::now(),
+                meta: plan.doc_meta.clone(),
+                uploaded_by: None,
+            },
+        );
+        self.set_status(
+            &doc.doc_id,
+            &file_ref,
+            DocStatus::Ready,
+            None,
+            parent_count,
+            0,
+        );
+        info!(
+            doc_id = %doc.doc_id,
+            shard = %doc.shard_id,
+            route = %doc.route,
+            model = %doc.model,
+            prompt_version = %doc.prompt_version,
+            chunks_stored,
+            entities,
+            relations,
+            "phasec document applied"
+        );
+        Ok(PreparedApplyReport {
+            doc_id: doc.doc_id.clone(),
+            skipped: false,
+            chunks_stored,
+            entities,
+            relations,
+        })
+    }
+
+    /// Remove any pre-existing state for `doc_id` (registry,
+    /// status, vectors, graph/citator provenance) when it is not a
+    /// clean Ready document. Store chunk ids are collected first
+    /// so graph provenance is cleaned even when the registry never
+    /// learned the ids (an interrupted apply's orphan vectors).
+    async fn cleanup_existing_document(&self, doc_id: &str) -> Result<()> {
+        let storage = |e: legal_rag_common::Error| {
+            legal_rag_common::Error::Storage(format!("phasec partial cleanup failed: {e}"))
+        };
+        let existing_ids: Vec<String> = self
+            .store
+            .chunks_of_doc(doc_id)
+            .await
+            .map_err(storage)?
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let registered = self.doc_info(doc_id).is_some()
+            || self.get_document_processing_status(doc_id).is_some();
+        if !registered && existing_ids.is_empty() {
+            return Ok(());
+        }
+        self.remove_document(doc_id).await.map_err(storage)?;
+        if !existing_ids.is_empty() {
+            self.graph.remove_chunks(&existing_ids).await.map_err(storage)?;
+            self.treatments.remove_chunks(&existing_ids);
+            self.v2_treatments.remove_chunks(&existing_ids);
+        }
+        Ok(())
+    }
+
+    /// Best-effort removal of everything a failed prepared apply
+    /// may have stored. Graph/citator provenance is keyed by the
+    /// payload's parent ids (the registry entry may not exist yet,
+    /// so `remove_document` alone would miss it).
+    async fn cleanup_prepared_failure(&self, doc: &PreparedDocument) {
+        let parent_ids: Vec<String> = doc
+            .chunks
+            .iter()
+            .filter(|c| c.pc == "parent")
+            .map(|c| c.chunk_id.clone())
+            .collect();
+        if let Err(e) = self.remove_document(&doc.doc_id).await {
+            warn!(doc_id = %doc.doc_id, error = %e, "phasec failure cleanup: remove_document failed");
+        }
+        if !parent_ids.is_empty() {
+            if let Err(e) = self.graph.remove_chunks(&parent_ids).await {
+                warn!(doc_id = %doc.doc_id, error = %e, "phasec failure cleanup: graph removal failed");
+            }
+            self.treatments.remove_chunks(&parent_ids);
+            self.v2_treatments.remove_chunks(&parent_ids);
+        }
     }
 
     pub async fn corpus_size(&self) -> usize {
@@ -2456,6 +3276,388 @@ mod tests {
         // Untitled documents keep the placeholder.
         let (_, untitled) = build_augment_prompt(None, &records);
         assert!(untitled.contains("Document: (untitled)"));
+    }
+
+    #[test]
+    fn doc_meta_phasec_fields_serde() {
+        // Old snapshots without the Phase C fields load as None,
+        // and None fields stay out of the serialized form (the PG
+        // JSONB column and JSON snapshots see no shape change).
+        let old = r#"{"jurisdiction":"IN"}"#;
+        let m: DocMeta = serde_json::from_str(old).unwrap();
+        assert_eq!(m.ingest_shard, None);
+        assert_eq!(m.extraction_model, None);
+        assert_eq!(m.prompt_version, None);
+        let serialized = serde_json::to_string(&m).unwrap();
+        assert!(!serialized.contains("ingest_shard"), "{serialized}");
+        // New fields round-trip.
+        let full = DocMeta {
+            ingest_shard: Some("shard-001".to_string()),
+            extraction_model: Some("gpt-oss-120b".to_string()),
+            prompt_version: Some("v3".to_string()),
+            ..Default::default()
+        };
+        let round: DocMeta =
+            serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(round, full);
+    }
+
+    fn phasec_chunk(
+        id: &str,
+        ordinal: usize,
+        text: &str,
+        pc: &str,
+    ) -> PreparedChunk {
+        PreparedChunk {
+            chunk_id: id.to_string(),
+            ordinal,
+            text: text.to_string(),
+            embedding: vec![0.1; 16],
+            pc: pc.to_string(),
+            parent_id: None,
+            aug_kind: None,
+            source_id: None,
+            aug_keywords: None,
+        }
+    }
+
+    fn phasec_doc() -> PreparedDocument {
+        let mut p0 = phasec_chunk(
+            "p0",
+            0,
+            "Acme Corp pays Beta LLC under the services agreement. The royalty is Rs 310 per tonne.",
+            "parent",
+        );
+        p0.aug_keywords = Some("acme, royalty".to_string());
+        let mut c0 = phasec_chunk("p0#c0", 0, "Acme Corp pays Beta LLC under the services agreement.", "child");
+        c0.parent_id = Some("p0".to_string());
+        let mut c1 = phasec_chunk("p0#c1", 0, "The royalty is Rs 310 per tonne.", "child");
+        c1.parent_id = Some("p0".to_string());
+        let mut q0 = phasec_chunk("p0#q0", 0, "Who pays whom under the agreement?", "aug");
+        q0.aug_kind = Some("question".to_string());
+        q0.source_id = Some("p0".to_string());
+        let mut kw = phasec_chunk("p0#kw", 0, "acme royalty", "aug");
+        kw.aug_kind = Some("keywords".to_string());
+        kw.source_id = Some("p0".to_string());
+        let p1 = phasec_chunk(
+            "p1",
+            1,
+            "The notice period is two months from the date of communication.",
+            "parent",
+        );
+        PreparedDocument {
+            doc_id: "doc-0123456789ab".to_string(),
+            source_uri: "s3://corpus-bucket/CESTAT/2026/case.pdf".to_string(),
+            title: "Acme v. Beta".to_string(),
+            shard_id: "shard-001".to_string(),
+            route: "spot-vllm".to_string(),
+            model: "gpt-oss-120b".to_string(),
+            prompt_version: "v3".to_string(),
+            chunks: vec![p0, c0, c1, q0, kw, p1],
+            entities: vec![
+                PreparedEntity {
+                    name: "Acme Corp".to_string(),
+                    kind: "party".to_string(),
+                    chunk_ids: vec!["p0".to_string()],
+                },
+                PreparedEntity {
+                    name: "Beta LLC".to_string(),
+                    kind: String::new(),
+                    chunk_ids: vec!["p0".to_string(), "p1".to_string()],
+                },
+            ],
+            relations: vec![PreparedRelation {
+                from: "Acme Corp".to_string(),
+                to: "Beta LLC".to_string(),
+                predicate: "pays".to_string(),
+                chunk_ids: vec!["p0".to_string()],
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn phasec_fresh_apply_stores_vectors_graph_registry() {
+        let rag = rag();
+        let events: Arc<std::sync::Mutex<Vec<crate::manifest::ManifestEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        rag.set_manifest_hook(Arc::new(move |e| sink.lock().unwrap().push(e)));
+        let report = rag.apply_prepared_document(phasec_doc()).await.unwrap();
+        assert!(!report.skipped);
+        assert_eq!(report.chunks_stored, 6, "2 parents + 2 children + 2 aux, no hyperedges in this text");
+        assert_eq!(report.entities, 2);
+        assert_eq!(report.relations, 1);
+        assert!(rag.is_indexed("doc-0123456789ab"));
+        let status = rag.get_document_processing_status("doc-0123456789ab").unwrap();
+        assert_eq!(status.status, DocStatus::Ready);
+        assert_eq!(status.chunks, 2);
+
+        let info = rag.doc_info("doc-0123456789ab").unwrap();
+        assert!(info.is_corpus());
+        assert_eq!(info.chunks, 2);
+        assert_eq!(info.chunk_ids, vec!["p0".to_string(), "p1".to_string()]);
+        assert_eq!(info.meta.ingest_shard.as_deref(), Some("shard-001"));
+        assert_eq!(info.meta.extraction_model.as_deref(), Some("gpt-oss-120b"));
+        assert_eq!(info.meta.prompt_version.as_deref(), Some("v3"));
+        assert!(info.uploaded_by.is_none());
+
+        let (_e, store, graph, _l) = rag.backends();
+        let all = store.all_chunks().await.unwrap();
+        assert_eq!(all.len(), 6);
+        let by_id = |id: &str| all.iter().find(|c| c.id == id).unwrap();
+        // Split parent is context-only; unsplit parent stays searchable.
+        assert_eq!(by_id("p0").metadata.get("pc").map(String::as_str), Some("parent"));
+        assert!(!by_id("p1").metadata.contains_key("pc"));
+        assert!(crate::vector_store::is_searchable(by_id("p1")));
+        assert!(!crate::vector_store::is_searchable(by_id("p0")));
+        assert_eq!(by_id("p0#c0").metadata.get("parent_id").map(String::as_str), Some("p0"));
+        assert_eq!(by_id("p0#q0").metadata.get("pc").map(String::as_str), Some("aug"));
+        assert_eq!(by_id("p0#q0").metadata.get("aug_kind").map(String::as_str), Some("question"));
+        assert_eq!(by_id("p0#q0").metadata.get("source_id").map(String::as_str), Some("p0"));
+        assert_eq!(by_id("p0").metadata.get("aug_keywords").map(String::as_str), Some("acme, royalty"));
+        assert_eq!(
+            by_id("p0").metadata.get("aug_questions").map(String::as_str),
+            Some("Who pays whom under the agreement?")
+        );
+        assert_eq!(graph.entity_count().await, 2);
+        assert_eq!(graph.relation_count().await, 1);
+        let entities = graph.all_entities().await.unwrap();
+        let beta = entities.iter().find(|e| e.name == "Beta LLC").unwrap();
+        assert_eq!(beta.kind, "unknown", "empty kind maps like the live path");
+        assert_eq!(beta.chunk_ids.len(), 2);
+        let relations = graph.all_relations().await.unwrap();
+        assert_eq!(relations[0].description, "pays", "predicate stored as description");
+
+        // Manifest: Done per parent ordinal.
+        let done: Vec<i32> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.status() == "done")
+            .map(|e| e.chunk_index())
+            .collect();
+        assert_eq!(done, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn phasec_reapply_skips_ready_document() {
+        let rag = rag();
+        rag.apply_prepared_document(phasec_doc()).await.unwrap();
+        let (_e, store, _g, _l) = rag.backends();
+        let before = store.len().await;
+        let report = rag.apply_prepared_document(phasec_doc()).await.unwrap();
+        assert!(report.skipped);
+        assert_eq!(report.chunks_stored, 0);
+        assert_eq!(report.entities, 0);
+        assert_eq!(report.relations, 0);
+        assert_eq!(store.len().await, before);
+    }
+
+    #[tokio::test]
+    async fn phasec_partial_then_apply_replaces_without_duplicates() {
+        let rag = rag();
+        rag.apply_prepared_document(phasec_doc()).await.unwrap();
+        // Simulate an interrupted state: status no longer Ready,
+        // plus an orphan chunk + graph provenance the registry
+        // never learned about.
+        let (docs, mut status) = rag.snapshot_documents();
+        status.get_mut("doc-0123456789ab").unwrap().status = DocStatus::Failed;
+        rag.restore_documents(docs, status);
+        let (_e, store, graph, _l) = rag.backends();
+        store
+            .upsert(vec![ChunkRecord {
+                id: "orphan-1".to_string(),
+                doc_id: "doc-0123456789ab".to_string(),
+                ordinal: 9,
+                text: "orphaned partial chunk".to_string(),
+                embedding: vec![0.2; 16],
+                metadata: HashMap::new(),
+            }])
+            .await
+            .unwrap();
+        graph
+            .upsert_entities(vec![Entity {
+                name: "Orphan Entity".to_string(),
+                kind: "party".to_string(),
+                description: String::new(),
+                chunk_ids: vec!["orphan-1".to_string()],
+            }])
+            .await
+            .unwrap();
+
+        // Re-apply with fresh chunk ids.
+        let mut v2 = phasec_doc();
+        for chunk in &mut v2.chunks {
+            chunk.chunk_id = format!("v2-{}", chunk.chunk_id);
+            if let Some(p) = &mut chunk.parent_id {
+                *p = format!("v2-{p}");
+            }
+            if let Some(s) = &mut chunk.source_id {
+                *s = format!("v2-{s}");
+            }
+        }
+        for e in &mut v2.entities {
+            e.chunk_ids = e.chunk_ids.iter().map(|id| format!("v2-{id}")).collect();
+        }
+        for r in &mut v2.relations {
+            r.chunk_ids = r.chunk_ids.iter().map(|id| format!("v2-{id}")).collect();
+        }
+        let report = rag.apply_prepared_document(v2).await.unwrap();
+        assert!(!report.skipped);
+        let stored = store.chunks_of_doc("doc-0123456789ab").await.unwrap();
+        let mut ids: Vec<&str> = stored.iter().map(|c| c.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["v2-p0", "v2-p0#c0", "v2-p0#c1", "v2-p0#kw", "v2-p0#q0", "v2-p1"],
+            "v1 chunks and the orphan must be gone, no duplicates"
+        );
+        let names: Vec<String> = graph
+            .all_entities()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(!names.contains(&"Orphan Entity".to_string()), "{names:?}");
+        assert_eq!(graph.entity_count().await, 2);
+        let info = rag.doc_info("doc-0123456789ab").unwrap();
+        assert_eq!(info.chunk_ids, vec!["v2-p0".to_string(), "v2-p1".to_string()]);
+        assert!(rag.is_indexed("doc-0123456789ab"));
+    }
+
+    #[tokio::test]
+    async fn phasec_wrong_dim_embedding_stores_nothing() {
+        let rag = rag();
+        let mut doc = phasec_doc();
+        doc.chunks[0].embedding = vec![0.1; 8];
+        let err = rag.apply_prepared_document(doc).await.unwrap_err();
+        assert!(err.to_string().contains("expected 16"), "{err}");
+        let (_e, store, graph, _l) = rag.backends();
+        assert_eq!(store.len().await, 0);
+        assert_eq!(graph.entity_count().await, 0);
+        assert!(rag.doc_info("doc-0123456789ab").is_none());
+        assert!(!rag.is_indexed("doc-0123456789ab"));
+    }
+
+    #[tokio::test]
+    async fn phasec_entity_referencing_child_is_rejected() {
+        let rag = rag();
+        let mut doc = phasec_doc();
+        doc.entities[0].chunk_ids = vec!["p0#c0".to_string()];
+        let err = rag.apply_prepared_document(doc).await.unwrap_err();
+        assert!(err.to_string().contains("parent chunks"), "{err}");
+        let (_e, store, _g, _l) = rag.backends();
+        assert_eq!(store.len().await, 0);
+        assert!(rag.doc_info("doc-0123456789ab").is_none());
+    }
+
+    #[tokio::test]
+    async fn phasec_validation_rejects_non_corpus_and_bad_ids() {
+        let rag = rag();
+        let mut doc = phasec_doc();
+        doc.source_uri = "my-upload.pdf".to_string();
+        assert!(rag.apply_prepared_document(doc).await.is_err());
+        let mut doc = phasec_doc();
+        doc.doc_id = "doc-xyz".to_string();
+        assert!(rag.apply_prepared_document(doc).await.is_err());
+        let mut doc = phasec_doc();
+        doc.chunks.push(doc.chunks[0].clone());
+        let err = rag.apply_prepared_document(doc).await.unwrap_err();
+        assert!(err.to_string().contains("duplicate chunk_id"), "{err}");
+        let mut doc = phasec_doc();
+        doc.chunks[1].parent_id = Some("nope".to_string());
+        assert!(rag.apply_prepared_document(doc).await.is_err());
+        let (_e, store, _g, _l) = rag.backends();
+        assert_eq!(store.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn phasec_hyperedges_and_citator_run() {
+        let rag = rag();
+        let mut doc = phasec_doc();
+        doc.title = "IT Act notes".to_string();
+        doc.chunks.retain(|c| c.pc == "parent");
+        doc.chunks[0].text =
+            "Section 86 of the Information Technology Act provides a savings clause. We overrule Smith v. Jones."
+                .to_string();
+        doc.chunks[0].aug_keywords = None;
+        doc.entities.clear();
+        doc.relations.clear();
+        let report = rag.apply_prepared_document(doc).await.unwrap();
+        assert!(report.chunks_stored > 2, "hyperedge unit stored: {}", report.chunks_stored);
+        let (_e, store, _g, _l) = rag.backends();
+        let all = store.all_chunks().await.unwrap();
+        let hyper: Vec<_> = all
+            .iter()
+            .filter(|c| c.metadata.get("pc").map(|v| v == "hyper").unwrap_or(false))
+            .collect();
+        assert_eq!(hyper.len(), 1);
+        assert_eq!(hyper[0].metadata.get("hyper_section").map(String::as_str), Some("section 86"));
+        let p0 = all.iter().find(|c| c.id == "p0").unwrap();
+        assert!(p0.metadata.contains_key("hyper_id"));
+        assert!(rag.treatment_count() >= 1, "citator V1 ran over the parent text");
+    }
+
+    #[tokio::test]
+    async fn phasec_mid_apply_failure_cleans_up() {
+        use async_trait::async_trait;
+        struct FailingGraphStore {
+            inner: InMemoryGraphStore,
+        }
+        #[async_trait]
+        impl crate::graph::GraphStore for FailingGraphStore {
+            async fn upsert_entities(&self, _entities: Vec<Entity>) -> Result<()> {
+                Err(legal_rag_common::Error::Storage("graph boom".to_string()))
+            }
+            async fn upsert_relations(&self, relations: Vec<Relation>) -> Result<()> {
+                self.inner.upsert_relations(relations).await
+            }
+            async fn neighbors(&self, name: &str) -> Result<Vec<(Entity, Relation)>> {
+                self.inner.neighbors(name).await
+            }
+            async fn entities_in_chunks(&self, ids: &[String]) -> Result<Vec<Entity>> {
+                self.inner.entities_in_chunks(ids).await
+            }
+            async fn entity_count(&self) -> usize {
+                self.inner.entity_count().await
+            }
+            async fn relation_count(&self) -> usize {
+                self.inner.relation_count().await
+            }
+            async fn all_entities(&self) -> Result<Vec<Entity>> {
+                self.inner.all_entities().await
+            }
+            async fn all_relations(&self) -> Result<Vec<Relation>> {
+                self.inner.all_relations().await
+            }
+            async fn remove_chunks(&self, ids: &[String]) -> Result<()> {
+                self.inner.remove_chunks(ids).await
+            }
+        }
+        let store = Arc::new(InMemoryVectorStore::new());
+        let failing_rag = RagAnything::new(
+            RagAnythingConfig::default(),
+            Arc::new(MockEmbeddings::new(16)),
+            store.clone(),
+            Arc::new(FailingGraphStore { inner: InMemoryGraphStore::new() }),
+            Arc::new(MockLlm::new("{}")),
+            500,
+            50,
+        );
+        let err = failing_rag.apply_prepared_document(phasec_doc()).await.unwrap_err();
+        assert!(err.to_string().contains("graph boom"), "{err}");
+        // Vectors were upserted before the graph step; cleanup
+        // must have removed them, and no registry entry remains.
+        assert_eq!(store.len().await, 0);
+        assert!(failing_rag.doc_info("doc-0123456789ab").is_none());
+        assert!(!failing_rag.is_indexed("doc-0123456789ab"));
+        let status = failing_rag.get_document_processing_status("doc-0123456789ab").unwrap();
+        assert_eq!(status.status, DocStatus::Failed);
+        // A retry against a healthy graph applies cleanly (the
+        // Failed record takes the partial-replace path).
+        let rag2 = rag();
+        assert!(rag2.apply_prepared_document(phasec_doc()).await.is_ok());
     }
 
     #[tokio::test]

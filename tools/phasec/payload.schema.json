@@ -1,1 +1,180 @@
-{"$id":"phasec/apply-doc-payload","$schema":"https://json-schema.org/draft/2020-12/schema","description":"One document's complete Phase C ingest unit: chunks (parents, children, #kw aux) with embeddings and pipeline-identical metadata, plus per-doc aggregated entities/relations with chunk provenance. The server stores the doc atomically (never partial) and replies {\"status\": \"stored\"|\"skipped\"}. Chunk metadata mirrors pipeline ChunkRecord.metadata (pc / parent_id / aug_kind / source_id / aug_keywords). Relation predicate maps to graph::Relation.description server-side.","properties":{"chunks":{"items":{"properties":{"aug_kind":{"enum":["keywords",null],"type":["string","null"]},"chunk_id":{"description":"Parent: {doc_id}#{ordinal}; child: {parent}#c{n}; aux: {parent}#kw","type":"string"},"embedding":{"items":{"type":"number"},"type":"array"},"metadata":{"additionalProperties":{"type":"string"},"type":"object"},"ordinal":{"minimum":0,"type":"integer"},"parent_id":{"type":["string","null"]},"pc":{"description":"null for a parent without children (pipeline leaves pc unset then)","enum":["parent","child","aug",null],"type":["string","null"]},"source_id":{"type":["string","null"]},"text":{"type":"string"}},"required":["chunk_id","ordinal","text","embedding","pc","parent_id","aug_kind","source_id","metadata"],"type":"object"},"type":"array"},"doc_id":{"description":"Content doc id: doc-{12 hex of sha256(bytes)}","type":"string"},"entities":{"items":{"properties":{"chunk_ids":{"items":{"type":"string"},"type":"array"},"kind":{"description":"\"unknown\" when the model emitted a bare name","type":"string"},"name":{"type":"string"}},"required":["name","kind","chunk_ids"],"type":"object"},"type":"array"},"model":{"example":"gpt-oss-120b","type":"string"},"prompt_version":{"example":"appendix-a-v1","type":"string"},"relations":{"items":{"properties":{"chunk_ids":{"items":{"type":"string"},"type":"array"},"from":{"type":"string"},"predicate":{"example":"APPLIES_SECTION","type":"string"},"to":{"type":"string"}},"required":["from","to","predicate","chunk_ids"],"type":"object"},"type":"array"},"route":{"enum":["spot-vllm","bedrock-batch"],"type":"string"},"shard_id":{"type":"string"},"source_uri":{"description":"s3://bucket/key of the source object","type":"string"},"title":{"type":"string"}},"required":["doc_id","source_uri","title","shard_id","route","model","prompt_version","chunks","entities","relations"],"title":"Phase C apply-doc payload (POST /api/v1/admin/phasec/apply-doc)","type":"object"}
+{
+ "$id": "phasec/apply-doc-payload",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "description": "One document's complete Phase C ingest unit: chunks (parents, children, #kw aux) with embeddings, plus per-doc aggregated entities/relations with chunk provenance. POST /api/v1/admin/phasec/apply-doc stores the doc atomically (never partial) and replies {doc_id, skipped, chunks_stored, entities, relations}. Server derives pipeline ChunkRecord.metadata (pc/parent_id/aug_kind/source_id/aug_keywords) from chunk fields. Relation predicate maps to graph::Relation.description server-side.",
+ "properties": {
+  "chunks": {
+   "items": {
+    "properties": {
+     "aug_kind": {
+      "enum": [
+       "keywords",
+       null
+      ],
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "chunk_id": {
+      "description": "Parent: {doc_id}#{ordinal}; child: {parent}#c{n}; aux: {parent}#kw",
+      "type": "string"
+     },
+     "embedding": {
+      "items": {
+       "type": "number"
+      },
+      "type": "array"
+     },
+     "ordinal": {
+      "minimum": 0,
+      "type": "integer"
+     },
+     "parent_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "pc": {
+      "enum": [
+       "parent",
+       "child",
+       "aug"
+      ],
+      "type": "string",
+      "description": "parent for every parent chunk; server applies context-only storage marker only when children present"
+     },
+     "source_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "text": {
+      "type": "string"
+     },
+     "aug_keywords": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "Parents only: kw joined ', ' (server stamps aug_keywords metadata)"
+     }
+    },
+    "required": [
+     "chunk_id",
+     "ordinal",
+     "text",
+     "embedding",
+     "pc",
+     "parent_id",
+     "aug_kind",
+     "source_id",
+     "aug_keywords"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "doc_id": {
+   "description": "Content doc id: doc-{12 hex of sha256(bytes)}",
+   "type": "string"
+  },
+  "entities": {
+   "items": {
+    "properties": {
+     "chunk_ids": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "kind": {
+      "description": "\"unknown\" when the model emitted a bare name",
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "name",
+     "kind",
+     "chunk_ids"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "model": {
+   "example": "gpt-oss-120b",
+   "type": "string"
+  },
+  "prompt_version": {
+   "example": "appendix-a-v1",
+   "type": "string"
+  },
+  "relations": {
+   "items": {
+    "properties": {
+     "chunk_ids": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "from": {
+      "type": "string"
+     },
+     "predicate": {
+      "example": "APPLIES_SECTION",
+      "type": "string"
+     },
+     "to": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "from",
+     "to",
+     "predicate",
+     "chunk_ids"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "route": {
+   "enum": [
+    "spot-vllm",
+    "bedrock-batch"
+   ],
+   "type": "string"
+  },
+  "shard_id": {
+   "type": "string"
+  },
+  "source_uri": {
+   "description": "s3://bucket/key of the source object",
+   "type": "string"
+  },
+  "title": {
+   "type": "string"
+  }
+ },
+ "required": [
+  "doc_id",
+  "source_uri",
+  "title",
+  "shard_id",
+  "route",
+  "model",
+  "prompt_version",
+  "chunks",
+  "entities",
+  "relations"
+ ],
+ "title": "Phase C apply-doc payload (POST /api/v1/admin/phasec/apply-doc)",
+ "type": "object"
+}

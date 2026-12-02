@@ -27,6 +27,7 @@ pub mod private_vault;
 pub mod uploads;
 pub mod settings;
 pub mod vault;
+pub mod phasec;
 
 /// Shared citator context normalization for the Ask-family routes
 /// (Ask, research, draft, autonomous): state through the shared
@@ -70,6 +71,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/private-vault/uploads/{id}/complete", post(uploads::pv_complete))
         .route("/api/v1/private-vault/uploads/{id}", delete(uploads::pv_abort))
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024));
+    // Phase C apply: one prepared document per request — chunk
+    // texts plus a JSON embedding per chunk (parents, children
+    // and aux units), so a large judgment runs to tens of MB.
+    // Admin-only and boot-gated (the handler 404s while off).
+    let phasec_apply = Router::new()
+        .route("/api/v1/admin/phasec/apply-doc", post(phasec::apply_doc))
+        .layer(DefaultBodyLimit::max(256 * 1024 * 1024));
     Router::new()
         .route("/", get(crate::frontend::index))
         .route("/admin", get(crate::frontend::admin_index))
@@ -253,6 +261,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/admin/annotations/{id}/toggle", post(annotations::toggle_annotation))
         .merge(big_uploads)
         .merge(chunked_uploads)
+        .merge(phasec_apply)
         .with_state(state)
         .fallback(crate::frontend::fallback)
 }

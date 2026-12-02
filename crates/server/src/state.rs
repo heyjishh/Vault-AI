@@ -70,6 +70,11 @@ pub struct AppState {
     pub default_llm_model: String,
     /// The embedding model this boot actually applied.
     pub boot_embedding_model: String,
+    /// Phase C apply endpoint gate, read once at boot from
+    /// `LEGAL_RAG_PHASEC_APPLY` ("1" enables). Off (the default)
+    /// keeps prod behavior unchanged: the route answers 404
+    /// before any auth or body handling.
+    pub phasec_apply_enabled: bool,
 }
 
 impl FromRef<AppState> for Arc<AuthService> {

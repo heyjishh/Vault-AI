@@ -133,6 +133,9 @@ fn meta_from_fields(
         state,
         decided_on,
         applicant,
+        // Phase C provenance is stamped by the apply endpoint,
+        // never by an upload.
+        ..Default::default()
     }))
 }
 

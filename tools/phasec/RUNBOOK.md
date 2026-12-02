@@ -47,8 +47,12 @@ phasec plan --queue-dir <dir-with-jv_ingest_queue_*.json> --s3 \
   --gate-measurements gate_measurements.json --price 2.03
 
 # 1. Build records for every shard of the family (chunk/strip/
-#    dedupe/group; OCR-needed docs queue per shard)
-for shard in $(phasec shards --family $FAM); do   # or list from plan JSON
+#    dedupe/group; OCR-needed docs queue per shard). Shard ids come
+#    from the plan JSON written by `phasec plan`
+#    (_bootstrap/jv-phasec/plan/{family}.json):
+SHARDS=$(aws s3 cp s3://indian-tribunal-judgments-lex-149/_bootstrap/jv-phasec/plan/$FAM.json - \
+  | python3 -c "import json,sys; print(' '.join(s['shard_id'] for s in json.load(sys.stdin)))")
+for shard in $SHARDS; do
   phasec build-records --shard $shard --s3 --store-bucket indian-tribunal-judgments-lex-149
 done
 
@@ -65,7 +69,7 @@ python3 tools/phasec/executor/orchestrator.py --family $FAM --mode extract --all
 python3 tools/phasec/executor/orchestrator.py --family $FAM --mode embed --all-pending
 
 # 5. Apply per shard (loops internally: fallback rounds + aux embed)
-for shard in $(...); do
+for shard in $SHARDS; do
   phasec apply --shard $shard --s3 ... --server-url https://jurisvault.ai --admin-token $TOKEN
 done
 #    If apply reports NeedsFallback: run orchestrator --mode extract
@@ -73,7 +77,7 @@ done
 #    If NeedsAuxEmbed: orchestrator --mode embed, then re-apply.
 
 # 6. Reconcile the family (must pass before the next family launches)
-for shard in $(...); do phasec reconcile --shard $shard --s3 ...; done
+for shard in $SHARDS; do phasec reconcile --shard $shard --s3 ...; done
 phasec guard-report --s3   # burn-down vs caps + envelopes
 ```
 

@@ -663,8 +663,8 @@ mod e2e_tests {
         assert_eq!(payloads.len(), 3);
         let p = &payloads[0];
         assert_eq!(p.route, "spot-vllm");
-        assert!(p.chunks.iter().any(|c| c.chunk_id.ends_with("#kw") && c.pc.as_deref() == Some("aug")));
-        assert!(p.chunks.iter().any(|c| c.metadata.contains_key("aug_keywords")));
+        assert!(p.chunks.iter().any(|c| c.chunk_id.ends_with("#kw") && c.pc == "aug"));
+        assert!(p.chunks.iter().any(|c| c.aug_keywords.is_some()));
         assert!(p.entities.iter().any(|e| e.name == "Section 86" && e.kind == "SECTION"));
         assert!(p.relations.iter().any(|r| r.predicate == "APPLIES_SECTION"));
 

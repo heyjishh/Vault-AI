@@ -86,7 +86,8 @@ pub use llm::{DynamicLlm, LlmClient, MockLlm, OpenAiLlm};
 pub use manifest::{ManifestEvent, ManifestHook};
 pub use ocr::{CommandOcr, OcrEngine};
 pub use pipeline::{
-    DocMeta, DocStatus, DocStatusRecord, DocumentInfo, ExtractedChunk, ProcessReport, RagAnything,
+    DocMeta, DocStatus, DocStatusRecord, DocumentInfo, ExtractedChunk, PreparedApplyReport,
+    PreparedChunk, PreparedDocument, PreparedEntity, PreparedRelation, ProcessReport, RagAnything,
 };
 pub use processors::{ModalProcessor, ProcessedModal};
 pub use query::{

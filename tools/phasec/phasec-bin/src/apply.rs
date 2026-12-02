@@ -11,12 +11,13 @@
 //!   "chunks": [{ "chunk_id": str, "ordinal": int, "text": str,
 //!     "embedding": [f32], "pc": "parent"|"child"|"aug"|null,
 //!     "parent_id": str|null, "aug_kind": str|null,
-//!     "source_id": str|null, "metadata": {str: str} }],
+//!     "source_id": str|null, "aug_keywords": str|null }],
 //!   "entities": [{ "name": str, "kind": str, "chunk_ids": [str] }],
 //!   "relations": [{ "from": str, "to": str, "predicate": str,
 //!     "chunk_ids": [str] }]
 //! }
-//! Chunk metadata mirrors pipeline ChunkRecord.metadata exactly
+//! Chunk fields mirror the server apply contract exactly; the
+//! server derives pipeline ChunkRecord.metadata from them
 //! (pc / parent_id / aug_kind / source_id / aug_keywords stamp), so
 //! the server can build ChunkRecords without re-deriving anything.
 //! Relations carry the extracted predicate; the server maps it to
@@ -114,11 +115,15 @@ pub struct PayloadChunk {
     pub ordinal: usize,
     pub text: String,
     pub embedding: Vec<f32>,
-    pub pc: Option<String>,
+    /// "parent" | "child" | "aug" (server contract; the server
+    /// applies the context-only pc=parent storage marker only when
+    /// the payload carries children for that parent).
+    pub pc: String,
     pub parent_id: Option<String>,
     pub aug_kind: Option<String>,
     pub source_id: Option<String>,
-    pub metadata: HashMap<String, String>,
+    /// Parents only: augmentation keyword stamp (kw joined ", ").
+    pub aug_keywords: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -427,8 +432,6 @@ pub fn build_doc_payload(
     shard_id: &str,
     cfg: &ApplyConfig,
 ) -> std::result::Result<(ApplyPayload, Vec<TextRow>), String> {
-    let parents_with_children: HashSet<&str> =
-        chunk_set.children.iter().map(|c| c.parent_id.as_str()).collect();
     let mut chunks: Vec<PayloadChunk> = Vec::new();
     let mut aux_missing: Vec<TextRow> = Vec::new();
 
@@ -438,26 +441,19 @@ pub fn build_doc_payload(
             .cloned()
             .ok_or_else(|| format!("missing_embedding:{}", parent.chunk_id))?;
         let extraction = extractions.get(&parent.chunk_id);
-        let mut metadata: HashMap<String, String> = HashMap::new();
-        let has_children = parents_with_children.contains(parent.chunk_id.as_str());
-        if has_children {
-            metadata.insert("pc".to_string(), "parent".to_string());
-        }
-        if let Some(ext) = extraction {
-            if !ext.kw.is_empty() {
-                metadata.insert("aug_keywords".to_string(), ext.kw.join(", "));
-            }
-        }
+        let aug_keywords = extraction
+            .filter(|ext| !ext.kw.is_empty())
+            .map(|ext| ext.kw.join(", "));
         chunks.push(PayloadChunk {
             chunk_id: parent.chunk_id.clone(),
             ordinal: parent.ordinal,
             text: parent.text.clone(),
             embedding,
-            pc: if has_children { Some("parent".to_string()) } else { None },
+            pc: "parent".to_string(),
             parent_id: None,
             aug_kind: None,
             source_id: None,
-            metadata,
+            aug_keywords,
         });
         // #kw aux chunk (pipeline: id "{parent}#kw", text kw.join(" "),
         // metadata pc=aug / aug_kind=keywords / source_id=parent).
@@ -467,20 +463,16 @@ pub fn build_doc_payload(
                 let aux_text = ext.kw.join(" ");
                 match embeddings.get(&aux_id) {
                     Some(emb) => {
-                        let mut meta: HashMap<String, String> = HashMap::new();
-                        meta.insert("pc".to_string(), "aug".to_string());
-                        meta.insert("aug_kind".to_string(), "keywords".to_string());
-                        meta.insert("source_id".to_string(), parent.chunk_id.clone());
                         chunks.push(PayloadChunk {
                             chunk_id: aux_id,
                             ordinal: parent.ordinal,
                             text: aux_text,
                             embedding: emb.clone(),
-                            pc: Some("aug".to_string()),
+                            pc: "aug".to_string(),
                             parent_id: None,
                             aug_kind: Some("keywords".to_string()),
                             source_id: Some(parent.chunk_id.clone()),
-                            metadata: meta,
+                            aug_keywords: None,
                         });
                     }
                     None => aux_missing.push(TextRow { id: aux_id, text: aux_text }),
@@ -499,19 +491,16 @@ pub fn build_doc_payload(
             .find(|c| c.chunk_id == child.parent_id)
             .map(|c| c.ordinal)
             .unwrap_or(0);
-        let mut meta: HashMap<String, String> = HashMap::new();
-        meta.insert("pc".to_string(), "child".to_string());
-        meta.insert("parent_id".to_string(), child.parent_id.clone());
         chunks.push(PayloadChunk {
             chunk_id: child.chunk_id.clone(),
             ordinal,
             text: child.text.clone(),
             embedding,
-            pc: Some("child".to_string()),
+            pc: "child".to_string(),
             parent_id: Some(child.parent_id.clone()),
             aug_kind: None,
             source_id: None,
-            metadata: meta,
+            aug_keywords: None,
         });
     }
 
