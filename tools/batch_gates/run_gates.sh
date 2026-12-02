@@ -50,28 +50,32 @@ if [ "$PHASE" = "diag" ]; then
   echo
   echo "--- bedrock access ---"
   python3 - <<'PY' 2>&1 | head -40
+# Raw SigV4 REST (box botocore predates the availability/jobs APIs).
 try:
-    import boto3
-    b = boto3.client("bedrock", region_name="ap-south-1")
-    try:
-        av = b.get_foundation_model_availability(modelId="openai.gpt-oss-120b-1:0")
-        print("availability:", {k: av.get(k) for k in ("modelId", "agreementAvailability", "authorizationStatus", "entitlementAvailability", "regionAvailability")})
-    except Exception as e:
-        print("availability error:", e)
-    try:
-        jobs = b.list_model_invocation_jobs(maxResults=5)
-        for j in jobs.get("modelInvocationJobSummaries", []):
-            print("job:", j.get("jobName"), j.get("status"), j.get("submitTime"))
-    except Exception as e:
-        print("list jobs error:", e)
-    try:
-        fm = b.list_foundation_models(byOutputModality="TEXT")
-        ids = [m["modelId"] for m in fm.get("modelSummaries", []) if "gpt-oss" in m["modelId"]]
-        print("gpt-oss models visible:", ids)
-    except Exception as e:
-        print("list models error:", e)
+    import botocore.session, urllib.request, urllib.error, json
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    sess = botocore.session.get_session()
+    creds = sess.get_credentials().get_frozen_credentials()
+    def call(path):
+        req = AWSRequest(method="GET", url=f"https://bedrock.ap-south-1.amazonaws.com{path}")
+        SigV4Auth(creds, "bedrock", "ap-south-1").add_auth(req)
+        try:
+            with urllib.request.urlopen(req.prepare().url, timeout=30) as r:
+                return r.status, r.read().decode()[:1200]
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()[:600]
+        except Exception as e:
+            return None, str(e)
+    for label, path in [
+        ("availability 120b", "/foundation-model-availability/openai.gpt-oss-120b-1%3A0"),
+        ("availability 20b", "/foundation-model-availability/openai.gpt-oss-20b-1%3A0"),
+        ("jobs", "/model-invocation-jobs?maxResults=5"),
+    ]:
+        code, body = call(path)
+        print(label, "HTTP", code, body.replace("\n", " ")[:500])
 except ImportError:
-    print("boto3 unavailable")
+    print("botocore unavailable")
 PY
   echo "--- server.log tail ---"; tail -5 server.log 2>/dev/null | cut -c1-200 || echo "no server.log in cwd"
   exit 0
