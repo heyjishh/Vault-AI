@@ -78,16 +78,63 @@ impl S3Source {
         self.endpoint_url.as_deref()
     }
 
+    /// Retry wrapper for transient dispatch/connection failures
+    /// (the cell egress proxy intermittently refuses CONNECTs;
+    /// the SDK's own retries exhaust before the proxy recovers).
+    /// Service errors (NoSuchKey, AccessDenied, …) are NOT
+    /// retried here — callers handle those.
+    async fn retry_transient<T, E, F, Fut>(
+        &self,
+        mut f: F,
+    ) -> std::result::Result<T, aws_sdk_s3::error::SdkError<E>>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, aws_sdk_s3::error::SdkError<E>>>,
+    {
+        let mut delay_ms = 500u64;
+        for attempt in 0..7 {
+            match f().await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    use aws_sdk_s3::error::SdkError;
+                    let transient = matches!(
+                        e,
+                        SdkError::DispatchFailure(_) | SdkError::TimeoutError(_)
+                    ) || e.to_string().contains("dispatch failure");
+                    if !transient || attempt == 6 {
+                        return Err(e);
+                    }
+                    let jitter = (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_nanos() as u64)
+                        .unwrap_or(0)
+                        % 250)
+                        + 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms + jitter)).await;
+                    delay_ms = (delay_ms * 2).min(16_000);
+                }
+            }
+        }
+        unreachable!("retry loop always returns")
+    }
+
     /// List object keys under a prefix (paginated).
     pub async fn list_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let mut keys = Vec::new();
         let mut token: Option<String> = None;
         loop {
-            let mut req = self.client.list_objects_v2().bucket(&self.bucket).prefix(prefix);
-            if let Some(t) = token {
-                req = req.continuation_token(t);
-            }
-            let resp = req.send().await.map_err(|e| Error::Upstream(format!("s3 list failed: {e}")))?;
+            let token2 = token.clone();
+            let resp = self
+                .retry_transient(|| {
+                    let mut req =
+                        self.client.list_objects_v2().bucket(&self.bucket).prefix(prefix);
+                    if let Some(t) = &token2 {
+                        req = req.continuation_token(t.clone());
+                    }
+                    req.send()
+                })
+                .await
+                .map_err(|e| Error::Upstream(format!("s3 list failed: {e}")))?;
             for obj in resp.contents() {
                 if let Some(key) = obj.key() {
                     if !key.ends_with('/') {
@@ -108,14 +155,16 @@ impl S3Source {
     /// Upload one object fully from memory (used for Bedrock batch
     /// input JSONL).
     pub async fn put(&self, key: &str, body: Vec<u8>) -> Result<()> {
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .body(body.into())
-            .send()
-            .await
-            .map_err(|e| Error::Upstream(format!("s3 put failed for {key}: {e}")))?;
+        self.retry_transient(|| {
+            self.client
+                .put_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .body(body.clone().into())
+                .send()
+        })
+        .await
+        .map_err(|e| Error::Upstream(format!("s3 put failed for {key}: {e}")))?;
         Ok(())
     }
 
@@ -131,7 +180,10 @@ impl S3Source {
     /// (its Display is a generic "service error" that does not
     /// carry the NoSuchKey code as text).
     pub async fn download_opt(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let resp = match self.client.get_object().bucket(&self.bucket).key(key).send().await {
+        let resp = match self
+            .retry_transient(|| self.client.get_object().bucket(&self.bucket).key(key).send())
+            .await
+        {
             Ok(resp) => resp,
             Err(e) => {
                 let not_found = e
