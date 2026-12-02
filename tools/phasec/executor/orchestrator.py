@@ -878,6 +878,16 @@ class AwsBackend:
                           f"candidate", flush=True)
                     last_exc = exc
                     continue
+                if any(s in str(exc) for s in
+                       ("Failed to connect", "Connection", "timed out",
+                        "Timeout", "EndpointConnectionError")):
+                    # Egress transient on one candidate must not
+                    # abandon the rest of the hunt.
+                    print(f"[fleet] worker launch {region} {itype} {az} "
+                          f"transient network failure — next candidate",
+                          flush=True)
+                    last_exc = exc
+                    continue
                 raise
         raise last_exc
 
@@ -2443,8 +2453,19 @@ def main(argv=None):
             bedrock = boto3.client("bedrock", region_name=cfg.region)
             backend = BedrockBackend(cfg, bedrock, s3)
         else:
-            ec2 = boto3.client("ec2", region_name=cfg.region)
-            ec2_by_region = {r: boto3.client("ec2", region_name=r)
+            # Few retries: capacity errors should surface fast so
+            # the hunt moves to the next AZ/itype candidate.
+            try:
+                from botocore.config import Config as BotoConfig
+
+                ec2_cfg = BotoConfig(retries={"max_attempts": 2,
+                                              "mode": "standard"})
+            except Exception:
+                ec2_cfg = None
+            ec2 = boto3.client("ec2", region_name=cfg.region,
+                               config=ec2_cfg)
+            ec2_by_region = {r: boto3.client("ec2", region_name=r,
+                                             config=ec2_cfg)
                              for r in cfg.regions}
             backend = AwsBackend(cfg, ec2, ec2_by_region=ec2_by_region)
         shards = discover_shards(cfg, s3=s3, shard_ids=shard_ids)

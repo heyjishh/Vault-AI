@@ -189,7 +189,7 @@ class FakeBoto3:
         self._clients = {"ec2": ec2, "s3": s3}
         self.client_calls = []
 
-    def client(self, name, region_name=None):
+    def client(self, name, region_name=None, **kw):
         self.client_calls.append(name)
         return self._clients[name]
 
