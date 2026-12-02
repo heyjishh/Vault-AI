@@ -1972,6 +1972,35 @@ async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(&ocr_root).map_err(|e| Error::Other(anyhow::anyhow!("mkdir ocr: {e}")))?;
     let stride = (queue.len() / 300).max(1);
     let mut sample: Vec<(String, String)> = queue.iter().step_by(stride).take(300).cloned().collect();
+
+    // Tribunal sample: the tribunal queue file never reached S3
+    // staging, so derive bounded prefixes from pilot-ingested
+    // tribunal URIs and stride-sample keys under them.
+    let trib_bucket = "indian-tribunal-judgments-lex-149";
+    let mut trib_dirs: Vec<String> = ingested
+        .iter()
+        .filter_map(|u| u.strip_prefix(&format!("s3://{trib_bucket}/")))
+        .filter_map(|k| k.rsplit_once('/').map(|(d, _)| format!("{d}/")))
+        .collect();
+    trib_dirs.sort();
+    trib_dirs.dedup();
+    let mut trib_sample: Vec<(String, String)> = Vec::new();
+    if !trib_dirs.is_empty() {
+        let dstride = (trib_dirs.len() / 12).max(1);
+        for dir in trib_dirs.iter().step_by(dstride).take(12) {
+            if let Ok(keys) = s3.with_bucket(trib_bucket).list_keys(dir).await {
+                let pdfs: Vec<&String> = keys.iter().filter(|k| k.to_lowercase().ends_with(".pdf")).collect();
+                let kstride = (pdfs.len() / 8).max(1);
+                for k in pdfs.iter().step_by(kstride).take(8) {
+                    trib_sample.push((trib_bucket.to_string(), (*k).clone()));
+                }
+            }
+        }
+    }
+    println!("tribunal sample: {} dirs -> {} keys", trib_dirs.len(), trib_sample.len());
+    let share_n = sample.len() + trib_sample.len();
+    sample.append(&mut trib_sample);
+
     // Missing docs appended (pilot failures — the OCR-routed set).
     let mut missing: Vec<(String, String)> = queue
         .iter()
@@ -1984,7 +2013,7 @@ async fn cmd_ocr_prep(out_dir: &Path) -> Result<()> {
     let mut docs: Vec<OcrDoc> = Vec::new();
     let (mut sampled, mut sampled_no_text) = (0usize, 0usize);
     let mut fam_sampled: HashMap<String, (usize, usize)> = HashMap::new(); // family -> (sampled, no_text)
-    let stride_n = sample.len().min(300);
+    let stride_n = share_n;
     for (si, (bucket, key)) in sample.iter().enumerate() {
         let in_stride_sample = si < stride_n;
         let _is_missing = !ingested.contains(&format!("s3://{bucket}/{key}"));
@@ -2240,8 +2269,11 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
         0.0
     };
 
-    // Surya batched throughput at batch sizes 8/16/32 (parallel slots
-    // = batch). Each run: fresh dir with the first N pages.
+    // Surya batched throughput: batches of 8/16/32 pages at a FIXED
+    // 8 llama-server slots (higher slot counts die on the shared T4:
+    // KV pressure beside the embed sidecar kills the server mid-run).
+    // Fixed slots make the marginal pace between batches meaningful.
+    // Each batch retries once if incomplete.
     let mut surya_runs = Vec::new();
     let mut surya_texts: HashMap<String, String> = HashMap::new();
     for batch in [8usize, 16, 32] {
@@ -2249,7 +2281,12 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
         if take.is_empty() {
             continue;
         }
-        let work = unique_dir(&ocr_root, &format!("surya{batch}"))?;
+        let mut attempt = 0usize;
+        let (mut ok, mut se, mut secs, mut done_pages, mut vram_before, mut vram_after) =
+            (false, String::new(), 0.0f64, 0usize, 0u64, 0u64);
+        loop {
+            attempt += 1;
+            let work = unique_dir(&ocr_root, &format!("surya{batch}"))?;
         let indir = work.join("in");
         std::fs::create_dir_all(&indir).map_err(|e| Error::Other(anyhow::anyhow!("mkdir surya in: {e}")))?;
         for (i, p) in take.iter().enumerate() {
@@ -2257,23 +2294,22 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
                 .map_err(|e| Error::Other(anyhow::anyhow!("copy page: {e}")))?;
         }
         let outdir = work.join("out");
-        let vram_before = vram_used_mib();
+        vram_before = vram_used_mib();
         // A lingering llama-server from the previous batch makes the
-        // next surya_ocr fail fast (port/GPU held). Clear it first.
+        // next surya_ocr fail (port/GPU held). Clear it first.
         let _ = run_cmd("pkill", &["-f", "llama-server"], &[]);
         std::thread::sleep(std::time::Duration::from_secs(5));
         let t0 = std::time::Instant::now();
-        // Cap llama-server slots at 16: 32 slots collapsed on the T4
-        // (KV-cache pressure beside the embed sidecar) — batch is
-        // pages per invocation, slots are concurrency.
-        let (ok, _so, se) = run_cmd(
+        let (ok_a, _so, se_a) = run_cmd(
             "surya_ocr",
             &[indir.to_str().unwrap_or(""), "--output_dir", outdir.to_str().unwrap_or("")],
-            &surya_env(batch.min(16)),
+            &surya_env(8),
         )?;
-        let secs = t0.elapsed().as_secs_f64();
-        let vram_after = vram_used_mib();
-        let mut done_pages = 0usize;
+        ok = ok_a;
+        se = se_a;
+        secs = t0.elapsed().as_secs_f64();
+        vram_after = vram_used_mib();
+        done_pages = 0;
         if ok {
             // One results.json per input dir; entries keyed by image
             // filename (pNNN.png) — attribute by filename index.
@@ -2305,8 +2341,15 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
                 }
             }
         }
+            if done_pages >= take.len() || attempt >= 2 {
+                break;
+            }
+            println!("surya batch={batch} attempt={attempt} incomplete ({done_pages}/{}); retrying", take.len());
+        }
         surya_runs.push(serde_json::json!({
             "batch": batch,
+            "slots": 8,
+            "attempts": attempt,
             "pages_attempted": take.len(),
             "pages_done": done_pages,
             "seconds": secs,
@@ -2367,8 +2410,43 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
     };
     let ocr_share = manifest["ocr_share_estimate"].as_f64().unwrap_or(0.029);
     let corpus_docs = 22_871_041.0f64;
-    let ocr_docs = corpus_docs * ocr_share;
-    let corpus_pages = ocr_docs * avg_pages;
+    // Per-family corpus math: pooled share x pooled avg-pages is
+    // meaningless when the OCR docs concentrate in one family
+    // (measured: Acts 20.2%, HC/SC 0%). Tribunals share is
+    // unmeasured (queue file absent from S3 staging) — carry the
+    // pilot-pooled 2.9% as a flagged assumption for Trib only.
+    let fam_corpus_docs: [(&str, f64); 4] = [
+        ("SC", 43_678.0),
+        ("Acts", 288_132.0),
+        ("Trib", 3_145_795.0),
+        ("HC", 19_393_436.0),
+    ];
+    let mut fam_breakdown = serde_json::Map::new();
+    let (mut ocr_docs, mut corpus_pages) = (0.0f64, 0.0f64);
+    for (fam, fdocs) in fam_corpus_docs {
+        let share = manifest["family_shares"][fam]["share"].as_f64();
+        let (share, basis) = match share {
+            Some(s) => (s, "measured"),
+            None => (0.029, "assumed_pilot_pooled_unmeasured"),
+        };
+        let fam_pages: Vec<f64> = docs.iter().filter(|d| d.family == fam).map(|d| d.pages as f64).collect();
+        let fam_avg_pages = if fam_pages.is_empty() {
+            avg_pages
+        } else {
+            fam_pages.iter().sum::<f64>() / fam_pages.len() as f64
+        };
+        let f_ocr_docs = fdocs * share;
+        let f_pages = f_ocr_docs * fam_avg_pages;
+        ocr_docs += f_ocr_docs;
+        corpus_pages += f_pages;
+        fam_breakdown.insert(
+            fam.to_string(),
+            serde_json::json!({
+                "corpus_docs": fdocs, "share": share, "share_basis": basis,
+                "avg_pages": fam_avg_pages, "ocr_docs": f_ocr_docs, "pages": f_pages,
+            }),
+        );
+    }
     let gpu_hours = |pages_n: f64| if corpus_pps > 0.0 { pages_n / corpus_pps / 3600.0 } else { 0.0 };
     let hours_full = gpu_hours(corpus_pages);
     let hours_triage = gpu_hours(corpus_pages * (1.0 - triage_share));
@@ -2392,6 +2470,7 @@ async fn cmd_ocr_bench(out_dir: &Path) -> Result<()> {
             "corpus_docs": corpus_docs,
             "ocr_docs": ocr_docs,
             "corpus_pages": corpus_pages,
+            "family_breakdown": fam_breakdown,
             "gpu_hours_no_triage": hours_full,
             "gpu_hours_with_triage": hours_triage,
             "usd_g5xlarge_spot_0_69_no_triage": hours_full * 0.69,
