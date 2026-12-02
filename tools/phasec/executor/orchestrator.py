@@ -1737,25 +1737,48 @@ class FleetSupervisor:
         return store.exists(key)
 
     def scan_queues(self):
-        """Per-family stage counts + pending shard list (S3 truth)."""
+        """Per-family stage counts + pending shard list (S3 truth).
+
+        One paginated list per family yields shard ids + input
+        presence; manifest GETs are per-shard but failure-tolerant
+        (a proxy timeout on one shard counts it as pending-if-input
+        rather than aborting the cycle — claim safety lives in the
+        workers' ETag claims, supervisor counts only size the
+        fleet).
+        """
         queues = {}
         pending = {"ocr": [], "embed": []}
         for fam in FLEET_FAMILIES:
-            resp = self.s3.list_objects_v2(
-                Bucket=self.cfg.bucket,
-                Prefix=f"{guard.PHASEC_PREFIX}/{fam}/", Delimiter="/")
-            ids = sorted(cp["Prefix"].rstrip("/").rsplit("/", 1)[-1]
-                         for cp in resp.get("CommonPrefixes", []))
+            keys = set()
+            kwargs = {"Bucket": self.cfg.bucket,
+                      "Prefix": f"{guard.PHASEC_PREFIX}/{fam}/"}
+            while True:
+                resp = self.s3.list_objects_v2(**kwargs)
+                for obj in resp.get("Contents", []):
+                    keys.add(obj["Key"])
+                if not resp.get("IsTruncated"):
+                    break
+                kwargs["ContinuationToken"] = resp["NextContinuationToken"]
+            ids = sorted({k.split("/")[3] for k in keys
+                          if len(k.split("/")) > 3})
             fam_q = {"shards": len(ids)}
+            manifests = {}
+            for sid in ids:
+                try:
+                    manifests[sid] = self._get_json(
+                        f"{guard.PHASEC_PREFIX}/{fam}/{sid}/manifest.json")
+                except Exception as exc:
+                    print(f"[fleet] manifest read {fam}/{sid} failed: "
+                          f"{exc}", flush=True)
+                    manifests[sid] = None
             for mode, input_name in (("ocr", "ocr_queue.jsonl"),
                                      ("embed", "texts.jsonl")):
                 counts = {"pending": 0, "running": 0, "done": 0,
                           "failed": 0, "no_input": 0}
                 for sid in ids:
-                    prefix = f"{guard.PHASEC_PREFIX}/{fam}/{sid}"
-                    manifest = self._get_json(f"{prefix}/manifest.json")
-                    state = get_stage_state(manifest, mode)
-                    has_input = self._exists(f"{prefix}/{input_name}")
+                    state = get_stage_state(manifests.get(sid), mode)
+                    has_input = (f"{guard.PHASEC_PREFIX}/{fam}/{sid}/"
+                                 f"{input_name}") in keys
                     if state == "done":
                         counts["done"] += 1
                     elif state == "failed":
@@ -1780,7 +1803,10 @@ class FleetSupervisor:
             key = obj["Key"]
             if not key.endswith(".json") or key.endswith(".exit.json"):
                 continue
-            payload = self._get_json(key)
+            try:
+                payload = self._get_json(key)
+            except Exception:
+                continue
             if payload and payload.get("instance_id"):
                 out[payload["instance_id"]] = payload
         return out
@@ -1811,8 +1837,11 @@ class FleetSupervisor:
                 sid = cp["Prefix"].rstrip("/").rsplit("/", 1)[-1]
                 key = (fam, sid)
                 if key not in self._done_pages_cache:
-                    done = self._get_json(
-                        f"{guard.PHASEC_PREFIX}/{fam}/{sid}/DONE.json")
+                    try:
+                        done = self._get_json(
+                            f"{guard.PHASEC_PREFIX}/{fam}/{sid}/DONE.json")
+                    except Exception:
+                        continue
                     if done and done.get("mode") == "ocr":
                         self._done_pages_cache[key] = done
                     else:
@@ -1967,7 +1996,10 @@ class FleetSupervisor:
         running_ocr = sum(q["ocr"]["running"] for q in queues.values())
         pending_embed = len(pending["embed"])
         running_embed = sum(q["embed"]["running"] for q in queues.values())
-        campaign_complete = self._exists(QUEUES_COMPLETE_KEY)
+        try:
+            campaign_complete = self._exists(QUEUES_COMPLETE_KEY)
+        except Exception:
+            campaign_complete = False
         work = pending_ocr + running_ocr
         if work == 0 and (pending_embed + running_embed) > 0:
             work = pending_embed + running_embed  # co-pack
