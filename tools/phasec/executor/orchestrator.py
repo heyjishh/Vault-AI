@@ -762,7 +762,7 @@ class AwsBackend:
                 return self._launch_in(shard, region, cand_az, cand_price,
                                        itype=itype)
             except Exception as exc:
-                code = getattr(exc, "response", {}).get(
+                code = (getattr(exc, "response", None) or {}).get(
                     "Error", {}).get("Code", "") \
                     if hasattr(exc, "response") else ""
                 if code in CAPACITY_ERRORS or \
@@ -868,7 +868,7 @@ class AwsBackend:
                               price=price, launch_dt=launch_dt,
                               region=region, itype=itype)
             except Exception as exc:
-                code = getattr(exc, "response", {}).get(
+                code = (getattr(exc, "response", None) or {}).get(
                     "Error", {}).get("Code", "") \
                     if hasattr(exc, "response") else ""
                 if code in CAPACITY_ERRORS or \
