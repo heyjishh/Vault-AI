@@ -130,8 +130,10 @@ if [ "$MODE" = "extract" ]; then
   hb
 elif [ "$MODE" = "embed" ] || [ "$MODE" = "fleet" ]; then
   # Embed mode / fleet co-pack: pre-warm the bge-m3 cache so the
-  # runner starts fast when an embed shard is claimed.
-  python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('$EMBED_MODEL', model_kwargs={'torch_dtype': 'float16'})"
+  # runner starts fast when an embed shard is claimed. Pinned
+  # revision (chunk/embed-first contract): the cache must hold
+  # exactly the revision STEncoder loads, never a drifting main.
+  python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('$EMBED_MODEL', revision='5617a9f61b028005a4858fdac845db406aefb181', model_kwargs={'torch_dtype': 'float16'})"
   hb
 fi
 

@@ -88,7 +88,7 @@ class Config:
     reasoning_effort: str = "low"
     group: int = 5
     trimmed: bool = False
-    batch_records: int = 1000
+    batch_records: int = None  # None -> per-mode default (see resolved_batch_records)
     max_tokens: int = 4096
     tp: int = 4
     model_dir: str = "/opt/phasec/gpt-oss-120b"
@@ -127,6 +127,18 @@ class Config:
     def effective_concurrency(self):
         cap = guard.MODE_MAX_CONCURRENCY.get(self.mode, guard.MAX_CONCURRENCY)
         return max(1, min(self.max_concurrency, cap))
+
+    @property
+    def resolved_batch_records(self):
+        """Checkpoint batch size: explicit --batch-records wins;
+        otherwise the per-mode default (embed checkpoints every
+        8192 texts ~1 min of GPU work; OCR every 20 docs; extract
+        every 1000 records). The runner mirrors these defaults,
+        but user-data passes the value explicitly, so the
+        orchestrator must resolve it here."""
+        if self.batch_records is not None:
+            return int(self.batch_records)
+        return {"embed": 8192, "ocr": 20}.get(self.mode, 1000)
 
 
 @dataclass
@@ -443,7 +455,7 @@ def build_user_data(cfg, shard):
         region=cfg.region,
         tp=cfg.tp,
         max_tokens=cfg.max_tokens,
-        batch_records=cfg.batch_records,
+        batch_records=cfg.resolved_batch_records,
         group=cfg.group,
         reasoning_effort=cfg.reasoning_effort,
         embed_batch=cfg.embed_batch,
@@ -797,6 +809,22 @@ class AwsBackend:
         candidates.sort(key=lambda c: (tier[(c[0], c[1])],
                                        workers_per_az.get(c[2], 0),
                                        c[3]))
+        # A fallback itype with more vCPUs must still fit the mode
+        # share (e.g. g4dn.2xlarge at 44/48 OCR vCPUs does not fit).
+        mode_cap = guard.MODE_VCPU_CAPS.get(self.cfg.mode)
+        if mode_cap is not None:
+            mode_vcpus = phasec_vcpus(live, mode=self.cfg.mode)
+            total_vcpus = phasec_vcpus(live)
+            candidates = [
+                c for c in candidates
+                if mode_vcpus + guard.ITYPE_VCPU.get(c[1], 0) <= mode_cap
+                and total_vcpus + guard.ITYPE_VCPU.get(c[1], 0)
+                <= guard.TOTAL_SPOT_G_VCPU_CAP]
+            if not candidates:
+                raise RuntimeError(
+                    "no candidate fits the vCPU shares "
+                    f"(mode {mode_vcpus}/{mode_cap}, total "
+                    f"{total_vcpus}/{guard.TOTAL_SPOT_G_VCPU_CAP})")
         last_exc = None
         for region, itype, az, price in candidates:
             ec2 = self._client(region)
@@ -865,7 +893,7 @@ class LocalBackend:
                "--model-dir", cfg.model_dir,
                "--tp", str(cfg.tp),
                "--max-tokens", str(cfg.max_tokens),
-               "--batch-records", str(cfg.batch_records),
+               "--batch-records", str(cfg.resolved_batch_records),
                "--group", str(cfg.group),
                "--reasoning-effort", cfg.reasoning_effort,
                "--embed-batch", str(cfg.embed_batch)]
@@ -2202,7 +2230,11 @@ def build_config(args):
         if regions == ("ap-south-1", "us-east-1"):
             regions = ("ap-south-1",)
         if not fallback_itypes:
-            fallback_itypes = ("g4dn.2xlarge",)
+            # g4dn.2xlarge first (task fallback); g6/g5 xlarge are
+            # same-4-vCPU Spot GPU types hunted only when the whole
+            # g4dn class is capacity-dry (2026-12-03 19:3x UTC:
+            # InsufficientInstanceCapacity in all ap-south-1 AZs).
+            fallback_itypes = ("g4dn.2xlarge", "g6.xlarge", "g5.xlarge")
     return Config(
         family=fam, mode=args.mode, itype=itype, region=args.region,
         regions=regions,
@@ -2277,7 +2309,9 @@ def main(argv=None):
                     help="chunks per record (re-gate arms: 5/3/2)")
     ap.add_argument("--trimmed", action="store_true",
                     help="append token-budget rules (re-gate arm 2)")
-    ap.add_argument("--batch-records", type=int, default=1000)
+    ap.add_argument("--batch-records", type=int, default=None,
+                    help="checkpoint batch size (default: per-mode — "
+                         "embed 8192, ocr 20, extract 1000)")
     ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--tp", type=int, default=4)
     ap.add_argument("--model-dir", default="/opt/phasec/gpt-oss-120b")

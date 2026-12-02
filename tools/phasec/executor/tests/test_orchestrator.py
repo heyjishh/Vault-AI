@@ -30,6 +30,28 @@ def make_shard_ref():
                          "_bootstrap/jv-phasec/HC/shard-0001")
 
 
+class TestResolvedBatchRecords(unittest.TestCase):
+    def test_per_mode_defaults(self):
+        self.assertEqual(orch.Config(mode="embed").resolved_batch_records, 8192)
+        self.assertEqual(orch.Config(mode="ocr").resolved_batch_records, 20)
+        self.assertEqual(orch.Config(mode="extract").resolved_batch_records, 1000)
+
+    def test_explicit_value_wins(self):
+        cfg = orch.Config(mode="embed", batch_records=500)
+        self.assertEqual(cfg.resolved_batch_records, 500)
+
+    def test_embed_user_data_carries_8192_and_util_sampler(self):
+        cfg = orch.Config(family="SC", mode="embed", itype="g4dn.xlarge")
+        spec = orch.build_launch_spec(cfg, make_shard_ref(), "ap-south-1a",
+                                      "subnet-123", "ami-abc")
+        self.assertIn("--batch-records 8192", spec["UserData"])
+        self.assertIn('MODE="embed"', spec["UserData"])
+        # GPU util sampler -> S3 fleet-util/{instance}.jsonl.
+        self.assertIn("fleet-util/", spec["UserData"])
+        spot = spec["InstanceMarketOptions"]["SpotOptions"]
+        self.assertEqual(spot["MaxPrice"], "0.45")  # g4dn.xlarge ceiling
+
+
 class TestLaunchSpec(unittest.TestCase):
     def test_spot_maxprice_iam_tags_ebs(self):
         cfg = make_cfg()
