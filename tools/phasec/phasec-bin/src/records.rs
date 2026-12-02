@@ -765,6 +765,154 @@ pub fn derive_artifacts(chunk_sets: &[ChunkSet], shard_id: &str, group: usize) -
     out
 }
 
+/// Counts from a streaming derivation (rows are written to
+/// files, not held in memory).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DerivedCounts {
+    pub records: u64,
+    pub dedupe: u64,
+    pub texts: u64,
+    pub chunks_total: u64,
+    pub chunks_stripped: u64,
+    pub children_total: u64,
+    pub dup_copies: u64,
+}
+
+/// Temp working dir for one shard build/rebuild (cleaned by the
+/// caller; S3 remains the source of truth).
+pub fn shard_temp_dir(shard_id: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("phasec-{shard_id}-{}", std::process::id()))
+}
+
+/// Synchronous JSONL file writer (local temp files; row bytes
+/// identical to store::jsonl_bytes output).
+pub struct JsonlFileWriter {
+    writer: std::io::BufWriter<std::fs::File>,
+    pub rows: u64,
+}
+
+impl JsonlFileWriter {
+    pub fn create(path: &std::path::Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Ok(Self {
+            writer: std::io::BufWriter::new(std::fs::File::create(path)?),
+            rows: 0,
+        })
+    }
+
+    pub fn write_row<T: serde::Serialize>(&mut self, row: &T) -> Result<()> {
+        use std::io::Write;
+        self.writer.write_all(serde_json::to_string(row)?.as_bytes())?;
+        self.writer.write_all(b"\n")?;
+        self.rows += 1;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<u64> {
+        use std::io::Write;
+        self.writer.flush()?;
+        Ok(self.rows)
+    }
+}
+
+/// Streaming twin of [`derive_artifacts`]: reads chunk sets from
+/// a JSONL file one doc at a time and writes records/dedupe/
+/// texts files, holding only the dedupe hash map in memory.
+/// Output bytes are identical to the in-memory derivation
+/// (same order, same serialization) — giant shards (450k docs)
+/// build in bounded RAM.
+pub fn derive_streaming(
+    chunks_path: &std::path::Path,
+    shard_id: &str,
+    group: usize,
+    records_path: &std::path::Path,
+    dedupe_path: &std::path::Path,
+    texts_path: &std::path::Path,
+) -> Result<DerivedCounts> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(chunks_path)
+        .with_context(|| format!("open {}", chunks_path.display()))?;
+    let reader = std::io::BufReader::new(file);
+    let mut records_w = JsonlFileWriter::create(records_path)?;
+    let mut dedupe_w = JsonlFileWriter::create(dedupe_path)?;
+    let mut texts_w = JsonlFileWriter::create(texts_path)?;
+    let mut counts = DerivedCounts::default();
+    let mut canonical_by_key: HashMap<String, String> = HashMap::new();
+    let mut doc_seq = 0usize;
+    for line in reader.lines() {
+        let line = line?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cs: ChunkSet = serde_json::from_str(line).context("parse chunk set row")?;
+        counts.chunks_total += cs.chunks.len() as u64;
+        counts.chunks_stripped += cs.stripped_ids.len() as u64;
+        counts.children_total += cs.children.len() as u64;
+        for chunk in &cs.chunks {
+            texts_w.write_row(&TextRow { id: chunk.chunk_id.clone(), text: chunk.text.clone() })?;
+            for child in cs.children.iter().filter(|c| c.parent_id == chunk.chunk_id) {
+                texts_w.write_row(&TextRow {
+                    id: child.chunk_id.clone(),
+                    text: child.text.clone(),
+                })?;
+            }
+        }
+        let records = group_doc_records(
+            cs.family.name(),
+            shard_id,
+            &cs.doc_id,
+            &cs.source_uri,
+            &cs.title,
+            &cs.chunks,
+            group,
+            doc_seq,
+        );
+        doc_seq += 1;
+        for record in records {
+            let key = record_dedupe_key(&record.texts);
+            match canonical_by_key.get(&key) {
+                Some(canonical_rid) => {
+                    counts.dup_copies += 1;
+                    dedupe_w.write_row(&DedupeRow {
+                        dup_rid: record.rid.clone(),
+                        canonical_rid: canonical_rid.clone(),
+                        doc_id: record.doc_id.clone(),
+                        chunk_ids: record.chunk_ids.clone(),
+                    })?;
+                }
+                None => {
+                    canonical_by_key.insert(key, record.rid.clone());
+                    records_w.write_row(&record)?;
+                }
+            }
+        }
+    }
+    counts.records = records_w.finish()?;
+    counts.dedupe = dedupe_w.finish()?;
+    counts.texts = texts_w.finish()?;
+    Ok(counts)
+}
+
+/// sha256 hex of a local file, streamed in bounded memory.
+pub fn file_sha256(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 /// Build records/chunks/texts for one shard. Resume: a completed
 /// records stage with its files present is reused as-is.
 pub async fn build_shard_records(
@@ -825,9 +973,17 @@ pub async fn build_shard_records(
     keys.dedup();
     let chunker = Chunker::new(cfg.chunk_size, cfg.chunk_overlap);
 
-    let mut chunk_sets: Vec<ChunkSet> = Vec::new();
-    let mut ocr_queue: Vec<OcrQueueRow> = Vec::new();
-    let mut documents: Vec<DocumentRow> = Vec::new();
+    // Streaming build: rows land in temp files as docs are
+    // processed (bounded RAM for giant shards); derivation and
+    // upload stream from those files.
+    let tmp = shard_temp_dir(&shard_id);
+    std::fs::create_dir_all(&tmp)?;
+    let chunks_path = tmp.join("chunks.jsonl");
+    let documents_path = tmp.join("documents.jsonl");
+    let ocr_queue_path = tmp.join("ocr_queue.jsonl");
+    let mut chunks_w = JsonlFileWriter::create(&chunks_path)?;
+    let mut documents_w = JsonlFileWriter::create(&documents_path)?;
+    let mut ocr_queue_w = JsonlFileWriter::create(&ocr_queue_path)?;
     let mut outcome = BuildOutcome::default();
     // One build timestamp for every documents row (the only
     // timestamp in records-stage output; identity compares
@@ -894,25 +1050,25 @@ pub async fn build_shard_records(
             } else {
                 "no_extractable_text"
             };
-            ocr_queue.push(OcrQueueRow {
+            ocr_queue_w.write_row(&OcrQueueRow {
                 doc_id: doc_id.clone(),
                 source_uri: source_uri.clone(),
                 reason: reason.to_string(),
-            });
-            documents.push(make_document_row(
+            })?;
+            documents_w.write_row(&make_document_row(
                 manifest,
                 bucket,
                 key,
                 &doc_id,
-                &bytes,
+                bytes,
                 &chunker_version,
                 0,
                 0,
                 "none",
                 "queued",
                 &ingested_at,
-            ));
-            chunk_sets.push(ChunkSet {
+            ))?;
+            chunks_w.write_row(&ChunkSet {
                 doc_id,
                 source_uri,
                 title,
@@ -922,7 +1078,7 @@ pub async fn build_shard_records(
                 children: Vec::new(),
                 stripped_ids: Vec::new(),
                 chunker_version: chunker_version.clone(),
-            });
+            })?;
             continue;
         };
 
@@ -956,7 +1112,7 @@ pub async fn build_shard_records(
             ));
         }
 
-        documents.push(make_document_row(
+        documents_w.write_row(&make_document_row(
             manifest,
             bucket,
             key,
@@ -968,8 +1124,8 @@ pub async fn build_shard_records(
             "native",
             "not_needed",
             &ingested_at,
-        ));
-        chunk_sets.push(ChunkSet {
+        ))?;
+        chunks_w.write_row(&ChunkSet {
             doc_id,
             source_uri,
             title,
@@ -979,27 +1135,40 @@ pub async fn build_shard_records(
             children,
             stripped_ids,
             chunker_version: chunker_version.clone(),
-        });
+        })?;
         }
     }
-    outcome.documents = documents.len() as u64;
+    outcome.documents = documents_w.finish()?;
+    chunks_w.finish()?;
+    ocr_queue_w.finish()?;
 
     // Records/dedupe/texts derive purely from the chunk sets —
     // the same derivation rebuild-records replays (identity proof
     // holds by construction, and is still verified by hash).
-    let derived = derive_artifacts(&chunk_sets, &shard_id, cfg.group);
+    let records_path = tmp.join("records.jsonl");
+    let dedupe_path = tmp.join("dedupe.jsonl");
+    let texts_path = tmp.join("texts.jsonl");
+    let derived = derive_streaming(
+        &chunks_path,
+        &shard_id,
+        cfg.group,
+        &records_path,
+        &dedupe_path,
+        &texts_path,
+    )?;
     outcome.chunks_total = derived.chunks_total;
     outcome.chunks_stripped = derived.chunks_stripped;
     outcome.children_total = derived.children_total;
     outcome.dup_copies = derived.dup_copies;
-    outcome.records_built = derived.records.len() as u64;
+    outcome.records_built = derived.records;
 
-    write_jsonl(store, &chunks_key, &chunk_sets).await?;
-    write_jsonl(store, &shard_key(&shard_id, "records.jsonl"), &derived.records).await?;
-    write_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl"), &derived.dedupe).await?;
-    write_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl"), &ocr_queue).await?;
-    write_jsonl(store, &shard_key(&shard_id, "texts.jsonl"), &derived.texts).await?;
-    write_jsonl(store, &shard_key(&shard_id, "documents.jsonl"), &documents).await?;
+    store.put_file(&chunks_key, &chunks_path).await?;
+    store.put_file(&shard_key(&shard_id, "records.jsonl"), &records_path).await?;
+    store.put_file(&shard_key(&shard_id, "dedupe.jsonl"), &dedupe_path).await?;
+    store.put_file(&shard_key(&shard_id, "ocr_queue.jsonl"), &ocr_queue_path).await?;
+    store.put_file(&shard_key(&shard_id, "texts.jsonl"), &texts_path).await?;
+    store.put_file(&shard_key(&shard_id, "documents.jsonl"), &documents_path).await?;
+    let _ = std::fs::remove_dir_all(&tmp);
 
     manifest.set_count("documents", outcome.documents);
     manifest.set_count("docs_in", outcome.docs_in);
@@ -1055,35 +1224,64 @@ pub async fn build_ocr_second_pass(
     cfg: &BuildConfig,
     ocr_texts: &[crate::contracts::OcrTextRow],
 ) -> Result<OcrPassOutcome> {
+    use std::io::BufRead;
     let shard_id = manifest.shard_id.clone();
-    let mut chunk_sets = load_chunk_sets(store, &shard_id).await?;
-    let records = load_records(store, &shard_id).await?;
-    let dedupe_rows: Vec<DedupeRow> =
-        read_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl")).await?;
+    // Baselines from manifest counts (artifacts re-derive from
+    // the merged chunk sets below, keeping rebuild identity).
+    let records_before = manifest.count("records_built");
+    let dedupe_before = manifest.count("dup_copies");
+
     let ocr_queue: Vec<OcrQueueRow> =
         read_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl")).await?;
     let queued: std::collections::HashSet<&str> =
         ocr_queue.iter().map(|r| r.doc_id.as_str()).collect();
+    let wanted: std::collections::HashSet<&str> = ocr_texts
+        .iter()
+        .map(|r| r.doc_id.as_str())
+        .filter(|id| queued.contains(id))
+        .collect();
 
-    // Baseline for added-count deltas (artifacts re-derive from
-    // the merged chunk sets below, keeping rebuild identity).
-    let records_before = records.len() as u64;
-    let dedupe_before = dedupe_rows.len() as u64;
+    // Streaming merge: download chunks, collect queued-doc meta
+    // (pass 1), build replacement chunk sets for resolved docs,
+    // rewrite the chunks file with substitutions (pass 2), then
+    // re-derive. Bounded RAM at any shard size (replacements
+    // hold only the OCR docs' chunks).
+    let tmp = shard_temp_dir(&shard_id);
+    std::fs::create_dir_all(&tmp)?;
+    let chunks_in = tmp.join("chunks-in.jsonl");
+    let chunks_out = tmp.join("chunks.jsonl");
+    if !store
+        .get_to_file(&shard_key(&shard_id, "chunks.jsonl"), &chunks_in)
+        .await?
+    {
+        anyhow::bail!("no chunks.jsonl for shard {shard_id}");
+    }
+
+    let mut meta_by_doc: HashMap<String, (String, String)> = HashMap::new();
+    {
+        let reader = std::io::BufReader::new(std::fs::File::open(&chunks_in)?);
+        for line in reader.lines() {
+            let line = line?;
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let cs: ChunkSet = serde_json::from_str(line).context("parse chunk set row")?;
+            if wanted.contains(cs.doc_id.as_str()) {
+                meta_by_doc.insert(cs.doc_id.clone(), (cs.source_uri.clone(), cs.title.clone()));
+            }
+        }
+    }
 
     let chunker = Chunker::new(cfg.chunk_size, cfg.chunk_overlap);
     let mut outcome = OcrPassOutcome::default();
-    let mut resolved: std::collections::HashSet<String> = std::collections::HashSet::new();
-
+    let mut replacements: HashMap<String, ChunkSet> = HashMap::new();
     for row in ocr_texts {
-        if !queued.contains(row.doc_id.as_str()) || resolved.contains(&row.doc_id) {
+        if !wanted.contains(row.doc_id.as_str()) || replacements.contains_key(&row.doc_id) {
             continue;
         }
-        let Some(cs_idx) = chunk_sets.iter().position(|cs| cs.doc_id == row.doc_id) else {
+        let Some((source_uri, title)) = meta_by_doc.get(&row.doc_id).cloned() else {
             continue;
-        };
-        let (source_uri, title) = {
-            let cs = &chunk_sets[cs_idx];
-            (cs.source_uri.clone(), cs.title.clone())
         };
         let doc_id = row.doc_id.clone();
         let raw_chunks = chunker.chunk(&doc_id, &row.text);
@@ -1113,45 +1311,75 @@ pub async fn build_ocr_second_pass(
             ));
         }
         outcome.chunks_added += chunks.len() as u64;
-        chunk_sets[cs_idx] = ChunkSet {
-            doc_id: doc_id.clone(),
-            source_uri,
-            title,
-            family: manifest.family.clone(),
-            ocr_needed: false,
-            chunks,
-            children,
-            stripped_ids,
-            chunker_version: cfg.chunker_version(),
-        };
-        resolved.insert(doc_id);
-        outcome.docs_resolved += 1;
+        replacements.insert(
+            doc_id.clone(),
+            ChunkSet {
+                doc_id,
+                source_uri,
+                title,
+                family: manifest.family.clone(),
+                ocr_needed: false,
+                chunks,
+                children,
+                stripped_ids,
+                chunker_version: cfg.chunker_version(),
+            },
+        );
+    }
+    outcome.docs_resolved = replacements.len() as u64;
+
+    // Pass 2: rewrite chunks with substitutions.
+    {
+        let reader = std::io::BufReader::new(std::fs::File::open(&chunks_in)?);
+        let mut w = JsonlFileWriter::create(&chunks_out)?;
+        for line in reader.lines() {
+            let line = line?;
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let cs: ChunkSet = serde_json::from_str(line).context("parse chunk set row")?;
+            match replacements.get(&cs.doc_id) {
+                Some(repl) => w.write_row(repl)?,
+                None => w.write_row(&cs)?,
+            }
+        }
+        w.finish()?;
     }
 
     let remaining_queue: Vec<OcrQueueRow> = ocr_queue
         .into_iter()
-        .filter(|r| !resolved.contains(&r.doc_id))
+        .filter(|r| !replacements.contains_key(&r.doc_id))
         .collect();
     outcome.docs_still_queued = remaining_queue.len() as u64;
 
-    // Advance documents.jsonl rows for resolved docs (text now
-    // OCR-sourced, chunks under the same frozen chunker).
+    // Advance documents.jsonl rows for resolved docs (streaming
+    // rewrite; counts from the replacement chunk sets).
     let documents_key = shard_key(&shard_id, "documents.jsonl");
-    if store.exists(&documents_key).await? {
-        let mut documents: Vec<DocumentRow> = read_jsonl(store, &documents_key).await?;
-        for row in documents.iter_mut() {
-            if resolved.contains(&row.doc_id) {
-                if let Some(cs) = chunk_sets.iter().find(|cs| cs.doc_id == row.doc_id) {
-                    row.chunk_count = cs.chunks.len() as u64;
-                    row.children_count = cs.children.len() as u64;
-                }
+    let documents_in = tmp.join("documents-in.jsonl");
+    if store.get_to_file(&documents_key, &documents_in).await? {
+        let documents_out = tmp.join("documents.jsonl");
+        let reader = std::io::BufReader::new(std::fs::File::open(&documents_in)?);
+        let mut w = JsonlFileWriter::create(&documents_out)?;
+        for line in reader.lines() {
+            let line = line?;
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut row: DocumentRow = serde_json::from_str(line).context("parse document row")?;
+            if let Some(cs) = replacements.get(&row.doc_id) {
+                row.chunk_count = cs.chunks.len() as u64;
+                row.children_count = cs.children.len() as u64;
                 row.text_source = "ocr".to_string();
                 row.ocr_status = "done".to_string();
                 row.chunker_version = cfg.chunker_version();
             }
+            w.write_row(&row)?;
         }
-        write_jsonl(store, &documents_key, &documents).await?;
-        manifest.set_count("documents", documents.len() as u64);
+        let documents = w.finish()?;
+        store.put_file(&documents_key, &documents_out).await?;
+        manifest.set_count("documents", documents);
     }
 
     // Re-derive records/dedupe/texts from the merged chunk sets
@@ -1160,23 +1388,34 @@ pub async fn build_ocr_second_pass(
     // already produced still join; a canonical flip is possible
     // only when an OCR doc's record duplicates a later doc's —
     // the OCR pass runs before extract in pipeline order.
-    let derived = derive_artifacts(&chunk_sets, &shard_id, cfg.group);
-    outcome.records_added = (derived.records.len() as u64).saturating_sub(records_before);
-    outcome.dup_copies_added = (derived.dedupe.len() as u64).saturating_sub(dedupe_before);
+    let records_path = tmp.join("records.jsonl");
+    let dedupe_path = tmp.join("dedupe.jsonl");
+    let texts_path = tmp.join("texts.jsonl");
+    let derived = derive_streaming(
+        &chunks_out,
+        &shard_id,
+        cfg.group,
+        &records_path,
+        &dedupe_path,
+        &texts_path,
+    )?;
+    outcome.records_added = derived.records.saturating_sub(records_before);
+    outcome.dup_copies_added = derived.dedupe.saturating_sub(dedupe_before);
 
-    write_jsonl(store, &shard_key(&shard_id, "chunks.jsonl"), &chunk_sets).await?;
-    write_jsonl(store, &shard_key(&shard_id, "records.jsonl"), &derived.records).await?;
-    write_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl"), &derived.dedupe).await?;
-    write_jsonl(store, &shard_key(&shard_id, "texts.jsonl"), &derived.texts).await?;
+    store.put_file(&shard_key(&shard_id, "chunks.jsonl"), &chunks_out).await?;
+    store.put_file(&shard_key(&shard_id, "records.jsonl"), &records_path).await?;
+    store.put_file(&shard_key(&shard_id, "dedupe.jsonl"), &dedupe_path).await?;
+    store.put_file(&shard_key(&shard_id, "texts.jsonl"), &texts_path).await?;
     write_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl"), &remaining_queue).await?;
+    let _ = std::fs::remove_dir_all(&tmp);
 
     // Recompute manifest counts from merged artifacts.
     manifest.set_count("docs_ocr", outcome.docs_still_queued);
     manifest.set_count("chunks_total", derived.chunks_total);
     manifest.set_count("chunks_stripped", derived.chunks_stripped);
     manifest.set_count("children_total", derived.children_total);
-    manifest.set_count("records_built", derived.records.len() as u64);
-    manifest.set_count("dup_copies", derived.dedupe.len() as u64);
+    manifest.set_count("records_built", derived.records);
+    manifest.set_count("dup_copies", derived.dedupe);
     let ocr_resolved_total = manifest.count("ocr_resolved") + outcome.docs_resolved;
     manifest.set_count("ocr_resolved", ocr_resolved_total);
     save_manifest(store, manifest).await?;
@@ -1211,11 +1450,37 @@ pub async fn rebuild_records(
     group: usize,
     out_prefix: Option<&str>,
 ) -> Result<RebuildOutcome> {
-    let chunk_sets = load_chunk_sets(store, shard_id).await?;
-    let derived = derive_artifacts(&chunk_sets, shard_id, group);
-    let records_bytes = crate::store::jsonl_bytes(&derived.records)?;
-    let dedupe_bytes = crate::store::jsonl_bytes(&derived.dedupe)?;
-    let texts_bytes = crate::store::jsonl_bytes(&derived.texts)?;
+    // Streaming: chunks download to a temp file, derivation
+    // streams, outputs upload via multipart — bounded RAM at
+    // any shard size.
+    let tmp = shard_temp_dir(shard_id);
+    std::fs::create_dir_all(&tmp)?;
+    let chunks_path = tmp.join("chunks.jsonl");
+    let found = store.get_to_file(&shard_key(shard_id, "chunks.jsonl"), &chunks_path).await?;
+    if !found {
+        let _ = std::fs::remove_dir_all(&tmp);
+        anyhow::bail!("no chunks.jsonl for shard {shard_id} (records stage not built)");
+    }
+    let records_path = tmp.join("records.jsonl");
+    let dedupe_path = tmp.join("dedupe.jsonl");
+    let texts_path = tmp.join("texts.jsonl");
+    let derived = derive_streaming(
+        &chunks_path,
+        shard_id,
+        group,
+        &records_path,
+        &dedupe_path,
+        &texts_path,
+    )?;
+    let outcome = RebuildOutcome {
+        records: derived.records,
+        dedupe: derived.dedupe,
+        texts: derived.texts,
+        chunks_total: derived.chunks_total,
+        records_sha256: file_sha256(&records_path)?,
+        dedupe_sha256: file_sha256(&dedupe_path)?,
+        texts_sha256: file_sha256(&texts_path)?,
+    };
     let key_for = |file: &str| -> String {
         match out_prefix {
             Some(prefix) => {
@@ -1229,23 +1494,29 @@ pub async fn rebuild_records(
             None => shard_key(shard_id, file),
         }
     };
-    store.put(&key_for("records.jsonl"), records_bytes.clone()).await?;
-    store.put(&key_for("dedupe.jsonl"), dedupe_bytes.clone()).await?;
-    store.put(&key_for("texts.jsonl"), texts_bytes.clone()).await?;
-    Ok(RebuildOutcome {
-        records: derived.records.len() as u64,
-        dedupe: derived.dedupe.len() as u64,
-        texts: derived.texts.len() as u64,
-        chunks_total: derived.chunks_total,
-        records_sha256: full_content_hash(&records_bytes),
-        dedupe_sha256: full_content_hash(&dedupe_bytes),
-        texts_sha256: full_content_hash(&texts_bytes),
-    })
+    store.put_file(&key_for("records.jsonl"), &records_path).await?;
+    store.put_file(&key_for("dedupe.jsonl"), &dedupe_path).await?;
+    store.put_file(&key_for("texts.jsonl"), &texts_path).await?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(outcome)
 }
 
-/// sha256 hex of a stored artifact's bytes (None when absent).
+/// sha256 hex of a stored artifact's bytes (None when absent),
+/// streamed via a temp file so giant artifacts hash in bounded
+/// memory.
 pub async fn stored_file_sha256(store: &dyn PhasecStore, key: &str) -> Result<Option<String>> {
-    Ok(store.get(key).await?.map(|bytes| full_content_hash(&bytes)))
+    let tmp = std::env::temp_dir().join(format!(
+        "phasec-hash-{}-{}",
+        std::process::id(),
+        key.replace('/', "_")
+    ));
+    let found = store.get_to_file(key, &tmp).await?;
+    if !found {
+        return Ok(None);
+    }
+    let hash = file_sha256(&tmp)?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(Some(hash))
 }
 
 #[cfg(test)]
@@ -1555,6 +1826,79 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
         assert_eq!(hashes[0], hashes[1], "fetch concurrency must not change artifact bytes");
+    }
+
+    #[test]
+    fn streaming_derive_matches_inmemory_bytes() {
+        // derive_streaming must produce byte-identical files to
+        // derive_artifacts (the streaming build path depends on it).
+        let dir = std::env::temp_dir().join(format!(
+            "phasec-stream-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk_cs = |doc: &str, texts: &[&str]| -> ChunkSet {
+            let chunks: Vec<ChunkLite> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    make_chunk_lite(format!("{doc}#{i}"), i, t.to_string(), 0, t.len(), None)
+                })
+                .collect();
+            let children = vec![make_child_lite(
+                format!("{doc}#0#c0"),
+                format!("{doc}#0"),
+                "child piece".into(),
+            )];
+            ChunkSet {
+                doc_id: doc.into(),
+                source_uri: format!("s3://b/{doc}"),
+                title: "T".into(),
+                family: Family::SC,
+                chunks,
+                ocr_needed: false,
+                children,
+                stripped_ids: Vec::new(),
+                chunker_version: crate::contracts::CHUNKER_VERSION.into(),
+            }
+        };
+        let sets = vec![
+            mk_cs("doc-a", &["alpha one", "alpha two", "alpha three"]),
+            mk_cs("doc-b", &["alpha one", "alpha two"]), // dup record of a's first group
+            mk_cs("doc-c", &["gamma"]),
+        ];
+        let derived = derive_artifacts(&sets, "SC-00001", 2);
+        let chunks_path = dir.join("chunks.jsonl");
+        {
+            let mut w = JsonlFileWriter::create(&chunks_path).unwrap();
+            for cs in &sets {
+                w.write_row(cs).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let counts = derive_streaming(
+            &chunks_path,
+            "SC-00001",
+            2,
+            &dir.join("records.jsonl"),
+            &dir.join("dedupe.jsonl"),
+            &dir.join("texts.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(counts.records, derived.records.len() as u64);
+        assert_eq!(counts.dup_copies, derived.dup_copies);
+        assert_eq!(counts.texts, derived.texts.len() as u64);
+        for (file, rows_bytes) in [
+            ("records.jsonl", crate::store::jsonl_bytes(&derived.records).unwrap()),
+            ("dedupe.jsonl", crate::store::jsonl_bytes(&derived.dedupe).unwrap()),
+            ("texts.jsonl", crate::store::jsonl_bytes(&derived.texts).unwrap()),
+        ] {
+            let streamed = std::fs::read(dir.join(file)).unwrap();
+            assert_eq!(streamed, rows_bytes, "{file} bytes differ");
+            assert_eq!(file_sha256(&dir.join(file)).unwrap(), full_content_hash(&rows_bytes));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

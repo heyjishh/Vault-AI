@@ -205,6 +205,158 @@ impl S3Source {
             .to_vec();
         Ok(Some(bytes))
     }
+
+    /// Stream one object to a local file (bounded memory).
+    /// Returns false when the key does not exist. The body stream
+    /// itself is not retried mid-flight (a torn download fails
+    /// the call; callers retry the whole operation).
+    pub async fn download_to_file(&self, key: &str, path: &std::path::Path) -> Result<bool> {
+        use tokio::io::AsyncWriteExt;
+        let resp = match self
+            .retry_transient(|| self.client.get_object().bucket(&self.bucket).key(key).send())
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                let not_found = e
+                    .as_service_error()
+                    .map(|se| se.is_no_such_key())
+                    .unwrap_or(false);
+                if not_found {
+                    return Ok(false);
+                }
+                return Err(Error::Upstream(format!("s3 get failed for {key}: {e}")));
+            }
+        };
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| Error::Upstream(format!("create {}: {e}", parent.display())))?;
+        }
+        let mut file = tokio::fs::File::create(path)
+            .await
+            .map_err(|e| Error::Upstream(format!("create {}: {e}", path.display())))?;
+        let mut reader = resp.body.into_async_read();
+        tokio::io::copy(&mut reader, &mut file)
+            .await
+            .map_err(|e| Error::Upstream(format!("s3 body stream failed for {key}: {e}")))?;
+        file.flush()
+            .await
+            .map_err(|e| Error::Upstream(format!("flush {}: {e}", path.display())))?;
+        Ok(true)
+    }
+
+    /// Upload a local file via multipart (64 MiB parts), for
+    /// artifacts beyond single-PutObject memory/size limits.
+    /// Part uploads retry transient dispatch failures; the
+    /// multipart upload is aborted on any failure.
+    pub async fn put_file_multipart(&self, key: &str, path: &std::path::Path) -> Result<()> {
+        use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        const PART_SIZE: u64 = 64 * 1024 * 1024;
+        let file_len = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| Error::Upstream(format!("stat {}: {e}", path.display())))?
+            .len();
+        if file_len <= PART_SIZE {
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|e| Error::Upstream(format!("read {}: {e}", path.display())))?;
+            return self.put(key, bytes).await;
+        }
+        let create = self
+            .retry_transient(|| {
+                self.client
+                    .create_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(key)
+                    .send()
+            })
+            .await
+            .map_err(|e| Error::Upstream(format!("s3 multipart create failed for {key}: {e}")))?;
+        let upload_id = create
+            .upload_id()
+            .ok_or_else(|| Error::Upstream(format!("multipart create for {key}: no upload id")))?
+            .to_string();
+        let abort = |client: Client, bucket: String, key: String, upload_id: String| async move {
+            let _ = client
+                .abort_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(upload_id)
+                .send()
+                .await;
+        };
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| Error::Upstream(format!("open {}: {e}", path.display())))?;
+        let mut parts: Vec<CompletedPart> = Vec::new();
+        let mut part_number: i32 = 1;
+        let mut offset: u64 = 0;
+        while offset < file_len {
+            let this_part = PART_SIZE.min(file_len - offset);
+            let mut buf = vec![0u8; this_part as usize];
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(|e| Error::Upstream(format!("seek {}: {e}", path.display())))?;
+            file.read_exact(&mut buf)
+                .await
+                .map_err(|e| Error::Upstream(format!("read {}: {e}", path.display())))?;
+            let uploaded = self
+                .retry_transient(|| {
+                    self.client
+                        .upload_part()
+                        .bucket(&self.bucket)
+                        .key(key)
+                        .upload_id(&upload_id)
+                        .part_number(part_number)
+                        .body(buf.clone().into())
+                        .send()
+                })
+                .await;
+            match uploaded {
+                Ok(resp) => {
+                    let etag = resp.e_tag().unwrap_or_default().to_string();
+                    parts.push(
+                        CompletedPart::builder().part_number(part_number).e_tag(etag).build(),
+                    );
+                }
+                Err(e) => {
+                    abort(
+                        self.client.clone(),
+                        self.bucket.clone(),
+                        key.to_string(),
+                        upload_id.clone(),
+                    )
+                    .await;
+                    return Err(Error::Upstream(format!(
+                        "s3 upload_part {part_number} failed for {key}: {e}"
+                    )));
+                }
+            }
+            offset += this_part;
+            part_number += 1;
+        }
+        let completed = CompletedMultipartUpload::builder().set_parts(Some(parts)).build();
+        let done = self
+            .retry_transient(|| {
+                self.client
+                    .complete_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(key)
+                    .upload_id(&upload_id)
+                    .multipart_upload(completed.clone())
+                    .send()
+            })
+            .await;
+        if let Err(e) = done {
+            abort(self.client.clone(), self.bucket.clone(), key.to_string(), upload_id).await;
+            return Err(Error::Upstream(format!(
+                "s3 multipart complete failed for {key}: {e}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

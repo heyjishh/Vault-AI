@@ -22,6 +22,30 @@ pub trait PhasecStore: Send + Sync {
     }
     /// Keys under a prefix, sorted.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
+    /// Upload a local file (multipart on S3). Default: read into
+    /// memory and put — only correct for small files; S3Store
+    /// overrides with streaming multipart.
+    async fn put_file(&self, key: &str, path: &Path) -> Result<()> {
+        let bytes = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("read {}", path.display()))?;
+        self.put(key, bytes).await
+    }
+    /// Download to a local file (bounded memory). Returns false
+    /// when the key is absent. Default via get(); S3Store
+    /// overrides with a streamed download.
+    async fn get_to_file(&self, key: &str, path: &Path) -> Result<bool> {
+        match self.get(key).await? {
+            Some(bytes) => {
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(path, bytes).await?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
 }
 
 /// Read a JSONL file into rows; a missing file reads as empty.
@@ -172,6 +196,14 @@ impl PhasecStore for S3Store {
 
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
         self.source.put(key, bytes).await.map_err(Into::into)
+    }
+
+    async fn put_file(&self, key: &str, path: &Path) -> Result<()> {
+        self.source.put_file_multipart(key, path).await.map_err(Into::into)
+    }
+
+    async fn get_to_file(&self, key: &str, path: &Path) -> Result<bool> {
+        self.source.download_to_file(key, path).await.map_err(Into::into)
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
