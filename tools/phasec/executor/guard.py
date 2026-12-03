@@ -113,10 +113,14 @@ ITYPE_VCPU = {
 # Per-mode vCPU shares of the regional Spot G quota. A mode with no
 # entry is bounded only by the total.
 MODE_VCPU_CAPS = {
-    "ocr": 48,
-    "embed": 16,
+    # 2026-12-03 scale-up: us-east-1 Spot G/VT quota is 384 vCPU;
+    # OCR queue measured ~1.4M docs (~7M pages), so 12 workers
+    # (~14 days) is too slow. 36 OCR workers ≈ 4-5 days; the
+    # $1,400 OCR spend line still bounds total cost.
+    "ocr": 144,
+    "embed": 48,
 }
-TOTAL_SPOT_G_VCPU_CAP = 64
+TOTAL_SPOT_G_VCPU_CAP = 192
 
 FAMILY_ENVELOPES = {  # measured record shares of the $9,000 inference cap
     "SC": 99.0,
