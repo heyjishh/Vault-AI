@@ -2255,6 +2255,13 @@ class FleetSupervisor:
         spot_launched = 0
         while len(live_workers) + launched < desired:
             if self.launch_hold and self.dry_cycles % 5 != 0:
+                # Spot hunt is throttled, but hybrid OD fill is
+                # not: keep the fleet at strength while Spot is dry.
+                if cfg.od_enabled:
+                    od_outcome = self._guard_and_launch_od(family)
+                    if od_outcome == guard.LAUNCH:
+                        launched += 1
+                        continue
                 break
             outcome = self._guard_and_launch(family)
             if outcome == guard.LAUNCH:
