@@ -453,6 +453,8 @@ else
   printf '{"ts": %s, "state": "setup_failed", "setup_rc": %s, "instance_id": "%s"}' "$(date +%s)" "$$SETUP_RC" "$$IID" | aws s3 cp - "s3://$BUCKET/_bootstrap/jv-phasec/fleet-workers/$$IID.json" || true
 fi
 printf '{"rc": %s, "setup_rc": %s, "instance_id": "%s"}' "$$RC" "$$SETUP_RC" "$$IID" | aws s3 cp - "s3://$BUCKET/_bootstrap/jv-phasec/fleet-workers/$$IID.exit.json" || true
+aws s3 cp /opt/phasec/setup.log "s3://$BUCKET/_bootstrap/jv-phasec/fleet-workers/$$IID.setup.log" || true
+aws s3 cp /var/log/phasec-userdata.log "s3://$BUCKET/_bootstrap/jv-phasec/fleet-workers/$$IID.userdata.log" || true
 shutdown -h now
 """)
 
