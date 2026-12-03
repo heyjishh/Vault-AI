@@ -100,6 +100,13 @@ class Config:
     fleet: bool = False
     prewarm_workers: int = 2
     fleet_poll_s: float = 60.0
+    # Hybrid OD (JISHAN 2026-12-03 11:27 IST): when Spot capacity
+    # is dry, fill up to od_max_workers with on-demand workers;
+    # Spot swaps back in as capacity returns and idle OD workers
+    # are terminated. Guard mode lines bound OD burn.
+    od_enabled: bool = False
+    od_max_workers: int = 0
+    od_itype: str = "g5.xlarge"
     worker_empty_timeout_s: float = 7200.0
     executor_prefix: str = f"{guard.PHASEC_PREFIX}/executor"
     price_override: float = None
@@ -327,11 +334,19 @@ def count_running_phasec(ec2, mode=None):
     return len(insts)
 
 
-def phasec_vcpus(insts, mode=None):
-    """Spot G vCPUs held by phasec instances (optionally one mode)."""
+def phasec_vcpus(insts, mode=None, market=None):
+    """G vCPUs held by phasec instances (optionally one mode/market).
+
+    Spot and OD draw on separate regional G quotas, so market
+    filtering keeps each quota check honest. Instances without a
+    phasec:market tag are Spot (pre-OD launches).
+    """
     total = 0
     for i in insts:
         if mode is not None and i["tags"].get("phasec:mode") != mode:
+            continue
+        if market is not None and \
+                i["tags"].get("phasec:market", "spot") != market:
             continue
         total += guard.ITYPE_VCPU.get(i["itype"], 0)
     return total
@@ -421,7 +436,7 @@ mkdir -p /opt/phasec
 TOKEN=$(curl -s -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 300" http://169.254.169.254/latest/api/token || true)
 IID=$(curl -s -H "X-aws-ec2-metadata-token: $$TOKEN" http://169.254.169.254/latest/meta-data/instance-id || echo unknown)
 AZ=$(curl -s -H "X-aws-ec2-metadata-token: $$TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone || echo unknown)
-export INSTANCE_ID="$$IID" AZ="$$AZ" ITYPE="$itype" LAUNCH_PRICE="$launch_price"
+export INSTANCE_ID="$$IID" AZ="$$AZ" ITYPE="$itype" LAUNCH_PRICE="$launch_price" MARKET="$market"
 for f in shard_runner.py fleet_worker.py guard.py setup.sh; do
   aws s3 cp "s3://$BUCKET/$EXECUTOR_PREFIX/$$f" "/opt/phasec/$$f"
 done
@@ -465,7 +480,7 @@ def build_user_data(cfg, shard):
     )
 
 
-def build_worker_user_data(cfg, itype, launch_price):
+def build_worker_user_data(cfg, itype, launch_price, market="spot"):
     return WORKER_USER_DATA.safe_substitute(
         bucket=cfg.bucket,
         executor_prefix=cfg.executor_prefix,
@@ -473,6 +488,7 @@ def build_worker_user_data(cfg, itype, launch_price):
         model_dir=cfg.model_dir,
         itype=itype,
         launch_price=f"{launch_price:.4f}",
+        market=market,
         region=cfg.region,
         empty_timeout_s=int(cfg.worker_empty_timeout_s),
         surya_flag="--surya-only" if cfg.surya_only else "--no-surya-only",
@@ -548,7 +564,7 @@ def build_launch_spec(cfg, shard, az, subnet_id, ami_id, snapshot_size=None,
 # ---------------------------------------------------------------------------
 
 def build_worker_launch_spec(cfg, worker_name, subnet_id, ami_id, itype,
-                             launch_price):
+                             launch_price, market="spot"):
     """run_instances kwargs for one fleet worker. Pure: unit-tested."""
     ceiling = guard.PRICE_CEILINGS[itype]
     tags = [
@@ -556,6 +572,7 @@ def build_worker_launch_spec(cfg, worker_name, subnet_id, ami_id, itype,
         {"Key": "phasec:worker", "Value": "1"},
         {"Key": "phasec:fleet", "Value": "chunkfirst"},
         {"Key": "phasec:mode", "Value": cfg.mode},
+        {"Key": "phasec:market", "Value": market},
     ]
     iface = {"DeviceIndex": 0, "AssociatePublicIpAddress": True}
     if subnet_id:
@@ -585,13 +602,18 @@ def build_worker_launch_spec(cfg, worker_name, subnet_id, ami_id, itype,
             {"ResourceType": "instance", "Tags": tags},
             {"ResourceType": "volume", "Tags": tags},
         ],
-        "UserData": build_worker_user_data(cfg, itype, launch_price),
+        "UserData": build_worker_user_data(cfg, itype, launch_price,
+                                           market=market),
         "InstanceInitiatedShutdownBehavior": "terminate",
         "MetadataOptions": {"HttpEndpoint": "enabled",
                             "HttpTokens": "required",
                             "HttpPutResponseHopLimit": 1},
         "EbsOptimized": True,
     }
+    if market == "od":
+        # On-demand: no market options; the guard's mode line
+        # caps bound the burn (hybrid OD, JISHAN 2026-12-03).
+        del spec["InstanceMarketOptions"]
     if cfg.key_name:
         spec["KeyName"] = cfg.key_name
     return spec
@@ -605,6 +627,7 @@ class Handle:
     launch_dt: datetime
     region: str = "ap-south-1"
     itype: str = None
+    market: str = "spot"
     proc: object = None
     log_f: object = None
     # Bedrock backend state (unused on the Spot/local paths).
@@ -813,6 +836,8 @@ class AwsBackend:
             print(f"terminate {handle.instance_id} failed: {exc}", flush=True)
 
     def realized_price(self, handle, end_dt):
+        if getattr(handle, "market", "spot") == "od":
+            return handle.price  # OD list rate is fixed
         return guard.realized_price(self._client(handle.region),
                                     handle.itype or self.cfg.itype,
                                     handle.az,
@@ -852,8 +877,9 @@ class AwsBackend:
         # share (e.g. g4dn.2xlarge at 44/48 OCR vCPUs does not fit).
         mode_cap = guard.MODE_VCPU_CAPS.get(self.cfg.mode)
         if mode_cap is not None:
-            mode_vcpus = phasec_vcpus(live, mode=self.cfg.mode)
-            total_vcpus = phasec_vcpus(live)
+            mode_vcpus = phasec_vcpus(live, mode=self.cfg.mode,
+                                      market="spot")
+            total_vcpus = phasec_vcpus(live, market="spot")
             candidates = [
                 c for c in candidates
                 if mode_vcpus + guard.ITYPE_VCPU.get(c[1], 0) <= mode_cap
@@ -913,6 +939,127 @@ class AwsBackend:
                     continue
                 raise
         raise last_exc
+
+    def launch_worker_od(self, worker_name):
+        """Launch one on-demand fleet worker (hybrid OD path).
+
+        Region order is cfg.regions (ap-south-1 preferred);
+        capacity errors walk AZs then regions. Price is the OD
+        list rate for guard accounting.
+        """
+        itype = self.cfg.od_itype
+        live = self.live_instances()
+        workers_per_az = {}
+        for i in live:
+            if i["tags"].get("phasec:worker") == "1":
+                workers_per_az[i["az"]] = workers_per_az.get(i["az"], 0) + 1
+        last_exc = None
+        for region in self.cfg.regions:
+            ec2 = self._client(region)
+            price = od_price(region, itype)
+            try:
+                azs = [a["ZoneName"] for a in ec2.describe_availability_zones(
+                    Filters=[{"Name": "state", "Values": ["available"]}])
+                    ["AvailabilityZones"]]
+            except Exception as exc:
+                last_exc = exc
+                continue
+            azs.sort(key=lambda a: workers_per_az.get(a, 0))
+            for az in azs:
+                try:
+                    subnet_id, az = pick_subnet(
+                        ec2, az, self.cfg.subnet_id
+                        if region == self.cfg.region else None)
+                    ami_id = (self.cfg.ami_id
+                              if region == self.cfg.region
+                              else None) or latest_ami(ec2)
+                    spec = build_worker_launch_spec(
+                        self.cfg, worker_name, subnet_id, ami_id, itype,
+                        price, market="od")
+                    resp = ec2.run_instances(**spec)
+                    inst = resp["Instances"][0]
+                    return Handle(
+                        instance_id=inst["InstanceId"], az=az,
+                        price=price,
+                        launch_dt=inst.get("LaunchTime")
+                        or datetime.now(timezone.utc),
+                        region=region, itype=itype, market="od")
+                except Exception as exc:
+                    code = (getattr(exc, "response", None) or {}).get(
+                        "Error", {}).get("Code", "") \
+                        if hasattr(exc, "response") else ""
+                    if code in CAPACITY_ERRORS or \
+                            any(e in str(exc) for e in CAPACITY_ERRORS) or \
+                            any(s in str(exc) for s in
+                                ("Failed to connect", "Connection",
+                                 "timed out", "Timeout",
+                                 "EndpointConnectionError")):
+                        print(f"[fleet] OD launch {region} {itype} {az} "
+                              f"blocked ({code or 'capacity/transient'}) "
+                              f"— next AZ", flush=True)
+                        last_exc = exc
+                        continue
+                    raise
+        raise last_exc or RuntimeError("OD launch: no region available")
+
+
+# On-demand list rates ($/h, Linux) for guard accounting. Verified
+# 2026-12-03 (ap-south-1 / us-east-1); od_price() refreshes from
+# the Pricing API when reachable and falls back to this table.
+OD_PRICES = {
+    ("ap-south-1", "g5.xlarge"): 1.208,
+    ("us-east-1", "g5.xlarge"): 1.006,
+    ("ap-south-1", "g4dn.xlarge"): 0.579,
+    ("us-east-1", "g4dn.xlarge"): 0.526,
+    ("ap-south-1", "g6.xlarge"): 0.978,
+    ("us-east-1", "g6.xlarge"): 0.805,
+}
+
+_OD_PRICE_CACHE = {}
+
+
+def od_price(region, itype):
+    """OD list rate for (region, itype): Pricing API, else table."""
+    key = (region, itype)
+    if key in _OD_PRICE_CACHE:
+        return _OD_PRICE_CACHE[key]
+    price = OD_PRICES.get(key)
+    try:
+        import boto3
+        pricing = boto3.client("pricing", region_name="us-east-1")
+        loc = {"ap-south-1": "Asia Pacific (Mumbai)",
+               "us-east-1": "US East (N. Virginia)"}[region]
+        resp = pricing.get_products(
+            ServiceCode="AmazonEC2",
+            Filters=[
+                {"Type": "TERM_MATCH", "Field": "instanceType",
+                 "Value": itype},
+                {"Type": "TERM_MATCH", "Field": "location",
+                 "Value": loc},
+                {"Type": "TERM_MATCH", "Field": "operatingSystem",
+                 "Value": "Linux"},
+                {"Type": "TERM_MATCH", "Field": "tenancy",
+                 "Value": "Shared"},
+                {"Type": "TERM_MATCH", "Field": "preInstalledSw",
+                 "Value": "NA"},
+                {"Type": "TERM_MATCH", "Field": "capacitystatus",
+                 "Value": "Used"},
+            ], MaxResults=5)
+        for item in resp.get("PriceList", []):
+            doc = json.loads(item)
+            terms = doc.get("terms", {}).get("OnDemand", {})
+            for term in terms.values():
+                for dim in term.get("priceDimensions", {}).values():
+                    usd = float(dim["pricePerUnit"]["USD"])
+                    if usd > 0:
+                        price = usd
+                        break
+    except Exception:
+        pass  # table fallback
+    if price is None:
+        raise RuntimeError(f"no OD price known for {region} {itype}")
+    _OD_PRICE_CACHE[key] = price
+    return price
 
 
 class LocalBackend:
@@ -1906,7 +2053,8 @@ class FleetSupervisor:
                 self.ledger, family, f"fleet-{iid}", "shard_interrupted",
                 iid, handle.itype or self.cfg.itype, handle.az,
                 unattributed, price, records_done=0,
-                price_source=price_source, mode=self.cfg.mode)
+                price_source=price_source, mode=self.cfg.mode,
+                route=getattr(handle, "market", "spot"))
             print(f"[fleet] reconciled dead worker {iid}: "
                   f"{unattributed:.3f}h unattributed = "
                   f"${row['cost_usd']:.2f} ({price_source})", flush=True)
@@ -1928,8 +2076,9 @@ class FleetSupervisor:
         decision, reason = guard.may_launch(
             self.ledger, cfg.itype, price, family, len(workers),
             mode=cfg.mode,
-            running_vcpus=phasec_vcpus(live, mode=cfg.mode),
-            total_running_vcpus=phasec_vcpus(live),
+            running_vcpus=phasec_vcpus(live, mode=cfg.mode,
+                                       market="spot"),
+            total_running_vcpus=phasec_vcpus(live, market="spot"),
             max_concurrency=cfg.effective_concurrency)
         print(f"[fleet] guard {decision}: {reason} (az={az} "
               f"prices={per_az})", flush=True)
@@ -1957,6 +2106,65 @@ class FleetSupervisor:
               f"{handle.itype} {handle.az} @ ${handle.price:.4f}/h",
               flush=True)
         return guard.LAUNCH
+
+    def _guard_and_launch_od(self, family):
+        """Hybrid OD fill: guard (market=od) then OD launch."""
+        cfg = self.cfg
+        live = self.backend.live_instances()
+        workers = [i for i in live
+                   if i["tags"].get("phasec:worker") == "1"
+                   and i["tags"].get("phasec:mode") == cfg.mode]
+        od_live = [i for i in workers
+                   if i["tags"].get("phasec:market") == "od"]
+        if len(od_live) >= cfg.od_max_workers:
+            return "OD_FULL"
+        try:
+            price = od_price(cfg.regions[0], cfg.od_itype)
+        except Exception as exc:
+            print(f"[fleet] OD price lookup failed: {exc}", flush=True)
+            return "TRANSIENT"
+        decision, reason = guard.may_launch(
+            self.ledger, cfg.od_itype, price, family, len(workers),
+            mode=cfg.mode,
+            running_vcpus=phasec_vcpus(live, mode=cfg.mode, market="od"),
+            total_running_vcpus=phasec_vcpus(live, market="od"),
+            max_concurrency=cfg.effective_concurrency, market="od")
+        print(f"[fleet] OD guard {decision}: {reason}", flush=True)
+        if decision != guard.LAUNCH:
+            return decision
+        self.worker_seq += 1
+        name = f"w{self.worker_seq:03d}"
+        try:
+            handle = self.backend.launch_worker_od(name)
+        except Exception as exc:
+            print(f"[fleet] OD worker launch failed: {exc}", flush=True)
+            return "CAPACITY"
+        self.known_workers[handle.instance_id] = handle
+        self.ever_launched = True
+        print(f"[fleet] launched OD worker {name}: "
+              f"{handle.instance_id} {handle.itype} {handle.az} "
+              f"@ ${handle.price:.4f}/h", flush=True)
+        return guard.LAUNCH
+
+    def _drain_od_workers(self, live_workers):
+        """Spot swap-in: terminate idle OD workers.
+
+        Called when a Spot launch succeeded this cycle (capacity
+        is back). An OD worker mid-shard keeps its shard; one
+        between shards (heartbeat idle/idle_wait) is terminated
+        and its slot refills with Spot next cycle.
+        """
+        heartbeats = self.worker_heartbeats()
+        for iid, inst in list(live_workers.items()):
+            if inst["tags"].get("phasec:market") != "od":
+                continue
+            state = (heartbeats.get(iid) or {}).get("state")
+            if state in ("idle", "idle_wait"):
+                handle = self.known_workers.get(iid)
+                if handle is not None:
+                    print(f"[fleet] Spot swap-in: terminating idle "
+                          f"OD worker {iid} ({state})", flush=True)
+                    self.backend.terminate(handle)
 
     def _write_spot_dry_alert(self):
         cfg = self.cfg
@@ -1990,14 +2198,21 @@ class FleetSupervisor:
         # still reconciled when they die.
         for iid, inst in live_workers.items():
             if iid not in self.known_workers:
-                _, _, per_az = cheapest_az_price(
-                    self.backend._client(inst["region"]), inst["itype"])
+                market = inst["tags"].get("phasec:market", "spot")
+                if market == "od":
+                    price = od_price(inst["region"], inst["itype"])
+                else:
+                    _, _, per_az = cheapest_az_price(
+                        self.backend._client(inst["region"]),
+                        inst["itype"])
+                    price = per_az.get(inst["az"], 0.0)
                 self.known_workers[iid] = Handle(
                     instance_id=iid, az=inst["az"],
-                    price=per_az.get(inst["az"], 0.0),
+                    price=price,
                     launch_dt=inst["launch_dt"]
                     or datetime.now(timezone.utc),
-                    region=inst["region"], itype=inst["itype"])
+                    region=inst["region"], itype=inst["itype"],
+                    market=market)
                 print(f"[fleet] adopted live worker {iid} "
                       f"{inst['itype']} {inst['az']}", flush=True)
         for iid, handle in list(self.known_workers.items()):
@@ -2035,12 +2250,14 @@ class FleetSupervisor:
         family = (pending["ocr"][0][0] if pending["ocr"]
                   else pending["embed"][0][0] if pending["embed"] else "SC")
         launched = 0
+        spot_launched = 0
         while len(live_workers) + launched < desired:
             if self.launch_hold and self.dry_cycles % 5 != 0:
                 break
             outcome = self._guard_and_launch(family)
             if outcome == guard.LAUNCH:
                 launched += 1
+                spot_launched += 1
                 self.dry_cycles = 0
                 self.launch_hold = False
             elif outcome == "CAPACITY":
@@ -2048,11 +2265,24 @@ class FleetSupervisor:
                 if self.dry_cycles >= 3 and not self.launch_hold:
                     self.launch_hold = True
                     self._write_spot_dry_alert()
+                # Hybrid OD: Spot is dry this cycle — fill with
+                # OD up to od_max_workers while the Spot hunt
+                # continues on its 5-cycle retry.
+                if cfg.od_enabled:
+                    while len(live_workers) + launched < desired:
+                        od_outcome = self._guard_and_launch_od(family)
+                        if od_outcome == guard.LAUNCH:
+                            launched += 1
+                            continue
+                        break
                 break
             elif outcome == "TRANSIENT":
                 break  # retry next cycle; not Spot dryness
             else:  # PAUSE/HALT from guard
                 break
+        if spot_launched:
+            # Spot capacity is back: swap idle OD workers out.
+            self._drain_od_workers(live_workers)
         if launched == 0 and len(live_workers) >= desired:
             self.dry_cycles = 0
         # Refresh liveness after launches so the status snapshot
@@ -2089,8 +2319,12 @@ class FleetSupervisor:
                 "session": hb.get("session"),
             })
         pages_total, rates = self.done_pages(queues)
-        ocr_spend = guard.spend(self.ledger, mode="ocr", route="spot")
-        embed_spend = guard.spend(self.ledger, mode="embed", route="spot")
+        ocr_spend = (guard.spend(self.ledger, mode="ocr", route="spot")
+                     + guard.spend(self.ledger, mode="ocr", route="od"))
+        embed_spend = (guard.spend(self.ledger, mode="embed",
+                                   route="spot")
+                       + guard.spend(self.ledger, mode="embed",
+                                     route="od"))
         status = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "mode": cfg.mode, "itype": cfg.itype,
@@ -2382,6 +2616,9 @@ def build_config(args):
         fleet_poll_s=getattr(args, "fleet_poll_s", 60.0),
         worker_empty_timeout_s=getattr(args, "worker_empty_timeout_s",
                                        7200.0),
+        od_enabled=getattr(args, "od_enabled", False),
+        od_max_workers=getattr(args, "od_max_workers", 0),
+        od_itype=getattr(args, "od_itype", "g5.xlarge"),
         local_root=args.local, ledger_file=args.ledger_file,
         bucket=args.bucket, iam_profile=args.iam_profile,
         model_snapshot=args.model_snapshot, ami_id=args.ami_id,
@@ -2502,6 +2739,12 @@ def main(argv=None):
     ap.add_argument("--worker-empty-timeout-s", type=float, default=7200.0,
                     help="fleet: worker self-terminates after this "
                          "long with an empty queue")
+    ap.add_argument("--od-enabled", action="store_true",
+                    help="fleet: hybrid OD fill when Spot is dry")
+    ap.add_argument("--od-max-workers", type=int, default=0,
+                    help="fleet: cap on concurrent OD workers")
+    ap.add_argument("--od-itype", default="g5.xlarge",
+                    help="fleet: on-demand instance type")
     args = ap.parse_args(argv)
 
     if not args.fleet and not args.shard_id and not args.all_pending:

@@ -167,6 +167,9 @@ BEDROCK_BATCH_OUTPUT_USD_PER_MTOK = 0.30
 
 
 def route_of(row):
+    route = row.get("route")
+    if route in ("spot", "od", "bedrock"):
+        return route
     return "bedrock" if str(row.get("itype", "")).startswith("bedrock") \
         else "spot"
 
@@ -386,7 +389,7 @@ def all_in_spend(ledger):
 
 def record_spend(ledger, family, shard_id, event, instance_id, itype, az,
                  hours, price, records_done=0, price_source=None,
-                 mode="extract"):
+                 mode="extract", route="spot"):
     """Append one spend row; returns the row. cost = hours * price.
 
     Fails loud on nonsense inputs: a real instance burn must never be
@@ -408,12 +411,15 @@ def record_spend(ledger, family, shard_id, event, instance_id, itype, az,
         raise ValueError(f"price must be > 0, got {price}")
     if mode not in ("extract", "embed", "ocr"):
         raise ValueError(f"unknown spend mode {mode!r}")
+    if route not in ("spot", "od"):
+        raise ValueError(f"unknown spend route {route!r}")
     row = {
         "ts": _utcnow_iso(),
         "family": fam,
         "shard_id": shard_id,
         "event": event,
         "mode": mode,
+        "route": route,
         "instance_id": instance_id,
         "itype": itype,
         "az": az,
@@ -464,7 +470,7 @@ def realized_price(ec2, itype, az, start, end):
 
 def may_launch(ledger, itype, price, family, running, mode="extract",
                running_vcpus=None, total_running_vcpus=None,
-               max_concurrency=None):
+               max_concurrency=None, market="spot"):
     """Return (decision, reason) for launching one more shard/worker.
 
     HALT conditions (halt file, caps, envelopes, mode budget lines,
@@ -514,7 +520,10 @@ def may_launch(ledger, itype, price, family, running, mode="extract",
     mode_line_note = ""
     line_cap = MODE_LINE_CAPS.get(mode)
     if line_cap is not None:
-        mode_spend = spend(ledger, mode=mode, route="spot")
+        # The mode line bounds instance spend on BOTH markets:
+        # hybrid OD burn counts against the same line as Spot.
+        mode_spend = (spend(ledger, mode=mode, route="spot")
+                      + spend(ledger, mode=mode, route="od"))
         # Round to cents: 116 * 1.10 = 127.60000000000001 in float,
         # which would let an exactly-at-hard-stop ledger slip past.
         hard_stop = round(line_cap * MODE_LINE_HARD_STOP, 2)
@@ -534,7 +543,14 @@ def may_launch(ledger, itype, price, family, running, mode="extract",
         return PAUSE, (f"PAUSE: no Spot price available for {itype} — "
                        f"refusing to launch blind against ceiling ${ceiling:.2f}/h")
     price = float(price)
-    if price > ceiling:
+    if market == "od":
+        # OD price is the fixed list rate, not a chased Spot
+        # price: the ceiling PAUSE does not apply. The mode line
+        # caps above still bound total OD burn.
+        if price <= 0:
+            return PAUSE, (f"PAUSE: OD price ${price:.2f}/h for {itype} "
+                           f"is not a real list rate — refusing")
+    elif price > ceiling:
         return PAUSE, (f"PAUSE: {itype} at ${price:.2f}/h above ceiling "
                        f"${ceiling:.2f}/h — never chase price")
     conc_cap = (int(max_concurrency) if max_concurrency is not None
@@ -561,10 +577,11 @@ def may_launch(ledger, itype, price, family, running, mode="extract",
                            f"{total_running_vcpus}+{itype_vcpu} ({itype}) "
                            f"would exceed {TOTAL_SPOT_G_VCPU_CAP} vCPU "
                            f"regional quota")
+    price_note = (f"od price ${price:.2f}/h" if market == "od"
+                  else f"price ${price:.2f}<=${ceiling:.2f}")
     return LAUNCH, (f"ok: total ${total:,.2f}/${INFERENCE_CAP:,.0f} "
                     f"(halt at ${halt_line:,.2f}), {fam} ${fam_spend:,.2f}/"
-                    f"${env:,.0f}{mode_line_note}, price "
-                    f"${price:.2f}<=${ceiling:.2f}, "
+                    f"${env:,.0f}{mode_line_note}, {price_note}, "
                     f"running {running}/{conc_cap}")
 
 

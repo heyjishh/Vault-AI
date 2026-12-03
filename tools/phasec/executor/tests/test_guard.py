@@ -414,6 +414,45 @@ class TestModeLineCaps(GuardTestBase):
         self.assertIn("hard stop at $192.50", text)
 
 
+class TestOdMarket(GuardTestBase):
+    """Hybrid OD (JISHAN 2026-12-03): OD list price above the Spot
+    ceiling still launches; OD spend counts on the mode line."""
+
+    def seed_od_spend(self, mode, cost):
+        self.ledger.append({
+            "ts": "2026-12-03T00:00:00+00:00", "family": "SC",
+            "shard_id": "seed-od", "event": "shard_complete",
+            "mode": mode, "route": "od",
+            "instance_id": "i-seed-od", "itype": "g5.xlarge",
+            "az": "ap-south-1a", "hours": 1.0, "price": cost,
+            "cost_usd": cost, "records_done": 0})
+
+    def test_od_price_above_spot_ceiling_launches(self):
+        decision, reason = guard.may_launch(
+            self.ledger, "g5.xlarge", 1.208, "SC", 0, mode="ocr",
+            market="od")
+        self.assertEqual(decision, guard.LAUNCH)
+        self.assertIn("od price $1.21/h", reason)
+
+    def test_spot_price_above_ceiling_still_pauses(self):
+        decision, _ = guard.may_launch(
+            self.ledger, "g5.xlarge", 1.208, "SC", 0, mode="ocr")
+        self.assertEqual(decision, guard.PAUSE)
+
+    def test_od_spend_counts_on_mode_line(self):
+        self.seed_od_spend("ocr", 1400.0 * 0.90)
+        decision, reason = guard.may_launch(
+            self.ledger, "g5.xlarge", 1.208, "SC", 0, mode="ocr",
+            market="od")
+        self.assertEqual(decision, guard.HALT)
+        self.assertIn("90% of ocr line", reason)
+
+    def test_route_of_od_row(self):
+        self.assertEqual(guard.route_of({"route": "od",
+                                         "itype": "g5.xlarge"}), "od")
+        self.assertEqual(guard.route_of({"itype": "g5.xlarge"}), "spot")
+
+
 class TestCLI(GuardTestBase):
     def test_check_exit_codes(self):
         path = str(Path(self.tmp.name) / "ledger.jsonl")

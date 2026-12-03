@@ -159,7 +159,7 @@ class TestFleetWorker(unittest.TestCase):
         seed_ocr_shard(self.s3)
         guard.record_spend(self.ledger, "Acts", "seed", "shard_complete",
                            "i-x", "g4dn.xlarge", "ap-south-1a",
-                           3000.0, 0.31, mode="ocr")  # $930 > 90% line
+                           4200.0, 0.31, mode="ocr")  # $1302 > 90% of $1400
         w = make_worker(self.s3, self.ledger,
                         runner_cmd=fake_runner_done(self.s3))
         self.assertTrue(w.mode_halted("ocr"))
@@ -305,6 +305,20 @@ class TestOcrConfig(unittest.TestCase):
         self.assertIn("fleet_worker.py", spec["UserData"])
         self.assertIn('LAUNCH_PRICE="0.3071"', spec["UserData"])
         self.assertIn('SURYA_ONLY="1"', spec["UserData"])
+        self.assertEqual(tags["phasec:market"], "spot")
+
+    def test_worker_launch_spec_od(self):
+        cfg = orch.Config(family="SC", mode="ocr", itype="g4dn.xlarge",
+                          fleet=True, od_enabled=True, od_max_workers=2)
+        spec = orch.build_worker_launch_spec(cfg, "w002", "subnet-123",
+                                             "ami-abc", "g5.xlarge",
+                                             1.208, market="od")
+        self.assertNotIn("InstanceMarketOptions", spec)
+        tags = {t["Key"]: t["Value"]
+                for t in spec["TagSpecifications"][0]["Tags"]}
+        self.assertEqual(tags["phasec:market"], "od")
+        self.assertIn('MARKET="od"', spec["UserData"])
+        self.assertIn('LAUNCH_PRICE="1.2080"', spec["UserData"])
 
 
 class TestCapacityHunt(unittest.TestCase):

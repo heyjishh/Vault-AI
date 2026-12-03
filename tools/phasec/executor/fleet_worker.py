@@ -244,13 +244,14 @@ class FleetWorker:
     def __init__(self, fs3, ledger, instance_id, itype, az, launch_price,
                  region="ap-south-1", surya_only=True, poll_s=30.0,
                  empty_timeout_s=7200.0, stale_claim_s=1800.0,
-                 runner_cmd=None):
+                 runner_cmd=None, market="spot"):
         self.fs3 = fs3
         self.ledger = ledger
         self.instance_id = instance_id
         self.itype = itype
         self.az = az
         self.launch_price = float(launch_price)
+        self.market = market if market in ("spot", "od") else "spot"
         self.region = region
         self.surya_only = surya_only
         self.poll_s = poll_s
@@ -292,7 +293,8 @@ class FleetWorker:
         cap = guard.MODE_LINE_CAPS.get(mode)
         if cap is None:
             return False
-        return guard.spend(self.ledger, mode=mode, route="spot") \
+        return (guard.spend(self.ledger, mode=mode, route="spot")
+                + guard.spend(self.ledger, mode=mode, route="od")) \
             >= cap * guard.HALT_AT
 
     def halt_file_present(self):
@@ -372,7 +374,7 @@ class FleetWorker:
             self.ledger, family, shard_id, event, self.instance_id,
             self.itype, self.az, hours, self.launch_price,
             records_done=records_done, price_source=price_source,
-            mode=mode)
+            mode=mode, route=self.market)
         print(f"[worker] spend {event} {family}/{shard_id} mode={mode}: "
               f"{hours:.3f}h x ${self.launch_price:.2f} = "
               f"${row['cost_usd']:.2f}", flush=True)
@@ -545,6 +547,8 @@ def main(argv=None):
     ap.add_argument("--az", default=os.environ.get("AZ"))
     ap.add_argument("--launch-price", type=float,
                     default=float(os.environ.get("LAUNCH_PRICE", "0") or 0))
+    ap.add_argument("--market", choices=["spot", "od"],
+                    default=os.environ.get("MARKET", "spot"))
     ap.add_argument("--poll-s", type=float, default=30.0)
     ap.add_argument("--empty-timeout-s", type=float, default=7200.0)
     ap.add_argument("--stale-claim-s", type=float, default=1800.0)
@@ -576,7 +580,7 @@ def main(argv=None):
         fs3, ledger, instance_id, args.itype, az, args.launch_price,
         region=args.region, surya_only=surya_only, poll_s=args.poll_s,
         empty_timeout_s=args.empty_timeout_s,
-        stale_claim_s=args.stale_claim_s)
+        stale_claim_s=args.stale_claim_s, market=args.market)
     sampler = UtilSampler(fs3, instance_id,
                           interval_s=args.util_interval_s)
     worker.sampler = sampler
