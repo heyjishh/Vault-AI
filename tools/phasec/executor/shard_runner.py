@@ -1412,9 +1412,17 @@ class ShardRunner:
                         emit(di)
 
         try:
-            futs = [prefetch.submit(engine.prepare, rec["source_uri"])
-                    for rec in batch]
-            for di, (rec, fut) in enumerate(zip(batch, futs)):
+            # Consume renders as they complete, not in submission
+            # order: one huge PDF rendering for minutes must not
+            # head-of-line-block the pool while the GPU idles
+            # (2026-12-03 saturation audit).
+            from concurrent.futures import as_completed
+
+            fut_map = {prefetch.submit(engine.prepare,
+                                        rec["source_uri"]): (di, rec)
+                       for di, rec in enumerate(batch)}
+            for fut in as_completed(fut_map):
+                di, rec = fut_map[fut]
                 try:
                     prep = fut.result()
                 except OcrSkip as exc:
