@@ -270,5 +270,8 @@ class TestPooledBatch(unittest.TestCase):
         self.assertEqual(by_id["doc-c"]["pages"], 200)
         self.assertIn("text of c#p199", by_id["doc-c"]["text"])
         self.assertEqual(by_id["doc-d"]["pages"], 0)
-        # pool drains at 96: calls are 96, 96, 12 (204 pages total)
-        self.assertEqual(eng.calls, [96, 96, 12])
+        # pool drains at 96, split two-way for detection/recognition
+        # overlap: every call <= 96, all 204 pages covered exactly
+        self.assertEqual(sum(eng.calls), 204)
+        self.assertTrue(all(c <= 96 for c in eng.calls))
+        self.assertGreaterEqual(len(eng.calls), 3)
