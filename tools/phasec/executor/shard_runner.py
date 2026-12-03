@@ -656,7 +656,9 @@ class STEncoder:
 TRIAGE_MIN_MEAN_CONF = 85.0
 TRIAGE_MIN_CHARS = 200
 # Surya batching from the Phase B bench: batch 16 pages, 8 slots.
-SURYA_BATCH_PAGES = 256  # surya_ocr spawns a vLLM server per call; large batches amortize spin-up
+SURYA_BATCH_PAGES = 32  # pages per surya_ocr call: bounds host RAM (the CLI loads
+# every image into memory; a 168-page call OOM-killed the process on
+# 2026-12-03). Server spin-up is amortized by SURYA_INFERENCE_KEEP_ALIVE.
 
 
 def _surya_block_text(block):
@@ -801,43 +803,69 @@ class SuryaOcrEngine:
         return tesseract_triage(proc.stdout)
 
     def _surya_pages(self, png_paths, workdir):
-        """Run surya_ocr over a directory of pages; {path: text}."""
+        """Run surya_ocr over pages; {path: text}.
+
+        Failure isolation: a failed call splits the batch in half
+        and retries; a single page that still fails yields "" and
+        is counted in self.surya_failed_pages (never fatal — one
+        bad page must not kill a shard; 2026-12-03 Acts-00001).
+        """
         out = {}
         for i in range(0, len(png_paths), SURYA_BATCH_PAGES):
             batch = png_paths[i:i + SURYA_BATCH_PAGES]
-            batch_dir = os.path.join(workdir, f"surya-batch-{i}")
-            os.makedirs(batch_dir, exist_ok=True)
-            names = {}
-            for j, p in enumerate(batch):
-                name = f"p{j:03d}.png"
-                shutil.copyfile(p, os.path.join(batch_dir, name))
-                names[name] = p
-            outdir = os.path.join(batch_dir, "out")
-            # The runner is launched via the venv python but PATH
-            # may not include the venv bin (fleet user-data);
-            # resolve surya_ocr next to the interpreter first.
-            surya_bin = shutil.which("surya_ocr") or os.path.join(
-                os.path.dirname(sys.executable), "surya_ocr")
+            out.update(self._surya_batch(batch, workdir, f"b{i}"))
+        return out
+
+    def _surya_batch(self, batch, workdir, tag):
+        batch_dir = os.path.join(workdir, f"surya-{tag}")
+        os.makedirs(batch_dir, exist_ok=True)
+        names = {}
+        for j, p in enumerate(batch):
+            name = f"p{j:03d}.png"
+            shutil.copyfile(p, os.path.join(batch_dir, name))
+            names[name] = p
+        outdir = os.path.join(batch_dir, "out")
+        # The runner is launched via the venv python but PATH
+        # may not include the venv bin (fleet user-data);
+        # resolve surya_ocr next to the interpreter first.
+        surya_bin = shutil.which("surya_ocr") or os.path.join(
+            os.path.dirname(sys.executable), "surya_ocr")
+        env = dict(os.environ)
+        # Persistent vLLM server across calls (spawn cost paid once);
+        # fixed port so later calls attach instead of re-spawning.
+        env.setdefault("SURYA_INFERENCE_KEEP_ALIVE", "1")
+        env.setdefault("SURYA_INFERENCE_PORT", "18000")
+        env.setdefault("SURYA_INFERENCE_PARALLEL", "32")
+        env.setdefault("DISABLE_TQDM", "1")
+        try:
             proc = subprocess.run(
                 [surya_bin, batch_dir, "--output_dir", outdir],
-                capture_output=True, text=True, timeout=3600)
-            if proc.returncode != 0:
-                raise FatalEngineError(
-                    f"surya_ocr failed: {proc.stderr[-1000:]}")
-            candidates = glob.glob(os.path.join(outdir, "**", "results.json"),
-                                   recursive=True)
-            if not candidates:
-                raise FatalEngineError("surya_ocr produced no results.json")
-            data = json.loads(open(candidates[0]).read())
-            # results.json keys are image names (with/without ext/dir).
-            by_stem = {}
-            for key, value in data.items():
-                stem = os.path.splitext(os.path.basename(key))[0]
-                by_stem[stem] = surya_extract_text({key: value})
-            for name, orig in names.items():
-                stem = os.path.splitext(name)[0]
-                out[orig] = by_stem.get(stem, "")
-        return out
+                capture_output=True, text=True, timeout=1800, env=env)
+            ok = proc.returncode == 0
+            err = proc.stderr[-500:] if not ok else ""
+        except subprocess.TimeoutExpired:
+            ok, err = False, "timeout"
+        candidates = glob.glob(os.path.join(outdir, "**", "results.json"),
+                               recursive=True) if ok else []
+        if not candidates:
+            if len(batch) == 1:
+                self.surya_failed_pages = getattr(
+                    self, "surya_failed_pages", 0) + 1
+                print(f"[ocr] surya page failed ({err[:120]}); "
+                      "counted, continuing", flush=True)
+                return {batch[0]: ""}
+            mid = len(batch) // 2
+            out = {}
+            out.update(self._surya_batch(batch[:mid], workdir, tag + "a"))
+            out.update(self._surya_batch(batch[mid:], workdir, tag + "b"))
+            return out
+        data = json.loads(open(candidates[0]).read())
+        by_stem = {}
+        for key, value in data.items():
+            stem = os.path.splitext(os.path.basename(key))[0]
+            by_stem[stem] = surya_extract_text({key: value})
+        return {orig: by_stem.get(os.path.splitext(name)[0], "")
+                for name, orig in names.items()}
 
     def prepare(self, source_uri):
         """Fetch + render one doc. Returns a handle for ocr_prepared.

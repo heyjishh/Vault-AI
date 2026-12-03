@@ -410,8 +410,26 @@ class FleetWorker:
                 cmd += ["--surya-only" if self.surya_only
                         else "--no-surya-only"]
             print(f"[worker] running {' '.join(cmd)}", flush=True)
-            proc = subprocess.run(cmd)
-            rc = proc.returncode
+            # Heartbeat thread: the claim-staleness check reads this
+            # worker's heartbeat; without periodic beats during a
+            # long shard the claim looks dead after stale_claim_s
+            # and another worker double-claims (2026-12-03).
+            stop_beat = threading.Event()
+
+            def _beat():
+                while not stop_beat.wait(120):
+                    self.heartbeat("running", shard=label, mode=mode)
+
+            beat_thread = threading.Thread(target=_beat, daemon=True)
+            beat_thread.start()
+            try:
+                proc = subprocess.run(cmd, timeout=6 * 3600)
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                print(f"[worker] runner timeout on {label}", flush=True)
+                rc = 124
+            finally:
+                stop_beat.set()
         records_done, done_payload = self._shard_records_done(
             family, shard_id)
         manifest, etag = self.fs3.get_json(
