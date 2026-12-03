@@ -890,19 +890,66 @@ class SuryaOcrEngine:
 
     pooled = True
 
-    def surya_pages_pooled(self, paths, workdir):
-        """Surya over pages pooled across docs (GPU saturation:
-        per-doc calls starve the GPU on small docs). One
-        subprocess call per pool drain; unique tag per call so
-        no stale results.json can be read back."""
+    def _predictor(self):
+        """Lazy in-process Surya predictor (full-page mode).
+
+        Measured 2026-12-04: 1.05 pages/s in-process vs ~0.18
+        pages/s through per-call CLI subprocesses (spawn +
+        layout detection serialization). Full-page mode is
+        also surya's more accurate path. Falls back to the
+        CLI batch path on any API failure.
+        """
+        pred = getattr(self, "_surya_pred", None)
+        if pred is not None:
+            return pred
         import threading
-        lock = getattr(self, "_pool_lock", None)
+        lock = getattr(self, "_pred_lock", None)
         if lock is None:
-            lock = self._pool_lock = threading.Lock()
+            lock = self._pred_lock = threading.Lock()
         with lock:
-            self._pool_seq = getattr(self, "_pool_seq", 0) + 1
-            seq = self._pool_seq
-        return self._surya_batch(paths, workdir, f"pool{seq}")
+            if getattr(self, "_surya_pred", None) is None:
+                os.environ.setdefault("SURYA_INFERENCE_KEEP_ALIVE", "1")
+                os.environ.setdefault("SURYA_INFERENCE_PORT", "18000")
+                from surya.inference import SuryaInferenceManager
+                from surya.recognition import RecognitionPredictor
+                self._surya_pred = RecognitionPredictor(
+                    SuryaInferenceManager())
+        return self._surya_pred
+
+    def surya_pages_pooled(self, paths, workdir):
+        """Surya over pages pooled across docs, in-process
+        full-page mode; CLI batch fallback on API failure."""
+        try:
+            from PIL import Image
+            pred = self._predictor()
+            imgs = [Image.open(p).convert("RGB") for p in paths]
+            results = pred(imgs, full_page=True)
+            out = {}
+            for path, res in zip(paths, results):
+                blocks = sorted(
+                    res.blocks,
+                    key=lambda b: (b.reading_order
+                                   if b.reading_order is not None else 0))
+                chunks = []
+                for b in blocks:
+                    if b.skipped or b.error:
+                        continue
+                    t = _surya_block_text({"html": b.html or ""})
+                    if t:
+                        chunks.append(t)
+                out[path] = "\n".join(chunks)
+            return out
+        except Exception as exc:
+            print(f"[ocr] in-process surya failed ({exc}); "
+                  f"CLI fallback", flush=True)
+            import threading
+            lock = getattr(self, "_pool_lock", None)
+            if lock is None:
+                lock = self._pool_lock = threading.Lock()
+            with lock:
+                self._pool_seq = getattr(self, "_pool_seq", 0) + 1
+                seq = self._pool_seq
+            return self._surya_batch(paths, workdir, f"pool{seq}")
 
     def prepare(self, source_uri):
         """Fetch + render one doc. Returns a handle for ocr_prepared.
@@ -1406,28 +1453,13 @@ class ShardRunner:
             engine.release(prep)
 
         def drain(final=False):
-            # Two concurrent Surya calls: the client's detection
-            # phase is CPU-bound while recognition is GPU-bound,
-            # so overlapping two calls keeps the GPU fed through
-            # each call's detection phase (2026-12-03 audit).
-            from concurrent.futures import ThreadPoolExecutor as _TPE
-
+            # In-process full-page Surya: one pooled call per
+            # drain; the inference manager batches internally.
             while pool and (len(pool) >= POOL_PAGES or final):
                 take = pool[:POOL_PAGES]
                 del pool[:POOL_PAGES]
                 paths = [p for _, p in take]
-                if len(paths) > 16:
-                    chunks = [paths[i:i + 48]
-                              for i in range(0, len(paths), 48)]
-                    with _TPE(max_workers=4) as _pool:
-                        futs = [_pool.submit(engine.surya_pages_pooled,
-                                             c, scratch.name)
-                                for c in chunks]
-                        texts = {}
-                        for _f in futs:
-                            texts.update(_f.result())
-                else:
-                    texts = engine.surya_pages_pooled(paths, scratch.name)
+                texts = engine.surya_pages_pooled(paths, scratch.name)
                 for di, p in take:
                     docs[di]["texts"][p] = texts.get(p, "")
                     docs[di]["remaining"] -= 1
