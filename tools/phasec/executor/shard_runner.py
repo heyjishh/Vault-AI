@@ -656,7 +656,7 @@ class STEncoder:
 TRIAGE_MIN_MEAN_CONF = 85.0
 TRIAGE_MIN_CHARS = 200
 # Surya batching from the Phase B bench: batch 16 pages, 8 slots.
-SURYA_BATCH_PAGES = 16
+SURYA_BATCH_PAGES = 256  # surya_ocr spawns a vLLM server per call; large batches amortize spin-up
 
 
 def _surya_block_text(block):
