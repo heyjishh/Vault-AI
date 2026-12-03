@@ -76,9 +76,13 @@ PRICE_CEILINGS = {  # $/h, launch only at/below
 # (JISHAN 2026-12-03): OCR $915, embed $116. New launches HALT at
 # >= 90% of the line (the HALT_AT pattern); >= 110% is the hard
 # stop — in-flight work must already have wound down by then.
+# HYBRID OD raise (JISHAN 2026-12-03 11:27 IST): Spot G capacity
+# dry both regions since 2026-12-02 20:46Z; lines raised for the
+# OD hybrid (12 x g5.xlarge OD projection ~$1,340 total). The 90%
+# halt / 110% hard stop scale with the line.
 MODE_LINE_CAPS = {
-    "ocr": 915.0,
-    "embed": 116.0,
+    "ocr": 1400.0,
+    "embed": 175.0,
 }
 MODE_LINE_HARD_STOP = 1.10
 
