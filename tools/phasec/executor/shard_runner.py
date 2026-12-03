@@ -755,7 +755,15 @@ class SuryaOcrEngine:
     def _render_pages(self, source_uri, data, workdir):
         """Return list of PNG paths (one per page)."""
         lower = source_uri.lower()
-        if lower.endswith((".png", ".jpg", ".jpeg")):
+        # Image sources: the Surya/PIL loader sniffs the real
+        # format from content, so webp/bmp/tiff/gif bytes ride
+        # the same path as png/jpeg (multi-frame formats read
+        # as their first frame). Without this, those docs raise
+        # OcrSkip and strand in the queue with zero chunks —
+        # the same stranded class as .html docs, which the
+        # parser's HtmlParser now handles before queueing.
+        if lower.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp",
+                           ".tif", ".tiff", ".gif")):
             p = os.path.join(workdir, "page-0000.png")
             with open(p, "wb") as f:
                 f.write(data)

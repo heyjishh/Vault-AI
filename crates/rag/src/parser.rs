@@ -488,6 +488,152 @@ fn xml_unescape(s: &str) -> String {
     out
 }
 
+/// HTML parser: strips markup down to its text the same way the
+/// office parser treats XML — character data kept (entities
+/// unescaped), block-level closes become newlines, table-cell
+/// closes become " | ", and script/style/noscript bodies are
+/// skipped wholesale (markup, not content). Government corpora
+/// carry whole families as .html (MEA Rajya Sabha answers, CBDT
+/// catalogue pages); without this parser those documents error
+/// as "unsupported file type", land in the OCR queue, and can
+/// never be OCRed either — stranded with zero chunks.
+pub struct HtmlParser;
+
+impl DocumentParser for HtmlParser {
+    fn name(&self) -> &'static str {
+        "html"
+    }
+
+    fn supported_extensions(&self) -> &'static [&'static str] {
+        &[".html", ".htm"]
+    }
+
+    fn parse(&self, file_name: &str, bytes: &[u8]) -> Result<Vec<ContentBlock>> {
+        let text = html_to_text(bytes);
+        TextParser.parse(file_name, text.as_bytes())
+    }
+}
+
+/// Decode HTML bytes: UTF-8 when valid (BOM stripped), else
+/// CP1252 — the legacy encoding government HTML still ships in.
+fn html_decode(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => cp1252_decode(bytes),
+    }
+}
+
+/// Unescape HTML entities: the XML set plus `&nbsp;` and the
+/// common named refs government pages use.
+fn html_unescape(s: &str) -> String {
+    let out = xml_unescape(s);
+    if !out.contains('&') {
+        return out;
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&copy;", "\u{00a9}")
+        .replace("&reg;", "\u{00ae}")
+        .replace("&deg;", "\u{00b0}")
+        .replace("&mdash;", "\u{2014}")
+        .replace("&ndash;", "\u{2013}")
+        .replace("&hellip;", "\u{2026}")
+        .replace("&rsquo;", "\u{2019}")
+        .replace("&lsquo;", "\u{2018}")
+        .replace("&rdquo;", "\u{201d}")
+        .replace("&ldquo;", "\u{201c}")
+}
+
+/// Find the end of the tag starting at `start` (the `<`),
+/// honouring quoted attribute values that may contain `>`.
+/// Returns the index just past the closing `>`.
+fn html_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        match quote {
+            Some(q) => {
+                if bytes[i] == q {
+                    quote = None;
+                }
+            }
+            None => match bytes[i] {
+                b'"' | b'\'' => quote = Some(bytes[i]),
+                b'>' => return Some(i + 1),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+fn html_to_text(bytes: &[u8]) -> String {
+    let html = html_decode(bytes);
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut i = 0usize;
+    let mut skip_depth = 0usize; // inside script/style/noscript
+    while i < html.len() {
+        if html[i..].starts_with('<') {
+            // Comments carry no body text.
+            if html[i..].starts_with("<!--") {
+                match html[i + 4..].find("-->") {
+                    Some(rel) => {
+                        i += 4 + rel + 3;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let Some(end) = html_tag_end(&html, i) else { break };
+            let tag = &html[i + 1..end - 1];
+            i = end;
+            let t = tag.trim();
+            if t.starts_with('!') || t.starts_with('?') {
+                continue;
+            }
+            let closing = t.starts_with('/');
+            let self_closing = t.ends_with('/');
+            let name = t
+                .trim_start_matches('/')
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(name.as_str(), "script" | "style" | "noscript") {
+                if closing {
+                    skip_depth = skip_depth.saturating_sub(1);
+                } else if !self_closing {
+                    skip_depth += 1;
+                }
+                continue;
+            }
+            if skip_depth > 0 {
+                continue;
+            }
+            if closing {
+                match name.as_str() {
+                    "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                    | "table" | "section" | "article" | "header" | "footer" | "blockquote"
+                    | "pre" | "ul" | "ol" | "dl" | "dt" | "dd" | "title" => out.push('\n'),
+                    "td" | "th" => out.push_str(" | "),
+                    _ => {}
+                }
+            } else if name == "br" || name == "hr" {
+                out.push('\n');
+            }
+            continue;
+        }
+        let next = html[i..].find('<').map(|j| i + j).unwrap_or(html.len());
+        if skip_depth == 0 {
+            out.push_str(&html_unescape(&html[i..next]));
+        }
+        i = next;
+    }
+    out
+}
+
 /// RTF parser: a best-effort control-word stripper. Paragraph marks
 /// become newlines, `\'xx` hex escapes and `\uN` unicode escapes are
 /// decoded (CP1252 for hex bytes), and destination groups that hold no
@@ -925,6 +1071,7 @@ pub fn get_parser(
         Arc::new(TextParser),
         Arc::new(ImageParser::new(config)),
         Arc::new(OfficeDocParser),
+        Arc::new(HtmlParser),
         Arc::new(RtfParser),
         Arc::new(LegacyDocParser),
         Arc::new(SpreadsheetParser),
@@ -946,7 +1093,7 @@ pub fn get_parser(
 pub fn supported_extensions() -> Vec<String> {
     [
         ".pdf", ".txt", ".md", ".markdown", ".rst", ".csv", ".tsv", ".doc", ".docx", ".docm",
-        ".odt", ".rtf", ".xls", ".xlsx", ".xlsm", ".xlsb", ".ods", ".png", ".jpg", ".jpeg",
+        ".odt", ".html", ".htm", ".rtf", ".xls", ".xlsx", ".xlsm", ".xlsb", ".ods", ".png", ".jpg", ".jpeg",
         ".webp", ".bmp", ".tif", ".tiff", ".gif",
     ]
     .into_iter()
@@ -1008,6 +1155,7 @@ mod tests {
             ("a.webp", "image"), ("a.bmp", "image"), ("a.tif", "image"),
             ("a.tiff", "image"), ("a.gif", "image"),
             ("a.docx", "office"), ("a.docm", "office"), ("a.odt", "office"),
+            ("a.html", "html"), ("a.htm", "html"),
             ("a.rtf", "rtf"),
             ("a.doc", "doc"),
             ("a.xls", "spreadsheet"), ("a.xlsx", "spreadsheet"),
@@ -1023,7 +1171,7 @@ mod tests {
         }
         assert!(get_parser("auto", "a.heic", &config).is_err());
         let exts = supported_extensions();
-        for e in [".docx", ".doc", ".odt", ".rtf", ".xlsx", ".xlsb", ".ods", ".csv", ".png", ".jpeg", ".webp", ".tiff", ".gif"] {
+        for e in [".docx", ".doc", ".odt", ".html", ".htm", ".rtf", ".xlsx", ".xlsb", ".ods", ".csv", ".png", ".jpeg", ".webp", ".tiff", ".gif"] {
             assert!(exts.iter().any(|x| x == e), "supported_extensions missing {e}");
         }
     }
@@ -1068,6 +1216,37 @@ mod tests {
         assert!(text.contains("Second line"), "rtf \\par: {text}");
         assert!(text.contains('\u{201c}'), "rtf hex escape: {text}");
         assert!(!text.contains("Arial"), "font table must be skipped: {text}");
+    }
+
+    #[test]
+    fn html_extracts_text_and_skips_script_style() {
+        let html = "<html><head><title>Rajya Sabha Answer</title><style>.x{color:red}</style></head>\
+            <body><script>var secret = 1;</script><!-- a comment -->\
+            <h1>Question &amp; Answer</h1><p>Fish &amp; Chips&nbsp;310</p>\
+            <table><tr><td>Kankar</td><td>Mines</td></tr></table>\
+            <p title=\"a > b\">Second&nbsp;para &#8377;500</p></body></html>";
+        let blocks = HtmlParser.parse("a.html", html.as_bytes()).unwrap();
+        let text = blocks_text(&blocks);
+        assert!(text.contains("Rajya Sabha Answer"), "title text: {text}");
+        assert!(text.contains("Fish & Chips"), "entity handling: {text}");
+        assert!(text.contains("310"), "figure survives: {text}");
+        assert!(text.contains("Kankar"), "table cell: {text}");
+        assert!(text.contains("Mines"), "table cell: {text}");
+        assert!(text.contains("Second"), "quoted-attr tag: {text}");
+        assert!(text.contains('\u{20b9}'), "numeric ref: {text}");
+        assert!(!text.contains("secret"), "script body must be skipped: {text}");
+        assert!(!text.contains("color:red"), "style body must be skipped: {text}");
+        assert!(!text.contains("a comment"), "comment must be skipped: {text}");
+        assert!(!text.contains("&nbsp;"), "nbsp must decode: {text}");
+    }
+
+    #[test]
+    fn html_decodes_cp1252_bytes() {
+        // 0x93/0x94 are CP1252 curly quotes; invalid as UTF-8.
+        let html = b"<p>\x93Quoted\x94 text</p>";
+        let text = html_to_text(html);
+        assert!(text.contains('\u{201c}'), "cp1252 fallback: {text}");
+        assert!(text.contains("Quoted"), "cp1252 fallback: {text}");
     }
 
     #[test]

@@ -145,6 +145,22 @@ class TestSuryaOnly(unittest.TestCase):
         self.assertEqual(res["pages_tesseract"], 2)
         self.assertEqual(res["pages_surya"], 0)
 
+    def test_render_pages_accepts_all_image_formats(self):
+        engine = sr.SuryaOcrEngine(lambda uri: b"fake")
+        with tempfile.TemporaryDirectory() as td:
+            for ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp",
+                        ".tif", ".tiff", ".gif"):
+                paths = engine._render_pages(f"s3://b/doc{ext}", b"img", td)
+                self.assertEqual(len(paths), 1, ext)
+                with open(paths[0], "rb") as f:
+                    self.assertEqual(f.read(), b"img")
+            # HTML is not an OCR source: it must keep raising
+            # OcrSkip here (the parser extracts its text before
+            # queueing; a legacy queued .html doc is resolved by
+            # the html_text pass, never by Surya).
+            with self.assertRaises(sr.OcrSkip):
+                engine._render_pages("s3://b/doc.html", b"<p>x</p>", td)
+
     def test_stub_surya_only_stats(self):
         res = StubOcrEngine(surya_only=True).ocr_doc("s3://b/doc-1.pdf")
         self.assertEqual(res["pages_tesseract"], 0)

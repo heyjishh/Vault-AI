@@ -1515,6 +1515,19 @@ pub async fn build_ocr_second_pass(
     }
     outcome.docs_resolved = replacements.len() as u64;
 
+    // Provenance: a doc resolved by HTML text extraction (engine
+    // "html_text" — queued .html/.htm docs the OCR stage cannot
+    // read) must not be stamped as OCR text. Every other engine
+    // is a real OCR engine and stamps "ocr" as before.
+    let text_source_by_doc: std::collections::HashMap<String, String> = ocr_texts
+        .iter()
+        .filter(|r| replacements.contains_key(&r.doc_id))
+        .map(|r| {
+            let source = if r.engine == "html_text" { "html_text" } else { "ocr" };
+            (r.doc_id.clone(), source.to_string())
+        })
+        .collect();
+
     // Pass 2: rewrite chunks with substitutions.
     {
         let reader = std::io::BufReader::new(std::fs::File::open(&chunks_in)?);
@@ -1558,7 +1571,10 @@ pub async fn build_ocr_second_pass(
             if let Some(cs) = replacements.get(&row.doc_id) {
                 row.chunk_count = cs.chunks.len() as u64;
                 row.children_count = cs.children.len() as u64;
-                row.text_source = "ocr".to_string();
+                row.text_source = text_source_by_doc
+                    .get(&row.doc_id)
+                    .cloned()
+                    .unwrap_or_else(|| "ocr".to_string());
                 row.ocr_status = "done".to_string();
                 row.chunker_version = cfg.chunker_version();
             }
@@ -1997,6 +2013,61 @@ mod tests {
                 assert_eq!(c.char_count, c.text.chars().count());
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn html_docs_chunk_natively_and_html_text_stamps_provenance() {
+        use crate::store::LocalStore;
+        let dir = std::env::temp_dir().join(format!(
+            "phasec-html-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let store = LocalStore::new(&dir);
+        let mut manifest = ShardManifest::new(
+            "Acts-00099",
+            "Acts",
+            Scope { bucket: "b".into(), prefix: "MEA/".into(), ..Default::default() },
+        );
+        crate::manifest::save_manifest(&store, &manifest).await.unwrap();
+        let mut src = InMemoryDocSource::default();
+        let html = format!(
+            "<html><head><title>Answer</title><script>ignore()</script></head><body><p>{}</p></body></html>",
+            "The Ministry stated that the agreement applies. ".repeat(20)
+        );
+        src.add("b", "MEA/ExternalAffairs/RajyaSabha/answer.html", html.into_bytes());
+        src.add("b", "MEA/ExternalAffairs/RajyaSabha/scan.txt", b"  \n ".to_vec());
+        let cfg = BuildConfig { group: 5, chunk_size: 300, chunk_overlap: 50, ..Default::default() };
+        let outcome = build_shard_records(&store, &mut manifest, &cfg, &src).await.unwrap();
+        assert_eq!(outcome.documents, 2);
+        // The .html doc chunks in the first pass (native), it is
+        // NOT routed to the OCR queue.
+        assert_eq!(outcome.docs_ocr, 1, "only the blank scan queues: {outcome:?}");
+        let docs = load_documents(&store, "Acts-00099").await.unwrap();
+        let html_doc = docs.iter().find(|d| d.s3_key.ends_with(".html")).unwrap();
+        assert_eq!(html_doc.text_source, "native");
+        assert_eq!(html_doc.ocr_status, "not_needed");
+        assert!(html_doc.chunk_count >= 1);
+        let queue: Vec<OcrQueueRow> =
+            read_jsonl(&store, &shard_key("Acts-00099", "ocr_queue.jsonl")).await.unwrap();
+        assert_eq!(queue.len(), 1);
+        assert!(queue[0].source_uri.ends_with("scan.txt"));
+        // A queued doc resolved by HTML text extraction stamps
+        // html_text provenance, never ocr.
+        let rows = vec![crate::contracts::OcrTextRow {
+            doc_id: queue[0].doc_id.clone(),
+            text: "Extracted answer text with enough content to chunk. ".repeat(10),
+            pages: 0,
+            engine: "html_text".into(),
+        }];
+        let pass = build_ocr_second_pass(&store, &mut manifest, &cfg, &rows).await.unwrap();
+        assert_eq!(pass.docs_resolved, 1);
+        let docs = load_documents(&store, "Acts-00099").await.unwrap();
+        let resolved = docs.iter().find(|d| d.doc_id == queue[0].doc_id).unwrap();
+        assert_eq!(resolved.text_source, "html_text");
+        assert_eq!(resolved.ocr_status, "done");
+        assert!(resolved.chunk_count >= 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
