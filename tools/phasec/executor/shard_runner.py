@@ -856,7 +856,7 @@ class SuryaOcrEngine:
         # fixed port so later calls attach instead of re-spawning.
         env.setdefault("SURYA_INFERENCE_KEEP_ALIVE", "1")
         env.setdefault("SURYA_INFERENCE_PORT", "18000")
-        env.setdefault("SURYA_INFERENCE_PARALLEL", "32")
+        env.setdefault("SURYA_INFERENCE_PARALLEL", "48")
         env.setdefault("DISABLE_TQDM", "1")
         try:
             proc = subprocess.run(
@@ -887,6 +887,16 @@ class SuryaOcrEngine:
             by_stem[stem] = surya_extract_text({key: value})
         return {orig: by_stem.get(os.path.splitext(name)[0], "")
                 for name, orig in names.items()}
+
+    pooled = True
+
+    def surya_pages_pooled(self, paths, workdir):
+        """Surya over pages pooled across docs (GPU saturation:
+        per-doc calls starve the GPU on small docs). One
+        subprocess call per pool drain; unique tag per call so
+        no stale results.json can be read back."""
+        self._pool_seq = getattr(self, "_pool_seq", 0) + 1
+        return self._surya_batch(paths, workdir, f"pool{self._pool_seq}")
 
     def prepare(self, source_uri):
         """Fetch + render one doc. Returns a handle for ocr_prepared.
@@ -1313,6 +1323,129 @@ class ShardRunner:
 
     # -- ocr -----------------------------------------------------------------
 
+    def _ocr_batch_perdoc(self, engine, batch):
+        from concurrent.futures import ThreadPoolExecutor
+
+        rows = []
+        failures = 0
+        prefetch = ThreadPoolExecutor(max_workers=4)
+        try:
+            futs = [prefetch.submit(engine.prepare, rec["source_uri"])
+                    for rec in batch]
+            for rec, fut in zip(batch, futs):
+                prep = None
+                try:
+                    prep = fut.result()
+                    res = engine.ocr_prepared(prep)
+                except OcrSkip as exc:
+                    self.stats["docs_skipped"] += 1
+                    self._ocr_skipped.append(
+                        {"doc_id": rec["doc_id"],
+                         "source_uri": rec["source_uri"],
+                         "reason": str(exc)})
+                    print(f"[ocr] skip {rec['doc_id']}: {exc}",
+                          flush=True)
+                    continue
+                except FatalEngineError:
+                    raise
+                except Exception as exc:
+                    failures += 1
+                    print(f"[ocr] doc {rec['doc_id']} failed: {exc}; "
+                          f"stays pending", flush=True)
+                    continue
+                finally:
+                    if prep is not None:
+                        engine.release(prep)
+                rows.append({
+                    "doc_id": rec["doc_id"],
+                    "text": res["text"],
+                    "pages": res["pages"],
+                    "engine": res["engine"],
+                })
+                self.stats["pages_total"] += res["pages"]
+                self.stats["pages_tesseract"] += res.get(
+                    "pages_tesseract", 0)
+                self.stats["pages_surya"] += res.get("pages_surya", 0)
+        finally:
+            prefetch.shutdown(wait=False, cancel_futures=True)
+        return rows, failures
+
+    def _ocr_batch_pooled(self, engine, batch):
+        """Cross-doc page pool: every Surya call carries up to
+        POOL_PAGES pages from many docs, so small docs cannot
+        starve the GPU between calls (2026-12-03 saturation fix).
+        Doc rows emit as each doc's pages complete."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        POOL_PAGES = 96
+        rows = []
+        failures = 0
+        prefetch = ThreadPoolExecutor(max_workers=4)
+        scratch = tempfile.TemporaryDirectory(prefix="phasec-pool-")
+        docs = {}
+        pool = []
+
+        def emit(di):
+            st = docs.pop(di)
+            prep = st["prep"]
+            ordered = [st["texts"].get(p, "") for p in prep["pages"]]
+            rows.append({
+                "doc_id": st["rec"]["doc_id"],
+                "text": "\n\n".join(t for t in ordered if t.strip()),
+                "pages": len(prep["pages"]),
+                "engine": "surya" if prep["pages"] else "tesseract",
+            })
+            self.stats["pages_total"] += len(prep["pages"])
+            self.stats["pages_surya"] += len(prep["pages"])
+            engine.release(prep)
+
+        def drain(final=False):
+            while pool and (len(pool) >= POOL_PAGES or final):
+                take = pool[:POOL_PAGES]
+                del pool[:POOL_PAGES]
+                texts = engine.surya_pages_pooled(
+                    [p for _, p in take], scratch.name)
+                for di, p in take:
+                    docs[di]["texts"][p] = texts.get(p, "")
+                    docs[di]["remaining"] -= 1
+                    if docs[di]["remaining"] == 0:
+                        emit(di)
+
+        try:
+            futs = [prefetch.submit(engine.prepare, rec["source_uri"])
+                    for rec in batch]
+            for di, (rec, fut) in enumerate(zip(batch, futs)):
+                try:
+                    prep = fut.result()
+                except OcrSkip as exc:
+                    self.stats["docs_skipped"] += 1
+                    self._ocr_skipped.append(
+                        {"doc_id": rec["doc_id"],
+                         "source_uri": rec["source_uri"],
+                         "reason": str(exc)})
+                    print(f"[ocr] skip {rec['doc_id']}: {exc}",
+                          flush=True)
+                    continue
+                except FatalEngineError:
+                    raise
+                except Exception as exc:
+                    failures += 1
+                    print(f"[ocr] doc {rec['doc_id']} failed: {exc}; "
+                          f"stays pending", flush=True)
+                    continue
+                docs[di] = {"rec": rec, "prep": prep, "texts": {},
+                            "remaining": len(prep["pages"])}
+                if not prep["pages"]:
+                    emit(di)
+                    continue
+                pool.extend((di, p) for p in prep["pages"])
+                drain()
+            drain(final=True)
+        finally:
+            prefetch.shutdown(wait=False, cancel_futures=True)
+            scratch.cleanup()
+        return rows, failures
+
     def run_ocr(self):
         queue = read_jsonl(self.store, "ocr_queue.jsonl")
         if queue is None:
@@ -1334,57 +1467,11 @@ class ShardRunner:
         self.write_progress()
         part_idx = next_part_index(self.store, "ocr_texts")
         for batch_idx, batch in enumerate(batches):
-            rows = []
-            failures = 0
-            # Prefetch pipeline: fetch+render (CPU) runs ahead on
-            # worker threads while Surya (GPU) OCRs in doc order,
-            # so the GPU never waits on page rendering.
-            from concurrent.futures import ThreadPoolExecutor
-
             engine = self.ocr_engine
-            prefetch = ThreadPoolExecutor(max_workers=4)
-            try:
-                futs = [prefetch.submit(engine.prepare, rec["source_uri"])
-                        for rec in batch]
-                for rec, fut in zip(batch, futs):
-                    prep = None
-                    try:
-                        prep = fut.result()
-                        res = engine.ocr_prepared(prep)
-                    except OcrSkip as exc:
-                        # Encrypted/unsupported/render-crash: stays
-                        # queued for operator handling; counted and
-                        # listed in ocr_skipped.json, never dropped.
-                        self.stats["docs_skipped"] += 1
-                        self._ocr_skipped.append(
-                            {"doc_id": rec["doc_id"],
-                             "source_uri": rec["source_uri"],
-                             "reason": str(exc)})
-                        print(f"[ocr] skip {rec['doc_id']}: {exc}",
-                              flush=True)
-                        continue
-                    except FatalEngineError:
-                        raise
-                    except Exception as exc:
-                        failures += 1
-                        print(f"[ocr] doc {rec['doc_id']} failed: {exc}; "
-                              f"stays pending", flush=True)
-                        continue
-                    finally:
-                        if prep is not None:
-                            engine.release(prep)
-                    rows.append({
-                        "doc_id": rec["doc_id"],
-                        "text": res["text"],
-                        "pages": res["pages"],
-                        "engine": res["engine"],
-                    })
-                    self.stats["pages_total"] += res["pages"]
-                    self.stats["pages_tesseract"] += res.get(
-                        "pages_tesseract", 0)
-                    self.stats["pages_surya"] += res.get("pages_surya", 0)
-            finally:
-                prefetch.shutdown(wait=False, cancel_futures=True)
+            if getattr(engine, "pooled", False) and engine.surya_only:
+                rows, failures = self._ocr_batch_pooled(engine, batch)
+            else:
+                rows, failures = self._ocr_batch_perdoc(engine, batch)
             if failures == len(batch) and not rows:
                 raise FatalEngineError(
                     f"all {len(batch)} OCR docs in batch {batch_idx} "

@@ -229,3 +229,46 @@ class TestGuardModes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakePooledEngine:
+    pooled = True
+    surya_only = True
+
+    def __init__(self, pages_per_doc):
+        self.pages_per_doc = pages_per_doc
+        self.calls = []
+
+    def prepare(self, source_uri):
+        n = self.pages_per_doc[source_uri]
+        return {"source_uri": source_uri,
+                "pages": [f"{source_uri}#p{i}" for i in range(n)],
+                "td": None}
+
+    def surya_pages_pooled(self, paths, workdir):
+        self.calls.append(len(paths))
+        return {p: f"text of {p}" for p in paths}
+
+    @staticmethod
+    def release(prep):
+        pass
+
+
+class TestPooledBatch(unittest.TestCase):
+    def test_pool_fills_calls_and_completes_docs(self):
+        runner = sr.ShardRunner.__new__(sr.ShardRunner)
+        runner.stats = {"pages_total": 0, "pages_surya": 0,
+                        "pages_tesseract": 0, "docs_skipped": 0}
+        runner._ocr_skipped = []
+        eng = FakePooledEngine({"a": 3, "b": 1, "c": 200, "d": 0})
+        batch = [{"doc_id": f"doc-{k}", "source_uri": k}
+                 for k in ["a", "b", "c", "d"]]
+        rows, failures = runner._ocr_batch_pooled(eng, batch)
+        self.assertEqual(failures, 0)
+        self.assertEqual(len(rows), 4)
+        by_id = {r["doc_id"]: r for r in rows}
+        self.assertEqual(by_id["doc-c"]["pages"], 200)
+        self.assertIn("text of c#p199", by_id["doc-c"]["text"])
+        self.assertEqual(by_id["doc-d"]["pages"], 0)
+        # pool drains at 96: calls are 96, 96, 12 (204 pages total)
+        self.assertEqual(eng.calls, [96, 96, 12])
