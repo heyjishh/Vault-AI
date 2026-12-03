@@ -49,7 +49,12 @@ fi
 # --system-site-packages: the DLAMI ships torch/CUDA; inheriting it
 # keeps OCR/embed setup minutes shorter than a pip torch download.
 if [ ! -x /opt/phasec/venv/bin/python ]; then
-  python3 -m venv --system-site-packages /opt/phasec/venv
+  if ! python3 -m venv --system-site-packages /opt/phasec/venv; then
+    # DLAMI system python lacks ensurepip (python3-venv absent).
+    apt-get update -qq && apt-get install -y -qq python3-venv python3.10-venv || true
+    rm -rf /opt/phasec/venv
+    python3 -m venv --system-site-packages /opt/phasec/venv
+  fi
 fi
 # shellcheck disable=SC1091
 . /opt/phasec/venv/bin/activate
