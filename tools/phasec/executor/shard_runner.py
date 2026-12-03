@@ -895,8 +895,14 @@ class SuryaOcrEngine:
         per-doc calls starve the GPU on small docs). One
         subprocess call per pool drain; unique tag per call so
         no stale results.json can be read back."""
-        self._pool_seq = getattr(self, "_pool_seq", 0) + 1
-        return self._surya_batch(paths, workdir, f"pool{self._pool_seq}")
+        import threading
+        lock = getattr(self, "_pool_lock", None)
+        if lock is None:
+            lock = self._pool_lock = threading.Lock()
+        with lock:
+            self._pool_seq = getattr(self, "_pool_seq", 0) + 1
+            seq = self._pool_seq
+        return self._surya_batch(paths, workdir, f"pool{seq}")
 
     def prepare(self, source_uri):
         """Fetch + render one doc. Returns a handle for ocr_prepared.
@@ -1400,11 +1406,28 @@ class ShardRunner:
             engine.release(prep)
 
         def drain(final=False):
+            # Two concurrent Surya calls: the client's detection
+            # phase is CPU-bound while recognition is GPU-bound,
+            # so overlapping two calls keeps the GPU fed through
+            # each call's detection phase (2026-12-03 audit).
+            from concurrent.futures import ThreadPoolExecutor as _TPE
+
             while pool and (len(pool) >= POOL_PAGES or final):
                 take = pool[:POOL_PAGES]
                 del pool[:POOL_PAGES]
-                texts = engine.surya_pages_pooled(
-                    [p for _, p in take], scratch.name)
+                paths = [p for _, p in take]
+                if len(paths) > 16:
+                    mid = len(paths) // 2
+                    with _TPE(max_workers=2) as _pool:
+                        futs = [_pool.submit(engine.surya_pages_pooled,
+                                             paths[:mid], scratch.name),
+                                _pool.submit(engine.surya_pages_pooled,
+                                             paths[mid:], scratch.name)]
+                        texts = {}
+                        for _f in futs:
+                            texts.update(_f.result())
+                else:
+                    texts = engine.surya_pages_pooled(paths, scratch.name)
                 for di, p in take:
                     docs[di]["texts"][p] = texts.get(p, "")
                     docs[di]["remaining"] -= 1
