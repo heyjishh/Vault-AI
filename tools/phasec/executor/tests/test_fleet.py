@@ -195,7 +195,7 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(status["workers_live"], 2)
         self.assertEqual(status["workers_desired"], 2)
         self.assertEqual(status["vcpus"]["mode"], 8)
-        self.assertEqual(status["vcpus"]["mode_cap"], 48)
+        self.assertEqual(status["vcpus"]["mode_cap"], 144)
         # Worker launch spec: ceiling MaxPrice + worker tags.
         kwargs = self.ec2.run_instances_calls[0]
         self.assertEqual(
@@ -268,7 +268,7 @@ class TestOcrConfig(unittest.TestCase):
         cfg = orch.build_config(a)
         self.assertEqual(cfg.itype, "g4dn.xlarge")
         self.assertEqual(cfg.regions, ("ap-south-1",))
-        self.assertEqual(cfg.effective_concurrency, 12)
+        self.assertEqual(cfg.effective_concurrency, 36)
         self.assertEqual(cfg.fallback_itypes,
                          ("g4dn.2xlarge", "g6.xlarge", "g5.xlarge",
                           "g6.2xlarge", "g5.2xlarge", "g6e.xlarge"))

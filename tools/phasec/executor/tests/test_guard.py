@@ -169,35 +169,35 @@ class TestModeLines(GuardTestBase):
 
     def test_ocr_concurrency_12(self):
         decision, _ = guard.may_launch(
-            self.ledger, "g4dn.xlarge", 0.31, "SC", 11, mode="ocr")
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 35, mode="ocr")
         self.assertEqual(decision, guard.LAUNCH)
         decision, reason = guard.may_launch(
-            self.ledger, "g4dn.xlarge", 0.31, "SC", 12, mode="ocr")
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 36, mode="ocr")
         self.assertEqual(decision, guard.PAUSE)
-        self.assertIn("max concurrency 12", reason)
+        self.assertIn("max concurrency 36", reason)
 
     def test_ocr_vcpu_share(self):
         decision, _ = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 11, mode="ocr",
-            running_vcpus=44, total_running_vcpus=60)
+            running_vcpus=140, total_running_vcpus=180)
         self.assertEqual(decision, guard.LAUNCH)
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 11, mode="ocr",
-            running_vcpus=46, total_running_vcpus=62)
+            running_vcpus=142, total_running_vcpus=182)
         self.assertEqual(decision, guard.PAUSE)
         self.assertIn("vCPU share", reason)
         # 2xlarge fallback does not fit in the last 4 vCPUs.
         decision, _ = guard.may_launch(
             self.ledger, "g4dn.2xlarge", 0.50, "SC", 11, mode="ocr",
-            running_vcpus=44, total_running_vcpus=60)
+            running_vcpus=140, total_running_vcpus=180)
         self.assertEqual(decision, guard.PAUSE)
 
     def test_total_vcpu_cap(self):
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 5, mode="ocr",
-            running_vcpus=20, total_running_vcpus=62)
+            running_vcpus=20, total_running_vcpus=190)
         self.assertEqual(decision, guard.PAUSE)
-        self.assertIn("64 vCPU", reason)
+        self.assertIn("192 vCPU", reason)
 
     def test_extract_not_held_to_64_total(self):
         decision, _ = guard.may_launch(
@@ -383,27 +383,27 @@ class TestModeLineCaps(GuardTestBase):
 
     def test_embed_concurrency_cap_four(self):
         decision, reason = guard.may_launch(
-            self.ledger, "g4dn.xlarge", 0.31, "SC", 4, mode="embed")
+            self.ledger, "g4dn.xlarge", 0.31, "SC", 12, mode="embed")
         self.assertEqual(decision, guard.PAUSE)
-        self.assertIn("max concurrency 4", reason)
+        self.assertIn("max concurrency 12", reason)
 
     def test_embed_vcpu_share_pauses(self):
-        # 16 vCPU embed share: 12 running + 4 (g4dn.xlarge) fits,
-        # 16 running + 4 breaches.
+        # 48 vCPU embed share: 44 running + 4 (g4dn.xlarge) fits,
+        # 48 running + 4 breaches.
         decision, _ = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 3, mode="embed",
-            running_vcpus=12, total_running_vcpus=60)
+            running_vcpus=44, total_running_vcpus=180)
         self.assertEqual(decision, guard.LAUNCH)
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 3, mode="embed",
-            running_vcpus=16, total_running_vcpus=60)
+            running_vcpus=48, total_running_vcpus=180)
         self.assertEqual(decision, guard.PAUSE)
         self.assertIn("vCPU share", reason)
 
     def test_total_vcpu_quota_pauses(self):
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="embed",
-            running_vcpus=0, total_running_vcpus=64)
+            running_vcpus=0, total_running_vcpus=192)
         self.assertEqual(decision, guard.PAUSE)
         self.assertIn("regional quota", reason)
 

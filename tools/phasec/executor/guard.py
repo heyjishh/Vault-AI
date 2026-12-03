@@ -91,8 +91,8 @@ MODE_LINE_HARD_STOP = 1.10
 # = the 64 vCPU ap-south-1 Spot G quota.
 MODE_MAX_CONCURRENCY = {
     "extract": 8,
-    "ocr": 12,
-    "embed": 4,
+    "ocr": 36,
+    "embed": 12,
 }
 
 ITYPE_VCPU = {
