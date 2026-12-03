@@ -781,15 +781,22 @@ class SuryaOcrEngine:
             f.write(data)
         code = (
             "import fitz, sys, os\n"
+            "from concurrent.futures import ThreadPoolExecutor\n"
             "src, workdir, dpi = sys.argv[1], sys.argv[2], float(sys.argv[3])\n"
             "doc = fitz.open(src)\n"
             "if doc.needs_pass:\n"
             "    print('ENCRYPTED'); sys.exit(3)\n"
+            "n = doc.page_count; doc.close()\n"
             "zoom = dpi / 72.0\n"
-            "for i in range(doc.page_count):\n"
-            "    pix = doc.load_page(i).get_pixmap(matrix=fitz.Matrix(zoom, zoom))\n"
-            "    pix.save(os.path.join(workdir, f'page-{i:04d}.png'))\n"
-            "print(doc.page_count)\n"
+            "def one(i):\n"
+            "    d = fitz.open(src)\n"
+            "    try:\n"
+            "        d.load_page(i).get_pixmap(matrix=fitz.Matrix(zoom, zoom)).save(os.path.join(workdir, f'page-{i:04d}.png'))\n"
+            "    finally:\n"
+            "        d.close()\n"
+            "with ThreadPoolExecutor(max_workers=4) as pool:\n"
+            "    list(pool.map(one, range(n)))\n"
+            "print(n)\n"
         )
         try:
             proc = subprocess.run(
@@ -1335,7 +1342,7 @@ class ShardRunner:
             from concurrent.futures import ThreadPoolExecutor
 
             engine = self.ocr_engine
-            prefetch = ThreadPoolExecutor(max_workers=2)
+            prefetch = ThreadPoolExecutor(max_workers=4)
             try:
                 futs = [prefetch.submit(engine.prepare, rec["source_uri"])
                         for rec in batch]

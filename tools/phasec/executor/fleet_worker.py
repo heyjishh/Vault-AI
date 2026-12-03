@@ -199,6 +199,26 @@ class UtilSampler(threading.Thread):
                "instance_id": self.instance_id,
                "shard": self.current.get("shard"),
                "mode": self.current.get("mode")}
+        # Host CPU/RAM from /proc (no psutil dependency).
+        try:
+            stat = open("/proc/stat").readline().split()[1:]
+            vals = [int(x) for x in stat]
+            idle = vals[3] + vals[4]
+            total = sum(vals)
+            prev = getattr(self, "_cpu_prev", None)
+            self._cpu_prev = (idle, total)
+            if prev and total > prev[1]:
+                row["host_cpu_pct"] = round(
+                    100.0 * (1 - (idle - prev[0]) / (total - prev[1])), 1)
+            mem = {}
+            for line in open("/proc/meminfo"):
+                k, _, v = line.partition(":")
+                mem[k] = int(v.split()[0])
+            row["host_ram_used_mib"] = round(
+                (mem["MemTotal"] - mem["MemAvailable"]) / 1024)
+            row["host_ram_total_mib"] = round(mem["MemTotal"] / 1024)
+        except Exception:
+            pass
         try:
             out = subprocess.run(
                 ["nvidia-smi",
