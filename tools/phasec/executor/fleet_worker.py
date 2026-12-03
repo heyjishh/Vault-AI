@@ -332,6 +332,15 @@ class FleetWorker:
             # stale claim: reclaimable
         if attempt >= MAX_ATTEMPTS:
             return None
+        if mode == "embed":
+            # Embed only after the shard's OCR stage is done (or
+            # the shard has no OCR docs): OCR adds chunks, and
+            # embedding first would strand those chunks without
+            # vectors until a full re-embed.
+            ocr_state, _ = get_stage(manifest, "ocr")
+            docs_ocr = (manifest.get("counts") or {}).get("docs_ocr", 0)
+            if docs_ocr and ocr_state != "done":
+                return None
         if not self.fs3.exists(
                 self.fs3.shard_key(family, shard_id, STAGE_INPUT[mode])):
             return None
