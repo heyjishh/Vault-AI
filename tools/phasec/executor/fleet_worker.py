@@ -244,7 +244,7 @@ class FleetWorker:
     def __init__(self, fs3, ledger, instance_id, itype, az, launch_price,
                  region="ap-south-1", surya_only=True, poll_s=30.0,
                  empty_timeout_s=7200.0, stale_claim_s=1800.0,
-                 runner_cmd=None, market="spot"):
+                 runner_cmd=None, market="spot", preferred_mode="any"):
         self.fs3 = fs3
         self.ledger = ledger
         self.instance_id = instance_id
@@ -252,6 +252,7 @@ class FleetWorker:
         self.az = az
         self.launch_price = float(launch_price)
         self.market = market if market in ("spot", "od") else "spot"
+        self.preferred_mode = preferred_mode
         self.region = region
         self.surya_only = surya_only
         self.poll_s = poll_s
@@ -364,8 +365,14 @@ class FleetWorker:
         return ok
 
     def find_work(self):
-        """Next claimable (family, shard_id, mode); OCR before embed."""
-        for mode in ("ocr", "embed"):
+        """Next claimable (family, shard_id, mode).
+
+        A mode-strict worker (launched by the embed supervisor)
+        claims only its own mode; otherwise OCR-first scanning
+        starves embed while any OCR work exists."""
+        modes = (self.preferred_mode,) if self.preferred_mode in (
+            "ocr", "embed") else ("ocr", "embed")
+        for mode in modes:
             if self.mode_halted(mode):
                 continue
             for family in FAMILIES:
@@ -580,6 +587,9 @@ def main(argv=None):
                     default=float(os.environ.get("LAUNCH_PRICE", "0") or 0))
     ap.add_argument("--market", choices=["spot", "od"],
                     default=os.environ.get("MARKET", "spot"))
+    ap.add_argument("--mode", choices=["ocr", "embed", "any"],
+                    default="any",
+                    help="claim only this stage (embed fleet)")
     ap.add_argument("--poll-s", type=float, default=30.0)
     ap.add_argument("--empty-timeout-s", type=float, default=7200.0)
     ap.add_argument("--stale-claim-s", type=float, default=1800.0)
@@ -611,7 +621,8 @@ def main(argv=None):
         fs3, ledger, instance_id, args.itype, az, args.launch_price,
         region=args.region, surya_only=surya_only, poll_s=args.poll_s,
         empty_timeout_s=args.empty_timeout_s,
-        stale_claim_s=args.stale_claim_s, market=args.market)
+        stale_claim_s=args.stale_claim_s, market=args.market,
+        preferred_mode=args.mode)
     sampler = UtilSampler(fs3, instance_id,
                           interval_s=args.util_interval_s)
     worker.sampler = sampler

@@ -446,7 +446,7 @@ SETUP_RC=$$?
 RC=4
 if [ $$SETUP_RC -eq 0 ]; then
   /opt/phasec/venv/bin/python /opt/phasec/fleet_worker.py \\
-    --bucket "$BUCKET" --region "$region" \\
+    --bucket "$BUCKET" --region "$region" --mode $mode \\
     --empty-timeout-s $empty_timeout_s $surya_flag
   RC=$$?
 else
@@ -494,6 +494,7 @@ def build_worker_user_data(cfg, itype, launch_price, market="spot"):
         region=cfg.region,
         empty_timeout_s=int(cfg.worker_empty_timeout_s),
         surya_flag="--surya-only" if cfg.surya_only else "--no-surya-only",
+        mode=cfg.mode if cfg.mode in ("ocr", "embed") else "any",
     )
 
 
