@@ -272,10 +272,35 @@ def _is_not_found(exc):
 
 
 def read_jsonl(store, name):
+    """Tolerant JSONL reader: some shard files carry raw
+    newlines inside strings (older writer); a strict line
+    parser dies on them (Trib-00071, 2026-12-04). Stream-
+    decode with strict=False; unrecoverable spans are
+    counted and reported, never silent."""
     text = store.read_text(name)
     if text is None:
         return None
-    return [json.loads(l) for l in text.splitlines() if l.strip()]
+    dec = json.JSONDecoder(strict=False)
+    recs, i, n, failed = [], 0, len(text), 0
+    while i < n:
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            break
+        try:
+            obj, j = dec.raw_decode(text, i)
+            recs.append(obj)
+            i = j
+        except Exception:
+            failed += 1
+            nxt = text.find("\n{", i)
+            if nxt == -1:
+                break
+            i = nxt + 1
+    if failed:
+        print(f"[jsonl] {name}: {failed} unrecoverable span(s) "
+              f"skipped, {len(recs)} records read", flush=True)
+    return recs
 
 
 def write_jsonl(store, name, rows):
