@@ -770,37 +770,43 @@ class SuryaOcrEngine:
             return [p]
         if not lower.endswith(".pdf"):
             raise OcrSkip(f"unsupported OCR source type: {source_uri}")
-        import fitz  # PyMuPDF, lazy
-
-        doc = fitz.open(stream=data, filetype="pdf")
-        if doc.needs_pass:
+        # Render in a subprocess: a fitz C-level segfault on a
+        # malformed PDF kills the whole runner when rendering
+        # in-process (Acts-00012/13 rc=-11 loop). Subprocess
+        # isolation turns a crash into a per-doc OcrSkip with
+        # evidence; the shard completes and the doc is listed
+        # in ocr_skipped.json for a later renderer pass.
+        src_path = os.path.join(workdir, "src.pdf")
+        with open(src_path, "wb") as f:
+            f.write(data)
+        code = (
+            "import fitz, sys, os\n"
+            "src, workdir, dpi = sys.argv[1], sys.argv[2], float(sys.argv[3])\n"
+            "doc = fitz.open(src)\n"
+            "if doc.needs_pass:\n"
+            "    print('ENCRYPTED'); sys.exit(3)\n"
+            "zoom = dpi / 72.0\n"
+            "for i in range(doc.page_count):\n"
+            "    pix = doc.load_page(i).get_pixmap(matrix=fitz.Matrix(zoom, zoom))\n"
+            "    pix.save(os.path.join(workdir, f'page-{i:04d}.png'))\n"
+            "print(doc.page_count)\n"
+        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", code, src_path, workdir,
+                 str(self.render_dpi)],
+                capture_output=True, text=True, timeout=1800)
+        except subprocess.TimeoutExpired:
+            raise OcrSkip("render_timeout")
+        if proc.returncode == 3:
             raise OcrSkip("encrypted_pdf_no_password")
-        n_pages = doc.page_count
-        doc.close()
-        paths = [os.path.join(workdir, f"page-{i:04d}.png")
-                 for i in range(n_pages)]
-        zoom = self.render_dpi / 72.0
-
-        def render_one(i):
-            # Own Document per thread: fitz objects are not shared.
-            d = fitz.open(stream=data, filetype="pdf")
-            try:
-                pix = d.load_page(i).get_pixmap(
-                    matrix=fitz.Matrix(zoom, zoom))
-                pix.save(paths[i])
-            finally:
-                d.close()
-
-        if self.render_workers > 1 and n_pages > 1:
-            from concurrent.futures import ThreadPoolExecutor
-
-            with ThreadPoolExecutor(
-                    max_workers=min(self.render_workers, n_pages)) as pool:
-                list(pool.map(render_one, range(n_pages)))
-        else:
-            for i in range(n_pages):
-                render_one(i)
-        return paths
+        if proc.returncode != 0:
+            raise OcrSkip(
+                f"render_crash rc={proc.returncode}: "
+                f"{proc.stderr.strip()[-160:]}")
+        n_pages = int(proc.stdout.strip().splitlines()[-1])
+        return [os.path.join(workdir, f"page-{i:04d}.png")
+                for i in range(n_pages)]
 
     def _tesseract_page(self, png_path):
         proc = subprocess.run(
@@ -1317,6 +1323,7 @@ class ShardRunner:
         print(f"ocr: {len(queue)} queued docs, {len(done)} already done, "
               f"{len(pending)} pending in {len(batches)} batches", flush=True)
         self.write_heartbeat(-1)
+        self._ocr_skipped = []
         self.write_progress()
         part_idx = next_part_index(self.store, "ocr_texts")
         for batch_idx, batch in enumerate(batches):
@@ -1338,9 +1345,14 @@ class ShardRunner:
                         prep = fut.result()
                         res = engine.ocr_prepared(prep)
                     except OcrSkip as exc:
-                        # Encrypted/unsupported: stays queued for
-                        # operator handling; counted, never dropped.
+                        # Encrypted/unsupported/render-crash: stays
+                        # queued for operator handling; counted and
+                        # listed in ocr_skipped.json, never dropped.
                         self.stats["docs_skipped"] += 1
+                        self._ocr_skipped.append(
+                            {"doc_id": rec["doc_id"],
+                             "source_uri": rec["source_uri"],
+                             "reason": str(exc)})
                         print(f"[ocr] skip {rec['doc_id']}: {exc}",
                               flush=True)
                         continue
@@ -1387,6 +1399,8 @@ class ShardRunner:
                 by_doc[row["doc_id"]] = row
         write_jsonl(self.store, "ocr_texts.jsonl",
                     [by_doc[k] for k in sorted(by_doc)])
+        if self._ocr_skipped:
+            write_json(self.store, "ocr_skipped.json", self._ocr_skipped)
         self.write_done()
         print(f"ocr DONE: {self.stats}", flush=True)
         return EXIT_DONE
