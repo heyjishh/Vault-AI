@@ -813,8 +813,13 @@ class SuryaOcrEngine:
                 shutil.copyfile(p, os.path.join(batch_dir, name))
                 names[name] = p
             outdir = os.path.join(batch_dir, "out")
+            # The runner is launched via the venv python but PATH
+            # may not include the venv bin (fleet user-data);
+            # resolve surya_ocr next to the interpreter first.
+            surya_bin = shutil.which("surya_ocr") or os.path.join(
+                os.path.dirname(sys.executable), "surya_ocr")
             proc = subprocess.run(
-                ["surya_ocr", batch_dir, "--output_dir", outdir],
+                [surya_bin, batch_dir, "--output_dir", outdir],
                 capture_output=True, text=True, timeout=3600)
             if proc.returncode != 0:
                 raise FatalEngineError(
