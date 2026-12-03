@@ -89,6 +89,20 @@ if [ "$MODE" = "ocr" ] || [ "$MODE" = "fleet" ]; then
     command -v tesseract >/dev/null 2>&1 || { echo "ERROR: tesseract not on PATH" >&2; exit 1; }
   fi
   python -c "import torch; assert torch.cuda.is_available(), 'torch CUDA unavailable'; print('torch', torch.__version__, 'cuda ok')" || { echo "ERROR: torch/CUDA not usable" >&2; exit 1; }
+  # Seed the HF model cache from S3 (surya + bge-m3 tar) so cold
+  # launches skip the HF download (2026-12-03 audit: launch-to-GPU
+  # was 25-35 min, mostly model download).
+  python - <<'PY' || true
+import boto3
+s3 = boto3.client("s3", region_name="ap-south-1")
+s3.download_file("indian-tribunal-judgments-lex-149",
+                 "_bootstrap/jv-phasec/hf-cache.tar", "/tmp/hf-cache.tar")
+print("hf cache tar downloaded")
+PY
+  if [ -f /tmp/hf-cache.tar ]; then
+    mkdir -p /root/.cache && tar xf /tmp/hf-cache.tar -C /root/.cache && rm -f /tmp/hf-cache.tar
+    echo "hf cache seeded"
+  fi
   # Pre-warm Surya weights on a 1x1 image (downloads models once).
   python - <<'PY'
 from PIL import Image
