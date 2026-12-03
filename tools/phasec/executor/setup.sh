@@ -56,6 +56,10 @@ if [ ! -x /opt/phasec/venv/bin/python ]; then
     python3 -m venv --system-site-packages /opt/phasec/venv
   fi
 fi
+# Stop unattended-upgrades: it hogs a full core on every fresh
+# worker (2026-12-03 audit) and starves render/detection.
+systemctl mask --now unattended-upgrades.service apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+pkill -f unattended-upgrade 2>/dev/null || true
 # shellcheck disable=SC1091
 . /opt/phasec/venv/bin/activate
 pip install -q --upgrade pip
@@ -109,7 +113,9 @@ from PIL import Image
 Image.new("RGB", (8, 8), "white").save("/tmp/phasec-surya-warm.png")
 PY
   mkdir -p /tmp/phasec-surya-warm && cp /tmp/phasec-surya-warm.png /tmp/phasec-surya-warm/
-  surya_ocr /tmp/phasec-surya-warm --output_dir /tmp/phasec-surya-warm/out || true
+  # Keep the warm-up vLLM server alive on the runner's port so the
+  # first real batch does not pay a second server spawn.
+  SURYA_INFERENCE_KEEP_ALIVE=1 SURYA_INFERENCE_PORT=18000 surya_ocr /tmp/phasec-surya-warm --output_dir /tmp/phasec-surya-warm/out || true
   hb
 fi
 

@@ -794,7 +794,7 @@ class SuryaOcrEngine:
             "        d.load_page(i).get_pixmap(matrix=fitz.Matrix(zoom, zoom)).save(os.path.join(workdir, f'page-{i:04d}.png'))\n"
             "    finally:\n"
             "        d.close()\n"
-            "with ThreadPoolExecutor(max_workers=4) as pool:\n"
+            "with ThreadPoolExecutor(max_workers=2) as pool:\n"
             "    list(pool.map(one, range(n)))\n"
             "print(n)\n"
         )
@@ -1386,7 +1386,7 @@ class ShardRunner:
         POOL_PAGES = 96
         rows = []
         failures = 0
-        prefetch = ThreadPoolExecutor(max_workers=4)
+        prefetch = ThreadPoolExecutor(max_workers=3)
         scratch = tempfile.TemporaryDirectory(prefix="phasec-pool-")
         docs = {}
         pool = []
