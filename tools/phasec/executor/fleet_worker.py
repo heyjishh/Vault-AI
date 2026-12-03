@@ -313,8 +313,12 @@ class FleetWorker:
         if state == "running":
             if (stage or {}).get("worker") == self.instance_id:
                 return None
+            owner = (stage or {}).get("worker")
             hb, _ = self.fs3.get_json(
-                self.fs3.shard_key(family, shard_id, "heartbeat.json"))
+                f"{PHASEC_PREFIX}/fleet-workers/{owner}.json") \
+                if owner else (None, None)
+            if hb and hb.get("shard") != f"{family}/{shard_id}":
+                hb = None  # owner moved on; claim is stale
             hb_ts = None
             if hb and hb.get("ts") is not None:
                 try:
