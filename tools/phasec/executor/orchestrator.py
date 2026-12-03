@@ -995,7 +995,9 @@ class AwsBackend:
                             any(s in str(exc) for s in
                                 ("Failed to connect", "Connection",
                                  "timed out", "Timeout",
-                                 "EndpointConnectionError")):
+                                 "EndpointConnectionError",
+                                 "Unsupported",
+                                 "not supported in your requested")):
                         print(f"[fleet] OD launch {region} {itype} {az} "
                               f"blocked ({code or 'capacity/transient'}) "
                               f"— next AZ", flush=True)
