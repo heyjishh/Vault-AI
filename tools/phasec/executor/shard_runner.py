@@ -1383,7 +1383,7 @@ class ShardRunner:
         Doc rows emit as each doc's pages complete."""
         from concurrent.futures import ThreadPoolExecutor
 
-        POOL_PAGES = 96
+        POOL_PAGES = 192
         rows = []
         failures = 0
         prefetch = ThreadPoolExecutor(max_workers=3)
@@ -1417,12 +1417,12 @@ class ShardRunner:
                 del pool[:POOL_PAGES]
                 paths = [p for _, p in take]
                 if len(paths) > 16:
-                    mid = len(paths) // 2
-                    with _TPE(max_workers=2) as _pool:
+                    chunks = [paths[i:i + 48]
+                              for i in range(0, len(paths), 48)]
+                    with _TPE(max_workers=4) as _pool:
                         futs = [_pool.submit(engine.surya_pages_pooled,
-                                             paths[:mid], scratch.name),
-                                _pool.submit(engine.surya_pages_pooled,
-                                             paths[mid:], scratch.name)]
+                                             c, scratch.name)
+                                for c in chunks]
                         texts = {}
                         for _f in futs:
                             texts.update(_f.result())
