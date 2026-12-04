@@ -270,5 +270,5 @@ class TestPooledBatch(unittest.TestCase):
         self.assertEqual(by_id["doc-c"]["pages"], 200)
         self.assertIn("text of c#p199", by_id["doc-c"]["text"])
         self.assertEqual(by_id["doc-d"]["pages"], 0)
-        # pool drains at 192 in one pooled call: 192 + 12
-        self.assertEqual(eng.calls, [192, 12])
+        # pool drains at 256 in one pooled call: all 204 pages
+        self.assertEqual(eng.calls, [204])
