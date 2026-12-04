@@ -1072,10 +1072,20 @@ pub struct StageState {
     pub state: String,
     #[serde(default)]
     pub counts: serde_json::Value,
-    #[serde(default)]
+    // Fleet workers (Python) may write null here (e.g. claim
+    // resets); tolerate null as empty instead of failing the
+    // whole manifest parse (SC apply, 2026-12-04).
+    #[serde(default, deserialize_with = "null_as_empty_string")]
     pub updated_at: String,
     #[serde(default)]
     pub note: Option<String>,
+}
+
+fn null_as_empty_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl StageState {
