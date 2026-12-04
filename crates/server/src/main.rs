@@ -823,7 +823,19 @@ impl SnapshotHandles {
     /// (registered, but chunk-less in the store) are recomputed and
     /// re-logged while any exist.
     async fn save_all(&self) -> legal_rag_common::Result<()> {
-        if self.mem_store.is_none() {
+        // Bulk-apply guard (2026-12-04): the 5-minute chunk snapshot
+        // dumps every vector from the store, merges with the on-disk
+        // snapshot and rewrites chunks.json — O(corpus) IO + RAM per
+        // cycle. During bulk Phase C apply that cycle filled the
+        // disk and starved apply. LEGAL_RAG_SKIP_CHUNK_SNAPSHOT=1
+        // skips only the chunk dump/merge/write; registry and other
+        // snapshots still save, and SereneDB + the S3 shard artifacts
+        // remain the durable sources (re-apply is idempotent). Take
+        // one snapshot after bulk apply by unsetting the flag.
+        let skip_chunk_snapshot = std::env::var("LEGAL_RAG_SKIP_CHUNK_SNAPSHOT")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if self.mem_store.is_none() && !skip_chunk_snapshot {
             match self.store.all_chunks().await {
                 Ok(chunks) => {
                     let merged = self.merge_with_disk(chunks);
