@@ -351,8 +351,9 @@ class FleetWorker:
             if ref is not None and _now() - float(ref) < self.stale_claim_s:
                 return None  # live claim by someone else
             # stale claim: reclaimable
-        if attempt >= MAX_ATTEMPTS:
-            return None
+        if int((stage or {}).get("failures", 0)) >= MAX_ATTEMPTS:
+            return None  # cap counts genuine failures, not claims:
+            # rolling-restart claim resets must not exhaust a shard
         if mode == "embed":
             # Embed only after the shard's OCR stage is done (or
             # the shard has no OCR docs): OCR adds chunks, and
@@ -472,6 +473,7 @@ class FleetWorker:
             self.fs3.manifest_key(family, shard_id))
         _, stage = get_stage(manifest, mode)
         attempt = int((stage or {}).get("attempt", 1))
+        failures = int((stage or {}).get("failures", 0))
         if self.fs3.exists(self.fs3.shard_key(family, shard_id,
                                                "DONE.json")):
             self._attribute_spend(family, shard_id, "shard_complete",
@@ -500,6 +502,7 @@ class FleetWorker:
                 self.fs3.manifest_key(family, shard_id),
                 set_stage(manifest, mode, "failed",
                           worker=self.instance_id,
+                          failures=failures + 1,
                           reason=(failed or {}).get("reason",
                                                      f"runner_rc_{rc}"),
                           finished_at=_now_iso()),
@@ -508,16 +511,20 @@ class FleetWorker:
             outcome = "failed"
         else:
             # Interrupted / crashed: back to pending for resume
-            # (runner skips finished part files), unless attempts
-            # are exhausted.
+            # (runner skips finished part files), unless genuine
+            # failures are exhausted. A runner that exits nonzero
+            # counts one failure; claims lost to worker termination
+            # never reach here and never count.
             self._attribute_spend(family, shard_id, "shard_interrupted",
                                   mode, records_done)
-            exhausted = attempt >= MAX_ATTEMPTS
+            failures += 1
+            exhausted = failures >= MAX_ATTEMPTS
             self.fs3.put_json(
                 self.fs3.manifest_key(family, shard_id),
                 set_stage(manifest, mode,
                           "failed" if exhausted else "pending",
                           worker=None,
+                          failures=failures,
                           reason=(f"attempts_exhausted_rc_{rc}"
                                   if exhausted else f"interrupted_rc_{rc}"),
                           finished_at=_now_iso()),

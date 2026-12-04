@@ -166,6 +166,25 @@ class TestFleetWorker(unittest.TestCase):
         self.assertIsNone(w.find_work())
 
 
+    def test_claim_cap_counts_failures_not_claims(self):
+        # Rolling-restart claim resets burn attempts without any
+        # runner failure; the shard must stay claimable. Only
+        # genuine failures exhaust it (SC-00007 livelock, 2026-12-04).
+        seed_ocr_shard(self.s3)
+        manifest = self.s3.get_json(BUCKET, f"{PREFIX}/SC/SC-00001/"
+                                            "manifest.json")
+        manifest["stages"]["ocr"] = {"state": "pending", "attempt": 9,
+                                     "failures": 0}
+        self.s3.put_text(BUCKET, f"{PREFIX}/SC/SC-00001/manifest.json",
+                         json.dumps(manifest))
+        w = make_worker(self.s3, self.ledger)
+        self.assertIsNotNone(w._claimable("SC", "SC-00001", "ocr"))
+        manifest["stages"]["ocr"]["failures"] = fleet_worker.MAX_ATTEMPTS
+        self.s3.put_text(BUCKET, f"{PREFIX}/SC/SC-00001/manifest.json",
+                         json.dumps(manifest))
+        self.assertIsNone(w._claimable("SC", "SC-00001", "ocr"))
+
+
 class TestSupervisor(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
