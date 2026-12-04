@@ -2220,6 +2220,35 @@ class FleetSupervisor:
                     market=market)
                 print(f"[fleet] adopted live worker {iid} "
                       f"{inst['itype']} {inst['az']}", flush=True)
+        # Stale-heartbeat reap: a worker process can die while its
+        # instance keeps billing (2026-12-04: 9 workers dead up to
+        # 13h, fleet reporting 36/36 while 21-22 produced). A live
+        # worker whose heartbeat is older than stuck_s, on an
+        # instance older than the setup grace, is terminated; the
+        # reconcile path above reclaims its claims next cycle.
+        heartbeats = self.worker_heartbeats()
+        now_ts = time.time()
+        for iid, handle in list(self.known_workers.items()):
+            if iid not in live_workers:
+                continue
+            hb = heartbeats.get(iid) or {}
+            hb_ts = hb.get("ts")
+            age_s = (datetime.now(timezone.utc) - handle.launch_dt).total_seconds()
+            if hb_ts is None:
+                stale = age_s > self.cfg.stuck_s + 900
+                why = "no heartbeat"
+            else:
+                stale = (now_ts - float(hb_ts) > self.cfg.stuck_s
+                         and age_s > self.cfg.stuck_s + 900)
+                why = f"heartbeat {now_ts - float(hb_ts):.0f}s old"
+            if stale:
+                print(f"[fleet] stale worker {iid}: {why}, instance "
+                      f"{age_s:.0f}s old — terminating", flush=True)
+                try:
+                    self.backend.terminate(handle)
+                except Exception as exc:
+                    print(f"[fleet] stale terminate {iid} failed: {exc}",
+                          flush=True)
         for iid, handle in list(self.known_workers.items()):
             if iid not in live_workers:
                 try:

@@ -270,5 +270,8 @@ class TestPooledBatch(unittest.TestCase):
         self.assertEqual(by_id["doc-c"]["pages"], 200)
         self.assertIn("text of c#p199", by_id["doc-c"]["text"])
         self.assertEqual(by_id["doc-d"]["pages"], 0)
-        # pool drains at 256 in one pooled call: all 204 pages
-        self.assertEqual(eng.calls, [204])
+        # pool drains from DRAIN_AT=128 (split varies with render
+        # completion order): every page OCR'd exactly once, no call
+        # above POOL_PAGES=384
+        self.assertEqual(sum(eng.calls), 204)
+        self.assertTrue(all(c <= 384 for c in eng.calls))

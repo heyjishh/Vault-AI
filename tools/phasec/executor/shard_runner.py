@@ -72,8 +72,8 @@ EMBED_DIM = 1024
 # are recorded in every shard manifest (contracts::EMBED_*).
 EMBED_REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
 EMBED_MAX_LENGTH = 1024
-PACK_MAX_TEXTS = 256
-PACK_MAX_CHARS = 262_144
+PACK_MAX_TEXTS = 512
+PACK_MAX_CHARS = 1_048_576
 
 EXIT_DONE = 0
 EXIT_INTERRUPTED = 3
@@ -1455,10 +1455,11 @@ class ShardRunner:
         Doc rows emit as each doc's pages complete."""
         from concurrent.futures import ThreadPoolExecutor
 
-        POOL_PAGES = 256
+        POOL_PAGES = 384
+        DRAIN_AT = 128
         rows = []
         failures = 0
-        prefetch = ThreadPoolExecutor(max_workers=6)
+        prefetch = ThreadPoolExecutor(max_workers=8)
         scratch = tempfile.TemporaryDirectory(prefix="phasec-pool-")
         docs = {}
         pool = []
@@ -1480,7 +1481,7 @@ class ShardRunner:
         def drain(final=False):
             # In-process full-page Surya: one pooled call per
             # drain; the inference manager batches internally.
-            while pool and (len(pool) >= POOL_PAGES or final):
+            while pool and (len(pool) >= DRAIN_AT or final):
                 take = pool[:POOL_PAGES]
                 del pool[:POOL_PAGES]
                 paths = [p for _, p in take]

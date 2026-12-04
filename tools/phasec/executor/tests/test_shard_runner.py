@@ -272,14 +272,16 @@ class TestEmbedRun(RunnerTestBase):
         self.assertEqual(done["embed_model"], "BAAI/bge-m3")
         self.assertEqual(done["embed_revision"], sr.EMBED_REVISION)
         self.assertEqual(done["embed_max_length"], 1024)
-        self.assertEqual(done["pack_max_texts"], 256)
-        self.assertEqual(done["pack_max_chars"], 262_144)
+        self.assertEqual(done["pack_max_texts"], 512)
+        self.assertEqual(done["pack_max_chars"], 1_048_576)
 
 
 class TestMakePacks(unittest.TestCase):
-    """Pack-budget batching must mirror the prod sidecar exactly:
-    length-sorted groups, <=256 texts and <=262,144 chars per pack,
-    every index covered exactly once."""
+    """Pack-budget batching: length-sorted groups, <=512 texts and
+    <=1,048,576 chars per pack, every index covered exactly once.
+    (Fleet pack ceilings raised 2026-12-05 for GPU saturation;
+    vector interchangeability rests on the model/pooling/
+    normalization pins, not pack shape.)"""
 
     def test_budgets_and_coverage(self):
         texts = ["x" * n for n in (10, 5000, 100, 200_000, 50, 70_000)]
@@ -302,12 +304,12 @@ class TestMakePacks(unittest.TestCase):
     def test_text_ceiling_splits(self):
         texts = ["x"] * 600
         packs = sr.make_packs(texts)
-        self.assertEqual([len(p) for p in packs], [256, 256, 88])
+        self.assertEqual([len(p) for p in packs], [512, 88])
 
     def test_char_budget_splits(self):
-        texts = ["x" * 100_000] * 5
+        texts = ["x" * 100_000] * 12
         packs = sr.make_packs(texts)
-        self.assertEqual([len(p) for p in packs], [2, 2, 1])
+        self.assertEqual([len(p) for p in packs], [10, 2])
 
     def test_empty(self):
         self.assertEqual(sr.make_packs([]), [])
