@@ -80,9 +80,15 @@ PRICE_CEILINGS = {  # $/h, launch only at/below
 # dry both regions since 2026-12-02 20:46Z; lines raised for the
 # OD hybrid (12 x g5.xlarge OD projection ~$1,340 total). The 90%
 # halt / 110% hard stop scale with the line.
+# EMBED LINE RAISE (JISHAN 2026-12-04 13:21 IST): $175 -> $1,200.
+# Measured embed volume is ~785M texts (parents + children, ~5.7x
+# chunks) at $2.72/M texts -> ~$2,135 total projected; the $175
+# line was set against chunk-count volume and would have halted
+# embed on 2026-12-04. $1,200 carries embed ~56% of the way;
+# the line will need one more raise before embed completes.
 MODE_LINE_CAPS = {
     "ocr": 1400.0,
-    "embed": 175.0,
+    "embed": 1200.0,
 }
 MODE_LINE_HARD_STOP = 1.10
 
@@ -92,7 +98,7 @@ MODE_LINE_HARD_STOP = 1.10
 MODE_MAX_CONCURRENCY = {
     "extract": 8,
     "ocr": 36,
-    "embed": 12,
+    "embed": 24,
 }
 
 ITYPE_VCPU = {
