@@ -118,9 +118,9 @@ MODE_VCPU_CAPS = {
     # (~14 days) is too slow. 36 OCR workers ≈ 4-5 days; the
     # $1,400 OCR spend line still bounds total cost.
     "ocr": 144,
-    "embed": 48,
+    "embed": 96,
 }
-TOTAL_SPOT_G_VCPU_CAP = 192
+TOTAL_SPOT_G_VCPU_CAP = 288
 
 FAMILY_ENVELOPES = {  # measured record shares of the $9,000 inference cap
     "SC": 99.0,

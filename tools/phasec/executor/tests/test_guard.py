@@ -195,9 +195,9 @@ class TestModeLines(GuardTestBase):
     def test_total_vcpu_cap(self):
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 5, mode="ocr",
-            running_vcpus=20, total_running_vcpus=190)
+            running_vcpus=20, total_running_vcpus=286)
         self.assertEqual(decision, guard.PAUSE)
-        self.assertIn("192 vCPU", reason)
+        self.assertIn("288 vCPU", reason)
 
     def test_extract_not_held_to_64_total(self):
         decision, _ = guard.may_launch(
@@ -392,18 +392,18 @@ class TestModeLineCaps(GuardTestBase):
         # 48 running + 4 breaches.
         decision, _ = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 3, mode="embed",
-            running_vcpus=44, total_running_vcpus=180)
+            running_vcpus=92, total_running_vcpus=180)
         self.assertEqual(decision, guard.LAUNCH)
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 3, mode="embed",
-            running_vcpus=48, total_running_vcpus=180)
+            running_vcpus=96, total_running_vcpus=180)
         self.assertEqual(decision, guard.PAUSE)
         self.assertIn("vCPU share", reason)
 
     def test_total_vcpu_quota_pauses(self):
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="embed",
-            running_vcpus=0, total_running_vcpus=192)
+            running_vcpus=0, total_running_vcpus=288)
         self.assertEqual(decision, guard.PAUSE)
         self.assertIn("regional quota", reason)
 
