@@ -998,6 +998,13 @@ impl QueryService {
             }
         }
         // Cold path: no index yet — build once, synchronously.
+        // Bulk-apply mode (LEGAL_RAG_BM25_REBUILD=0): never build;
+        // the keyword leg runs empty until the post-apply restart.
+        // The build dumps every chunk into RAM (all_chunks) and the
+        // native index over ~2M records held prod at 12GB RSS.
+        if std::env::var("LEGAL_RAG_BM25_REBUILD").map(|v| v == "0").unwrap_or(false) {
+            return None;
+        }
         let idx = self.build_bm25(version).await?;
         Some(idx)
     }
