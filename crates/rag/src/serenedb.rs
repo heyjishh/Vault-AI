@@ -450,6 +450,29 @@ impl VectorStore for SereneDbVectorStore {
         Ok(out)
     }
 
+    async fn chunk_counts_by_doc(
+        &self,
+    ) -> Result<std::collections::HashMap<String, usize>> {
+        let sql = format!(
+            "SELECT doc_id, COUNT(*) AS n FROM {} GROUP BY doc_id",
+            self.table
+        );
+        let rows = self.query(&sql).await.map_err(|e| {
+            legal_rag_common::Error::BadRequest(format!("serenedb chunk counts failed: {e}"))
+        })?;
+        let mut counts = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let doc_id: String = row.try_get("doc_id").map_err(|e| {
+                legal_rag_common::Error::BadRequest(format!("row decode: {e}"))
+            })?;
+            let n: i64 = row.try_get("n").map_err(|e| {
+                legal_rag_common::Error::BadRequest(format!("row decode: {e}"))
+            })?;
+            counts.insert(doc_id, n.max(0) as usize);
+        }
+        Ok(counts)
+    }
+
     async fn len(&self) -> usize {
         let sql = format!("SELECT COUNT(*) AS n FROM {}", self.table);
         self.query(&sql)

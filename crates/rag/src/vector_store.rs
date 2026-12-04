@@ -59,6 +59,22 @@ pub trait VectorStore: Send + Sync {
     /// separate column may return records with an empty `embedding` —
     /// consumers (BM25 index, fingerprints) must not rely on it.
     async fn all_chunks(&self) -> Result<Vec<ChunkRecord>>;
+    /// Chunk count per document (doc_id -> held chunks). One grouped
+    /// pass, no text transfer: the hollow check runs this at boot, on
+    /// every snapshot save and per /health request, so it must never
+    /// fetch chunk records per document (2026-12-04: 8k sequential
+    /// full-text fetches per check starved the single SereneDB
+    /// connection during bulk apply and timed /health out).
+    async fn chunk_counts_by_doc(&self) -> Result<std::collections::HashMap<String, usize>> {
+        // Default: count from a full fetch. Backends with a grouped
+        // count query override this (SereneDB does); the in-memory
+        // store overrides with a direct records pass.
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for rec in self.all_chunks().await? {
+            *counts.entry(rec.doc_id).or_insert(0) += 1;
+        }
+        Ok(counts)
+    }
     /// Monotonic corpus version: bumped on every mutation (upsert,
     /// remove_doc). This is the O(1) corpus fingerprint — the query
     /// path must never enumerate chunk ids or records to detect
@@ -170,6 +186,15 @@ impl VectorStore for InMemoryVectorStore {
             guard.iter().filter(|r| r.doc_id == doc_id).cloned().collect();
         chunks.sort_by_key(|r| r.ordinal);
         Ok(chunks)
+    }
+
+    async fn chunk_counts_by_doc(&self) -> Result<std::collections::HashMap<String, usize>> {
+        let guard = self.records.read().expect("lock poisoned");
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for rec in guard.iter() {
+            *counts.entry(rec.doc_id.clone()).or_insert(0) += 1;
+        }
+        Ok(counts)
     }
 
     async fn chunk_ids(&self) -> Result<Vec<String>> {

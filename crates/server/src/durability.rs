@@ -104,22 +104,32 @@ pub async fn hollow_documents(
     store: &dyn VectorStore,
     documents: &[DocumentInfo],
 ) -> Vec<HollowDoc> {
-    let mut present: HashMap<String, HashSet<String>> = HashMap::new();
-    for doc in documents {
-        match store.chunks_of_doc(&doc.id).await {
-            Ok(chunks) => {
-                present.insert(doc.id.clone(), chunks.into_iter().map(|c| c.id).collect());
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e, doc_id = %doc.id,
-                    "hollow check: chunk read failed; treating document as chunk-less"
-                );
-                present.insert(doc.id.clone(), HashSet::new());
-            }
+    // Count-based presence: one grouped pass over the store. Chunk
+    // ids are globally unique (store PK), so held-count == expected
+    // implies the expected ids are exactly the held set.
+    let counts = match store.chunk_counts_by_doc().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "hollow check: chunk count read failed; treating every document as chunk-less"
+            );
+            HashMap::new()
         }
-    }
-    hollow_from_presence(documents, &present)
+    };
+    documents
+        .iter()
+        .filter_map(|doc| {
+            let expected = doc.chunk_ids.len();
+            let found = counts.get(&doc.id).copied().unwrap_or(0).min(expected);
+            (found < expected).then(|| HollowDoc {
+                doc_id: doc.id.clone(),
+                title: doc.title.clone(),
+                expected,
+                found,
+            })
+        })
+        .collect()
 }
 
 /// Log every hollow document as a loud WARN naming it, with expected vs
