@@ -1034,6 +1034,16 @@ impl QueryService {
     /// into one rebuild instead of one per document.
     fn spawn_bm25_rebuild(&self) {
         use std::sync::atomic::Ordering;
+        // Bulk-apply guard (2026-12-04): every upsert bumps the store
+        // version, and each rebuild dumps every chunk from the store
+        // into RAM (all_chunks) and builds a fresh index. During bulk
+        // Phase C apply that loop OOM-killed prod (6.8GB anon-rss at
+        // ~2.8k docs). LEGAL_RAG_BM25_REBUILD=0 serves the stale index
+        // and skips rebuilds; unset it after bulk apply for one
+        // rebuild against the final store version.
+        if std::env::var("LEGAL_RAG_BM25_REBUILD").map(|v| v == "0").unwrap_or(false) {
+            return;
+        }
         if self.bm25_rebuilding.swap(true, Ordering::SeqCst) {
             return;
         }
