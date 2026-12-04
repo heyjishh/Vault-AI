@@ -1335,6 +1335,15 @@ class ShardRunner:
         for row in texts + aux:  # aux ids are distinct; last wins on clash
             by_id[row["id"]] = row
         all_rows = list(by_id.values())
+        if not all_rows:
+            # texts.jsonl present but empty: the shard's texts have
+            # not landed yet (embed claimed ahead of chunk/OCR
+            # output). Fail the stage so it retries later instead
+            # of flipping embed to done with zero parts — 7 shards
+            # carried that false-done into apply (2026-12-05 audit:
+            # SC-00008 + 3 Acts + 3 Trib, all missing_embedding).
+            raise FatalEngineError(
+                "texts.jsonl has no rows; embed cannot complete")
         done = load_done_ids(self.store, "embeddings", "id")
         pending = [r for r in all_rows if r["id"] not in done]
         self.stats["records_total"] = len(all_rows)
@@ -1354,6 +1363,12 @@ class ShardRunner:
             rc = self._after_batch(batch_idx)
             if rc is not None:
                 return rc
+        covered = load_done_ids(self.store, "embeddings", "id")
+        missing = [r["id"] for r in all_rows if r["id"] not in covered]
+        if missing:
+            raise FatalEngineError(
+                f"embed incomplete: {len(missing)} of {len(all_rows)} "
+                f"texts have no embedding part")
         self.write_done()
         print(f"embed DONE: {self.stats} "
               f"(apply driver merges embeddings/part-*.jsonl)", flush=True)
