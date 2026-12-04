@@ -953,8 +953,8 @@ async fn restore_snapshots(
         .unwrap_or(false);
     if skip_chunk_snapshot && mem_store.is_none() {
         info!("chunk snapshot restore skipped (bulk-apply mode); external store is authoritative");
-    } else
-    match persist::load_json::<Vec<legal_rag_rag::ChunkRecord>>(data_dir, "chunks.json") {
+    } else {
+        match persist::load_json::<Vec<legal_rag_rag::ChunkRecord>>(data_dir, "chunks.json") {
         Ok(Some(chunks)) => {
             info!(chunks = chunks.len(), "restored chunk snapshot");
             if let Some(mem) = mem_store {
@@ -974,6 +974,7 @@ async fn restore_snapshots(
         }
         Ok(None) => {}
         Err(e) => tracing::warn!(error = %e, "chunk snapshot load failed"),
+        }
     }
     // Piece 75: no ingest is running yet in this process, so any
     // upload still marked processing was orphaned by the previous
