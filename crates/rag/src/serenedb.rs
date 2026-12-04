@@ -68,8 +68,12 @@ fn parse_vector_literal(value: &str) -> std::result::Result<Vec<f32>, String> {
 
 /// Maximum number of valid records whose delete + insert are grouped in
 /// one upsert batch. Keeping each delete with its insert bounds the blast
-/// radius of a mid-upsert database failure to one small batch.
-const MAX_UPSERT_BATCH: usize = 25;
+/// radius of a mid-upsert database failure to one batch; callers clean
+/// up the whole document on failure, so the batch only needs to bound
+/// statement size, not recovery scope. Raised 25 -> 500 (2026-12-04):
+/// at 25 a ~1,800-record Phase C document cost 144 SQL statements and
+/// ~5s of SereneDB index maintenance, capping SC apply at ~0.6 docs/s.
+const MAX_UPSERT_BATCH: usize = 500;
 
 /// A record rejected before any SQL is issued because its embedding
 /// cannot be stored in this store's `FLOAT[dims]` column.
