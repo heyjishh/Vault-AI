@@ -1070,6 +1070,12 @@ impl QueryService {
     /// Build the BM25 index ahead of the first query (server boot
     /// warm-up), so no user query pays the cold build.
     pub async fn warm_bm25(&self) {
+        // Bulk-apply mode: skip the boot warm build (it dumps every
+        // chunk into RAM); the first query pays the cold build, or
+        // the post-apply restart warms against the final store.
+        if std::env::var("LEGAL_RAG_BM25_REBUILD").map(|v| v == "0").unwrap_or(false) {
+            return;
+        }
         let _ = self.bm25_index().await;
     }
 

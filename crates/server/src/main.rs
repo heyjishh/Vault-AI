@@ -941,6 +941,19 @@ async fn restore_snapshots(
     rag: &Arc<RagAnything>,
 ) {
     use legal_rag_rag::persist;
+    // Bulk-apply mode (LEGAL_RAG_SKIP_CHUNK_SNAPSHOT=1): the external
+    // store (SereneDB) already holds the vectors durably and the S3
+    // shard artifacts are the apply source of truth, so skip loading
+    // the multi-GB chunks.json snapshot into RAM + re-upserting it.
+    // At ~2.8k docs that boot path alone OOM-killed prod (7.5GB
+    // anon-rss, 2026-12-04). The hollow report below still runs
+    // against the store. Unset the flag for the heal-path restore.
+    let skip_chunk_snapshot = std::env::var("LEGAL_RAG_SKIP_CHUNK_SNAPSHOT")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if skip_chunk_snapshot && mem_store.is_none() {
+        info!("chunk snapshot restore skipped (bulk-apply mode); external store is authoritative");
+    } else
     match persist::load_json::<Vec<legal_rag_rag::ChunkRecord>>(data_dir, "chunks.json") {
         Ok(Some(chunks)) => {
             info!(chunks = chunks.len(), "restored chunk snapshot");
