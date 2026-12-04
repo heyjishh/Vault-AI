@@ -147,7 +147,12 @@ fn create_index_sql(table: &str) -> String {
 
 /// Vector store backed by SereneDB.
 pub struct SereneDbVectorStore {
-    client: tokio_postgres::Client,
+    // Behind a lock so a dropped connection can be replaced: SereneDB
+    // closes sessions under load (checkpoint/compaction), and a bare
+    // tokio_postgres Client never recovers — every later query fails
+    // "connection closed" (SC apply 2026-12-04: 2,412 http_500s).
+    client: tokio::sync::RwLock<tokio_postgres::Client>,
+    url: String,
     table: String,
     dims: usize,
     version: std::sync::atomic::AtomicU64,
@@ -168,7 +173,8 @@ impl SereneDbVectorStore {
             }
         });
         let store = Self {
-            client,
+            client: tokio::sync::RwLock::new(client),
+            url: url.to_string(),
             table: table.to_string(),
             dims,
             version: std::sync::atomic::AtomicU64::new(0),
@@ -179,17 +185,91 @@ impl SereneDbVectorStore {
     }
 
     async fn ensure_schema(&self, dims: usize) -> Result<()> {
-        self.client
-            .batch_execute(&create_table_sql(&self.table, dims))
+        self.batch_execute(&create_table_sql(&self.table, dims))
             .await
             .map_err(|e| {
                 legal_rag_common::Error::Config(format!("serenedb create table failed: {e}"))
             })?;
         // IVF index is an optimization; exact search works without it.
-        if let Err(e) = self.client.batch_execute(&create_index_sql(&self.table)).await {
+        if let Err(e) = self.batch_execute(&create_index_sql(&self.table)).await {
             warn!(error = %e, "serenedb vector index creation failed; continuing without it");
         }
         Ok(())
+    }
+
+    /// Replace the client with a fresh connection (schema already
+    /// ensured; SereneDB keeps table + indexes server-side).
+    async fn reconnect(&self) -> std::result::Result<(), tokio_postgres::Error> {
+        let (client, connection) =
+            tokio_postgres::connect(&self.url, tokio_postgres::NoTls).await?;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                warn!(error = %e, "serenedb connection closed");
+            }
+        });
+        *self.client.write().await = client;
+        warn!("serenedb reconnected after connection loss");
+        Ok(())
+    }
+
+    /// Run one statement; on a closed-connection error, reconnect and
+    /// retry exactly once. Statements here are idempotent by design
+    /// (delete-then-insert batches, plain selects/deletes).
+    async fn batch_execute(
+        &self,
+        sql: &str,
+    ) -> std::result::Result<(), tokio_postgres::Error> {
+        let first = {
+            let client = self.client.read().await;
+            client.batch_execute(sql).await
+        };
+        match first {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_closed() => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.batch_execute(sql).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn query(
+        &self,
+        sql: &str,
+    ) -> std::result::Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> {
+        let first = {
+            let client = self.client.read().await;
+            client.query(sql, &[]).await
+        };
+        match first {
+            Ok(rows) => Ok(rows),
+            Err(e) if e.is_closed() => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.query(sql, &[]).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn execute(
+        &self,
+        sql: &str,
+    ) -> std::result::Result<u64, tokio_postgres::Error> {
+        let first = {
+            let client = self.client.read().await;
+            client.execute(sql, &[]).await
+        };
+        match first {
+            Ok(n) => Ok(n),
+            Err(e) if e.is_closed() => {
+                self.reconnect().await?;
+                let client = self.client.read().await;
+                client.execute(sql, &[]).await
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -234,8 +314,7 @@ impl VectorStore for SereneDbVectorStore {
         for batch in &plan.batches {
             let ids: Vec<String> =
                 batch.iter().map(|r| format!("'{}'", esc(&r.id))).collect();
-            self.client
-                .batch_execute(&format!(
+            self.batch_execute(&format!(
                     "DELETE FROM {} WHERE chunk_id IN ({})",
                     self.table,
                     ids.join(",")
@@ -267,7 +346,7 @@ impl VectorStore for SereneDbVectorStore {
                 self.table,
                 rows.join(",")
             );
-            self.client.batch_execute(&sql).await.map_err(|e| {
+            self.batch_execute(&sql).await.map_err(|e| {
                 legal_rag_common::Error::BadRequest(format!("serenedb insert failed: {e}"))
             })?;
         }
@@ -292,7 +371,7 @@ impl VectorStore for SereneDbVectorStore {
             self.table,
             top_k.max(1),
         );
-        let rows = self.client.query(&sql, &[]).await.map_err(|e| {
+        let rows = self.query(&sql).await.map_err(|e| {
             legal_rag_common::Error::BadRequest(format!("serenedb search failed: {e}"))
         })?;
         let mut out = Vec::with_capacity(rows.len());
@@ -343,7 +422,7 @@ impl VectorStore for SereneDbVectorStore {
             self.table,
             list.join(",")
         );
-        let rows = self.client.query(&sql, &[]).await.map_err(|e| {
+        let rows = self.query(&sql).await.map_err(|e| {
             legal_rag_common::Error::BadRequest(format!("serenedb get_by_ids failed: {e}"))
         })?;
         let mut out = Vec::with_capacity(rows.len());
@@ -373,18 +452,17 @@ impl VectorStore for SereneDbVectorStore {
 
     async fn len(&self) -> usize {
         let sql = format!("SELECT COUNT(*) AS n FROM {}", self.table);
-        self.client
-            .query_one(&sql, &[])
+        self.query(&sql)
             .await
             .ok()
-            .and_then(|row| row.try_get::<_, i64>("n").ok())
+            .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, i64>("n").ok()))
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
     }
 
     async fn remove_doc(&self, doc_id: &str) -> Result<usize> {
         let sql = format!("DELETE FROM {} WHERE doc_id = '{}'", self.table, esc(doc_id));
-        let n = self.client.execute(&sql, &[]).await.map_err(|e| {
+        let n = self.execute(&sql).await.map_err(|e| {
             legal_rag_common::Error::BadRequest(format!("serenedb delete failed: {e}"))
         })?;
         if n > 0 {
@@ -401,7 +479,7 @@ impl VectorStore for SereneDbVectorStore {
             self.table,
             esc(doc_id)
         );
-        let rows = self.client.query(&sql, &[]).await.map_err(|e| {
+        let rows = self.query(&sql).await.map_err(|e| {
             legal_rag_common::Error::BadRequest(format!("serenedb chunks_of_doc failed: {e}"))
         })?;
         let mut out = Vec::with_capacity(rows.len());
@@ -431,7 +509,7 @@ impl VectorStore for SereneDbVectorStore {
 
     async fn chunk_ids(&self) -> Result<Vec<String>> {
         let sql = format!("SELECT chunk_id FROM {}", self.table);
-        let rows = self.client.query(&sql, &[]).await.map_err(|e| {
+        let rows = self.query(&sql).await.map_err(|e| {
             legal_rag_common::Error::BadRequest(format!("serenedb chunk_ids failed: {e}"))
         })?;
         let mut out = Vec::with_capacity(rows.len());
@@ -453,7 +531,7 @@ impl VectorStore for SereneDbVectorStore {
              FROM {} ORDER BY doc_id ASC, ordinal ASC",
             self.table
         );
-        let rows = self.client.query(&sql, &[]).await.map_err(|e| {
+        let rows = self.query(&sql).await.map_err(|e| {
             legal_rag_common::Error::BadRequest(format!("serenedb all_chunks failed: {e}"))
         })?;
         let mut out = Vec::with_capacity(rows.len());
