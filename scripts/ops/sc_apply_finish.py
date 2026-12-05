@@ -247,25 +247,51 @@ def main():
     except Exception:
         pass  # single-box "all" run: no handoff state
 
-    print("== reconcile SC shards")
+    def wait_health(label, timeout_s=600):
+        # Prod can restart mid-apply (watchdog/blue-green); the
+        # proof phases must not run against a dead listener and
+        # ledger 502s as retrieval failures (2026-12-05).
+        t0 = time.time()
+        while time.time() - t0 < timeout_s:
+            h = health()
+            if h.get("status") == "ok":
+                print(f"health ok before {label}: {h}")
+                return True
+            time.sleep(10)
+        print(f"health NOT ok before {label} after {timeout_s}s: {health()}")
+        return False
+
+    print("== reconcile SC shards (chunk-first)")
     body = s3.get_object(Bucket=BUCKET, Key=f"{PREFIX}/executor/phasec-bin")["Body"].read()
     Path(PHASEC).write_bytes(body)
     subprocess.run(["chmod", "+x", PHASEC], check=True)
     for sid in sorted(manifests):
         cmd = [PHASEC, "reconcile", "--shard", sid, "--s3",
                "--store-bucket", BUCKET, "--region", "ap-south-1",
-               "--family", "SC"]
+               "--family", "SC", "--chunk-first"]
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-        tail = out.stdout.strip().splitlines()[-1] if out.stdout.strip() else ""
-        print(f"{sid} reconcile rc={out.returncode}: {tail[:300]}")
+        summary = ""
+        if out.returncode == 0:
+            try:
+                r = json.loads(out.stdout)
+                summary = (f"docs={r.get('documents')} stored={r.get('docs_stored')} "
+                           f"skipped={r.get('docs_skipped')} failed={r.get('docs_failed')} "
+                           f"ocr_pending={r.get('docs_ocr_pending')} "
+                           f"no_chunk_terminal={r.get('docs_no_chunk_set_terminal')} "
+                           f"unaccounted={r.get('docs_unaccounted')}")
+            except Exception:
+                summary = out.stdout.strip().splitlines()[-1][:300]
+        print(f"{sid} cf-reconcile rc={out.returncode}: {summary}")
         if out.returncode != 0:
-            print(out.stdout[-1500:], out.stderr[-1000:])
+            print(out.stdout[-1500:], out.stderr[-1500:])
 
+    wait_health("citator backfills")
     print("== citator backfills")
     for path in ("/api/v1/admin/citator/backfill", "/api/v1/admin/citator/v2/backfill"):
         code, resp, dt = http("POST", path, token, body={}, timeout=3600)
         print(f"{path}: {code} in {dt:.1f}s {str(resp)[:300]}")
 
+    wait_health("retrieval proof")
     print("== retrieval proof")
     queries = [
         "What did the Supreme Court hold on the basic structure doctrine?",
@@ -273,6 +299,7 @@ def main():
         "When can a High Court exercise writ jurisdiction under Article 226?",
     ]
     lat = []
+    cited_doc_ids = []
     for q in queries:
         code, resp, dt = http("POST", "/api/v1/knowledge/query", token,
                               body={"query": q}, timeout=300)
@@ -281,19 +308,68 @@ def main():
         print(f"Q: {q[:60]} -> {code} {dt:.1f}s citations={len(cites)}")
         if cites:
             print(f"   first citation: {str(cites[0])[:250]}")
+            for c in cites:
+                if isinstance(c, dict) and c.get("doc_id"):
+                    cited_doc_ids.append(c["doc_id"])
     if lat:
         lat_sorted = sorted(lat)
         print(f"latency s: min={lat_sorted[0]:.1f} median={lat_sorted[len(lat)//2]:.1f} max={lat_sorted[-1]:.1f}")
+
+    # Retained-original check: a corpus citation must resolve to
+    # its S3 source object at the recorded byte size.
+    print("== citation retained-original check")
+    if cited_doc_ids:
+        target = cited_doc_ids[0]
+        row = None
+        for sid in sorted(manifests):
+            body = s3.get_object(
+                Bucket=BUCKET,
+                Key=f"{PREFIX}/SC/{sid}/documents.jsonl")["Body"]
+            for line in body.iter_lines(chunk_size=1024 * 1024):
+                if target.encode() in line:
+                    cand = json.loads(line)
+                    if cand.get("doc_id") == target:
+                        row = cand
+                        break
+            if row:
+                break
+        if row is None:
+            print(f"   {target}: no SC documents.jsonl row (non-SC citation?)")
+        else:
+            head = s3.head_object(Bucket=row["bucket"], Key=row["s3_key"])
+            ok = head["ContentLength"] == row["file_size_bytes"]
+            print(f"   {target}: s3://{row['bucket']}/{row['s3_key']} "
+                  f"size={head['ContentLength']} recorded={row['file_size_bytes']} "
+                  f"retained={'YES' if ok else 'SIZE MISMATCH'}")
+    else:
+        print("   no citations to check")
 
     print("== vault exclusion")
     code, vault_after, _ = http("GET", "/api/v1/vault/documents", token)
     docs_after = vault_after.get("documents", vault_after) if isinstance(vault_after, dict) else vault_after
     n_after = len(docs_after) if isinstance(docs_after, list) else -1
-    corpus_like = []
-    if isinstance(docs_after, list):
-        corpus_like = [d.get("id") for d in docs_after
-                       if isinstance(d, dict) and re.fullmatch(r"doc-[0-9a-f]{12}", str(d.get("id", "")))]
-    print(f"vault documents after: {n_after} (before {n_before}); corpus-pattern ids in vault: {len(corpus_like)}")
+    # Real intersection: vault ids vs the SC corpus applied set.
+    # (The old doc-[0-9a-f]{12} pattern also matches user uploads,
+    # so it could never prove exclusion.)
+    corpus_ids = set()
+    for sid in sorted(manifests):
+        for ledger in ("applied_chunk_first.jsonl", "applied_docs.jsonl"):
+            try:
+                raw = s3.get_object(
+                    Bucket=BUCKET, Key=f"{PREFIX}/SC/{sid}/{ledger}")["Body"].read().decode()
+            except Exception:
+                continue
+            for line in raw.splitlines():
+                try:
+                    corpus_ids.add(json.loads(line)["doc_id"])
+                except Exception:
+                    continue
+    vault_ids = [d.get("id") for d in docs_after
+                 if isinstance(d, dict)] if isinstance(docs_after, list) else []
+    leaked = [v for v in vault_ids if v in corpus_ids]
+    print(f"vault documents after: {n_after} (before {n_before}); "
+          f"SC corpus applied ids={len(corpus_ids)}; "
+          f"corpus ids in vault: {len(leaked)} {leaked[:5]}")
 
     print("health after:", health())
     print("SC_APPLY_FINISH_DONE")

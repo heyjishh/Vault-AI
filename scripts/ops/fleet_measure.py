@@ -30,6 +30,23 @@ def get_text(key):
         return None
 
 
+def head_size(key):
+    try:
+        return s3.head_object(Bucket=BUCKET, Key=key)["ContentLength"]
+    except Exception:
+        return None
+
+
+def stream_lines(key):
+    """Yield raw lines of an S3 object without loading it whole."""
+    try:
+        body = s3.get_object(Bucket=BUCKET, Key=key)["Body"]
+    except Exception:
+        return
+    for line in body.iter_lines(chunk_size=1024 * 1024):
+        yield line
+
+
 def list_keys(prefix):
     keys, token = [], None
     while True:
@@ -120,8 +137,11 @@ def main():
             if hb_raw:
                 try:
                     h = json.loads(hb_raw)
+                    hb_age = int(now - float(h.get("ts", now)))
                     state = (f"state={h.get('state')} shard={h.get('shard')} "
-                             f"mode={h.get('mode')} session={h.get('session_id')}")
+                             f"mode={h.get('mode')} itype={h.get('itype')} "
+                             f"az={h.get('az')} hb_age={hb_age}s "
+                             f"util_age={d['age_s']}s samples={d['samples']}")
                 except Exception:
                     state = hb_raw[:160]
             print(f"   {inst} [{d['mode']}] {state}")
@@ -131,13 +151,26 @@ def main():
                 print(f"      setup.log tail: {tail[:300]}")
             runner = get_text(f"{PREFIX}/fleet-workers/{inst}.runner.log")
             if runner:
-                tail = " | ".join(runner.strip().splitlines()[-4:])
-                print(f"      runner.log tail: {tail[:400]}")
+                tail = " | ".join(runner.strip().splitlines()[-10:])
+                print(f"      runner.log tail: {tail[:900]}")
             else:
                 print("      runner.log: <none>")
             exit_raw = get_text(f"{PREFIX}/fleet-workers/{inst}.exit.json")
             if exit_raw:
                 print(f"      exit.json: {exit_raw[:300]}")
+            shard = d.get("shard")
+            if shard:
+                for fname in ("progress.json", "heartbeat.json"):
+                    raw = get_text(f"{PREFIX}/{shard}/{fname}")
+                    if raw:
+                        print(f"      shard {fname}: {raw[:320]}")
+                if d["mode"] == "embed":
+                    ts = head_size(f"{PREFIX}/{shard}/texts.jsonl")
+                    aux = head_size(f"{PREFIX}/{shard}/aux_texts.jsonl")
+                    parts = list_keys(f"{PREFIX}/{shard}/embeddings/")
+                    print(f"      shard inputs: texts.jsonl="
+                          f"{(ts or 0) / 1e6:.0f}MB aux="
+                          f"{(aux or 0) / 1e6:.0f}MB embed_parts={len(parts)}")
 
     # ---- spend ledger ----
     ledger = get_text(f"{PREFIX}/spend_ledger.jsonl") or ""
@@ -181,23 +214,104 @@ def main():
                       for k, v in sorted(stages.items()))
         print(f"   {m.get('shard_id')}: {st} counts={counts}")
 
-    # Failed-ledger reasons for SC-00007 (216 docs failed twice).
+    # Failed-ledger reasons for SC-00007 (216 docs failed twice),
+    # plus a per-doc payload diagnostic mirroring the server's
+    # plan_prepared validation (the bare http_400 hid which rule
+    # rejected them; post_payload now records the message too).
     failed_raw = get_text(f"{PREFIX}/SC/SC-00007/failed_chunk_first.jsonl")
     if failed_raw:
         from collections import Counter
         reasons = Counter()
-        examples = []
+        failed_ids = []
         for line in failed_raw.splitlines():
             try:
                 row = json.loads(line)
             except Exception:
                 continue
-            reasons[str(row.get("reason", ""))[:60]] += 1
-            if len(examples) < 3:
-                examples.append(row)
+            reasons[str(row.get("reason", ""))[:80]] += 1
+            if row.get("doc_id") and row["doc_id"] not in failed_ids:
+                failed_ids.append(row["doc_id"])
         print(f"\n-- SC-00007 failed ledger: {dict(reasons)}")
-        for ex in examples:
-            print(f"   {str(ex)[:220]}")
+        sample = failed_ids[:3]
+        if sample:
+            wanted = {d.encode(): d for d in sample}
+            doc_rows = {}
+            for line in stream_lines(f"{PREFIX}/SC/SC-00007/documents.jsonl"):
+                for needle, doc_id in wanted.items():
+                    if needle in line and doc_id not in doc_rows:
+                        try:
+                            doc_rows[doc_id] = json.loads(line)
+                        except Exception:
+                            pass
+            chunk_sets = {}
+            for line in stream_lines(f"{PREFIX}/SC/SC-00007/chunks.jsonl"):
+                for needle, doc_id in wanted.items():
+                    if needle in line and doc_id not in chunk_sets:
+                        try:
+                            cs = json.loads(line)
+                        except Exception:
+                            continue
+                        if cs.get("doc_id") == doc_id:
+                            chunk_sets[doc_id] = cs
+                if len(chunk_sets) == len(sample):
+                    break
+            want_emb = {}
+            for doc_id in sample:
+                dr = doc_rows.get(doc_id, {})
+                cs = chunk_sets.get(doc_id)
+                print(f"   {doc_id}: doc chunk_count={dr.get('chunk_count')} "
+                      f"children={dr.get('children_count')} "
+                      f"ocr_status={dr.get('ocr_status')} "
+                      f"text_source={dr.get('text_source')} "
+                      f"parse_error={str(dr.get('parse_error'))[:80]}")
+                if cs is None:
+                    print("      NO chunk set in chunks.jsonl")
+                    continue
+                parents = cs.get("chunks") or []
+                children = cs.get("children") or []
+                pids = [p.get("chunk_id") for p in parents]
+                ords = [p.get("ordinal") for p in parents]
+                empty = sum(1 for p in parents + children
+                            if not str(p.get("text", "")).strip())
+                dup_ids = len(pids) + len(children) - len(
+                    set(pids) | {c.get("chunk_id") for c in children})
+                dup_ords = len(ords) - len(set(ords))
+                orphans = sum(1 for c in children
+                              if c.get("parent_id") not in set(pids))
+                print(f"      chunk_set: ocr_needed={cs.get('ocr_needed')} "
+                      f"title={str(cs.get('title'))[:60]!r} "
+                      f"source_uri={str(cs.get('source_uri'))[:60]} "
+                      f"parents={len(parents)} children={len(children)} "
+                      f"empty_text={empty} dup_ids={dup_ids} "
+                      f"dup_ordinals={dup_ords} orphan_children={orphans}")
+                for cid in pids + [c.get("chunk_id") for c in children]:
+                    if cid:
+                        want_emb[cid.encode()] = cid
+            if want_emb:
+                found = {}
+                for key in sorted(list_keys(f"{PREFIX}/SC/SC-00007/embeddings/")):
+                    if len(found) == len(want_emb):
+                        break
+                    for line in stream_lines(key):
+                        for needle, cid in want_emb.items():
+                            if cid not in found and needle in line:
+                                try:
+                                    row = json.loads(line)
+                                except Exception:
+                                    continue
+                                if row.get("id") == cid:
+                                    emb = row.get("embedding") or []
+                                    finite = all(
+                                        isinstance(v, (int, float)) and
+                                        v == v and abs(v) != float("inf")
+                                        for v in emb)
+                                    found[cid] = (len(emb), finite)
+                missing = [c for c in want_emb.values() if c not in found]
+                bad = {c: v for c, v in found.items()
+                       if v[0] != 1024 or not v[1]}
+                print(f"      embeddings: wanted={len(want_emb)} "
+                      f"found={len(found)} missing={len(missing)} "
+                      f"bad_dim_or_nonfinite={bad}")
 
     # ---- prod / backend ----
     print("\n-- backend:")
@@ -210,6 +324,14 @@ def main():
     print("serenedb-unit:", sh("systemctl show serenedb -p MemoryMax -p MemoryCurrent --value 2>/dev/null | tr '\\n' ' '"))
     print("sidecars:", sh("ps -o pid,rss,args -C python3 2>/dev/null | grep -E 'embed|rerank' | head -4; pgrep -af 'embed|rerank' | head -4"))
     print("oom:", sh("dmesg 2>/dev/null | grep -iE 'oom|killed process' | tail -5") or "<none/unreadable>")
+    print("ports:", sh("ss -ltnp 2>/dev/null | grep -E ':3000|:3002' | head -6"))
+    print("health3000:", sh("curl -s -m 10 http://127.0.0.1:3000/health"))
+    print("health3002:", sh("curl -s -m 10 http://127.0.0.1:3002/health"))
+    print("watchdog-timer:", sh("systemctl is-active jv-watchdog.timer 2>/dev/null"))
+    print("watchdog log tail:", sh("tail -12 /home/hatch/jv-watchdog.log 2>/dev/null"))
+    print("server.log tail:", sh("tail -12 /home/hatch/workspace/legal-rag/server.log 2>/dev/null"))
+    print("serenedb journal tail:", sh("journalctl -u serenedb -n 12 --no-pager 2>/dev/null | tail -12"))
+    print("repair/apply procs:", sh("pgrep -af 'phasec_stranded_repair|phasec apply|sc_apply_finish' | head -6") or "<none>")
     print("git:", sh("cd /home/hatch/workspace/legal-rag && git rev-parse --short HEAD"))
     for name in ("fleet-supervisor", "embed-supervisor"):
         print(f"{name} tail:", sh(f"tail -6 /home/hatch/{name}-20261203.log 2>/dev/null"))

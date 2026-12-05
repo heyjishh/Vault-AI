@@ -115,7 +115,9 @@ if [ -n "$BG_STATE" ]; then
     "systemctl reload nginx" \
     "sleep 2" \
     "ok=0; for i in \$(seq 1 15); do if curl -fs -m 10 --resolve jurisvault.ai:443:127.0.0.1 https://jurisvault.ai/api/v1/health >/dev/null; then ok=1; break; fi; sleep 2; done; [ \"\$ok\" = 1 ] || { cp \"\$CONF.jv-bak-$GITHUB_SHA\" \"\$CONF\"; nginx -t && systemctl reload nginx; echo 'public health failed after flip (30s of retries); rolled back'; exit 1; }" \
-    "echo \"flipped \$CONF :$BG_OLD_PORT -> :$BG_NEW_PORT; public health OK\""
+    "echo \"flipped \$CONF :$BG_OLD_PORT -> :$BG_NEW_PORT; public health OK\"" \
+    "mv \"\$CONF.jv-bak-$GITHUB_SHA\" /etc/nginx/jv-backups/ && nginx -t && systemctl reload nginx" \
+    "ls /etc/nginx/sites-enabled/*.jv-bak* >/dev/null 2>&1 && { echo 'backup still in sites-enabled after flip'; exit 1; } || echo 'sites-enabled clean of backups'"
 
   # Public path verified on the new prod: stop the old one and prove a
   # single listener remains on the new port. Runs as the SSM root user
