@@ -28,7 +28,7 @@ jobs:
       - name: Probe via SSM
         run: |
           set -euo pipefail
-          cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && python3 -u scripts/ops/sc00007_probe.py'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["600"]}))')"
+          cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && python3 -m venv --system-site-packages /tmp/jv-probe-venv && /tmp/jv-probe-venv/bin/pip install -q --disable-pip-version-check PyMuPDF && /tmp/jv-probe-venv/bin/python -u scripts/ops/sc00007_probe.py'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["900"]}))')"
           cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv sc00007 probe" --query "Command.CommandId" --output text)"
           echo "→ SSM $cmd_id"
           for i in $(seq 1 90); do
@@ -40,3 +40,7 @@ jobs:
           aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
           echo "--- stderr ---"
           aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
+          if [ "$status" != "Success" ]; then
+            echo "probe SSM command did not succeed: $status" >&2
+            exit 1
+          fi
