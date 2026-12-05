@@ -201,8 +201,10 @@ def repair_shard(s3, rep):
             out.write(json.dumps(row) + "\n")
     s3.upload_file(path, BUCKET, prefix + "ocr_queue.jsonl")
     os.unlink(path)
-    # 3. Manifest (ETag-guarded, one retry).
-    for _ in range(2):
+    # 3. Manifest (ETag-guarded; supervisors write manifests
+    # concurrently, so retry with backoff, re-reading each time).
+    import time as _time
+    for attempt in range(8):
         manifest, etag = get_json(s3, prefix + "manifest.json")
         counts = manifest.setdefault("counts", {})
         counts["docs_ocr"] = len(queue_rows)
@@ -224,9 +226,10 @@ def repair_shard(s3, rep):
                           IfMatch=etag)
             break
         except Exception:
+            _time.sleep(min(0.5 * (2 ** attempt), 8.0))
             continue
     else:
-        raise RuntimeError(f"{fam}/{sid}: manifest write lost race twice")
+        raise RuntimeError(f"{fam}/{sid}: manifest write lost race 8 times")
     # 4. Stale completion marker.
     if exists(s3, prefix + "DONE.json"):
         s3.delete_object(Bucket=BUCKET, Key=prefix + "DONE.json")
@@ -266,9 +269,16 @@ def main():
               f"{len(r['stranded'])} empty_rows={r['empty_rows']} "
               f"queue={r['queue_len']}")
     results = []
+    failures = []
     if args.apply:
         for r in actionable:
-            res = repair_shard(s3, r)
+            try:
+                res = repair_shard(s3, r)
+            except Exception as exc:
+                failures.append({"shard": f"{r['family']}/{r['shard']}",
+                                 "error": str(exc)[:300]})
+                print(f"FAILED {r['family']}/{r['shard']}: {exc}")
+                continue
             results.append(res)
             print(f"repaired {res['shard']}: stranded="
                   f"{res['stranded']} empty_stripped="
@@ -283,10 +293,14 @@ def main():
         "total_stranded": total_stranded,
         "total_empty_rows": total_empty,
         "applied": results,
+        "failures": failures,
     }
     with open(args.report, "w") as f:
         json.dump(report, f, indent=2)
     print(f"report: {args.report}")
+    if failures:
+        print(f"APPLY INCOMPLETE: {len(failures)} shard(s) failed; re-run")
+        return 1
     if args.verify and actionable:
         print("VERIFY FAILED: unrepaired shards remain")
         return 1
