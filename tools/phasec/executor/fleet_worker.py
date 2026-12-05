@@ -307,6 +307,25 @@ class FleetWorker:
         except Exception as exc:
             print(f"[worker] heartbeat failed: {exc}", flush=True)
 
+    def _upload_runner_log(self):
+        """Upload the runner log tail to S3 (best-effort)."""
+        path = getattr(self, "_runner_log_path", None)
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 16384))
+                tail = f.read().decode(errors="replace")
+            self.fs3.s3.put_object(
+                Bucket=self.fs3.bucket,
+                Key=f"{PHASEC_PREFIX}/fleet-workers/"
+                    f"{self.instance_id}.runner.log",
+                Body=tail.encode())
+        except Exception:
+            pass
+
     # -- guard gates -----------------------------------------------------------
 
     def mode_halted(self, mode):
@@ -456,17 +475,27 @@ class FleetWorker:
             def _beat():
                 while not stop_beat.wait(120):
                     self.heartbeat("running", shard=label, mode=mode)
+                    self._upload_runner_log()
 
             beat_thread = threading.Thread(target=_beat, daemon=True)
             beat_thread.start()
+            # Runner output to a file (uploaded periodically by
+            # the beat thread): a runner stuck before its first
+            # print was invisible from S3 (embed fleet at 0% GPU
+            # with no diagnosable trace, 2026-12-05).
+            self._runner_log_path = "/tmp/jv-runner.log"
             try:
-                proc = subprocess.run(cmd, timeout=6 * 3600)
+                with open(self._runner_log_path, "w") as log_f:
+                    proc = subprocess.run(cmd, timeout=6 * 3600,
+                                          stdout=log_f,
+                                          stderr=subprocess.STDOUT)
                 rc = proc.returncode
             except subprocess.TimeoutExpired:
                 print(f"[worker] runner timeout on {label}", flush=True)
                 rc = 124
             finally:
                 stop_beat.set()
+                self._upload_runner_log()
         records_done, done_payload = self._shard_records_done(
             family, shard_id)
         manifest, etag = self.fs3.get_json(
