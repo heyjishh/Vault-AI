@@ -2099,7 +2099,9 @@ class FleetSupervisor:
         proc = subprocess.run(
             [str(binary), "build-records", "--shard", sid, "--s3",
              "--store-bucket", self.cfg.bucket,
-             "--region", self.cfg.region, "--family", fam,
+             # The store bucket lives in ap-south-1 regardless of
+             # the supervisor's launch region.
+             "--region", "ap-south-1", "--family", fam,
              "--ocr-texts", str(ocr_local)],
             capture_output=True, text=True, timeout=3600)
         if proc.returncode != 0:
