@@ -153,7 +153,7 @@ def scan_shard(s3, fam, sid, prefix):
     counts = manifest.get("counts", {})
     rep["manifest_diverged"] = bool(
         rep["queue_len"] > 0
-        and (stage_state(manifest, "ocr") == "done"
+        and (stage_state(manifest, "ocr") in ("done", "failed")
              or (counts.get("docs_ocr") or 0) != rep["queue_len"]))
     return rep
 
