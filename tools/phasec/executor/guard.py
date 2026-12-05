@@ -86,9 +86,18 @@ PRICE_CEILINGS = {  # $/h, launch only at/below
 # line was set against chunk-count volume and would have halted
 # embed on 2026-12-04. $1,200 carries embed ~56% of the way;
 # the line will need one more raise before embed completes.
+# CONDITIONAL RAISES (JISHAN pre-approved 2026-12-04 17:50 IST,
+# executed 2026-12-05 16:50Z): OCR $1,400 -> $2,200 and embed
+# $1,200 -> $2,450. At 16:47Z OCR spend was $1,143.58 (halt
+# $1,260, headroom $116) burning ~$51/h at full fleet — halt
+# projected ~19:05Z, ~8.5h before the Sunday 09:00 IST check.
+# Sizing line = projection / 0.9: OCR projection ~$1,915 ->
+# $2,128 (rounded $2,200); embed projection ~$2,190 -> $2,433
+# (rounded $2,450), embed halt projected within 24h at
+# full-duty burn. Both raises ride one relaunch.
 MODE_LINE_CAPS = {
-    "ocr": 1400.0,
-    "embed": 1200.0,
+    "ocr": 2200.0,
+    "embed": 2450.0,
 }
 MODE_LINE_HARD_STOP = 1.10
 
