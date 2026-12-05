@@ -27,7 +27,7 @@ jobs:
       - name: Apply via SSM
         run: |
           set -euo pipefail
-          cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && python3 scripts/ops/sc_apply_finish.py'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["14400"]}))')"
+          cmd_json="$(printf '%s\n' "chown hatch:hatch /home/hatch/.jv-verify-creds.json 2>/dev/null; chmod 600 /home/hatch/.jv-verify-creds.json 2>/dev/null; su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && python3 scripts/ops/sc_apply_finish.py'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["14400"]}))')"
           cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv sc apply finish $GITHUB_SHA" --query "Command.CommandId" --output text)"
           echo "→ SSM $cmd_id"
           status="" waited=0

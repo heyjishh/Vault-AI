@@ -85,7 +85,11 @@ def main():
                  "/home/hatch/jv-pilot/.jv-pilot-creds.json"):
         if not path or not Path(path).exists():
             continue
-        creds = json.loads(Path(path).read_text())
+        try:
+            creds = json.loads(Path(path).read_text())
+        except Exception as exc:
+            print(f"creds {path} unreadable: {exc}")
+            continue
         code, tok, _ = http("POST", "/api/v1/auth/login",
                             body={"email": creds["email"],
                                   "password": creds["password"]})
