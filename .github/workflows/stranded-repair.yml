@@ -18,6 +18,10 @@ on:
         description: "Existing SSM command id to poll (empty = start a new repair)"
         required: false
         default: ""
+      kill_stale:
+        description: "Kill stale non-(-u) repair processes left by SSM timeouts, then exit"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -37,7 +41,26 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+      - name: Kill stale repair processes
+        if: inputs.kill_stale != ''
+        run: |
+          set -euo pipefail
+          # SSM executionTimeout does not kill the su/bash child
+          # tree: run ff88e908 timed out at 4h but its repair
+          # process (non -u form) kept running and racing the
+          # replacement repair's manifest writes. Kill only the
+          # non -u form; the live repair runs as `python3 -u`.
+          cmd_json="$(printf '%s\n' "pkill -f 'python3 scripts/ops/phasec_stranded_repair.py' || true; sleep 2; pgrep -af phasec_stranded_repair || echo 'no repair procs'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["120"]}))')"
+          cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv kill stale repair" --query "Command.CommandId" --output text)"
+          echo "→ SSM $cmd_id (kill stale)"
+          for i in $(seq 1 30); do
+            status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
+            case "$status" in Success|Failed|Cancelled|TimedOut) break ;; esac
+            sleep 5
+          done
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
       - name: Repair via SSM
+        if: inputs.kill_stale == ''
         env:
           INPUT_CMD_ID: ${{ inputs.cmd_id }}
         run: |
