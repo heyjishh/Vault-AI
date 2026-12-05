@@ -645,6 +645,12 @@ class STEncoder:
         # fleet at 0% GPU "loading" on 2026-12-05). setup.sh
         # syncs the pinned snapshot to JV_EMBED_MODEL_DIR.
         import os
+        import faulthandler
+        import time as _time
+        # A load stuck >10 min dumps its stack to the runner log
+        # (embed fleet hung in model load on T4s, 2026-12-05).
+        faulthandler.dump_traceback_later(600, repeat=True)
+        _t0 = _time.time()
         local_dir = os.environ.get("JV_EMBED_MODEL_DIR", "")
         if local_dir and os.path.isdir(local_dir):
             print(f"loading from local weights {local_dir}", flush=True)
@@ -655,6 +661,9 @@ class STEncoder:
             self.model = SentenceTransformer(
                 model_name, revision=revision,
                 model_kwargs={"torch_dtype": "float16"})
+        print(f"embedding model loaded in {_time.time() - _t0:.1f}s",
+              flush=True)
+        faulthandler.cancel_dump_traceback_later()
         self.model.max_seq_length = self.max_length
         self.dim = self.model.get_sentence_embedding_dimension()
         if self.dim != EMBED_DIM:
