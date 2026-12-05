@@ -361,6 +361,16 @@ def main():
     print("serenedb journal tail:", sh("journalctl -u serenedb -n 12 --no-pager 2>/dev/null | tail -12"))
     print("repair/apply procs:", sh("pgrep -af 'phasec_stranded_repair|phasec apply|sc_apply_finish' | head -6") or "<none>")
     print("supervisor SC-00007 lines:", sh("grep -h 'SC-00007' /home/hatch/fleet-supervisor-20261203.log /home/hatch/embed-supervisor-20261203.log 2>/dev/null | tail -12"))
+    print("SC-00007 second-pass count:", sh("grep -c 'OCR second pass SC/SC-00007' /home/hatch/fleet-supervisor-20261203.log 2>/dev/null"))
+    print("SC-00007 manifest write probe:", sh("cd /home/hatch/workspace/legal-rag && python3 -c \""
+        "import boto3,time;"
+        "s3=boto3.client('s3',region_name='ap-south-1');"
+        "k='_bootstrap/jv-phasec/SC/SC-00007/manifest.json';"
+        "h1=s3.head_object(Bucket='indian-tribunal-judgments-lex-149',Key=k);"
+        "time.sleep(10);"
+        "h2=s3.head_object(Bucket='indian-tribunal-judgments-lex-149',Key=k);"
+        "print('etag1',h1['ETag'],'mod1',h1['LastModified']);"
+        "print('etag2',h2['ETag'],'mod2',h2['LastModified'])\" 2>&1 | tail -3"))
     print("git:", sh("cd /home/hatch/workspace/legal-rag && git rev-parse --short HEAD"))
     for name in ("fleet-supervisor", "embed-supervisor"):
         print(f"{name} tail:", sh(f"tail -6 /home/hatch/{name}-20261203.log 2>/dev/null"))
