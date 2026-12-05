@@ -59,7 +59,7 @@ def list_keys(prefix):
 
 def main():
     repair_apply = "--repair-apply" in sys.argv
-    sh("su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main'",
+    sh("su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main'",
        check=True)
     print("HEAD:", sh("su hatch -c 'cd /home/hatch/workspace/legal-rag && git rev-parse --short HEAD'",
                       capture_output=True).stdout.strip())
@@ -79,6 +79,23 @@ def main():
                   Body=binary.read_bytes())
     print("staged phasec-bin")
     sh("rm -f /tmp/phasec")
+
+    print("== stage bge-m3 weights (S3, pinned revision)")
+    weights_key = f"{PREFIX}/models/bge-m3-5617a9f/config.json"
+    try:
+        s3.head_object(Bucket=BUCKET, Key=weights_key)
+        print("weights already staged")
+    except Exception:
+        snap = Path("/home/hatch/.cache/huggingface/hub/"
+                    "models--BAAI--bge-m3/snapshots/"
+                    "5617a9f61b028005a4858fdac845db406aefb181")
+        if not (snap / "config.json").exists():
+            print(f"WARNING: backend snapshot missing at {snap}; "
+                  "workers fall back to HF download")
+        else:
+            sh(f"aws s3 sync {snap}/ s3://{BUCKET}/{PREFIX}/models/"
+               "bge-m3-5617a9f/ --only-show-errors", check=True)
+            print("weights staged from backend HF cache")
 
     print("== restart supervisors")
     units = sh("systemctl list-units --no-legend | grep -iE 'fleet-supervisor|embed-supervisor' | awk '{print $1}'",

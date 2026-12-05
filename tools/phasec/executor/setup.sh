@@ -154,11 +154,19 @@ if [ "$MODE" = "extract" ]; then
   test -f "$MODEL_DIR/config.json"
   hb
 elif [ "$MODE" = "embed" ] || [ "$MODE" = "fleet" ]; then
-  # Embed mode / fleet co-pack: pre-warm the bge-m3 cache so the
-  # runner starts fast when an embed shard is claimed. Pinned
-  # revision (chunk/embed-first contract): the cache must hold
-  # exactly the revision STEncoder loads, never a drifting main.
-  python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('$EMBED_MODEL', revision='5617a9f61b028005a4858fdac845db406aefb181', model_kwargs={'torch_dtype': 'float16'})"
+  # Embed mode / fleet co-pack: stage the pinned bge-m3 weights
+  # from S3 (fast, no HF hub stalls under fleet concurrency —
+  # hub metadata checks on load hung the embed fleet at 0% GPU
+  # on 2026-12-05). STEncoder loads JV_EMBED_MODEL_DIR with
+  # local_files_only. Fall back to the HF pre-warm if the S3
+  # staging is absent.
+  EMBED_DIR="/opt/phasec/models/bge-m3"
+  if [ -n "${BUCKET:-}" ] && aws s3 sync "s3://$BUCKET/_bootstrap/jv-phasec/models/bge-m3-5617a9f/" "$EMBED_DIR/" --only-show-errors && [ -f "$EMBED_DIR/config.json" ]; then
+    echo "bge-m3 weights staged from S3 to $EMBED_DIR"
+  else
+    echo "S3 weights staging unavailable; HF pre-warm fallback"
+    python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('$EMBED_MODEL', revision='5617a9f61b028005a4858fdac845db406aefb181', model_kwargs={'torch_dtype': 'float16'})"
+  fi
   hb
 fi
 

@@ -476,6 +476,7 @@ exec > >(tee -a /var/log/phasec-userdata.log) 2>&1
 BUCKET="$bucket"
 EXECUTOR_PREFIX="$executor_prefix"
 export MODE="fleet" SURYA_ONLY="$surya_only" BUCKET
+export JV_EMBED_MODEL_DIR="/opt/phasec/models/bge-m3"
 export MODEL_SNAPSHOT="0" MODEL_DIR="$model_dir"
 mkdir -p /opt/phasec
 TOKEN=$(curl -s -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 300" http://169.254.169.254/latest/api/token || true)
