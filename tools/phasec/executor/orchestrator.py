@@ -211,6 +211,22 @@ def ocr_second_pass_owed(manifest):
     return True
 
 
+def second_pass_requeue_ocr(manifest):
+    """True when a finished second pass left docs still queued.
+
+    A doc still queued after the pass has no usable OCR text
+    (missing row, empty row, or text that derives zero
+    chunks); nothing else re-runs OCR for it, so the OCR stage
+    goes back to pending and the fleet OCRs it again. Bounded
+    by the runs cap in ocr_second_pass_owed: after 3 passes
+    the shard stops being owed and surfaces as a residual.
+    """
+    if not isinstance(manifest, dict):
+        return False
+    counts = manifest.get("counts") or {}
+    return bool(counts.get("docs_ocr") or 0)
+
+
 def set_stage_state(manifest, mode, state, **extra):
     manifest = dict(manifest or {})
     stages = manifest.get("stages")
@@ -2121,6 +2137,17 @@ class FleetSupervisor:
             manifest = set_stage_state(
                 manifest, "apply_chunk_first", "pending", worker=None,
                 reason="ocr_second_pass")
+        if second_pass_requeue_ocr(manifest):
+            # Docs remain queued with no usable OCR text; send
+            # the shard back through OCR instead of stranding
+            # them at chunk_count=0 (SC-00007, 2026-12-05).
+            manifest = set_stage_state(
+                manifest, "ocr", "pending", worker=None,
+                attempt=0, failures=0,
+                reason="ocr_second_pass_requeue")
+            print(f"[fleet] {fam}/{sid} OCR re-queued: "
+                  f"{(manifest.get('counts') or {}).get('docs_ocr')} "
+                  f"docs still queued after second pass", flush=True)
         self._put_json(f"{prefix}/manifest.json", manifest)
         print(f"[fleet] {fam}/{sid} embed reset for OCR texts",
               flush=True)

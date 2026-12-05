@@ -403,6 +403,19 @@ class TestOcrSecondPassOwed(unittest.TestCase):
         self.assertFalse(orch.ocr_second_pass_owed(None))
         self.assertFalse(orch.ocr_second_pass_owed({}))
 
+    def test_requeue_ocr_when_docs_still_queued(self):
+        # A doc still queued after a pass has no usable OCR
+        # text; OCR must run again or it strands at
+        # chunk_count=0 (SC-00007, 2026-12-05).
+        self.assertTrue(orch.second_pass_requeue_ocr(
+            self._manifest(docs_ocr=216)))
+
+    def test_no_requeue_when_queue_drained(self):
+        self.assertFalse(orch.second_pass_requeue_ocr(
+            self._manifest(docs_ocr=0)))
+        self.assertFalse(orch.second_pass_requeue_ocr(None))
+        self.assertFalse(orch.second_pass_requeue_ocr({}))
+
 
 if __name__ == "__main__":
     unittest.main()

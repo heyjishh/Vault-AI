@@ -336,11 +336,20 @@ def next_part_index(store, subdir):
     return idx + 1
 
 
-def load_done_ids(store, subdir, id_field):
-    """Ids already present in part files (the resume skip-set)."""
+def load_done_ids(store, subdir, id_field, row_ok=None):
+    """Ids already present in part files (the resume skip-set).
+
+    row_ok, when given, filters which rows count as done. OCR
+    passes a non-empty-text predicate: a part row with empty
+    text is a failed OCR, not a finished one, and honouring it
+    as done strands the doc with zero chunks forever
+    (SC-00007, 2026-12-05).
+    """
     done = set()
     for name in part_names(store, subdir):
         for row in read_jsonl(store, name) or []:
+            if row_ok is not None and not row_ok(row):
+                continue
             rid = row.get(id_field)
             if rid is not None:
                 done.add(rid)
@@ -1590,7 +1599,9 @@ class ShardRunner:
         queue = read_jsonl(self.store, "ocr_queue.jsonl")
         if queue is None:
             raise FatalEngineError("ocr_queue.jsonl not found in shard prefix")
-        done = load_done_ids(self.store, "ocr_texts", "doc_id")
+        done = load_done_ids(
+            self.store, "ocr_texts", "doc_id",
+            row_ok=lambda r: bool((r.get("text") or "").strip()))
         pending = [r for r in queue if r["doc_id"] not in done]
         self.stats["records_total"] = len(queue)
         self.stats["records_done"] = len(queue) - len(pending)
@@ -1626,10 +1637,17 @@ class ShardRunner:
             if rc is not None:
                 return rc
         # Merged file for `phasec build-records --ocr-texts`
-        # (dedupe by doc_id; parts should not overlap).
+        # (dedupe by doc_id; parts should not overlap). A
+        # non-empty row always wins over an empty one for the
+        # same doc: parts written before the empty-row fix can
+        # hold empty rows a later resume superseded.
         by_doc = {}
         for name in part_names(self.store, "ocr_texts"):
             for row in read_jsonl(self.store, name) or []:
+                prev = by_doc.get(row["doc_id"])
+                if prev is not None and (prev.get("text") or "").strip() \
+                        and not (row.get("text") or "").strip():
+                    continue
                 by_doc[row["doc_id"]] = row
         write_jsonl(self.store, "ocr_texts.jsonl",
                     [by_doc[k] for k in sorted(by_doc)])

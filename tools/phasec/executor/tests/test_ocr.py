@@ -113,6 +113,31 @@ class TestOcrRunner(unittest.TestCase):
             done = sr.read_json(store, "DONE.json")
             self.assertEqual(done["docs_skipped"], 1)
 
+    def test_ocr_resume_reocrs_empty_part_rows(self):
+        # Regression (SC-00007, 2026-12-05): a part row with
+        # empty text counted as done on resume, stranding the
+        # doc at zero chunks. Empty rows must re-OCR, and the
+        # merged file must carry the real text.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._shard(tmp, n_docs=3)
+            sr.write_jsonl(store, "ocr_texts/part-00000.jsonl", [
+                {"doc_id": "doc-000000000000", "text": "",
+                 "pages": 3, "engine": "surya"},
+                {"doc_id": "doc-000000000001", "text": "real text",
+                 "pages": 1, "engine": "surya"},
+            ])
+            runner = ShardRunner(store, "ocr", ocr_engine=StubOcrEngine(),
+                                 batch_records=10, watcher=SpotWatcher())
+            self.assertEqual(runner.run(), sr.EXIT_DONE)
+            merged = {r["doc_id"]: r
+                      for r in sr.read_jsonl(store, "ocr_texts.jsonl")}
+            self.assertEqual(len(merged), 3)
+            self.assertTrue(merged["doc-000000000000"]["text"].strip(),
+                            "empty-row doc re-OCRed to real text")
+            self.assertEqual(merged["doc-000000000001"]["text"],
+                             "real text",
+                             "non-empty row not overwritten by resume")
+
 
 class TestSuryaOnly(unittest.TestCase):
     """JISHAN standing decision: Surya-only OCR, triage disabled."""
