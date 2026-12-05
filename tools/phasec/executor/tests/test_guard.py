@@ -134,14 +134,14 @@ class TestModeLines(GuardTestBase):
         self.assertIn("ceiling", reason)
 
     def test_ocr_line_launch_halt_at_90pct(self):
-        self.seed_mode_spend("ocr", 1400.0 * 0.90)
+        self.seed_mode_spend("ocr", 2200.0 * 0.90)
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="ocr")
         self.assertEqual(decision, guard.HALT)
         self.assertIn("90% of ocr line", reason)
 
     def test_ocr_line_hard_stop_at_110pct(self):
-        self.seed_mode_spend("ocr", 1400.0 * 1.10)
+        self.seed_mode_spend("ocr", 2200.0 * 1.10)
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="ocr")
         self.assertEqual(decision, guard.HALT)
@@ -152,10 +152,10 @@ class TestModeLines(GuardTestBase):
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "Acts", 3, mode="ocr")
         self.assertEqual(decision, guard.LAUNCH)
-        self.assertIn("ocr $800.00/$1,400", reason)
+        self.assertIn("ocr $800.00/$2,200", reason)
 
     def test_embed_line_cap(self):
-        self.seed_mode_spend("embed", 1200.0 * 0.90)
+        self.seed_mode_spend("embed", 2450.0 * 0.90)
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "HC", 0, mode="embed")
         self.assertEqual(decision, guard.HALT)
@@ -316,9 +316,9 @@ class TestS3Ledger(unittest.TestCase):
 
 
 class TestModeLineCaps(GuardTestBase):
-    """Chunk/embed-first mode lines (JISHAN 2026-12-03): embed $1,200
-    with launch halt at 90% and hard stop at 110% ($1,320.00); OCR
-    $1400 likewise. Mode lines bind only their own mode's spend."""
+    """Chunk/embed-first mode lines (JISHAN 2026-12-03): embed $2,450
+    with launch halt at 90% and hard stop at 110% ($2,695.00); OCR
+    $2200 likewise. Mode lines bind only their own mode's spend."""
 
     def seed_mode_spend(self, mode, cost, family="SC"):
         self.ledger.append({
@@ -329,19 +329,19 @@ class TestModeLineCaps(GuardTestBase):
             "cost_usd": cost, "records_done": 0})
 
     def test_embed_line_constants(self):
-        self.assertEqual(guard.MODE_LINE_CAPS["embed"], 1200.0)
-        self.assertEqual(guard.MODE_LINE_CAPS["ocr"], 1400.0)
-        self.assertAlmostEqual(1200.0 * guard.MODE_LINE_HARD_STOP, 1320.0)
+        self.assertEqual(guard.MODE_LINE_CAPS["embed"], 2450.0)
+        self.assertEqual(guard.MODE_LINE_CAPS["ocr"], 2200.0)
+        self.assertAlmostEqual(2450.0 * guard.MODE_LINE_HARD_STOP, 2695.0)
 
     def test_embed_launch_ok_below_line(self):
         self.seed_mode_spend("embed", 100.0)
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="embed")
         self.assertEqual(decision, guard.LAUNCH)
-        self.assertIn("embed $100.00/$1,200", reason)
+        self.assertIn("embed $100.00/$2,450", reason)
 
     def test_embed_halts_at_90_percent_of_line(self):
-        self.seed_mode_spend("embed", 1200.0 * 0.90)
+        self.seed_mode_spend("embed", 2450.0 * 0.90)
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="embed")
         self.assertEqual(decision, guard.HALT)
@@ -349,7 +349,7 @@ class TestModeLineCaps(GuardTestBase):
         self.assertIn("embed", reason)
 
     def test_embed_hard_stop_at_110_percent(self):
-        self.seed_mode_spend("embed", 1320.0)
+        self.seed_mode_spend("embed", 2695.0)
         decision, reason = guard.may_launch(
             self.ledger, "g4dn.xlarge", 0.31, "SC", 0, mode="embed")
         self.assertEqual(decision, guard.HALT)
@@ -358,7 +358,7 @@ class TestModeLineCaps(GuardTestBase):
     def test_embed_spend_does_not_block_extract(self):
         # Embed spend counts toward all-in, not the inference cap or
         # family envelopes: extract still launches (all-in headroom).
-        self.seed_mode_spend("embed", 1200.0)
+        self.seed_mode_spend("embed", 2450.0)
         decision, _ = guard.may_launch(
             self.ledger, "g5.12xlarge", 2.10, "SC", 0, mode="extract")
         self.assertEqual(decision, guard.LAUNCH)
@@ -410,8 +410,8 @@ class TestModeLineCaps(GuardTestBase):
     def test_report_carries_mode_lines(self):
         self.seed_mode_spend("embed", 31.0)
         text = guard.report(self.ledger)
-        self.assertIn("embed line: $31.00 / $1,200", text)
-        self.assertIn("hard stop at $1,320.00", text)
+        self.assertIn("embed line: $31.00 / $2,450", text)
+        self.assertIn("hard stop at $2,695.00", text)
 
 
 class TestOdMarket(GuardTestBase):
@@ -440,7 +440,7 @@ class TestOdMarket(GuardTestBase):
         self.assertEqual(decision, guard.PAUSE)
 
     def test_od_spend_counts_on_mode_line(self):
-        self.seed_od_spend("ocr", 1400.0 * 0.90)
+        self.seed_od_spend("ocr", 2200.0 * 0.90)
         decision, reason = guard.may_launch(
             self.ledger, "g5.xlarge", 1.208, "SC", 0, mode="ocr",
             market="od")

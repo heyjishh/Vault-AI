@@ -1184,6 +1184,28 @@ class SuryaOcrEngine:
                     SuryaInferenceManager())
         return self._surya_pred
 
+    def reset_predictor(self):
+        """Drop the in-process predictor and its keep-alive
+        inference server so the next pooled call respawns both.
+        Used when a whole drain returns empty even after
+        bisection (engine wedged, not a poison page)."""
+        import threading
+        lock = getattr(self, "_pred_lock", None)
+        if lock is None:
+            lock = self._pred_lock = threading.Lock()
+        with lock:
+            self._surya_pred = None
+        port = os.environ.get("SURYA_INFERENCE_PORT", "18000")
+        try:
+            subprocess.run(
+                ["bash", "-lc",
+                 f"fuser -k {port}/tcp 2>/dev/null || "
+                 f"pkill -f 'surya.*{port}' 2>/dev/null || true"],
+                capture_output=True, text=True, timeout=15)
+        except Exception as exc:
+            print(f"[ocr] predictor reset: server kill failed "
+                  f"({exc}); predictor dropped anyway", flush=True)
+
     def surya_pages_pooled(self, paths, workdir):
         """Surya over pages pooled across docs, in-process
         full-page mode; CLI batch fallback on API failure."""
@@ -1193,6 +1215,7 @@ class SuryaOcrEngine:
             imgs = [Image.open(p).convert("RGB") for p in paths]
             results = pred(imgs, full_page=True)
             out = {}
+            n_blocks = n_skipped = n_error = n_nohtml = 0
             for path, res in zip(paths, results):
                 blocks = sorted(
                     res.blocks,
@@ -1200,12 +1223,24 @@ class SuryaOcrEngine:
                                    if b.reading_order is not None else 0))
                 chunks = []
                 for b in blocks:
-                    if b.skipped or b.error:
+                    n_blocks += 1
+                    if b.skipped:
+                        n_skipped += 1
+                        continue
+                    if b.error:
+                        n_error += 1
                         continue
                     t = _surya_block_text({"html": b.html or ""})
                     if t:
                         chunks.append(t)
+                    else:
+                        n_nohtml += 1
                 out[path] = "\n".join(chunks)
+            if out and not any(t.strip() for t in out.values()):
+                print(f"[ocr] surya pooled all-empty: pages="
+                      f"{len(paths)} blocks={n_blocks} "
+                      f"skipped={n_skipped} error={n_error} "
+                      f"nohtml={n_nohtml}", flush=True)
             return out
         except Exception as exc:
             print(f"[ocr] in-process surya failed ({exc}); "
@@ -1808,22 +1843,58 @@ class ShardRunner:
         def drain(final=False):
             # In-process full-page Surya: one pooled call per
             # drain; the inference manager batches internally.
+            reset_done = False
+
+            def surya_take(take, depth=0):
+                paths = [p for _, p in take]
+                texts = engine.surya_pages_pooled(paths, scratch.name)
+                if len(paths) < 32 or any(
+                        (texts.get(p) or "").strip() for p in paths):
+                    return texts
+                # Whole pooled call empty at batch scale. Two
+                # different workers wedged identically on
+                # SC-00007's first drain (2026-12-05) while the
+                # PDFs render non-blank with embedded text —
+                # content-triggered, so bisect to isolate the
+                # poison subset instead of failing the stage.
+                if depth == 0:
+                    print(f"[ocr] pooled call empty for all "
+                          f"{len(paths)} pages; bisecting to "
+                          f"isolate", flush=True)
+                mid = len(take) // 2
+                merged = {}
+                merged.update(surya_take(take[:mid], depth + 1))
+                merged.update(surya_take(take[mid:], depth + 1))
+                return merged
+
             while pool and (len(pool) >= DRAIN_AT or final):
                 take = pool[:POOL_PAGES]
                 del pool[:POOL_PAGES]
                 paths = [p for _, p in take]
-                texts = engine.surya_pages_pooled(paths, scratch.name)
+                texts = surya_take(take)
                 if len(paths) >= 32 and not any(
                         (texts.get(p) or "").strip() for p in paths):
-                    # A whole drain empty is an engine failure,
-                    # not 32+ blank pages: fail the batch so it
-                    # stays pending and the worker restarts the
-                    # engine instead of emitting empty rows
-                    # (SC-00007: 216 docs, 2026-12-05).
-                    raise FatalEngineError(
-                        f"surya returned empty text for all "
-                        f"{len(paths)} pooled pages; engine presumed "
-                        f"wedged, batch left pending")
+                    # Bisection bottomed out all-empty: the
+                    # engine itself is wedged, not one poison
+                    # page. Reset the predictor once and retry
+                    # the drain before declaring it fatal.
+                    if not reset_done and hasattr(
+                            engine, "reset_predictor"):
+                        reset_done = True
+                        print("[ocr] bisection still all-empty; "
+                              "resetting surya predictor and "
+                              "retrying drain", flush=True)
+                        engine.reset_predictor()
+                        texts = surya_take(take)
+                    if not any((texts.get(p) or "").strip()
+                               for p in paths):
+                        raise FatalEngineError(
+                            f"surya returned empty text for all "
+                            f"{len(paths)} pooled pages after "
+                            f"bisection"
+                            f"{' and predictor reset' if reset_done else ''}; "
+                            f"engine presumed wedged, batch left "
+                            f"pending")
                 for di, p in take:
                     docs[di]["texts"][p] = texts.get(p, "")
                     docs[di]["remaining"] -= 1

@@ -159,7 +159,7 @@ class TestFleetWorker(unittest.TestCase):
         seed_ocr_shard(self.s3)
         guard.record_spend(self.ledger, "Acts", "seed", "shard_complete",
                            "i-x", "g4dn.xlarge", "ap-south-1a",
-                           4200.0, 0.31, mode="ocr")  # $1302 > 90% of $1400
+                           4200.0, 0.50, mode="ocr")  # $2100 > 90% of $2200
         w = make_worker(self.s3, self.ledger,
                         runner_cmd=fake_runner_done(self.s3))
         self.assertTrue(w.mode_halted("ocr"))

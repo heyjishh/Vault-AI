@@ -333,3 +333,30 @@ class TestPooledBatch(unittest.TestCase):
         batch = [{"doc_id": "doc-a", "source_uri": "a"}]
         with self.assertRaises(sr.FatalEngineError):
             runner._ocr_batch_pooled(eng, batch)
+
+    def test_poison_page_bisected_not_fatal(self):
+        # SC-00007 2026-12-05: pooled call returns all-empty
+        # when the poison page rides a >=32-page call; smaller
+        # calls work. Bisection must isolate it: other docs
+        # complete, poison doc stays pending.
+        runner = sr.ShardRunner.__new__(sr.ShardRunner)
+        runner.stats = {"pages_total": 0, "pages_surya": 0,
+                        "pages_tesseract": 0, "docs_skipped": 0}
+        runner._ocr_skipped = []
+
+        class Poison(FakePooledEngine):
+            def surya_pages_pooled(self, paths, workdir):
+                self.calls.append(len(paths))
+                if len(paths) >= 32 and "b#p0" in paths:
+                    return {p: "" for p in paths}
+                return {p: ("" if p == "b#p0"
+                            else f"text of {p}") for p in paths}
+
+        eng = Poison({"a": 40, "b": 1, "c": 40})
+        batch = [{"doc_id": f"doc-{k}", "source_uri": k}
+                 for k in ["a", "b", "c"]]
+        rows, failures = runner._ocr_batch_pooled(eng, batch)
+        self.assertEqual(sorted(r["doc_id"] for r in rows),
+                         ["doc-a", "doc-c"])
+        self.assertEqual(failures, 1)
+        self.assertTrue(any(c < 32 for c in eng.calls))
