@@ -94,6 +94,22 @@ if is_prod_pid "$PID_3000" && is_prod_pid "$PID_3002"; then
     RES_OLD_PID="$PID_3000"; RES_OLD_PORT=3000
     RES_NEW_PID="$PID_3002"; RES_NEW_PORT=3002
   fi
+  # Prefer the interrupted deploy's own assignment when its
+  # state file still matches both listeners: the recorded port
+  # can be stale relative to the state (it is only rewritten
+  # after a completed flip), and re-deriving from it would
+  # flip back to the older binary.
+  if [ -r /tmp/jv-deploy-bluegreen.state ]; then
+    ST_OLD_PID=""; ST_OLD_PORT=""; ST_NEW_PID=""; ST_NEW_PORT=""
+    . /tmp/jv-deploy-bluegreen.state 2>/dev/null || true
+    # shellcheck disable=SC2154
+    if { [ "${OLD_PID:-}" = "$PID_3000" ] && [ "${NEW_PID:-}" = "$PID_3002" ]; } \
+       || { [ "${OLD_PID:-}" = "$PID_3002" ] && [ "${NEW_PID:-}" = "$PID_3000" ]; }; then
+      RES_OLD_PID="$OLD_PID"; RES_OLD_PORT="$OLD_PORT"
+      RES_NEW_PID="$NEW_PID"; RES_NEW_PORT="$NEW_PORT"
+      echo "→ Reusing interrupted deploy's state assignment"
+    fi
+  fi
   echo "→ Mid-flip residue: OLD PID $RES_OLD_PID on :$RES_OLD_PORT, NEW PID $RES_NEW_PID on :$RES_NEW_PORT"
   if [ "${JV_DEPLOY_ORCHESTRATED:-0}" = "1" ]; then
     if ! curl -fs -m 10 "http://127.0.0.1:$RES_NEW_PORT/health" >/dev/null; then

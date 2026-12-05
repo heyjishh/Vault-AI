@@ -103,7 +103,7 @@ if [ -n "$BG_STATE" ]; then
   # the conf back on any failure (old prod keeps serving throughout).
   ssm_run "$FRONTEND_INSTANCE_ID" "jv bluegreen flip $GITHUB_SHA" \
     "set -e" \
-    "mkdir -p /etc/nginx/jv-backups; for b in /etc/nginx/sites-enabled/*.jv-bak*; do [ -e \"$b\" ] && mv \"$b\" /etc/nginx/jv-backups/; done; true" \
+    "mkdir -p /etc/nginx/jv-backups; for b in /etc/nginx/sites-enabled/*.jv-bak*; do [ -e \"\$b\" ] && mv \"\$b\" /etc/nginx/jv-backups/; done; true" \
     "CONF=\$(grep -rl 'proxy_pass' /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/nginx/nginx.conf 2>/dev/null | grep -v 'jv-bak' | head -1)" \
     "[ -n \"\$CONF\" ] || { echo 'no nginx conf with proxy_pass found'; exit 1; }" \
     "echo \"nginx conf: \$CONF\"" \
