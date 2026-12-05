@@ -181,6 +181,24 @@ def main():
                       for k, v in sorted(stages.items()))
         print(f"   {m.get('shard_id')}: {st} counts={counts}")
 
+    # Failed-ledger reasons for SC-00007 (216 docs failed twice).
+    failed_raw = get_text(f"{PREFIX}/SC/SC-00007/failed_chunk_first.jsonl")
+    if failed_raw:
+        from collections import Counter
+        reasons = Counter()
+        examples = []
+        for line in failed_raw.splitlines():
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            reasons[str(row.get("reason", ""))[:60]] += 1
+            if len(examples) < 3:
+                examples.append(row)
+        print(f"\n-- SC-00007 failed ledger: {dict(reasons)}")
+        for ex in examples:
+            print(f"   {str(ex)[:220]}")
+
     # ---- prod / backend ----
     print("\n-- backend:")
     print("live-port:", sh("cat /tmp/jv-prod-live-port 2>/dev/null"))
