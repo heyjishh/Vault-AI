@@ -1,0 +1,42 @@
+name: SC apply finish
+
+# Manual: serialized SC apply for shards with embed done,
+# reconcile, citator backfills, retrieval proof. Dispatch-only.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+
+jobs:
+  apply:
+    name: SC apply + reconcile + proof
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Apply via SSM
+        run: |
+          set -euo pipefail
+          cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && python3 scripts/ops/sc_apply_finish.py'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["14400"]}))')"
+          cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv sc apply finish $GITHUB_SHA" --query "Command.CommandId" --output text)"
+          echo "→ SSM $cmd_id"
+          status="" waited=0
+          while [ "$waited" -lt 14400 ]; do
+            status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
+            case "$status" in Success|Failed|Cancelled|TimedOut|Cancelling) break ;; esac
+            sleep 30; waited=$((waited + 30))
+          done
+          echo "→ apply status: $status"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
+          echo "--- stderr ---"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
