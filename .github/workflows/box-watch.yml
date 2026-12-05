@@ -14,8 +14,7 @@ permissions:
 
 env:
   AWS_REGION: ap-south-1
-  FLEET_INSTANCE_ID: i-00e3e7e7ca31107d8
-  WALK_INSTANCE_ID: i-0b6f31051f7cf2a0d
+  BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
 
 jobs:
   box-watch:
@@ -27,13 +26,7 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-      - name: Instance states
-        run: |
-          set -uo pipefail
-          aws ec2 describe-instances --instance-ids "$FLEET_INSTANCE_ID" "$WALK_INSTANCE_ID" \
-            --query "Reservations[].Instances[].{id:InstanceId,type:InstanceType,state:State.Name,az:Placement.AvailabilityZone}" \
-            --output table || echo "describe-instances not permitted for this role"
-      - name: Fleet box via SSM
+      - name: Box watch via backend hop
         run: |
           set -euo pipefail
           run_ssm() {
@@ -52,5 +45,5 @@ jobs:
             echo "--- stderr ---"
             aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$instance_id" --query "StandardErrorContent" --output text || true
           }
-          echo "===== FLEET BOX ====="
-          run_ssm "$FLEET_INSTANCE_ID" "jv box watch $GITHUB_SHA" "echo '--- identity ---'; TOKEN=\$(curl -s -m 3 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60'); curl -s -m 3 -H \"X-aws-ec2-metadata-token: \$TOKEN\" http://169.254.169.254/latest/meta-data/instance-type; echo; echo \"nproc=\$(nproc)\"; echo '--- uptime ---'; uptime; echo '--- mem ---'; free -m | head -2; echo '--- disk ---'; df -h / | tail -1; echo '--- top procs ---'; ps -eo pid,pcpu,rss,etime,args --sort=-pcpu | head -14; echo '--- nclt procs ---'; ps -eo pid,pcpu,etime,args | grep -i nclt | grep -v grep | head -8; echo '--- nclt metadata files ---'; find /opt/daily-sweep /home/hatch -maxdepth 4 -iname '*nclt*metadata*' -o -maxdepth 4 -iname '*metadata*nclt*' 2>/dev/null | head -10; echo '--- nclt state dirs ---'; ls -dt /opt/daily-sweep/*nclt* /home/hatch/*nclt* 2>/dev/null | head -8"
+          echo "===== BOX WATCH (backend hop) ====="
+          run_ssm "$BACKEND_INSTANCE_ID" "jv box watch $GITHUB_SHA" "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main >/dev/null 2>&1; /home/hatch/ladder-venv/bin/python scripts/ops/box_watch.py'"
