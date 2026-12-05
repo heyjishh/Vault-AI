@@ -181,6 +181,16 @@ class LocalStore:
             return None
         return p.read_text(encoding="utf-8")
 
+    def download_to_file(self, name, path):
+        """Copy the object to a local path; returns byte size or
+        None when absent. Streaming readers use this so a multi-GB
+        shard file never sits in RAM as one string."""
+        p = self._path(name)
+        if not p.is_file():
+            return None
+        shutil.copyfile(p, path)
+        return p.stat().st_size
+
     def write_text(self, name, text):
         p = self._path(name)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -235,6 +245,27 @@ class S3Store:
             raise
         body = resp["Body"].read()
         return body.decode("utf-8") if isinstance(body, bytes) else body
+
+    def download_to_file(self, name, path):
+        """Multipart parallel download to a local path; returns
+        byte size or None when absent. A single-stream GET of a
+        multi-GB texts.jsonl from a us-east-1 worker to the
+        ap-south-1 bucket left the embed fleet at 0% GPU for
+        15+ min per shard (2026-12-05); ranged parallel GETs
+        saturate the link instead."""
+        from boto3.s3.transfer import TransferConfig
+
+        cfg = TransferConfig(multipart_threshold=8 * 1024 * 1024,
+                             multipart_chunksize=8 * 1024 * 1024,
+                             max_concurrency=16, use_threads=True)
+        try:
+            self.s3.download_file(self.bucket, self._key(name),
+                                  str(path), Config=cfg)
+        except Exception as exc:
+            if _is_not_found(exc):
+                return None
+            raise
+        return Path(path).stat().st_size
 
     def write_text(self, name, text):
         self.s3.put_object(Bucket=self.bucket, Key=self._key(name),
@@ -303,6 +334,67 @@ def read_jsonl(store, name):
     return recs
 
 
+def _parse_jsonl_lines(lines, name):
+    """Streaming twin of read_jsonl's tolerant decode: fast
+    per-line json.loads, with raw_decode accumulation for the
+    raw-newline spans older writers left. A corrupt span is
+    skipped to the next record start and counted, never silent."""
+    dec = json.JSONDecoder(strict=False)
+    recs, failed = [], 0
+    buf = None
+    for line in lines:
+        if buf is None:
+            if not line.strip():
+                continue
+            try:
+                recs.append(json.loads(line))
+                continue
+            except Exception:
+                buf = line
+                continue
+        buf += line
+        s = buf.lstrip(" \t\r\n")
+        try:
+            obj, j = dec.raw_decode(s)
+        except Exception:
+            if len(buf) > 8_000_000:
+                failed += 1
+                nxt = buf.find("\n{", 1)
+                buf = buf[nxt + 1:] if nxt != -1 else None
+            continue
+        recs.append(obj)
+        rest = s[j:]
+        buf = rest if rest.strip() else None
+    if buf is not None and buf.strip():
+        failed += 1
+    if failed:
+        print(f"[jsonl] {name}: {failed} unrecoverable span(s) "
+              f"skipped, {len(recs)} records read", flush=True)
+    return recs
+
+
+def read_jsonl_stream(store, name):
+    """read_jsonl for shard-scale files: parallel-download to a
+    temp file, then stream-parse. Prints size + timings so the
+    runner log shows where pre-encode time goes (embed fleet
+    sat at 0% GPU inside read_text, 2026-12-05)."""
+    import time as _time
+
+    t0 = _time.time()
+    with tempfile.TemporaryDirectory(prefix="phasec-jsonl-") as td:
+        path = Path(td) / "obj.jsonl"
+        size = store.download_to_file(name, path)
+        if size is None:
+            return None
+        t_dl = _time.time() - t0
+        with path.open(encoding="utf-8") as f:
+            recs = _parse_jsonl_lines(f, name)
+    print(f"[jsonl] {name}: {size / 1e6:.0f}MB downloaded in "
+          f"{t_dl:.0f}s, {len(recs)} records parsed in "
+          f"{_time.time() - t0:.0f}s total", flush=True)
+    return recs
+
+
 def write_jsonl(store, name, rows):
     store.write_text(name, "".join(json.dumps(r) + "\n" for r in rows))
 
@@ -346,13 +438,20 @@ def load_done_ids(store, subdir, id_field, row_ok=None):
     (SC-00007, 2026-12-05).
     """
     done = set()
-    for name in part_names(store, subdir):
-        for row in read_jsonl(store, name) or []:
+    names = part_names(store, subdir)
+    for pi, name in enumerate(names):
+        # Streamed: a resumed shard's parts total GBs; the old
+        # whole-file read_text + raw_decode held every part in
+        # RAM before the first encode (2026-12-05 embed stall).
+        for row in read_jsonl_stream(store, name) or []:
             if row_ok is not None and not row_ok(row):
                 continue
             rid = row.get(id_field)
             if rid is not None:
                 done.add(rid)
+        if (pi + 1) % 50 == 0:
+            print(f"[done-ids] {subdir}: {pi + 1}/{len(names)} "
+                  f"parts, {len(done)} ids", flush=True)
     return done
 
 
@@ -1274,7 +1373,7 @@ class ShardRunner:
     # -- extract -------------------------------------------------------------
 
     def run_extract(self):
-        records = read_jsonl(self.store, "records.jsonl")
+        records = read_jsonl_stream(self.store, "records.jsonl")
         if records is None:
             raise FatalEngineError("records.jsonl not found in shard prefix")
         done = load_done_ids(self.store, "outputs", "record_id")
@@ -1357,10 +1456,10 @@ class ShardRunner:
     # -- embed ---------------------------------------------------------------
 
     def run_embed(self):
-        texts = read_jsonl(self.store, "texts.jsonl")
+        texts = read_jsonl_stream(self.store, "texts.jsonl")
         if texts is None:
             raise FatalEngineError("texts.jsonl not found in shard prefix")
-        aux = read_jsonl(self.store, "aux_texts.jsonl") or []
+        aux = read_jsonl_stream(self.store, "aux_texts.jsonl") or []
         by_id = {}
         for row in texts + aux:  # aux ids are distinct; last wins on clash
             by_id[row["id"]] = row
@@ -1410,7 +1509,13 @@ class ShardRunner:
         rc = None
         try:
             for batch_idx, batch in enumerate(batches):
+                _bt0 = time.time()
                 rows = self._encode_batch_rows(batch, batch_idx)
+                print(f"[embed] batch {batch_idx + 1}/{len(batches)} "
+                      f"rows={len(rows)} encode="
+                      f"{time.time() - _bt0:.1f}s done="
+                      f"{self.stats['records_done'] + len(rows)}/"
+                      f"{self.stats['records_total']}", flush=True)
                 inflight.append(writer.submit(
                     write_jsonl, self.store,
                     part_name("embeddings", part_idx), rows))

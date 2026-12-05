@@ -912,7 +912,11 @@ class AwsBackend:
             if i["tags"].get("phasec:worker") == "1":
                 workers_per_az[i["az"]] = workers_per_az.get(i["az"], 0) + 1
         # Preserve the round-robin hunt order (best AZ of every
-        # itype first); within one round prefer AZs holding fewer
+        # itype first); within one round prefer 4-vCPU itypes
+        # (one GPU each: a 2xlarge burns twice the mode vCPU
+        # share per GPU, and the share cap binds before the
+        # worker count does — embed sat at 15/24 workers on
+        # 96/96 vCPUs, 2026-12-05), then AZs holding fewer
         # workers so the fleet spreads across AZs.
         rank = {}
         seen = {}
@@ -921,6 +925,7 @@ class AwsBackend:
             rank[(region, itype, az)] = seen.get(key, 0)
             seen[key] = seen.get(key, 0) + 1
         candidates.sort(key=lambda c: (rank[(c[0], c[1], c[2])],
+                                       guard.ITYPE_VCPU.get(c[1], 99),
                                        workers_per_az.get(c[2], 0),
                                        c[3]))
         # A fallback itype with more vCPUs must still fit the mode
