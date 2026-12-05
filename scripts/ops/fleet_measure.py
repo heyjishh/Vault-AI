@@ -119,7 +119,15 @@ def main():
         except Exception:
             continue
         spend[r.get("mode", "?")] += float(r.get("usd", 0) or 0)
-        last_ts = max(last_ts, float(r.get("ts", 0) or 0))
+        ts = r.get("ts", 0)
+        if isinstance(ts, (int, float)):
+            last_ts = max(last_ts, float(ts))
+        elif isinstance(ts, str):
+            try:
+                from datetime import datetime
+                last_ts = max(last_ts, datetime.fromisoformat(ts).timestamp())
+            except Exception:
+                pass
     print("\n-- spend (ledger, lags live burn):")
     for mode, usd in sorted(spend.items()):
         cap, halt = GUARD.get(mode, (None, None))
@@ -156,7 +164,9 @@ def main():
     print("oom:", sh("dmesg 2>/dev/null | grep -iE 'oom|killed process' | tail -5") or "<none/unreadable>")
     print("git:", sh("cd /home/hatch/workspace/legal-rag && git rev-parse --short HEAD"))
     for name in ("fleet-supervisor", "embed-supervisor"):
-        print(f"{name} tail:", sh(f"tail -3 /home/hatch/{name}-20261203.log 2>/dev/null"))
+        print(f"{name} tail:", sh(f"tail -6 /home/hatch/{name}-20261203.log 2>/dev/null"))
+        print(f"{name} launch-failures(2h):", sh(f"grep -cE 'InsufficientInstanceCapacity|launch.*fail|MaxSpotInstanceCountExceeded' /home/hatch/{name}-20261203.log 2>/dev/null"))
+    print("supervisor procs:", sh("ps -o pid,etimes,args -C python3 2>/dev/null | grep -E 'supervisor|orchestrator' | head -5"))
 
 
 if __name__ == "__main__":
