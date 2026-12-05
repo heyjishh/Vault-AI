@@ -500,6 +500,27 @@ async fn cmd_reconcile(args: &Args) -> Result<()> {
         }
     }
     let mut manifest = load_or_create_manifest(store.as_ref(), args).await?;
+    if args.has("chunk-first") {
+        let recon = reconcile::reconcile_chunk_first(store.as_ref(), &manifest).await?;
+        mark_done(
+            &mut manifest,
+            "cf_reconcile",
+            serde_json::json!({
+                "documents": recon.documents,
+                "chunk_sets": recon.chunk_sets,
+                "docs_stored": recon.docs_stored,
+                "docs_skipped": recon.docs_skipped,
+                "docs_enriched": recon.docs_enriched,
+                "docs_failed": recon.docs_failed,
+                "docs_ocr_pending": recon.docs_ocr_pending,
+                "docs_no_chunk_set_terminal": recon.docs_no_chunk_set_terminal,
+                "docs_unaccounted": recon.docs_unaccounted,
+            }),
+        );
+        save_manifest(store.as_ref(), &manifest).await?;
+        println!("{}", serde_json::to_string_pretty(&recon)?);
+        return Ok(());
+    }
     let recon = reconcile::reconcile_shard(store.as_ref(), &manifest, max_rounds).await?;
     // Persist the contract reconciliation + stage state so resume
     // and burn-down see the shard as reconciled.

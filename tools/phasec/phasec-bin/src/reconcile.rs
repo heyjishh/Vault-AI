@@ -230,6 +230,236 @@ pub async fn reconcile_shard(
     }
 }
 
+/// Chunk-first reconciliation: the pre-LLM accounting identity.
+/// The full reconcile above asserts extraction identities that
+/// cannot hold before the LLM stage (records pending fallback by
+/// design), so chunk-first shards reconcile against their own
+/// ledgers instead:
+///
+/// - every chunk-set doc is exactly one of applied (stored /
+///   skipped / enriched), failed, or OCR-pending;
+/// - every documents.jsonl doc is accounted: chunk-set docs by
+///   the partition above, plus no-chunk-set docs classified
+///   terminal (chunk_count=0 with OCR done/not_needed) or a
+///   problem (chunks claimed but absent, OCR queued/failed
+///   without an ocr_needed chunk set);
+/// - manifest cf_* counts match the recomputed ledgers.
+///
+/// A shard with failed or OCR-pending docs is incomplete, not
+/// reconciled: Err carries the counts + failure-reason histogram.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChunkFirstReconciliation {
+    pub shard_id: String,
+    pub family: String,
+    pub documents: u64,
+    pub chunk_sets: u64,
+    pub docs_stored: u64,
+    pub docs_skipped: u64,
+    pub docs_enriched: u64,
+    pub docs_failed: u64,
+    pub docs_ocr_pending: u64,
+    pub docs_no_chunk_set_terminal: u64,
+    pub docs_unaccounted: u64,
+}
+
+pub async fn reconcile_chunk_first(
+    store: &dyn PhasecStore,
+    manifest: &ShardManifest,
+) -> Result<ChunkFirstReconciliation> {
+    use crate::records::load_documents;
+
+    let shard_id = &manifest.shard_id;
+    let documents = load_documents(store, shard_id).await?;
+    let applied: Vec<AppliedRow> =
+        read_jsonl(store, &shard_key(shard_id, "applied_chunk_first.jsonl")).await?;
+    let failed: Vec<FailedRow> =
+        read_jsonl(store, &shard_key(shard_id, "failed_chunk_first.jsonl")).await?;
+
+    let mut chunk_doc_ids: HashSet<String> = HashSet::new();
+    let mut ocr_ids: HashSet<String> = HashSet::new();
+    let mut stream = crate::apply::ChunkSetStream::open(store, shard_id).await?;
+    while let Some(cs) = stream.next() {
+        let cs = cs?;
+        if cs.ocr_needed {
+            ocr_ids.insert(cs.doc_id.clone());
+        }
+        chunk_doc_ids.insert(cs.doc_id);
+    }
+
+    let applied_ids: HashSet<&str> = applied.iter().map(|r| r.doc_id.as_str()).collect();
+    let failed_ids: HashSet<&str> = failed
+        .iter()
+        .filter_map(|r| r.doc_id.as_deref())
+        .collect();
+    let doc_ids: HashSet<&str> = documents.iter().map(|d| d.doc_id.as_str()).collect();
+
+    let mut recon = ChunkFirstReconciliation {
+        shard_id: shard_id.clone(),
+        family: manifest.family.name().to_string(),
+        documents: documents.len() as u64,
+        chunk_sets: chunk_doc_ids.len() as u64,
+        docs_stored: applied.iter().filter(|r| r.status == "stored").count() as u64,
+        docs_skipped: applied.iter().filter(|r| r.status == "skipped").count() as u64,
+        docs_enriched: applied.iter().filter(|r| r.status == "enriched").count() as u64,
+        docs_failed: failed_ids.len() as u64,
+        docs_ocr_pending: ocr_ids.len() as u64,
+        ..Default::default()
+    };
+
+    let mut problems: Vec<String> = Vec::new();
+    let both: Vec<&str> = failed_ids
+        .iter()
+        .filter(|d| applied_ids.contains(**d))
+        .copied()
+        .collect();
+    if !both.is_empty() {
+        problems.push(format!("doc(s) both applied and failed: {both:?}"));
+    }
+    let applied_no_chunks: Vec<&str> = applied_ids
+        .iter()
+        .filter(|d| !chunk_doc_ids.contains(**d))
+        .copied()
+        .collect();
+    if !applied_no_chunks.is_empty() {
+        problems.push(format!(
+            "{} applied doc(s) have no chunk set: {:?}",
+            applied_no_chunks.len(),
+            applied_no_chunks.iter().take(5).collect::<Vec<_>>()
+        ));
+    }
+    let failed_no_chunks: Vec<&str> = failed_ids
+        .iter()
+        .filter(|d| !chunk_doc_ids.contains(**d))
+        .copied()
+        .collect();
+    if !failed_no_chunks.is_empty() {
+        problems.push(format!(
+            "{} failed doc(s) have no chunk set: {:?}",
+            failed_no_chunks.len(),
+            failed_no_chunks.iter().take(5).collect::<Vec<_>>()
+        ));
+    }
+    let ocr_applied: Vec<&str> = ocr_ids
+        .iter()
+        .filter(|d| applied_ids.contains(d.as_str()))
+        .map(|d| d.as_str())
+        .collect();
+    if !ocr_applied.is_empty() {
+        problems.push(format!(
+            "{} doc(s) applied but still ocr_needed: {:?}",
+            ocr_applied.len(),
+            ocr_applied.iter().take(5).collect::<Vec<_>>()
+        ));
+    }
+    let chunk_no_doc: Vec<&str> = chunk_doc_ids
+        .iter()
+        .filter(|d| !doc_ids.contains(d.as_str()))
+        .map(|d| d.as_str())
+        .collect();
+    if !chunk_no_doc.is_empty() {
+        problems.push(format!(
+            "{} chunk set(s) have no documents.jsonl row: {:?}",
+            chunk_no_doc.len(),
+            chunk_no_doc.iter().take(5).collect::<Vec<_>>()
+        ));
+    }
+    let unaccounted: Vec<&str> = chunk_doc_ids
+        .iter()
+        .filter(|d| {
+            !applied_ids.contains(d.as_str())
+                && !failed_ids.contains(d.as_str())
+                && !ocr_ids.contains(*d)
+        })
+        .map(|d| d.as_str())
+        .collect();
+    recon.docs_unaccounted = unaccounted.len() as u64;
+    if !unaccounted.is_empty() {
+        problems.push(format!(
+            "{} chunk-set doc(s) neither applied, failed, nor OCR-pending: {:?}",
+            unaccounted.len(),
+            unaccounted.iter().take(5).collect::<Vec<_>>()
+        ));
+    }
+    // Docs with no chunk set: terminal only when the ledger says
+    // zero chunks with OCR settled; anything else is a stranded
+    // doc the apply loop never saw.
+    let mut no_chunk_problems: Vec<String> = Vec::new();
+    for doc in &documents {
+        if chunk_doc_ids.contains(&doc.doc_id) {
+            continue;
+        }
+        let terminal = doc.chunk_count == 0
+            && matches!(doc.ocr_status.as_str(), "done" | "not_needed");
+        if terminal {
+            recon.docs_no_chunk_set_terminal += 1;
+        } else {
+            no_chunk_problems.push(format!(
+                "{} (chunk_count={}, ocr_status={})",
+                doc.doc_id, doc.chunk_count, doc.ocr_status
+            ));
+        }
+    }
+    if !no_chunk_problems.is_empty() {
+        problems.push(format!(
+            "{} doc(s) have no chunk set and are not terminal: {:?}",
+            no_chunk_problems.len(),
+            no_chunk_problems.iter().take(5).collect::<Vec<_>>()
+        ));
+    }
+    if recon.docs_failed > 0 {
+        let mut hist: HashMap<String, u64> = HashMap::new();
+        for row in &failed {
+            let key = row
+                .reason
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(40)
+                .collect::<String>();
+            *hist.entry(key).or_insert(0) += 1;
+        }
+        let mut hist: Vec<(String, u64)> = hist.into_iter().collect();
+        hist.sort_by(|a, b| b.1.cmp(&a.1));
+        problems.push(format!(
+            "{} doc(s) failed chunk-first apply (shard incomplete): {hist:?}",
+            recon.docs_failed
+        ));
+    }
+    if recon.docs_ocr_pending > 0 {
+        problems.push(format!(
+            "{} doc(s) still OCR-pending (shard incomplete)",
+            recon.docs_ocr_pending
+        ));
+    }
+    // Manifest cf claims vs recomputed truth.
+    let claims: [(&str, u64); 4] = [
+        ("cf_docs_stored", recon.docs_stored),
+        ("cf_docs_skipped", recon.docs_skipped),
+        ("cf_docs_failed", recon.docs_failed),
+        ("cf_docs_ocr_pending", recon.docs_ocr_pending),
+    ];
+    for (key, truth) in claims {
+        if let Some(&claimed) = manifest.counts.get(key) {
+            if claimed != truth {
+                problems.push(format!(
+                    "manifest count {key}={claimed} but ledgers recompute to {truth}"
+                ));
+            }
+        }
+    }
+
+    if problems.is_empty() {
+        Ok(recon)
+    } else {
+        bail!(
+            "shard {} chunk-first reconciliation failed:\n- {}",
+            recon.shard_id,
+            problems.join("\n- ")
+        )
+    }
+}
+
 /// Per-family inference envelopes (USD), plan §3. Delegates to
 /// contracts::Family::envelope_usd (single source of truth).
 pub fn family_envelope_usd(family: &str) -> Option<f64> {

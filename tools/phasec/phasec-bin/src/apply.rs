@@ -730,13 +730,13 @@ fn doc_embedding_ids(chunk_set: &ChunkSet) -> Vec<String> {
 /// Stream chunk sets from chunks.jsonl via a temp file: the
 /// whole-shard Vec<ChunkSet> (all chunk texts) is the other
 /// half of apply's memory peak.
-struct ChunkSetStream {
+pub(crate) struct ChunkSetStream {
     lines: std::io::Lines<std::io::BufReader<std::fs::File>>,
     tmp: std::path::PathBuf,
 }
 
 impl ChunkSetStream {
-    async fn open(store: &dyn PhasecStore, shard_id: &str) -> Result<Self> {
+    pub(crate) async fn open(store: &dyn PhasecStore, shard_id: &str) -> Result<Self> {
         use std::io::BufRead;
         let tmp = std::env::temp_dir().join(format!(
             "phasec-chunks-{shard_id}-{}.jsonl",
@@ -786,15 +786,55 @@ async fn post_payload(
     payload: &ApplyPayload,
 ) -> std::result::Result<String, String> {
     let url = format!("{}/api/v1/admin/phasec/apply-doc", server_url.trim_end_matches('/'));
-    let mut req = client.post(&url).json(payload);
-    if let Some(token) = admin_token {
-        req = req.bearer_auth(token);
+    // Apply is idempotent by doc_id (Ready docs skip), so a
+    // transient failure retries safely: prod restarts mid-apply
+    // ledgered 216 http_502 rows on SC-00007 (2026-12-05) that a
+    // backoff retry would have absorbed. The failure reason
+    // carries the server's error message — a bare http_400 hid
+    // which validation rejected those docs.
+    let mut last_reason = String::new();
+    let mut resp = None;
+    for attempt in 0..4u32 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(
+                [5, 15, 45][(attempt - 1) as usize],
+            ))
+            .await;
+        }
+        let mut req = client.post(&url).json(payload);
+        if let Some(token) = admin_token {
+            req = req.bearer_auth(token);
+        }
+        match req.send().await {
+            Ok(r) => {
+                let status = r.status();
+                if status.is_success() {
+                    resp = Some(r);
+                    break;
+                }
+                let body = r.text().await.unwrap_or_default();
+                let msg = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("error")
+                            .and_then(|e| e.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_else(|| body.chars().take(220).collect());
+                last_reason = format!("http_{}: {}", status.as_u16(), msg.trim());
+                if !matches!(status.as_u16(), 409 | 429 | 502 | 503 | 504) {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_reason = format!("http_transport:{e}");
+            }
+        }
     }
-    let resp = req.send().await.map_err(|e| format!("http_transport:{e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("http_{}", status.as_u16()));
-    }
+    let resp = match resp {
+        Some(r) => r,
+        None => return Err(last_reason),
+    };
     let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
     // Server contract: {doc_id, skipped: bool, enriched: bool,
     // chunks_stored, ...}. Enriched = a chunk-first doc whose
