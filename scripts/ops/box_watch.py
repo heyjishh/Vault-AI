@@ -92,13 +92,36 @@ def s3_state(s3):
             print(f"  count failed: {e}")
         try:
             hs = json.loads(s3.get_object(Bucket=BUCKET, Key=hs_key)["Body"].read())
-            print(f"  harvest-state keys: {sorted(hs)[:20]}")
-            for k in ("updated_at", "last_run", "status", "windows_done",
-                      "windows_failed", "windows_total", "rows", "phase"):
-                if k in hs:
-                    print(f"    {k}={str(hs[k])[:200]}")
+            dw = hs.get("done_windows") or []
+            cs = hs.get("case_seen") or []
+            print(f"  harvest-state: done_windows={len(dw)} case_seen={len(cs)}")
+            if dw:
+                print(f"    done_windows sample: {dw[:3]} ... {dw[-3:]}")
         except Exception as e:  # noqa: BLE001
             print(f"  harvest-state read failed: {e}")
+    # leg B fetcher window logic (total window count denominator)
+    try:
+        src = s3.get_object(
+            Bucket=BUCKET,
+            Key="_bootstrap/nclt-pull-b/nclt_fetch.py")["Body"].read().decode(
+                "utf-8", "replace")
+        print("\n-- nclt_fetch.py window logic --")
+        for line in src.splitlines():
+            low = line.lower()
+            if any(t in low for t in ("window", "bench", "start_date",
+                                      "end_date", "range(", "months")):
+                print(f"  {line.strip()[:160]}")
+    except Exception as e:  # noqa: BLE001
+        print(f"  nclt_fetch.py read failed: {e}")
+    # sweep reports: newest keys under daily-sweep
+    try:
+        keys = s3_keys(s3, "_bootstrap/daily-sweep/", max_keys=200)
+        keys.sort(key=lambda t: t[2], reverse=True)
+        print(f"\n-- _bootstrap/daily-sweep/ newest ({len(keys)} keys) --")
+        for key, size, lm in keys[:15]:
+            print(f"  {lm:%Y-%m-%d %H:%M}Z {size:>10,} {key}")
+    except Exception as e:  # noqa: BLE001
+        print(f"  daily-sweep list failed: {e}")
 
 
 def instance_connect_probe(fleet_inst):

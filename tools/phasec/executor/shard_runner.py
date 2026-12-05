@@ -191,7 +191,33 @@ class LocalStore:
         shutil.copyfile(p, path)
         return p.stat().st_size
 
+    def select_ids(self, name, id_field):
+        """Ids in a JSONL part via raw-byte regex scan: skips
+        JSON-parsing every embedding vector just to learn the
+        resume skip-set (the embed fleet's 0%-GPU stall,
+        2026-12-05). Returns a list of ids, or None when the
+        part is absent."""
+        p = self._path(name)
+        if not p.is_file():
+            return None
+        pat = re.compile(rb'(?m)^\{"' + re.escape(id_field.encode())
+                         + rb'"\s*:\s*"([^"]+)"')
+        ids = []
+        tail = b""
+        with p.open("rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                data = tail + chunk
+                ids.extend(m.decode("utf-8", "replace")
+                           for m in pat.findall(data))
+                nl = data.rfind(b"\n")
+                tail = data[nl:] if nl != -1 else data[-256:]
+        return ids
+
     def write_text(self, name, text):
+        p = self._path(name)
         p = self._path(name)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(p.suffix + ".tmp")
@@ -266,6 +292,45 @@ class S3Store:
                 return None
             raise
         return Path(path).stat().st_size
+
+    def select_ids(self, name, id_field):
+        """Project just `id_field` out of a JSONL part via S3
+        Select: ~160KB of ids instead of a 168MB embedding
+        part. The resume skip-set scan was the embed fleet's
+        0%-GPU stall (2026-12-05: 72-285 parts x ~5s each
+        before the first encode). Returns a list of ids, or
+        None when Select cannot serve the object (caller
+        falls back to a regex scan of the download)."""
+        try:
+            resp = self.s3.select_object_content(
+                Bucket=self.bucket, Key=self._key(name),
+                ExpressionType="SQL",
+                Expression=f'SELECT s."{id_field}" FROM S3Object s',
+                InputSerialization={"JSON": {"Type": "LINES"}},
+                OutputSerialization={"JSON": {}})
+        except Exception:
+            return None
+        ids = []
+        buf = b""
+        try:
+            for event in resp["Payload"]:
+                rec = event.get("Records")
+                if not rec:
+                    continue
+                buf += rec["Payload"]
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.strip():
+                        val = json.loads(line).get(id_field)
+                        if val is not None:
+                            ids.append(val)
+        except Exception:
+            return None
+        if buf.strip():
+            val = json.loads(buf).get(id_field)
+            if val is not None:
+                ids.append(val)
+        return ids
 
     def write_text(self, name, text):
         self.s3.put_object(Bucket=self.bucket, Key=self._key(name),
@@ -428,6 +493,31 @@ def next_part_index(store, subdir):
     return idx + 1
 
 
+def _regex_ids_from_download(store, name, id_field):
+    """Fallback id scan: parallel-download the part, regex the
+    raw bytes. Still moves the bytes, but skips JSON-parsing
+    every embedding vector."""
+    pat = re.compile(rb'(?m)^\{"' + re.escape(id_field.encode())
+                     + rb'"\s*:\s*"([^"]+)"')
+    with tempfile.TemporaryDirectory(prefix="phasec-ids-") as td:
+        path = Path(td) / "obj.jsonl"
+        if store.download_to_file(name, path) is None:
+            return []
+        ids = []
+        tail = b""
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                data = tail + chunk
+                ids.extend(m.decode("utf-8", "replace")
+                           for m in pat.findall(data))
+                nl = data.rfind(b"\n")
+                tail = data[nl:] if nl != -1 else data[-256:]
+        return ids
+
+
 def load_done_ids(store, subdir, id_field, row_ok=None):
     """Ids already present in part files (the resume skip-set).
 
@@ -436,22 +526,46 @@ def load_done_ids(store, subdir, id_field, row_ok=None):
     text is a failed OCR, not a finished one, and honouring it
     as done strands the doc with zero chunks forever
     (SC-00007, 2026-12-05).
+
+    Without row_ok the scan projects ids only (S3 Select /
+    regex) across parts in parallel: fully parsing every
+    168MB embedding part held resumed embed workers at 0%
+    GPU for 6-24 min per shard (2026-12-05).
     """
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor
+
     done = set()
     names = part_names(store, subdir)
-    for pi, name in enumerate(names):
-        # Streamed: a resumed shard's parts total GBs; the old
-        # whole-file read_text + raw_decode held every part in
-        # RAM before the first encode (2026-12-05 embed stall).
-        for row in read_jsonl_stream(store, name) or []:
-            if row_ok is not None and not row_ok(row):
-                continue
-            rid = row.get(id_field)
-            if rid is not None:
-                done.add(rid)
-        if (pi + 1) % 50 == 0:
-            print(f"[done-ids] {subdir}: {pi + 1}/{len(names)} "
-                  f"parts, {len(done)} ids", flush=True)
+    if row_ok is not None:
+        for pi, name in enumerate(names):
+            for row in read_jsonl_stream(store, name) or []:
+                if not row_ok(row):
+                    continue
+                rid = row.get(id_field)
+                if rid is not None:
+                    done.add(rid)
+            if (pi + 1) % 50 == 0:
+                print(f"[done-ids] {subdir}: {pi + 1}/{len(names)} "
+                      f"parts, {len(done)} ids", flush=True)
+        return done
+
+    t0 = _time.time()
+
+    def scan(name):
+        ids = store.select_ids(name, id_field)
+        if ids is None:
+            ids = _regex_ids_from_download(store, name, id_field)
+        return ids
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for pi, ids in enumerate(pool.map(scan, names)):
+            done.update(ids)
+            if (pi + 1) % 50 == 0:
+                print(f"[done-ids] {subdir}: {pi + 1}/{len(names)} "
+                      f"parts, {len(done)} ids", flush=True)
+    print(f"[done-ids] {subdir}: {len(names)} parts, {len(done)} ids "
+          f"in {_time.time() - t0:.0f}s", flush=True)
     return done
 
 

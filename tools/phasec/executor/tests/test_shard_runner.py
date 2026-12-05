@@ -223,6 +223,39 @@ class TestMergeHelpers(unittest.TestCase):
             sr.write_jsonl(store, "outputs/part-00007.jsonl", [])
             self.assertEqual(sr.next_part_index(store, "outputs"), 8)
 
+    def test_load_done_ids_fast_path(self):
+        # Ids project without parsing vectors; an id-looking
+        # string inside a text field must not count as done.
+        with tempfile.TemporaryDirectory() as td:
+            store = sr.LocalStore(td)
+            sr.write_jsonl(store, "embeddings/part-00000.jsonl", [
+                {"id": "a#1", "embedding": [0.1, 0.2]},
+                {"id": "a#2", "embedding": [0.3]},
+            ])
+            sr.write_jsonl(store, "outputs/part-00000.jsonl", [
+                {"record_id": "r1",
+                 "text": 'mentions {"record_id": "ghost"} inline'},
+                {"record_id": "r2", "text": "plain"},
+            ])
+            self.assertEqual(
+                sr.load_done_ids(store, "embeddings", "id"),
+                {"a#1", "a#2"})
+            self.assertEqual(
+                sr.load_done_ids(store, "outputs", "record_id"),
+                {"r1", "r2"})
+
+    def test_load_done_ids_row_ok_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = sr.LocalStore(td)
+            sr.write_jsonl(store, "ocr_texts/part-00000.jsonl", [
+                {"record_id": "d1", "text": "real text"},
+                {"record_id": "d2", "text": ""},
+            ])
+            done = sr.load_done_ids(
+                store, "ocr_texts", "record_id",
+                row_ok=lambda r: bool((r.get("text") or "").strip()))
+            self.assertEqual(done, {"d1"})
+
 
 class TestEmbedRun(RunnerTestBase):
     def write_texts(self, n=5, aux=2):
