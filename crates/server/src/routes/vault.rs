@@ -656,10 +656,11 @@ pub async fn document_chunks(
     if doc.is_corpus() {
         return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
     }
-    let all = state.store.all_chunks().await?;
+    // Per-doc fetch: dumping the whole corpus (all_chunks) to
+    // filter one document db-errored at corpus scale.
+    let all = state.store.chunks_of_doc(&id).await?;
     let mut chunks: Vec<ChunkAugView> = all
         .into_iter()
-        .filter(|c| c.doc_id == id)
         .filter(|c| {
             !matches!(
                 c.metadata.get("pc").map(|s| s.as_str()),

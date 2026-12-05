@@ -271,6 +271,92 @@ impl SereneDbVectorStore {
             Err(e) => Err(e),
         }
     }
+
+    /// Whole-corpus chunk fetch in bounded pages. One unpaged
+    /// SELECT over ~1.7M chunks (embeddings included) db-errored
+    /// against SereneDB's 5GB global limit and starved the single
+    /// connection during apply (2026-12-05 citator backfills:
+    /// "serenedb all_chunks failed: db error"). Pages of 2,000
+    /// keep each query's server-side result small; the chunk_id
+    /// tiebreak makes OFFSET paging stable across the parent/
+    /// child ordinal overlap.
+    async fn chunks_paged(&self, with_embedding: bool) -> Result<Vec<ChunkRecord>> {
+        const PAGE: usize = 2000;
+        let cols = if with_embedding {
+            "chunk_id, doc_id, ordinal, text, metadata, embedding"
+        } else {
+            "chunk_id, doc_id, ordinal, text, metadata"
+        };
+        let mut out: Vec<ChunkRecord> = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let sql = format!(
+                "SELECT {cols} FROM {} ORDER BY doc_id ASC, ordinal ASC, \
+                 chunk_id ASC LIMIT {PAGE} OFFSET {offset}",
+                self.table
+            );
+            let rows = self.query(&sql).await.map_err(|e| {
+                legal_rag_common::Error::BadRequest(format!(
+                    "serenedb all_chunks failed at offset {offset}: {e}"
+                ))
+            })?;
+            let n = rows.len();
+            for row in rows {
+                out.push(decode_chunk_row(&row, with_embedding)?);
+            }
+            if n < PAGE {
+                break;
+            }
+            offset += PAGE;
+        }
+        Ok(out)
+    }
+}
+
+/// Decode one legal_chunks row. SereneDB writes vectors from the
+/// bracketed text literal, but tokio-postgres exposes the returned
+/// FLOAT[N] value as an f32 array; accept the typed form first and
+/// the text form as a fallback.
+fn decode_chunk_row(row: &tokio_postgres::Row, with_embedding: bool) -> Result<ChunkRecord> {
+    let metadata: HashMap<String, String> = row
+        .try_get::<_, String>("metadata")
+        .ok()
+        .and_then(|m| serde_json::from_str(&m).ok())
+        .unwrap_or_default();
+    let embedding = if !with_embedding {
+        Vec::new()
+    } else {
+        match row.try_get::<_, Vec<f32>>("embedding") {
+            Ok(embedding) => embedding,
+            Err(array_err) => {
+                let embedding_text: String = row.try_get("embedding").map_err(|text_err| {
+                    legal_rag_common::Error::BadRequest(format!(
+                        "serenedb embedding decode failed: array decode: {array_err}; \
+                         text decode: {text_err}"
+                    ))
+                })?;
+                parse_vector_literal(&embedding_text).map_err(|e| {
+                    legal_rag_common::Error::BadRequest(format!(
+                        "serenedb embedding decode failed: {e}"
+                    ))
+                })?
+            }
+        }
+    };
+    Ok(ChunkRecord {
+        id: row.try_get("chunk_id").map_err(|e| {
+            legal_rag_common::Error::BadRequest(format!("row decode: {e}"))
+        })?,
+        doc_id: row.try_get("doc_id").map_err(|e| {
+            legal_rag_common::Error::BadRequest(format!("row decode: {e}"))
+        })?,
+        ordinal: row.try_get::<_, i64>("ordinal").map(|o| o as usize).unwrap_or(0),
+        text: row.try_get("text").map_err(|e| {
+            legal_rag_common::Error::BadRequest(format!("row decode: {e}"))
+        })?,
+        embedding,
+        metadata,
+    })
 }
 
 /// Redact credentials from a URL for logging.
@@ -549,58 +635,11 @@ impl VectorStore for SereneDbVectorStore {
         // the server snapshot saver dumps through all_chunks, so every
         // record must carry its embedding or a later restore cannot write
         // it back to the FLOAT[dims] column.
-        let sql = format!(
-            "SELECT chunk_id, doc_id, ordinal, text, metadata, embedding \
-             FROM {} ORDER BY doc_id ASC, ordinal ASC",
-            self.table
-        );
-        let rows = self.query(&sql).await.map_err(|e| {
-            legal_rag_common::Error::BadRequest(format!("serenedb all_chunks failed: {e}"))
-        })?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let metadata: HashMap<String, String> = row
-                .try_get::<_, String>("metadata")
-                .ok()
-                .and_then(|m| serde_json::from_str(&m).ok())
-                .unwrap_or_default();
-            // SereneDB writes vectors from the bracketed text literal,
-            // but tokio-postgres exposes the returned FLOAT[N] value as
-            // an f32 array. Accept that typed form first and the text
-            // form as a fallback if a server build presents it as text.
-            let embedding = match row.try_get::<_, Vec<f32>>("embedding") {
-                Ok(embedding) => embedding,
-                Err(array_err) => {
-                    let embedding_text: String =
-                        row.try_get("embedding").map_err(|text_err| {
-                            legal_rag_common::Error::BadRequest(format!(
-                                "serenedb embedding decode failed: array decode: {array_err}; \
-                                 text decode: {text_err}"
-                            ))
-                        })?;
-                    parse_vector_literal(&embedding_text).map_err(|e| {
-                        legal_rag_common::Error::BadRequest(format!(
-                            "serenedb embedding decode failed: {e}"
-                        ))
-                    })?
-                }
-            };
-            out.push(ChunkRecord {
-                id: row.try_get("chunk_id").map_err(|e| {
-                    legal_rag_common::Error::BadRequest(format!("row decode: {e}"))
-                })?,
-                doc_id: row.try_get("doc_id").map_err(|e| {
-                    legal_rag_common::Error::BadRequest(format!("row decode: {e}"))
-                })?,
-                ordinal: row.try_get::<_, i64>("ordinal").map(|o| o as usize).unwrap_or(0),
-                text: row.try_get("text").map_err(|e| {
-                    legal_rag_common::Error::BadRequest(format!("row decode: {e}"))
-                })?,
-                embedding,
-                metadata,
-            });
-        }
-        Ok(out)
+        self.chunks_paged(true).await
+    }
+
+    async fn all_chunks_text(&self) -> Result<Vec<ChunkRecord>> {
+        self.chunks_paged(false).await
     }
 }
 

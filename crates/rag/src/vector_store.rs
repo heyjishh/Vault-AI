@@ -59,6 +59,14 @@ pub trait VectorStore: Send + Sync {
     /// separate column may return records with an empty `embedding` —
     /// consumers (BM25 index, fingerprints) must not rely on it.
     async fn all_chunks(&self) -> Result<Vec<ChunkRecord>>;
+    /// Every chunk's text projection (embedding empty). Text-only
+    /// consumers (citator backfills, BM25 build) must use this:
+    /// at corpus scale the embedding column is most of the bytes,
+    /// and one unpaged full-projection query db-errored against
+    /// SereneDB's memory limit (2026-12-05 citator backfills).
+    async fn all_chunks_text(&self) -> Result<Vec<ChunkRecord>> {
+        self.all_chunks().await
+    }
     /// Chunk count per document (doc_id -> held chunks). One grouped
     /// pass, no text transfer: the hollow check runs this at boot, on
     /// every snapshot save and per /health request, so it must never

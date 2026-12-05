@@ -1014,7 +1014,7 @@ impl QueryService {
     /// the fetch correctly leaves the index stale for one more
     /// rebuild rather than mislabelled fresh).
     async fn build_bm25(&self, version: u64) -> Option<Arc<Bm25Engine>> {
-        let chunks = self.store.all_chunks().await.ok()?;
+        let chunks = self.store.all_chunks_text().await.ok()?;
         // Keyword search runs over the same match units as vector search:
         // child chunks + un-split parents, never context-only parents.
         // Auxiliary units (index-time augmentation, hyperedges) are

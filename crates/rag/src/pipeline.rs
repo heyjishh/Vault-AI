@@ -658,7 +658,7 @@ impl RagAnything {
     /// nothing already present. Also prunes self-edges (e.g. edges
     /// backfilled before the self-edge guard). Returns new edges added.
     pub async fn backfill_treatments(&self) -> Result<usize> {
-        let chunks = self.store.all_chunks().await?;
+        let chunks = self.store.all_chunks_text().await?;
         let mut added = 0usize;
         for chunk in chunks.iter().filter(|c| {
             matches!(
@@ -690,7 +690,7 @@ impl RagAnything {
     /// overrides are never overwritten — so re-running is a no-op.
     /// Returns documents changed.
     pub async fn backfill_doc_meta(&self) -> Result<usize> {
-        let chunks = self.store.all_chunks().await?;
+        let chunks = self.store.all_chunks_text().await?;
         // First parent chunk per document (lowest ordinal) = header source.
         let mut first_parent: std::collections::HashMap<String, (usize, String)> =
             std::collections::HashMap::new();
@@ -762,7 +762,7 @@ impl RagAnything {
             .iter()
             .map(|d| crate::citator_v2::judgment_from_meta(&d.id, &d.title, &registry_meta))
             .collect();
-        let chunks = self.store.all_chunks().await?;
+        let chunks = self.store.all_chunks_text().await?;
         let mut added = 0usize;
         for chunk in chunks.iter().filter(|c| {
             matches!(
