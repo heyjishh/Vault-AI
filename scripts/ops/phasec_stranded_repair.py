@@ -140,6 +140,16 @@ def scan_shard(s3, fam, sid, prefix):
             empty_in[prefix + "ocr_texts.jsonl"] = n
     rep["empty_in"] = empty_in
     rep["empty_rows"] = sum(empty_in.values())
+    # Queue/manifest divergence: queued docs exist but the
+    # manifest says OCR is done (or counts disagree) — the
+    # residue of a repair whose manifest write lost a race, or
+    # of the pre-fix second pass. Needs the manifest reset
+    # even with zero stranded docs.
+    counts = manifest.get("counts", {})
+    rep["manifest_diverged"] = bool(
+        rep["queue_len"] > 0
+        and (stage_state(manifest, "ocr") == "done"
+             or (counts.get("docs_ocr") or 0) != rep["queue_len"]))
     return rep
 
 
@@ -204,7 +214,7 @@ def repair_shard(s3, rep):
     # 3. Manifest (ETag-guarded; supervisors write manifests
     # concurrently, so retry with backoff, re-reading each time).
     import time as _time
-    for attempt in range(8):
+    for attempt in range(20):
         manifest, etag = get_json(s3, prefix + "manifest.json")
         counts = manifest.setdefault("counts", {})
         counts["docs_ocr"] = len(queue_rows)
@@ -226,10 +236,10 @@ def repair_shard(s3, rep):
                           IfMatch=etag)
             break
         except Exception:
-            _time.sleep(min(0.5 * (2 ** attempt), 8.0))
+            _time.sleep(min(0.5 * (2 ** attempt), 30.0))
             continue
     else:
-        raise RuntimeError(f"{fam}/{sid}: manifest write lost race 8 times")
+        raise RuntimeError(f"{fam}/{sid}: manifest write lost race 20 times")
     # 4. Stale completion marker.
     if exists(s3, prefix + "DONE.json"):
         s3.delete_object(Bucket=BUCKET, Key=prefix + "DONE.json")
@@ -254,7 +264,8 @@ def main():
         reports = list(ex.map(lambda t: scan_shard(s3, *t), shards))
     skipped = [r for r in reports if r["skip"]]
     actionable = [r for r in reports if not r["skip"]
-                  and (r["stranded"] or r["empty_rows"])]
+                  and (r["stranded"] or r["empty_rows"]
+                       or r.get("manifest_diverged"))]
     total_stranded = sum(len(r["stranded"]) for r in reports)
     total_empty = sum(r["empty_rows"] for r in reports)
     print(f"skipped (running/unreadable): {len(skipped)}")
