@@ -119,7 +119,7 @@ def s3_state(s3):
             low = line.lower()
             if any(t in low for t in ("def main", "add_argument", "benches",
                                       "window_days", "timedelta", "date(",
-                                      "fromisoformat", "split(",")):
+                                      "fromisoformat", "split(")):
                 keep.append(i)
         shown = set()
         for i in keep:
