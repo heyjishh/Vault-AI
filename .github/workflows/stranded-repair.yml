@@ -22,6 +22,10 @@ on:
         description: "Kill stale non-(-u) repair processes left by SSM timeouts, then exit"
         required: false
         default: ""
+      only:
+        description: "Restrict repair to one FAMILY/SHARD (e.g. SC/SC-00007)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -63,11 +67,18 @@ jobs:
         if: inputs.kill_stale == ''
         env:
           INPUT_CMD_ID: ${{ inputs.cmd_id }}
+          INPUT_ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
           cmd_id="$INPUT_CMD_ID"
           if [ -z "$cmd_id" ]; then
-            cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && python3 -u scripts/ops/phasec_stranded_repair.py --apply && python3 -u scripts/ops/phasec_stranded_repair.py --verify'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["28800"]}))')"
+            only_arg=""
+            verify_arg="--verify"
+            if [ -n "$INPUT_ONLY" ]; then
+              only_arg=" --only $INPUT_ONLY"
+              verify_arg="--verify$only_arg"
+            fi
+            cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && python3 -u scripts/ops/phasec_stranded_repair.py --apply$only_arg && python3 -u scripts/ops/phasec_stranded_repair.py $verify_arg'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["28800"]}))')"
             cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv stranded repair $GITHUB_SHA" --query "Command.CommandId" --output text)"
             echo "→ SSM $cmd_id (new repair)"
           else

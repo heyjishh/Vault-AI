@@ -265,9 +265,14 @@ def main():
                     help="fail if any non-skipped shard is unrepaired")
     ap.add_argument("--report", default=os.path.expanduser(
         "~/workspace/tools/stranded-repair-report.json"))
+    ap.add_argument("--only", action="append", default=[],
+                    help="restrict to FAMILY/SHARD (repeatable)")
     args = ap.parse_args()
     s3 = s3_client()
     shards = list_shards(s3)
+    if args.only:
+        want = set(args.only)
+        shards = [t for t in shards if f"{t[0]}/{t[1]}" in want]
     print(f"shards: {len(shards)}")
     with ThreadPoolExecutor(max_workers=16) as ex:
         reports = list(ex.map(lambda t: scan_shard(s3, *t), shards))
@@ -291,6 +296,10 @@ def main():
     results = []
     failures = []
     if args.apply:
+        # Largest stranded sets first: a shard blocking a family
+        # gate (e.g. SC-00007's 216) repairs before cosmetic
+        # empty-row strips elsewhere.
+        actionable.sort(key=lambda r: -len(r["stranded"]))
         for r in actionable:
             try:
                 res = repair_shard(s3, r)
