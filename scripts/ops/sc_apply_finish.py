@@ -159,6 +159,41 @@ def main():
     targets = [sid for sid, m in manifests.items()
                if stage_state(m, "embed") == "done"
                and stage_state(m, "apply_chunk_first") != "done"]
+    # Shards whose apply completed with failures (e.g. prod 502s
+    # mid-apply) retry their failed docs: reset the stage so the
+    # apply phase picks them up (applied-docs ledger skips the
+    # stored ones).
+    for sid, m in manifests.items():
+        if sid in targets:
+            continue
+        failed_n = (m.get("counts") or {}).get("cf_docs_failed") or 0
+        if failed_n and stage_state(m, "embed") == "done":
+            print(f"{sid}: {failed_n} failed docs; resetting "
+                  "apply_chunk_first to pending for retry")
+            for _ in range(8):
+                fresh = json.loads(s3.get_object(
+                    Bucket=BUCKET,
+                    Key=f"{PREFIX}/SC/{sid}/manifest.json")["Body"].read())
+                etag = s3.head_object(
+                    Bucket=BUCKET,
+                    Key=f"{PREFIX}/SC/{sid}/manifest.json")["ETag"]
+                stages = fresh.setdefault("stages", {})
+                cur = stages.get("apply_chunk_first")
+                if isinstance(cur, dict):
+                    cur["state"] = "pending"
+                    cur["worker"] = None
+                else:
+                    stages["apply_chunk_first"] = {"state": "pending"}
+                try:
+                    s3.put_object(
+                        Bucket=BUCKET,
+                        Key=f"{PREFIX}/SC/{sid}/manifest.json",
+                        Body=json.dumps(fresh, indent=2).encode(),
+                        IfMatch=etag)
+                    break
+                except Exception:
+                    continue
+            targets.append(sid)
     print("apply targets:", targets)
 
     if PHASE == "prepare":
