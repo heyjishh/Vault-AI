@@ -94,9 +94,12 @@ def main():
                             body={"email": creds["email"],
                                   "password": creds["password"]})
         if code == 200:
-            token = tok["access_token"]
-            print(f"admin login ok via {path}")
-            break
+            token = (tok.get("access_token")
+                     or (tok.get("tokens") or {}).get("access_token"))
+            if token:
+                print(f"admin login ok via {path}")
+                break
+            print(f"login via {path}: 200 but no access_token in {list(tok)[:6]}")
         print(f"login via {path} failed: {code}")
     if not token:
         print("no usable admin creds file found")
