@@ -93,9 +93,17 @@ def main():
             print(f"WARNING: backend snapshot missing at {snap}; "
                   "workers fall back to HF download")
         else:
-            sh(f"aws s3 sync {snap}/ s3://{BUCKET}/{PREFIX}/models/"
-               "bge-m3-5617a9f/ --only-show-errors", check=True)
-            print("weights staged from backend HF cache")
+            # No aws CLI on the backend: upload via boto3,
+            # resolving HF snapshot symlinks to blob content.
+            n = 0
+            for path in sorted(snap.rglob("*")):
+                if path.is_dir():
+                    continue
+                rel = path.relative_to(snap)
+                s3.upload_file(str(path.resolve()), BUCKET,
+                               f"{PREFIX}/models/bge-m3-5617a9f/{rel}")
+                n += 1
+            print(f"weights staged from backend HF cache ({n} files)")
 
     print("== restart supervisors")
     units = sh("systemctl list-units --no-legend | grep -iE 'fleet-supervisor|embed-supervisor' | awk '{print $1}'",
