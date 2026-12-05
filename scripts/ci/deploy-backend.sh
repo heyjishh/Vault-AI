@@ -32,7 +32,11 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # after each successful deploy; discovery verifies it against the
 # actual listener and refuses to guess when both ports are occupied.
 listener_pid() {
-  ss -ltnp 2>/dev/null | sed -n "s/^.*:$1 .*pid=\([0-9][0-9]*\).*$/\1/p" | head -1
+  # sudo first: prod may run as root (a root-run deploy leaves a
+  # root-owned prod), and unprivileged ss hides other users'
+  # pids — discovery then wrongly reports "no running prod".
+  { sudo -n ss -ltnp 2>/dev/null || ss -ltnp 2>/dev/null; } \
+    | sed -n "s/^.*:$1 .*pid=\([0-9][0-9]*\).*$/\1/p" | head -1
 }
 is_prod_pid() {
   [ -n "$1" ] && tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q 'legal-rag-server'
@@ -66,7 +70,9 @@ else
 fi
 if [ "$LIVE_PORT" = "3000" ]; then BLUE_PORT=3002; else BLUE_PORT=3000; fi
 OVERRIDES_FILE="/tmp/jv-prod-overrides.env"
-rm -f "$OVERRIDES_FILE"
+# A root-run deploy can leave this file root-owned; the normal
+# hatch-run deploy then dies on rm under set -e. Self-heal.
+rm -f "$OVERRIDES_FILE" 2>/dev/null || sudo -n rm -f "$OVERRIDES_FILE" 2>/dev/null || true
 if [ -n "$OLD_PID" ] && [ -r "/proc/$OLD_PID/environ" ]; then
   tr '\0' '\n' < "/proc/$OLD_PID/environ" | grep '^\(LEGAL_RAG_\|SERENEDB_URL=\)' > "$OVERRIDES_FILE" || true
   echo "→ Carrying forward $(wc -l < "$OVERRIDES_FILE" | tr -d ' ') launch override(s) from prod PID $OLD_PID"
@@ -258,5 +264,6 @@ fi
 echo "→ /health OK"
 curl -fs "http://127.0.0.1:$LIVE_PORT/health" | head -c 500
 echo
-echo "$LIVE_PORT" > /tmp/jv-prod-live-port
+echo "$LIVE_PORT" > /tmp/jv-prod-live-port 2>/dev/null \
+  || { sudo -n rm -f /tmp/jv-prod-live-port && echo "$LIVE_PORT" > /tmp/jv-prod-live-port; }
 echo "✓ Backend deployed"
