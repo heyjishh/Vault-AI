@@ -118,8 +118,13 @@ def scan_shard(s3, fam, sid, prefix):
     rep["queue_ids"] = queue_ids
     if exists(s3, prefix + "documents.jsonl"):
         for row in iter_jsonl(s3, prefix + "documents.jsonl"):
+            # Stranded = zero chunks, OCR settled or queued,
+            # and no queue row for OCR to claim. The queued
+            # case matters: a pass that drained the queue file
+            # without resolving leaves docs stamped queued
+            # with nothing to claim (SC-00007's 216).
             if (row.get("chunk_count") or 0) == 0 \
-                    and row.get("ocr_status") == "done" \
+                    and row.get("ocr_status") in ("done", "queued") \
                     and row["doc_id"] not in queue_ids:
                 rep["stranded"].append(row["doc_id"])
     # Empty OCR rows across parts + merged.
@@ -177,9 +182,13 @@ def repair_shard(s3, rep):
     for key in rep["empty_in"]:
         rewrite_jsonl_filtered(
             s3, key, lambda r: bool((r.get("text") or "").strip()))
-    if not stranded:
+    if not stranded and not rep.get("manifest_diverged"):
         return {"shard": f"{fam}/{sid}", "stranded": 0,
                 "empty_stripped": rep["empty_rows"]}
+    # A diverged manifest (queue rows exist but OCR reads
+    # done / counts disagree) needs the reset below even with
+    # zero stranded docs — returning early here left SC-00007
+    # looped: actionable every scan, repaired never.
     # 2. Re-queue stranded docs; fix their documents rows.
     queue_rows = []
     if exists(s3, prefix + "ocr_queue.jsonl"):
