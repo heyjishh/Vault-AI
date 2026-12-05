@@ -220,15 +220,15 @@ def repair_shard(s3, rep):
             out.write(json.dumps(row) + "\n")
     s3.upload_file(path, BUCKET, prefix + "ocr_queue.jsonl")
     os.unlink(path)
-    # 3. Manifest (ETag-guarded; supervisors write manifests
-    # concurrently, so retry with backoff, re-reading each time).
-    # Jittered short retries: a periodic writer (heartbeat ~30s)
-    # beats fixed 30s backoffs deterministically; many short
-    # jittered attempts win statistically (SC-00007 lost 20
-    # fixed-backoff races on 2026-12-05).
+    # 3. Manifest. The backend's boto3 predates conditional
+    # writes (put_object IfMatch -> ParamValidationError, found
+    # 2026-12-05 after 60 "lost races" that were never races:
+    # the manifest had not been written in 8h). Read-modify-
+    # write, then verify our stage values stuck; retry if a
+    # supervisor write landed in between.
     import random as _random
     import time as _time
-    for attempt in range(60):
+    for attempt in range(10):
         manifest, etag = get_json(s3, prefix + "manifest.json")
         counts = manifest.setdefault("counts", {})
         counts["docs_ocr"] = len(queue_rows)
@@ -244,18 +244,15 @@ def repair_shard(s3, rep):
         if stage_state(manifest, "apply_chunk_first") == "done":
             set_stage(manifest, "apply_chunk_first", "pending",
                       worker=None, reason="stranded_empty_ocr_repair")
-        try:
-            s3.put_object(Bucket=BUCKET, Key=prefix + "manifest.json",
-                          Body=json.dumps(manifest, indent=2).encode(),
-                          IfMatch=etag)
+        s3.put_object(Bucket=BUCKET, Key=prefix + "manifest.json",
+                      Body=json.dumps(manifest, indent=2).encode())
+        check, _ = get_json(s3, prefix + "manifest.json")
+        if stage_state(check, "ocr") == "pending" and \
+                (check.get("counts") or {}).get("docs_ocr") == len(queue_rows):
             break
-        except Exception as exc:
-            if attempt == 0:
-                print(f"  manifest put attempt0 error: {exc!r} etag={etag!r}")
-            _time.sleep(_random.uniform(0.2, 2.0))
-            continue
+        _time.sleep(_random.uniform(0.5, 2.0))
     else:
-        raise RuntimeError(f"{fam}/{sid}: manifest write lost race 60 times")
+        raise RuntimeError(f"{fam}/{sid}: manifest reset did not stick")
     # 4. Stale completion marker.
     if exists(s3, prefix + "DONE.json"):
         s3.delete_object(Bucket=BUCKET, Key=prefix + "DONE.json")
