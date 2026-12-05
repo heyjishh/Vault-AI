@@ -1449,8 +1449,19 @@ pub async fn build_ocr_second_pass(
 
     let ocr_queue: Vec<OcrQueueRow> =
         read_jsonl(store, &shard_key(&shard_id, "ocr_queue.jsonl")).await?;
-    let queued: std::collections::HashSet<&str> =
+    // The queued set is queue-file rows UNION documents still
+    // stamped ocr_status=queued: a queue file drained or lost
+    // by an earlier pass must not make queued docs invisible
+    // to this pass (SC-00007: second pass recomputed docs_ocr
+    // to 0 while 216 docs sat queued with zero chunks).
+    let documents_before = load_documents(store, &shard_id).await?;
+    let mut queued: std::collections::HashSet<&str> =
         ocr_queue.iter().map(|r| r.doc_id.as_str()).collect();
+    for doc in &documents_before {
+        if doc.ocr_status == "queued" {
+            queued.insert(doc.doc_id.as_str());
+        }
+    }
     let wanted: std::collections::HashSet<&str> = ocr_texts
         .iter()
         .map(|r| r.doc_id.as_str())
@@ -1555,7 +1566,11 @@ pub async fn build_ocr_second_pass(
         })
         .collect();
 
-    // Pass 2: rewrite chunks with substitutions.
+    // Pass 2: rewrite chunks with substitutions. A still-queued
+    // doc whose chunk set carries zero chunks gets ocr_needed
+    // forced back on: a pre-fix pass stamped some of these
+    // ocr_needed=false, and apply then posted an empty payload
+    // (http_400) instead of counting the doc OCR-pending.
     {
         let reader = std::io::BufReader::new(std::fs::File::open(&chunks_in)?);
         let mut w = JsonlFileWriter::create(&chunks_out)?;
@@ -1565,19 +1580,45 @@ pub async fn build_ocr_second_pass(
             if line.is_empty() {
                 continue;
             }
-            let cs: ChunkSet = serde_json::from_str(line).context("parse chunk set row")?;
+            let mut cs: ChunkSet = serde_json::from_str(line).context("parse chunk set row")?;
             match replacements.get(&cs.doc_id) {
                 Some(repl) => w.write_row(repl)?,
-                None => w.write_row(&cs)?,
+                None => {
+                    if cs.chunks.is_empty() && queued.contains(cs.doc_id.as_str()) {
+                        cs.ocr_needed = true;
+                    }
+                    w.write_row(&cs)?;
+                }
             }
         }
         w.finish()?;
     }
 
-    let remaining_queue: Vec<OcrQueueRow> = ocr_queue
+    // Remaining queue: unresolved queue rows plus any
+    // documents-queued doc the queue file lost (rebuilt from
+    // its documents row so OCR can claim it again).
+    let mut remaining_queue: Vec<OcrQueueRow> = ocr_queue
         .into_iter()
         .filter(|r| !replacements.contains_key(&r.doc_id))
         .collect();
+    {
+        let in_queue: std::collections::HashSet<String> =
+            remaining_queue.iter().map(|r| r.doc_id.clone()).collect();
+        let additions: Vec<OcrQueueRow> = documents_before
+            .iter()
+            .filter(|doc| {
+                doc.ocr_status == "queued"
+                    && !replacements.contains_key(&doc.doc_id)
+                    && !in_queue.contains(&doc.doc_id)
+            })
+            .map(|doc| OcrQueueRow {
+                doc_id: doc.doc_id.clone(),
+                source_uri: format!("s3://{}/{}", doc.bucket, doc.s3_key),
+                reason: "second_pass_requeue".to_string(),
+            })
+            .collect();
+        remaining_queue.extend(additions);
+    }
     outcome.docs_still_queued = remaining_queue.len() as u64;
 
     // Advance documents.jsonl rows for resolved docs (streaming

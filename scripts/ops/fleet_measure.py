@@ -232,7 +232,35 @@ def main():
             if row.get("doc_id") and row["doc_id"] not in failed_ids:
                 failed_ids.append(row["doc_id"])
         print(f"\n-- SC-00007 failed ledger: {dict(reasons)}")
+        queue_raw = get_text(f"{PREFIX}/SC/SC-00007/ocr_queue.jsonl") or ""
+        queue_ids = set()
+        for line in queue_raw.splitlines():
+            try:
+                queue_ids.add(json.loads(line)["doc_id"])
+            except Exception:
+                continue
+        print(f"   ocr_queue.jsonl rows={len(queue_ids)} "
+              f"failed∩queue={len(queue_ids & set(failed_ids))}")
         sample = failed_ids[:3]
+        if sample:
+            ocr_rows = {}
+            for line in stream_lines(f"{PREFIX}/SC/SC-00007/ocr_texts.jsonl"):
+                for doc_id in sample:
+                    if doc_id.encode() in line and doc_id not in ocr_rows:
+                        try:
+                            row = json.loads(line)
+                        except Exception:
+                            continue
+                        if row.get("doc_id") == doc_id:
+                            ocr_rows[doc_id] = row
+            for doc_id in sample:
+                row = ocr_rows.get(doc_id)
+                if row is None:
+                    print(f"   {doc_id}: NO ocr_texts row")
+                else:
+                    print(f"   {doc_id}: ocr row engine={row.get('engine')} "
+                          f"pages={row.get('pages')} "
+                          f"text_len={len(row.get('text') or '')}")
         if sample:
             wanted = {d.encode(): d for d in sample}
             doc_rows = {}
@@ -332,6 +360,7 @@ def main():
     print("server.log tail:", sh("tail -12 /home/hatch/workspace/legal-rag/server.log 2>/dev/null"))
     print("serenedb journal tail:", sh("journalctl -u serenedb -n 12 --no-pager 2>/dev/null | tail -12"))
     print("repair/apply procs:", sh("pgrep -af 'phasec_stranded_repair|phasec apply|sc_apply_finish' | head -6") or "<none>")
+    print("supervisor SC-00007 lines:", sh("grep -h 'SC-00007' /home/hatch/fleet-supervisor-20261203.log /home/hatch/embed-supervisor-20261203.log 2>/dev/null | tail -12"))
     print("git:", sh("cd /home/hatch/workspace/legal-rag && git rev-parse --short HEAD"))
     for name in ("fleet-supervisor", "embed-supervisor"):
         print(f"{name} tail:", sh(f"tail -6 /home/hatch/{name}-20261203.log 2>/dev/null"))

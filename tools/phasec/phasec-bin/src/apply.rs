@@ -971,7 +971,10 @@ pub async fn apply_shard(
     while let Some(chunk_set) = chunk_stream.next() {
         let chunk_set = chunk_set?;
         let chunk_set = &chunk_set;
-        if chunk_set.ocr_needed {
+        if chunk_set.ocr_needed || chunk_set.chunks.is_empty() {
+            // Zero-parent chunk sets are OCR-pending by
+            // substance even when a pre-fix pass left
+            // ocr_needed unset; posting one 400s.
             counts.docs_ocr_pending += 1;
             continue;
         }
@@ -1167,6 +1170,14 @@ pub async fn apply_shard_chunk_first(
         let chunk_set = chunk_set?;
         let chunk_set = &chunk_set;
         if chunk_set.ocr_needed {
+            counts.docs_ocr_pending += 1;
+            continue;
+        }
+        if chunk_set.chunks.is_empty() {
+            // Zero-parent chunk set with ocr_needed unset (a
+            // pre-fix second pass stamped some): posting it
+            // would 400 "chunks must not be empty" and ledger
+            // the doc failed. It is OCR-pending by substance.
             counts.docs_ocr_pending += 1;
             continue;
         }
