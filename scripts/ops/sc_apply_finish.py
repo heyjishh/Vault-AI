@@ -22,6 +22,8 @@ BUCKET = "indian-tribunal-judgments-lex-149"
 PREFIX = "_bootstrap/jv-phasec"
 BASE = "https://jurisvault.ai"
 PHASEC = "/tmp/phasec-apply"
+STATE_KEY = f"{PREFIX}/sc-apply-finish-state.json"
+PHASE = "all"
 
 s3 = boto3.client("s3", region_name="ap-south-1")
 
@@ -77,6 +79,35 @@ def stage_state(manifest, mode):
 
 
 def main():
+    if PHASE == "apply":
+        # Driver instance: no creds file, no local prod. State
+        # comes from S3 (written by prepare on the backend).
+        state = json.loads(s3.get_object(
+            Bucket=BUCKET, Key=STATE_KEY)["Body"].read())
+        token = state["token"]
+        targets = state["targets"]
+        print("driver apply targets:", targets)
+        if targets:
+            body = s3.get_object(
+                Bucket=BUCKET,
+                Key=f"{PREFIX}/executor/phasec-bin")["Body"].read()
+            Path(PHASEC).write_bytes(body)
+            subprocess.run(["chmod", "+x", PHASEC], check=True)
+        for sid in targets:
+            print(f"== apply {sid} (serialized)")
+            cmd = [PHASEC, "apply", "--shard", sid, "--s3",
+                   "--store-bucket", BUCKET, "--region", "ap-south-1",
+                   "--family", "SC", "--server-url", BASE,
+                   "--admin-token", token, "--chunk-first"]
+            out = subprocess.run(cmd, capture_output=True, text=True,
+                                 timeout=7200)
+            print(out.stdout[-2500:])
+            if out.returncode != 0:
+                print(f"apply {sid} rc={out.returncode} "
+                      f"stderr: {out.stderr[-1500:]}")
+                return 1
+        print("driver apply done")
+        return 0
     print("health before:", health())
     import os
     token = None
@@ -130,29 +161,61 @@ def main():
                and stage_state(m, "apply_chunk_first") != "done"]
     print("apply targets:", targets)
 
-    if targets:
-        body = s3.get_object(Bucket=BUCKET, Key=f"{PREFIX}/executor/phasec-bin")["Body"].read()
-        Path(PHASEC).write_bytes(body)
-        subprocess.run(["chmod", "+x", PHASEC], check=True)
+    if PHASE == "prepare":
+        # Hand off to the apply driver instance: phasec apply
+        # loads a shard's vectors wholesale (~7GB) and OOM-kills
+        # on the backend (rc=-9, 2026-12-05). Token + targets go
+        # via S3; the finish phase deletes the state object.
+        s3.put_object(Bucket=BUCKET, Key=STATE_KEY,
+                      Body=json.dumps({"token": token,
+                                       "targets": targets,
+                                       "vault_before": n_before}).encode())
+        s3.upload_file(__file__, BUCKET,
+                       f"{PREFIX}/executor/sc_apply_finish.py")
+        print(f"prepared: state at {STATE_KEY}")
+        return 0
 
-    for sid in targets:
-        print(f"== apply {sid} (serialized)")
-        cmd = [PHASEC, "apply", "--shard", sid, "--s3",
-               "--store-bucket", BUCKET, "--region", "ap-south-1",
-               "--family", "SC", "--server-url", BASE,
-               "--admin-token", token, "--chunk-first"]
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
-        print(out.stdout[-2500:])
-        if out.returncode != 0:
-            print(f"apply {sid} rc={out.returncode} stderr: {out.stderr[-1500:]}")
-            return 1
-        print("health:", health())
+    if PHASE == "apply":
+        state = json.loads(s3.get_object(
+            Bucket=BUCKET, Key=STATE_KEY)["Body"].read())
+        token = state["token"]
+        targets = state["targets"]
+        print("driver apply targets:", targets)
+        if targets:
+            body = s3.get_object(
+                Bucket=BUCKET,
+                Key=f"{PREFIX}/executor/phasec-bin")["Body"].read()
+            Path(PHASEC).write_bytes(body)
+            subprocess.run(["chmod", "+x", PHASEC], check=True)
+        for sid in targets:
+            print(f"== apply {sid} (serialized)")
+            cmd = [PHASEC, "apply", "--shard", sid, "--s3",
+                   "--store-bucket", BUCKET, "--region", "ap-south-1",
+                   "--family", "SC", "--server-url", BASE,
+                   "--admin-token", token, "--chunk-first"]
+            out = subprocess.run(cmd, capture_output=True, text=True,
+                                 timeout=7200)
+            print(out.stdout[-2500:])
+            if out.returncode != 0:
+                print(f"apply {sid} rc={out.returncode} "
+                      f"stderr: {out.stderr[-1500:]}")
+                return 1
+        print("driver apply done")
+        return 0
+
+    # finish phase (backend): reconcile + backfills + proof.
+    try:
+        state = json.loads(s3.get_object(
+            Bucket=BUCKET, Key=STATE_KEY)["Body"].read())
+        n_before = state.get("vault_before", n_before)
+        s3.delete_object(Bucket=BUCKET, Key=STATE_KEY)
+    except Exception:
+        pass  # single-box "all" run: no handoff state
 
     print("== reconcile SC shards")
-    if not targets:
-        body = s3.get_object(Bucket=BUCKET, Key=f"{PREFIX}/executor/phasec-bin")["Body"].read()
-        Path(PHASEC).write_bytes(body)
-        subprocess.run(["chmod", "+x", PHASEC], check=True)
+    body = s3.get_object(Bucket=BUCKET, Key=f"{PREFIX}/executor/phasec-bin")["Body"].read()
+    Path(PHASEC).write_bytes(body)
+    subprocess.run(["chmod", "+x", PHASEC], check=True)
     for sid in sorted(manifests):
         cmd = [PHASEC, "reconcile", "--shard", sid, "--s3",
                "--store-bucket", BUCKET, "--region", "ap-south-1",
@@ -203,4 +266,9 @@ def main():
 
 
 if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--phase", default="all",
+                    choices=["all", "prepare", "apply", "finish"])
+    PHASE = ap.parse_args().phase
     sys.exit(main())
