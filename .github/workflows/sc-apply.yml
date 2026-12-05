@@ -40,3 +40,4 @@ jobs:
           aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
           echo "--- stderr ---"
           aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
+          [ "$status" = "Success" ]

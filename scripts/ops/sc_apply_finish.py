@@ -78,14 +78,25 @@ def stage_state(manifest, mode):
 
 def main():
     print("health before:", health())
-    creds = json.loads(Path("/home/hatch/.jv-verify-creds.json").read_text())
-    code, tok, _ = http("POST", "/api/v1/auth/login",
-                        body={"email": creds["email"], "password": creds["password"]})
-    if code != 200:
-        print(f"login failed: {code} {tok}")
+    import os
+    token = None
+    for path in (os.environ.get("JV_ADMIN_CREDS", ""),
+                 "/home/hatch/.jv-verify-creds.json",
+                 "/home/hatch/jv-pilot/.jv-pilot-creds.json"):
+        if not path or not Path(path).exists():
+            continue
+        creds = json.loads(Path(path).read_text())
+        code, tok, _ = http("POST", "/api/v1/auth/login",
+                            body={"email": creds["email"],
+                                  "password": creds["password"]})
+        if code == 200:
+            token = tok["access_token"]
+            print(f"admin login ok via {path}")
+            break
+        print(f"login via {path} failed: {code}")
+    if not token:
+        print("no usable admin creds file found")
         return 1
-    token = tok["access_token"]
-    print("admin login ok")
 
     code, vault_before, _ = http("GET", "/api/v1/vault/documents", token)
     docs_before = vault_before.get("documents", vault_before) if isinstance(vault_before, dict) else vault_before
