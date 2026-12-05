@@ -368,5 +368,41 @@ class TestCapacityHunt(unittest.TestCase):
         self.assertEqual(handle.az, "ap-south-1a")
 
 
+class TestOcrSecondPassOwed(unittest.TestCase):
+    def _manifest(self, ocr="done", embed="done", docs_ocr=632,
+                  runs=0):
+        return {
+            "stages": {
+                "ocr": {"state": ocr},
+                "embed": {"state": embed},
+            },
+            "counts": {"docs_ocr": docs_ocr,
+                       "ocr_second_pass_runs": runs},
+        }
+
+    def test_owed_when_ocr_done_and_docs_queued(self):
+        self.assertTrue(orch.ocr_second_pass_owed(self._manifest()))
+
+    def test_not_owed_before_ocr_done(self):
+        self.assertFalse(orch.ocr_second_pass_owed(
+            self._manifest(ocr="running")))
+
+    def test_not_owed_while_embed_running(self):
+        self.assertFalse(orch.ocr_second_pass_owed(
+            self._manifest(embed="running")))
+
+    def test_not_owed_when_queue_drained(self):
+        self.assertFalse(orch.ocr_second_pass_owed(
+            self._manifest(docs_ocr=0)))
+
+    def test_run_cap_stops_loop(self):
+        self.assertFalse(orch.ocr_second_pass_owed(
+            self._manifest(runs=3)))
+
+    def test_garbage_manifest(self):
+        self.assertFalse(orch.ocr_second_pass_owed(None))
+        self.assertFalse(orch.ocr_second_pass_owed({}))
+
+
 if __name__ == "__main__":
     unittest.main()

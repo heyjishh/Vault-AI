@@ -182,6 +182,35 @@ def get_stage_state(manifest, mode):
     return None
 
 
+def ocr_second_pass_owed(manifest):
+    """True when a shard's OCR finished but the OCR second pass
+    (phasec build-records --ocr-texts) has not folded the OCR
+    texts into chunks/records/texts yet.
+
+    The chunk stage runs before OCR for most shards, so queued
+    docs sit with text_source=none until the second pass chunks
+    their OCR text. counts.docs_ocr is the queued-doc count the
+    chunk stage recorded; the second pass recomputes it to the
+    still-queued remainder (0 when every queued doc resolved).
+    Shards whose OCR is not done, or whose embed is mid-run
+    (texts would change under it), are not owed yet. Runs are
+    capped: a shard whose queued docs never resolve (renderer
+    skips) must surface as a residual, not loop forever.
+    """
+    if not isinstance(manifest, dict):
+        return False
+    if get_stage_state(manifest, "ocr") != "done":
+        return False
+    if get_stage_state(manifest, "embed") == "running":
+        return False
+    counts = manifest.get("counts") or {}
+    if not (counts.get("docs_ocr") or 0):
+        return False
+    if (counts.get("ocr_second_pass_runs") or 0) >= 3:
+        return False
+    return True
+
+
 def set_stage_state(manifest, mode, state, **extra):
     manifest = dict(manifest or {})
     stages = manifest.get("stages")
@@ -2012,6 +2041,88 @@ class FleetSupervisor:
                     rates.append(float(done["pages_per_s"]))
         return total_pages, rates
 
+    # -- OCR second pass -----------------------------------------------------
+
+    def run_ocr_second_passes(self):
+        """Fold finished OCR texts into shard chunks/records/texts.
+
+        The chunk stage runs before OCR, so a shard whose OCR
+        completes afterwards holds ocr_texts that no chunk,
+        record or text row covers (SC-00007: 632 docs, found
+        2026-12-05 when apply reported them ocr_pending). The
+        second pass chunks the OCR text exactly like the first
+        pass; embed (and apply, where it already ran) must then
+        re-run for the added texts. One pass per cycle bounds
+        the CPU this takes from the supervisor box.
+        """
+        if self.cfg.mode != "ocr":
+            return
+        for fam in FLEET_FAMILIES:
+            resp = self.s3.list_objects_v2(
+                Bucket=self.cfg.bucket,
+                Prefix=f"{guard.PHASEC_PREFIX}/{fam}/", Delimiter="/")
+            for cp in resp.get("CommonPrefixes", []):
+                sid = cp["Prefix"].rstrip("/").rsplit("/", 1)[-1]
+                prefix = f"{guard.PHASEC_PREFIX}/{fam}/{sid}"
+                try:
+                    manifest = self._get_json(f"{prefix}/manifest.json")
+                except Exception:
+                    continue
+                if not ocr_second_pass_owed(manifest):
+                    continue
+                if not self._exists(f"{prefix}/ocr_texts.jsonl"):
+                    continue
+                self._run_one_second_pass(fam, sid, prefix, manifest)
+                return
+
+    def _run_one_second_pass(self, fam, sid, prefix, manifest):
+        counts = dict(manifest.get("counts") or {})
+        counts["ocr_second_pass_runs"] = \
+            (counts.get("ocr_second_pass_runs") or 0) + 1
+        manifest = dict(manifest)
+        manifest["counts"] = counts
+        # Record the attempt before running: a crash mid-pass
+        # must not re-run the pass every cycle forever.
+        self._put_json(f"{prefix}/manifest.json", manifest)
+        binary = Path("/tmp/phasec")
+        if not binary.exists():
+            self.s3.download_file(
+                self.cfg.bucket,
+                f"{guard.PHASEC_PREFIX}/executor/phasec-bin",
+                str(binary))
+            binary.chmod(0o755)
+        ocr_local = Path(f"/tmp/ocr-texts-{sid}.jsonl")
+        self.s3.download_file(
+            self.cfg.bucket, f"{prefix}/ocr_texts.jsonl", str(ocr_local))
+        print(f"[fleet] OCR second pass {fam}/{sid}: "
+              f"{counts.get('docs_ocr')} queued docs", flush=True)
+        proc = subprocess.run(
+            [str(binary), "build-records", "--shard", sid, "--s3",
+             "--store-bucket", self.cfg.bucket,
+             "--region", self.cfg.region, "--family", fam,
+             "--ocr-texts", str(ocr_local)],
+            capture_output=True, text=True, timeout=3600)
+        if proc.returncode != 0:
+            print(f"[fleet] OCR second pass {fam}/{sid} failed "
+                  f"rc={proc.returncode}: "
+                  f"{(proc.stderr or proc.stdout)[-500:]}", flush=True)
+            return
+        print(f"[fleet] OCR second pass {fam}/{sid} done: "
+              f"{proc.stdout.strip()[-300:]}", flush=True)
+        # The pass rewrote the manifest counts; re-read before
+        # resetting stages so its recomputation is preserved.
+        manifest = self._get_json(f"{prefix}/manifest.json") or manifest
+        manifest = set_stage_state(
+            manifest, "embed", "pending", worker=None,
+            reason="ocr_second_pass")
+        if get_stage_state(manifest, "apply_chunk_first") == "done":
+            manifest = set_stage_state(
+                manifest, "apply_chunk_first", "pending", worker=None,
+                reason="ocr_second_pass")
+        self._put_json(f"{prefix}/manifest.json", manifest)
+        print(f"[fleet] {fam}/{sid} embed reset for OCR texts",
+              flush=True)
+
     # -- dead-worker reconciliation --------------------------------------------
 
     def reconcile_dead_worker(self, handle):
@@ -2266,6 +2377,11 @@ class FleetSupervisor:
             print(f"[fleet] queue scan failed ({exc}); "
                   f"prewarm sizing this cycle", flush=True)
             queues, pending = {}, {"ocr": [], "embed": []}
+        try:
+            self.run_ocr_second_passes()
+        except Exception as exc:
+            print(f"[fleet] OCR second pass step failed: {exc}; "
+                  f"retrying next cycle", flush=True)
         pending_ocr = len(pending["ocr"])
         running_ocr = sum(q["ocr"]["running"] for q in queues.values())
         pending_embed = len(pending["embed"])
