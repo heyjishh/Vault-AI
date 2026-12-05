@@ -375,6 +375,7 @@ async fn cmd_build_records(args: &Args) -> Result<()> {
             "shard": manifest.shard_id,
             "ocr_docs_resolved": outcome.docs_resolved,
             "ocr_docs_still_queued": outcome.docs_still_queued,
+            "ocr_docs_skipped_empty": outcome.docs_skipped_empty,
             "records_added": outcome.records_added,
             "dup_copies_added": outcome.dup_copies_added,
             "chunks_added": outcome.chunks_added,

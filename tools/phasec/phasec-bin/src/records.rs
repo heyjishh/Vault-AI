@@ -1405,6 +1405,12 @@ pub async fn load_documents(store: &dyn PhasecStore, shard_id: &str) -> Result<V
 pub struct OcrPassOutcome {
     pub docs_resolved: u64,
     pub docs_still_queued: u64,
+    /// Queued docs whose OCR row carried no usable text (empty
+    /// text, or text deriving zero chunks). They stay queued:
+    /// stamping them done at chunk_count=0 strands them —
+    /// apply rejects zero-chunk docs and nothing re-queues
+    /// them (SC-00007's 216 docs, 2026-12-05).
+    pub docs_skipped_empty: u64,
     pub records_added: u64,
     pub dup_copies_added: u64,
     pub chunks_added: u64,
@@ -1422,6 +1428,12 @@ pub struct OcrPassOutcome {
 /// extract/embed stages must run again for the added records/texts
 /// (their part-file resume makes that cheap); apply then picks the
 /// docs up as ordinary stored docs.
+///
+/// A queued doc resolves only with usable text: an empty OCR
+/// row, or text deriving zero chunks, leaves the doc queued
+/// (counted in docs_skipped_empty) so OCR can run again —
+/// resolving it would stamp ocr_status=done at chunk_count=0,
+/// which apply rejects and no stage re-queues.
 pub async fn build_ocr_second_pass(
     store: &dyn PhasecStore,
     manifest: &mut ShardManifest,
@@ -1484,6 +1496,14 @@ pub async fn build_ocr_second_pass(
         if !wanted.contains(row.doc_id.as_str()) || replacements.contains_key(&row.doc_id) {
             continue;
         }
+        // An empty OCR row is a failed OCR, not a resolution:
+        // resolving it stamps the doc done at chunk_count=0,
+        // apply rejects it, and the doc leaves the queue so
+        // nothing ever OCRs it again. Leave it queued.
+        if row.text.trim().is_empty() {
+            outcome.docs_skipped_empty += 1;
+            continue;
+        }
         let Some((source_uri, title)) = meta_by_doc.get(&row.doc_id).cloned() else {
             continue;
         };
@@ -1497,6 +1517,13 @@ pub async fn build_ocr_second_pass(
         let Ok((chunks, children, stripped_ids)) = derived else {
             continue;
         };
+        // Same invariant from the other side: text that
+        // derives zero chunks (all boilerplate, stripped to
+        // nothing) must not resolve the doc either.
+        if chunks.is_empty() {
+            outcome.docs_skipped_empty += 1;
+            continue;
+        }
         outcome.chunks_added += chunks.len() as u64;
         replacements.insert(
             doc_id.clone(),
@@ -2246,5 +2273,135 @@ mod tests {
         let keys = expand_scope_keys(&src, &scope, 5).await.unwrap();
         assert_eq!(keys.len(), 30);
         assert_eq!(keys[0], "fam/doc-00.txt");
+    }
+
+    #[tokio::test]
+    async fn ocr_second_pass_never_resolves_empty_text() {
+        // Regression (SC-00007, 2026-12-05): an empty OCR row
+        // resolved its doc at chunk_count=0 with
+        // ocr_status=done; apply rejected it and the doc had
+        // left the queue, stranding it permanently.
+        let dir = std::env::temp_dir().join(format!(
+            "phasec-ocr-empty-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::store::LocalStore::new(&dir);
+        let plan = crate::contracts::ShardPlan {
+            shard_id: "SC-00007".to_string(),
+            family: Family::SC,
+            bucket: "b".to_string(),
+            scopes: vec![],
+            est_docs: 2,
+            est_chunks: 0.0,
+            est_records: 0.0,
+            projected_cost_usd: 0.0,
+        };
+        let mut manifest = crate::manifest::new_manifest(&plan);
+        let queued_set = |doc_id: &str| ChunkSet {
+            doc_id: doc_id.to_string(),
+            source_uri: format!("s3://b/{doc_id}.pdf"),
+            title: doc_id.to_string(),
+            family: Family::SC,
+            chunks: vec![],
+            ocr_needed: true,
+            children: vec![],
+            stripped_ids: vec![],
+            chunker_version: String::new(),
+        };
+        let doc_row = |doc_id: &str| -> DocumentRow {
+            serde_json::from_value(serde_json::json!({
+                "doc_id": doc_id,
+                "bucket": "b",
+                "s3_key": format!("{doc_id}.pdf"),
+                "file_size_bytes": 10,
+                "content_hash": "0".repeat(64),
+                "family": "SC",
+                "chunk_count": 0,
+                "children_count": 0,
+                "chunker_version": "",
+                "text_source": "none",
+                "ocr_status": "queued",
+                "embed_status": "pending",
+                "llm_status": "pending",
+                "embed_model": "",
+                "embed_model_revision": "",
+                "embed_pooling": "",
+                "embed_max_length": 0,
+                "embed_dim": 0,
+                "ingested_at": "2026-12-05T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        let shard_id = "SC-00007";
+        write_jsonl(
+            &store,
+            &shard_key(shard_id, "chunks.jsonl"),
+            &[queued_set("doc-real"), queued_set("doc-empty")],
+        )
+        .await
+        .unwrap();
+        write_jsonl(
+            &store,
+            &shard_key(shard_id, "ocr_queue.jsonl"),
+            &[
+                OcrQueueRow {
+                    doc_id: "doc-real".to_string(),
+                    source_uri: "s3://b/doc-real.pdf".to_string(),
+                    reason: "no_text".to_string(),
+                },
+                OcrQueueRow {
+                    doc_id: "doc-empty".to_string(),
+                    source_uri: "s3://b/doc-empty.pdf".to_string(),
+                    reason: "no_text".to_string(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        write_jsonl(
+            &store,
+            &shard_key(shard_id, "documents.jsonl"),
+            &[doc_row("doc-real"), doc_row("doc-empty")],
+        )
+        .await
+        .unwrap();
+        let cfg = BuildConfig::default();
+        let rows = vec![
+            crate::contracts::OcrTextRow {
+                doc_id: "doc-real".to_string(),
+                text: "The appeal is allowed. The respondent shall pay \
+                       compensation as directed by the tribunal below."
+                    .to_string(),
+                pages: 1,
+                engine: "surya".to_string(),
+            },
+            crate::contracts::OcrTextRow {
+                doc_id: "doc-empty".to_string(),
+                text: String::new(),
+                pages: 3,
+                engine: "surya".to_string(),
+            },
+        ];
+        let outcome = build_ocr_second_pass(&store, &mut manifest, &cfg, &rows)
+            .await
+            .unwrap();
+        assert_eq!(outcome.docs_resolved, 1);
+        assert_eq!(outcome.docs_skipped_empty, 1);
+        assert_eq!(outcome.docs_still_queued, 1);
+        assert_eq!(manifest.count("docs_ocr"), 1);
+        let queue: Vec<OcrQueueRow> =
+            read_jsonl(&store, &shard_key(shard_id, "ocr_queue.jsonl")).await.unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].doc_id, "doc-empty");
+        let docs: Vec<DocumentRow> =
+            read_jsonl(&store, &shard_key(shard_id, "documents.jsonl")).await.unwrap();
+        let empty = docs.iter().find(|d| d.doc_id == "doc-empty").unwrap();
+        assert_eq!(empty.ocr_status, "queued");
+        assert_eq!(empty.chunk_count, 0);
+        let real = docs.iter().find(|d| d.doc_id == "doc-real").unwrap();
+        assert_eq!(real.ocr_status, "done");
+        assert!(real.chunk_count > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
