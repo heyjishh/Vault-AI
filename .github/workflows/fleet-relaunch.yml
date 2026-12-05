@@ -1,0 +1,56 @@
+name: Fleet relaunch
+
+# Manual fleet relaunch: stage executor + phasec-bin, restart
+# supervisors, terminate wedged OCR + all embed workers (they
+# relaunch on the new executor), stranded-repair dry-run.
+# Dispatch-only. Input repair_apply=true runs the repair for
+# real after the dry-run counts have been reviewed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      repair_apply:
+        description: "Run stranded repair with --apply"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+
+jobs:
+  relaunch:
+    name: Stage + relaunch fleet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Relaunch via SSM
+        run: |
+          set -euo pipefail
+          FLAG=""
+          [ "${{ inputs.repair_apply }}" = "true" ] && FLAG="--repair-apply"
+          pull_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["300"]}))')"
+          pull_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$pull_json" --comment "jv relaunch pull $GITHUB_SHA" --query "Command.CommandId" --output text)"
+          aws ssm wait command-executed --command-id "$pull_id" --instance-id "$BACKEND_INSTANCE_ID" || true
+          cmd_json="$(printf '%s\n' "python3 /home/hatch/workspace/legal-rag/scripts/ops/fleet_relaunch.py $FLAG" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["3600"]}))')"
+          cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv fleet relaunch $GITHUB_SHA" --query "Command.CommandId" --output text)"
+          echo "→ SSM $cmd_id"
+          status="" waited=0
+          while [ "$waited" -lt 3600 ]; do
+            status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
+            case "$status" in Success|Failed|Cancelled|TimedOut|Cancelling) break ;; esac
+            sleep 20; waited=$((waited + 20))
+          done
+          echo "→ relaunch status: $status"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
+          echo "--- stderr ---"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
+          [ "$status" = "Success" ]

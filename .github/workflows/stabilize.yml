@@ -1,0 +1,67 @@
+name: Stabilize prod
+
+# Manual stabilization: guardrails + watchdog prep on the
+# backend, then the orchestrated blue-green deploy (deploy.sh)
+# with pre-staged launch overrides, then verification.
+# Dispatch-only. See scripts/ops/stabilize-runbook.md.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+  FRONTEND_INSTANCE_ID: i-013449c22485f1e01
+  S3_DEPLOY_BUCKET: indian-tribunal-judgments-lex-149
+  S3_DIST_KEY: _bootstrap/jv-deploy/jv-dist.tar.gz
+  AWS_DEFAULT_REGION: ap-south-1
+
+jobs:
+  stabilize:
+    name: Guardrails + blue-green deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Stabilization prep on backend (root SSM)
+        run: |
+          set -euo pipefail
+          cmd_json="$(printf '%s\n' "bash /home/hatch/workspace/legal-rag/scripts/ops/stabilize-prep.sh" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["1200"]}))')"
+          # prep script must exist on the box before it can run: pull first
+          pull_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["300"]}))')"
+          pull_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$pull_json" --comment "jv stabilize pull $GITHUB_SHA" --query "Command.CommandId" --output text)"
+          aws ssm wait command-executed --command-id "$pull_id" --instance-id "$BACKEND_INSTANCE_ID" || true
+          cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv stabilize prep $GITHUB_SHA" --query "Command.CommandId" --output text)"
+          echo "→ SSM $cmd_id"
+          status="" waited=0
+          while [ "$waited" -lt 1200 ]; do
+            status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
+            case "$status" in Success|Failed|Cancelled|TimedOut|Cancelling) break ;; esac
+            sleep 15; waited=$((waited + 15))
+          done
+          echo "→ prep status: $status"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
+          [ "$status" = "Success" ]
+      - name: Blue-green deploy (deploy.sh, overrides pre-staged)
+        env:
+          JV_PRESERVE_OVERRIDES: "1"
+        run: ./scripts/ci/deploy.sh
+      - name: Verify public path
+        run: |
+          set -euo pipefail
+          for i in 1 2 3 4 5; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' -m 20 https://jurisvault.ai/api/v1/auth/me)"
+            echo "auth/me probe $i: $code"
+            [ "$code" = "401" ]
+            sleep 5
+          done
+          curl -s -m 20 https://jurisvault.ai/api/v1/auth/me; echo
+          echo "✓ public path healthy after blue-green"

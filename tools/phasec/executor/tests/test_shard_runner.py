@@ -275,6 +275,69 @@ class TestEmbedRun(RunnerTestBase):
         self.assertEqual(done["pack_max_texts"], 512)
         self.assertEqual(done["pack_max_chars"], 1_048_576)
 
+    def test_embed_part_writes_overlap_encode(self):
+        # Part serialization+PUT runs on writer threads: batch 2's
+        # encode must start before batch 1's slow part write lands,
+        # and every part must be on the store before DONE.
+        import threading
+        import time as _time
+
+        events = []
+        lock = threading.Lock()
+        inner = self.store
+
+        class SlowStore:
+            def __getattr__(self, name):
+                return getattr(inner, name)
+
+            def write_text(self, name, text):
+                if name.startswith("embeddings/part-"):
+                    _time.sleep(0.4)
+                    with lock:
+                        events.append(("write_done", name))
+                return inner.write_text(name, text)
+
+        class RecordingEncoder(sr.StubEncoder):
+            def encode(self, texts):
+                with lock:
+                    events.append(("encode", len(texts)))
+                return super().encode(texts)
+
+        self.write_texts(6, aux=0)
+        runner = sr.ShardRunner(SlowStore(), "embed",
+                                encoder=RecordingEncoder(),
+                                batch_records=2)
+        self.assertEqual(runner.run(), sr.EXIT_DONE)
+        kinds = [k for k, _ in events]
+        first_write = kinds.index("write_done")
+        encodes_before_first_write = kinds[:first_write].count("encode")
+        self.assertGreaterEqual(
+            encodes_before_first_write, 2,
+            f"encode did not overlap the slow part write: {events}")
+        merged, dupes = sr.merge_parts(self.store, "embeddings")
+        self.assertEqual(len(merged), 6)
+        self.assertEqual(dupes, 0)
+
+    def test_embed_part_write_failure_is_fatal(self):
+        inner = self.store
+
+        class FailingStore:
+            def __getattr__(self, name):
+                return getattr(inner, name)
+
+            def write_text(self, name, text):
+                if name == "embeddings/part-00001.jsonl":
+                    raise OSError("simulated PUT failure")
+                return inner.write_text(name, text)
+
+        self.write_texts(6, aux=0)
+        runner = sr.ShardRunner(FailingStore(), "embed",
+                                encoder=sr.StubEncoder(),
+                                batch_records=2)
+        with self.assertRaises(sr.FatalEngineError):
+            runner.run()
+        self.assertFalse(self.store.exists("DONE.json"))
+
 
 class TestMakePacks(unittest.TestCase):
     """Pack-budget batching: length-sorted groups, <=512 texts and

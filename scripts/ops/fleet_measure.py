@@ -118,7 +118,7 @@ def main():
             r = json.loads(line)
         except Exception:
             continue
-        spend[r.get("mode", "?")] += float(r.get("usd", 0) or 0)
+        spend[r.get("mode", "?")] += float(r.get("cost_usd", 0) or 0)
         ts = r.get("ts", 0)
         if isinstance(ts, (int, float)):
             last_ts = max(last_ts, float(ts))
@@ -147,10 +147,9 @@ def main():
         m = json.loads(text)
         stages = m.get("stages", {})
         counts = m.get("counts", {})
-        st = " ".join(f"{k}={v.get('status')}" for k, v in sorted(stages.items())
-                      if isinstance(v, dict))
-        print(f"   {m.get('shard_id')}: {st} docs={counts.get('docs')} "
-              f"docs_ocr={counts.get('docs_ocr')} chunks={counts.get('chunks')}")
+        st = " ".join(f"{k}={v.get('state') if isinstance(v, dict) else v}"
+                      for k, v in sorted(stages.items()))
+        print(f"   {m.get('shard_id')}: {st} counts={counts}")
 
     # ---- prod / backend ----
     print("\n-- backend:")
@@ -160,13 +159,14 @@ def main():
     print("prod:", sh("ps -o pid,etimes,rss,args -C legal-rag-server 2>/dev/null | head -4"))
     print("serened:", sh("ps -o pid,etimes,rss,args -C serened 2>/dev/null | head -3"))
     print("mem:", sh("free -m | head -2"))
-    print("serenedb-limit:", sh("psql -h 127.0.0.1 -p 7890 -U postgres -d postgres -tAc \"SHOW GLOBAL VARIABLES LIKE 'memory_limit'\" 2>&1 | head -2"))
+    print("serenedb-unit:", sh("systemctl show serenedb -p MemoryMax -p MemoryCurrent --value 2>/dev/null | tr '\\n' ' '"))
+    print("sidecars:", sh("ps -o pid,rss,args -C python3 2>/dev/null | grep -E 'embed|rerank' | head -4; pgrep -af 'embed|rerank' | head -4"))
     print("oom:", sh("dmesg 2>/dev/null | grep -iE 'oom|killed process' | tail -5") or "<none/unreadable>")
     print("git:", sh("cd /home/hatch/workspace/legal-rag && git rev-parse --short HEAD"))
     for name in ("fleet-supervisor", "embed-supervisor"):
         print(f"{name} tail:", sh(f"tail -6 /home/hatch/{name}-20261203.log 2>/dev/null"))
         print(f"{name} launch-failures(2h):", sh(f"grep -cE 'InsufficientInstanceCapacity|launch.*fail|MaxSpotInstanceCountExceeded' /home/hatch/{name}-20261203.log 2>/dev/null"))
-    print("supervisor procs:", sh("ps -o pid,etimes,args -C python3 2>/dev/null | grep -E 'supervisor|orchestrator' | head -5"))
+    print("supervisor procs:", sh("pgrep -af 'fleet_supervisor|embed_supervisor|orchestrator' | head -5"))
 
 
 if __name__ == "__main__":

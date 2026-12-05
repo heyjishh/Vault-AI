@@ -1364,14 +1364,52 @@ class ShardRunner:
         self.write_heartbeat(-1)
         self.write_progress()
         part_idx = next_part_index(self.store, "embeddings")
-        for batch_idx, batch in enumerate(batches):
-            rows = self._encode_batch_rows(batch, batch_idx)
-            write_jsonl(self.store, part_name("embeddings", part_idx), rows)
-            part_idx += 1
-            self.stats["records_done"] += len(rows)
-            rc = self._after_batch(batch_idx)
-            if rc is not None:
-                return rc
+        # Async part writer: JSON serialization + S3 PUT of a
+        # 1000-text part (~16 MB of float JSON) took as long as
+        # the GPU forward, halving duty cycle (fleet median 21%
+        # GPU, 2026-12-05 measure). Serialize+upload on writer
+        # threads while the GPU encodes the next batch; bounded
+        # in-flight parts bound memory. Coverage verification
+        # below runs only after every write has landed.
+        from concurrent.futures import ThreadPoolExecutor
+        writer = ThreadPoolExecutor(max_workers=2,
+                                    thread_name_prefix="embed-writer")
+        inflight = []
+        write_errors = []
+        max_inflight = 4
+
+        def reap(block):
+            while inflight and (block or len(inflight) >= max_inflight):
+                fut = inflight.pop(0)
+                try:
+                    fut.result()
+                except Exception as exc:  # surfaced after drain
+                    write_errors.append(exc)
+
+        rc = None
+        try:
+            for batch_idx, batch in enumerate(batches):
+                rows = self._encode_batch_rows(batch, batch_idx)
+                inflight.append(writer.submit(
+                    write_jsonl, self.store,
+                    part_name("embeddings", part_idx), rows))
+                part_idx += 1
+                self.stats["records_done"] += len(rows)
+                reap(block=False)
+                if write_errors:
+                    raise FatalEngineError(
+                        f"embedding part write failed: {write_errors[0]}")
+                rc = self._after_batch(batch_idx)
+                if rc is not None:
+                    break
+        finally:
+            reap(block=True)
+            writer.shutdown(wait=True)
+        if write_errors:
+            raise FatalEngineError(
+                f"embedding part write failed: {write_errors[0]}")
+        if rc is not None:
+            return rc
         covered = load_done_ids(self.store, "embeddings", "id")
         missing = [r["id"] for r in all_rows if r["id"] not in covered]
         if missing:

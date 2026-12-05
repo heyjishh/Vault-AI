@@ -24,10 +24,12 @@ install_dropin() {
 sudo tee /usr/local/bin/jv-serenedb-limit.sh >/dev/null <<'EOF'
 #!/bin/bash
 # Reapply SereneDB's global memory limit once it accepts SQL.
+# 5GB (was 6GB): frees ~1.2GB so blue-green dual residency
+# passes its memory preflight on the 16GiB box.
 for _ in $(seq 1 60); do
   if psql -h 127.0.0.1 -p 7890 -U postgres -d postgres \
-       -c "SET GLOBAL memory_limit='6GB'" >/dev/null 2>&1; then
-    echo "serenedb memory_limit=6GB applied"
+       -c "SET GLOBAL memory_limit='5GB'" >/dev/null 2>&1; then
+    echo "serenedb memory_limit=5GB applied"
     exit 0
   fi
   sleep 2

@@ -38,6 +38,20 @@ listener_pid() {
   { sudo -n ss -ltnp 2>/dev/null || ss -ltnp 2>/dev/null; } \
     | sed -n "s/^.*:$1 .*pid=\([0-9][0-9]*\).*$/\1/p" | head -1
 }
+# Owner-agnostic fallback: /proc cmdlines are world-readable.
+# If exactly one legal-rag-server process exists and exactly
+# one candidate port answers /health, that pid owns that port.
+proc_scan_prod_pid() {
+  local port="$1" pids="" pid
+  for pid in $(pgrep -f 'legal-rag-server' 2>/dev/null); do
+    is_prod_pid "$pid" && pids="$pids $pid"
+  done
+  set -- $pids
+  [ "$#" -eq 1 ] || return 0
+  if curl -fs -m 5 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    echo "$1"
+  fi
+}
 is_prod_pid() {
   [ -n "$1" ] && tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q 'legal-rag-server'
 }
@@ -50,6 +64,7 @@ RECORDED_PORT=""
 for CANDIDATE in "$RECORDED_PORT" 3000 3002; do
   [ -n "$CANDIDATE" ] || continue
   CANDIDATE_PID="$(listener_pid "$CANDIDATE")"
+  [ -n "$CANDIDATE_PID" ] || CANDIDATE_PID="$(proc_scan_prod_pid "$CANDIDATE")"
   if is_prod_pid "$CANDIDATE_PID"; then
     LIVE_PORT="$CANDIDATE"
     OLD_PID="$CANDIDATE_PID"
@@ -72,10 +87,24 @@ if [ "$LIVE_PORT" = "3000" ]; then BLUE_PORT=3002; else BLUE_PORT=3000; fi
 OVERRIDES_FILE="/tmp/jv-prod-overrides.env"
 # A root-run deploy can leave this file root-owned; the normal
 # hatch-run deploy then dies on rm under set -e. Self-heal.
-rm -f "$OVERRIDES_FILE" 2>/dev/null || sudo -n rm -f "$OVERRIDES_FILE" 2>/dev/null || true
-if [ -n "$OLD_PID" ] && [ -r "/proc/$OLD_PID/environ" ]; then
+# JV_PRESERVE_OVERRIDES=1: a root shell pre-staged the file
+# (root-owned prod case below); use it as-is.
+if [ "${JV_PRESERVE_OVERRIDES:-0}" = "1" ] && [ -s "$OVERRIDES_FILE" ]; then
+  echo "→ Using pre-staged launch overrides ($(wc -l < "$OVERRIDES_FILE" | tr -d ' ') lines)"
+elif [ -n "$OLD_PID" ] && [ -r "/proc/$OLD_PID/environ" ]; then
+  rm -f "$OVERRIDES_FILE" 2>/dev/null || sudo -n rm -f "$OVERRIDES_FILE" 2>/dev/null || true
   tr '\0' '\n' < "/proc/$OLD_PID/environ" | grep '^\(LEGAL_RAG_\|SERENEDB_URL=\)' > "$OVERRIDES_FILE" || true
   echo "→ Carrying forward $(wc -l < "$OVERRIDES_FILE" | tr -d ' ') launch override(s) from prod PID $OLD_PID"
+elif [ -n "$OLD_PID" ]; then
+  # Prod exists but its environ is unreadable (root-owned prod,
+  # hatch-run deploy). Starting the new prod without the launch
+  # overrides silently degrades it (Cloudflare embeddings
+  # fallback) — refuse instead; a root shell must first copy
+  # the overrides into $OVERRIDES_FILE owned by hatch.
+  echo "✗ prod PID $OLD_PID environ unreadable; cannot carry launch overrides forward"
+  echo "  Run as root: tr '\\0' '\\n' < /proc/$OLD_PID/environ | grep '^\\(LEGAL_RAG_\\|SERENEDB_URL=\\)' > $OVERRIDES_FILE && chown hatch $OVERRIDES_FILE"
+  echo "  then re-run with JV_PRESERVE_OVERRIDES=1"
+  exit 1
 else
   echo "→ No running prod found; starting with .env only (launch overrides absent — see scripts/ci/README.md)"
 fi

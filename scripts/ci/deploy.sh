@@ -81,7 +81,7 @@ ssm_capture() {
 # and step 1b below flips nginx + stops the old process.
 echo "=== Deploying backend (b6e72cd+; box pulls main) ==="
 ssm_run "$BACKEND_INSTANCE_ID" "jv deploy backend $GITHUB_SHA" \
-  "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && JV_DEPLOY_ORCHESTRATED=1 ./scripts/ci/deploy-backend.sh'"
+  "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && JV_DEPLOY_ORCHESTRATED=1 JV_PRESERVE_OVERRIDES=${JV_PRESERVE_OVERRIDES:-0} ./scripts/ci/deploy-backend.sh'"
 
 # === 1b. Blue-green flip (only when the backend warmed a new prod) =======
 BG_STATE="$(ssm_capture "$BACKEND_INSTANCE_ID" "jv bluegreen state $GITHUB_SHA" \
