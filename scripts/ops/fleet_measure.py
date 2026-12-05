@@ -129,6 +129,12 @@ def main():
             if setup:
                 tail = " | ".join(setup.strip().splitlines()[-3:])
                 print(f"      setup.log tail: {tail[:300]}")
+            runner = get_text(f"{PREFIX}/fleet-workers/{inst}.runner.log")
+            if runner:
+                tail = " | ".join(runner.strip().splitlines()[-4:])
+                print(f"      runner.log tail: {tail[:400]}")
+            else:
+                print("      runner.log: <none>")
             exit_raw = get_text(f"{PREFIX}/fleet-workers/{inst}.exit.json")
             if exit_raw:
                 print(f"      exit.json: {exit_raw[:300]}")
