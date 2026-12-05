@@ -109,6 +109,30 @@ def main():
     hb = list_keys(f"{PREFIX}/fleet-workers/")
     print(f"\n-- heartbeat files: {len(hb)}")
 
+    # ---- diagnose idle workers: heartbeat state + setup log ----
+    idle = [(inst, d) for inst, d in per_inst.items()
+            if d["gpu_mean"] < 5]
+    if idle:
+        print(f"\n-- idle worker diagnosis ({len(idle)} workers <5% GPU):")
+        for inst, d in sorted(idle)[:12]:
+            hb_raw = get_text(f"{PREFIX}/fleet-workers/{inst}.json")
+            state = "?"
+            if hb_raw:
+                try:
+                    h = json.loads(hb_raw)
+                    state = (f"state={h.get('state')} shard={h.get('shard')} "
+                             f"mode={h.get('mode')} session={h.get('session_id')}")
+                except Exception:
+                    state = hb_raw[:160]
+            print(f"   {inst} [{d['mode']}] {state}")
+            setup = get_text(f"{PREFIX}/fleet-workers/{inst}.setup.log")
+            if setup:
+                tail = " | ".join(setup.strip().splitlines()[-3:])
+                print(f"      setup.log tail: {tail[:300]}")
+            exit_raw = get_text(f"{PREFIX}/fleet-workers/{inst}.exit.json")
+            if exit_raw:
+                print(f"      exit.json: {exit_raw[:300]}")
+
     # ---- spend ledger ----
     ledger = get_text(f"{PREFIX}/spend_ledger.jsonl") or ""
     spend = defaultdict(float)
