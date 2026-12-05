@@ -49,10 +49,25 @@ def http(method, path, token=None, body=None, timeout=120):
 
 
 def health():
-    out = subprocess.run(
-        "curl -s -m 15 http://127.0.0.1:$(cat /tmp/jv-prod-live-port)/health",
-        shell=True, capture_output=True, text=True).stdout
-    return json.loads(out)
+    # Try the recorded live port, then both blue-green ports:
+    # during a deploy the record can lag the actual listener.
+    ports = []
+    try:
+        ports.append(Path("/tmp/jv-prod-live-port").read_text().strip())
+    except Exception:
+        pass
+    ports += ["3000", "3002"]
+    for port in ports:
+        if not port.isdigit():
+            continue
+        out = subprocess.run(
+            f"curl -s -m 15 http://127.0.0.1:{port}/health",
+            shell=True, capture_output=True, text=True).stdout
+        try:
+            return json.loads(out)
+        except Exception:
+            continue
+    return {"status": "unreachable"}
 
 
 def stage_state(manifest, mode):
