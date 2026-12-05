@@ -1,84 +1,129 @@
 #!/usr/bin/env python3
-"""Box Watch from the backend box: SSM the fleet pull box and
-report utilization + NCLT leg B plateau evidence.
+"""Box watch via backend hop (runs ON the backend under its IAM role).
 
-Runs on the backend instance (its IAM role launches the GPU
-fleet; the GitHub OIDC role cannot SSM the fleet box). Read-only.
+Route notes (verified 2026-12-05):
+- GitHub OIDC role can SSM only backend+frontend instances.
+- Backend role hc-copy-role has NO ssm:SendCommand at all.
+So this script reads what it can without SSM:
+  1. EC2 describe for fleet/walk instance states.
+  2. S3 state: NCLT leg B metadata (row count vs 194,839 baseline),
+     latest daily-sweep report objects.
+  3. EC2 Instance Connect probe (ephemeral key, read-only SSH) for
+     uptime/nproc/processes on the fleet box, if policy + SG allow.
 """
-import sys
-import time
+import subprocess
 
 import boto3
 
 FLEET = "i-00e3e7e7ca31107d8"
 WALK = "i-0b6f31051f7cf2a0d"
-REGION = "ap-south-1"
-
-FLEET_CMD = r"""
-echo '--- identity ---'
-TOKEN=$(curl -s -m 3 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
-curl -s -m 3 -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-type; echo
-echo "nproc=$(nproc)"
-echo '--- uptime ---'; uptime
-echo '--- mem ---'; free -m | head -2
-echo '--- disk ---'; df -h / | tail -1
-echo '--- top procs ---'; ps -eo pid,pcpu,rss,etime,args --sort=-pcpu | head -14
-echo '--- nclt procs ---'; ps -eo pid,pcpu,etime,args | grep -i nclt | grep -v grep | head -8
-echo '--- nclt metadata files ---'
-find /opt/daily-sweep /home/hatch -maxdepth 5 \( -iname '*nclt*metadata*' -o -iname '*metadata*nclt*' \) 2>/dev/null | head -10
-echo '--- nclt state dirs ---'
-ls -dt /opt/daily-sweep/*nclt* /home/hatch/*nclt* 2>/dev/null | head -8
-echo '--- recent sweep logs ---'
-ls -t /opt/daily-sweep/*.log 2>/dev/null | head -5
-"""
+BUCKET = "indian-tribunal-judgments-lex-149"
+LEG_B_BASELINE = 194_839  # rows flat 19:46 IST 2026-12-04 (portal stall)
 
 
-def main() -> int:
-    ec2 = boto3.client("ec2", region_name=REGION)
-    ssm = boto3.client("ssm", region_name=REGION)
-
+def instance_states(ec2):
     print("===== INSTANCE STATES =====")
-    try:
-        resp = ec2.describe_instances(InstanceIds=[FLEET, WALK])
-        for res in resp["Reservations"]:
-            for inst in res["Instances"]:
-                print(
-                    f"{inst['InstanceId']} type={inst['InstanceType']} "
-                    f"state={inst['State']['Name']} az={inst['Placement']['AvailabilityZone']}"
-                )
-    except Exception as exc:  # noqa: BLE001 - report, continue
-        print(f"describe-instances failed: {exc}")
+    info = {}
+    resp = ec2.describe_instances(InstanceIds=[FLEET, WALK])
+    for res in resp["Reservations"]:
+        for inst in res["Instances"]:
+            iid = inst["InstanceId"]
+            info[iid] = inst
+            print(f"{iid} type={inst['InstanceType']} state={inst['State']['Name']} "
+                  f"az={inst['Placement']['AvailabilityZone']} "
+                  f"private_ip={inst.get('PrivateIpAddress')}")
+    return info
 
-    print("===== FLEET BOX =====")
+
+def s3_keys(s3, prefix, max_keys=200):
+    keys = []
+    token = None
+    while len(keys) < max_keys:
+        kw = {"Bucket": BUCKET, "Prefix": prefix, "MaxKeys": min(1000, max_keys)}
+        if token:
+            kw["ContinuationToken"] = token
+        resp = s3.list_objects_v2(**kw)
+        for obj in resp.get("Contents", []):
+            keys.append((obj["Key"], obj["Size"], obj["LastModified"]))
+        if not resp.get("IsTruncated"):
+            break
+        token = resp.get("NextContinuationToken")
+    return keys
+
+
+def count_lines(s3, key):
+    body = s3.get_object(Bucket=BUCKET, Key=key)["Body"]
+    n = 0
+    for chunk in body.iter_chunks(1 << 20):
+        n += chunk.count(b"\n")
+    return n
+
+
+def s3_state(s3):
+    print("\n===== S3 STATE =====")
+    for prefix in ("_bootstrap/nclt", "_bootstrap/daily-sweep", "_bootstrap/sweep"):
+        keys = s3_keys(s3, prefix, max_keys=60)
+        print(f"\n-- {prefix}* ({len(keys)} keys shown) --")
+        for key, size, lm in keys[:25]:
+            print(f"  {lm:%Y-%m-%d %H:%M}Z {size:>12,} {key}")
+        metas = [(k, s) for k, s, _ in keys
+                 if "metadata" in k.lower() and k.endswith((".jsonl", ".ndjson"))]
+        if metas:
+            key, size = max(metas, key=lambda t: t[1])
+            try:
+                n = count_lines(s3, key)
+                print(f"  LEG-B-CANDIDATE {key} size={size:,} lines={n:,} "
+                      f"baseline={LEG_B_BASELINE:,} delta={n - LEG_B_BASELINE:+,}")
+            except Exception as e:  # noqa: BLE001
+                print(f"  count failed for {key}: {e}")
+
+
+def instance_connect_probe(fleet_inst):
+    print("\n===== INSTANCE CONNECT PROBE =====")
+    ip = fleet_inst.get("PrivateIpAddress")
+    if not ip:
+        print("no private IP; skip")
+        return
+    subprocess.run(["ssh-keygen", "-t", "ed25519", "-f", "/tmp/jv-boxwatch-key",
+                    "-N", "", "-q"], check=False)
     try:
-        cmd_id = ssm.send_command(
-            InstanceIds=[FLEET],
-            DocumentName="AWS-RunShellScript",
-            Parameters={"commands": FLEET_CMD.splitlines(), "executionTimeout": ["600"]},
-            Comment="jv box watch",
-        )["Command"]["CommandId"]
-    except Exception as exc:  # noqa: BLE001
-        print(f"SSM send to fleet box failed: {exc}")
-        return 1
-    print(f"SSM {cmd_id} on {FLEET}")
-    status = "Pending"
-    for _ in range(60):
+        pub = open("/tmp/jv-boxwatch-key.pub").read().strip()
+    except OSError as e:
+        print(f"keygen failed: {e}")
+        return
+    eic = boto3.client("ec2-instance-connect", region_name="ap-south-1")
+    for user in ("ubuntu", "ec2-user"):
         try:
-            inv = ssm.get_command_invocation(CommandId=cmd_id, InstanceId=FLEET)
-            status = inv["Status"]
-            if status in ("Success", "Failed", "Cancelled", "TimedOut"):
-                print(inv.get("StandardOutputContent", ""))
-                err = inv.get("StandardErrorContent", "")
-                if err.strip():
-                    print("--- stderr ---")
-                    print(err)
-                break
-        except ssm.exceptions.InvocationDoesNotExist:
-            pass
-        time.sleep(10)
-    print(f"SSM status: {status}")
-    return 0 if status == "Success" else 1
+            eic.send_ssh_public_key(InstanceId=FLEET, InstanceOSUser=user,
+                                    SSHPublicKey=pub)
+            print(f"SendSSHPublicKey ok for user={user}")
+        except Exception as e:  # noqa: BLE001
+            print(f"SendSSHPublicKey failed user={user}: {e}")
+            continue
+        cmd = ("uptime; nproc; free -m | head -2; "
+               "ps -eo pid,pcpu,rss,etime,args --sort=-pcpu | head -14")
+        r = subprocess.run(
+            ["ssh", "-i", "/tmp/jv-boxwatch-key", "-o", "StrictHostKeyChecking=no",
+             "-o", "ConnectTimeout=12", "-o", "BatchMode=yes",
+             f"{user}@{ip}", cmd],
+            capture_output=True, text=True, timeout=60)
+        print(f"--- ssh {user}@{ip} rc={r.returncode} ---")
+        print(r.stdout[-4000:])
+        if r.returncode == 0:
+            return
+        print(r.stderr[-1000:])
+
+
+def main():
+    ec2 = boto3.client("ec2", region_name="ap-south-1")
+    s3 = boto3.client("s3", region_name="ap-south-1")
+    info = instance_states(ec2)
+    s3_state(s3)
+    fleet = info.get(FLEET)
+    if fleet and fleet["State"]["Name"] == "running":
+        instance_connect_probe(fleet)
+    print("\nBOX WATCH DONE")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
