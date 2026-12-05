@@ -249,7 +249,9 @@ def repair_shard(s3, rep):
                           Body=json.dumps(manifest, indent=2).encode(),
                           IfMatch=etag)
             break
-        except Exception:
+        except Exception as exc:
+            if attempt == 0:
+                print(f"  manifest put attempt0 error: {exc!r} etag={etag!r}")
             _time.sleep(_random.uniform(0.2, 2.0))
             continue
     else:
