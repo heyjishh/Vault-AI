@@ -1449,6 +1449,15 @@ class ShardRunner:
                 finally:
                     if prep is not None:
                         engine.release(prep)
+                if res["pages"] and not (res["text"] or "").strip():
+                    # Same guard as the pooled path: an all-empty
+                    # OCR result is a failure, never a done row
+                    # (SC-00007 mass-empty window, 2026-12-05).
+                    failures += 1
+                    print(f"[ocr] doc {rec['doc_id']} produced no "
+                          f"text from {res['pages']} pages; "
+                          f"stays pending", flush=True)
+                    continue
                 rows.append({
                     "doc_id": rec["doc_id"],
                     "text": res["text"],
@@ -1483,9 +1492,25 @@ class ShardRunner:
             st = docs.pop(di)
             prep = st["prep"]
             ordered = [st["texts"].get(p, "") for p in prep["pages"]]
+            text = "\n\n".join(t for t in ordered if t.strip())
+            if prep["pages"] and not text.strip():
+                # Every page came back empty. A genuinely blank
+                # scan is possible, but a wedged inference server
+                # produces exactly this shape at batch scale
+                # (SC-00007: 216 docs emitted empty, 2026-12-05).
+                # Never record it as a successful OCR: the doc
+                # stays pending and the attempt cap surfaces it
+                # as a residual with evidence if it persists.
+                nonlocal failures
+                failures += 1
+                print(f"[ocr] doc {st['rec']['doc_id']} produced no "
+                      f"text from {len(prep['pages'])} pages; "
+                      f"stays pending", flush=True)
+                engine.release(prep)
+                return
             rows.append({
                 "doc_id": st["rec"]["doc_id"],
-                "text": "\n\n".join(t for t in ordered if t.strip()),
+                "text": text,
                 "pages": len(prep["pages"]),
                 "engine": "surya" if prep["pages"] else "tesseract",
             })
@@ -1501,6 +1526,17 @@ class ShardRunner:
                 del pool[:POOL_PAGES]
                 paths = [p for _, p in take]
                 texts = engine.surya_pages_pooled(paths, scratch.name)
+                if len(paths) >= 32 and not any(
+                        (texts.get(p) or "").strip() for p in paths):
+                    # A whole drain empty is an engine failure,
+                    # not 32+ blank pages: fail the batch so it
+                    # stays pending and the worker restarts the
+                    # engine instead of emitting empty rows
+                    # (SC-00007: 216 docs, 2026-12-05).
+                    raise FatalEngineError(
+                        f"surya returned empty text for all "
+                        f"{len(paths)} pooled pages; engine presumed "
+                        f"wedged, batch left pending")
                 for di, p in take:
                     docs[di]["texts"][p] = texts.get(p, "")
                     docs[di]["remaining"] -= 1

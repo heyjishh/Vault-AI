@@ -275,3 +275,36 @@ class TestPooledBatch(unittest.TestCase):
         # above POOL_PAGES=384
         self.assertEqual(sum(eng.calls), 204)
         self.assertTrue(all(c <= 384 for c in eng.calls))
+
+    def test_all_empty_doc_stays_pending(self):
+        runner = sr.ShardRunner.__new__(sr.ShardRunner)
+        runner.stats = {"pages_total": 0, "pages_surya": 0,
+                        "pages_tesseract": 0, "docs_skipped": 0}
+        runner._ocr_skipped = []
+
+        class EmptyForB(FakePooledEngine):
+            def surya_pages_pooled(self, paths, workdir):
+                return {p: ("" if p.startswith("b#")
+                            else f"text of {p}") for p in paths}
+
+        eng = EmptyForB({"a": 2, "b": 3})
+        batch = [{"doc_id": f"doc-{k}", "source_uri": k}
+                 for k in ["a", "b"]]
+        rows, failures = runner._ocr_batch_pooled(eng, batch)
+        self.assertEqual([r["doc_id"] for r in rows], ["doc-a"])
+        self.assertEqual(failures, 1)
+
+    def test_whole_drain_empty_is_fatal(self):
+        runner = sr.ShardRunner.__new__(sr.ShardRunner)
+        runner.stats = {"pages_total": 0, "pages_surya": 0,
+                        "pages_tesseract": 0, "docs_skipped": 0}
+        runner._ocr_skipped = []
+
+        class AllEmpty(FakePooledEngine):
+            def surya_pages_pooled(self, paths, workdir):
+                return {p: "" for p in paths}
+
+        eng = AllEmpty({"a": 40})
+        batch = [{"doc_id": "doc-a", "source_uri": "a"}]
+        with self.assertRaises(sr.FatalEngineError):
+            runner._ocr_batch_pooled(eng, batch)
