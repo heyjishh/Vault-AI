@@ -97,6 +97,13 @@ def s3_state(s3):
             print(f"  harvest-state: done_windows={len(dw)} case_seen={len(cs)}")
             if dw:
                 print(f"    done_windows sample: {dw[:3]} ... {dw[-3:]}")
+                frontier = {}
+                for w in dw:
+                    parts = w.split("|")
+                    if len(parts) == 3:
+                        b, _s, e = parts
+                        frontier[b] = max(frontier.get(b, ""), e)
+                print(f"    per-bench max end-date: {frontier}")
         except Exception as e:  # noqa: BLE001
             print(f"  harvest-state read failed: {e}")
     # leg B fetcher window logic (total window count denominator)
@@ -105,12 +112,21 @@ def s3_state(s3):
             Bucket=BUCKET,
             Key="_bootstrap/nclt-pull-b/nclt_fetch.py")["Body"].read().decode(
                 "utf-8", "replace")
-        print("\n-- nclt_fetch.py window logic --")
-        for line in src.splitlines():
+        print("\n-- nclt_fetch.py enumeration (main/args/benches) --")
+        lines = src.splitlines()
+        keep = []
+        for i, line in enumerate(lines):
             low = line.lower()
-            if any(t in low for t in ("window", "bench", "start_date",
-                                      "end_date", "range(", "months")):
-                print(f"  {line.strip()[:160]}")
+            if any(t in low for t in ("def main", "add_argument", "benches",
+                                      "window_days", "timedelta", "date(",
+                                      "fromisoformat", "split(",")):
+                keep.append(i)
+        shown = set()
+        for i in keep:
+            for j in range(max(0, i - 1), min(len(lines), i + 3)):
+                if j not in shown:
+                    shown.add(j)
+                    print(f"  L{j}: {lines[j].strip()[:160]}")
     except Exception as e:  # noqa: BLE001
         print(f"  nclt_fetch.py read failed: {e}")
     # sweep reports: newest keys under daily-sweep
