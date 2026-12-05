@@ -47,6 +47,6 @@ jobs:
             aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$instance_id" --query "StandardErrorContent" --output text || true
           }
           echo "===== BACKEND ====="
-          run_ssm "$BACKEND_INSTANCE_ID" "jv fleet measure $GITHUB_SHA" "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main >/dev/null 2>&1; python3 scripts/ops/fleet_measure.py'"
+          run_ssm "$BACKEND_INSTANCE_ID" "jv fleet measure $GITHUB_SHA" "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main >/dev/null 2>&1; python3 scripts/ops/fleet_measure.py'"
           echo "===== FRONTEND nginx ====="
           run_ssm "$FRONTEND_INSTANCE_ID" "jv nginx 502 check $GITHUB_SHA" "echo '--- upstream config ---'; grep -rn 'proxy_pass' /etc/nginx/sites-enabled/ 2>/dev/null | head -5; echo '--- 502 count last 2h ---'; awk '\$4 >= \"[05/Dec/2026:06:\"' /var/log/nginx/access.log 2>/dev/null | grep -c ' 502 ' || true; echo '--- error log tail ---'; tail -15 /var/log/nginx/error.log 2>/dev/null"

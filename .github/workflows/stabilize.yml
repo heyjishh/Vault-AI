@@ -35,7 +35,7 @@ jobs:
           set -euo pipefail
           cmd_json="$(printf '%s\n' "bash /home/hatch/workspace/legal-rag/scripts/ops/stabilize-prep.sh" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["1200"]}))')"
           # prep script must exist on the box before it can run: pull first
-          pull_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["300"]}))')"
+          pull_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["300"]}))')"
           pull_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$pull_json" --comment "jv stabilize pull $GITHUB_SHA" --query "Command.CommandId" --output text)"
           aws ssm wait command-executed --command-id "$pull_id" --instance-id "$BACKEND_INSTANCE_ID" || true
           cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv stabilize prep $GITHUB_SHA" --query "Command.CommandId" --output text)"

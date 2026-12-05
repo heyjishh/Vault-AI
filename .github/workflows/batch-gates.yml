@@ -77,7 +77,7 @@ jobs:
             local comment="$1" phase="$2" budget="$3"
             local cmd_json
             cmd_json="$(printf '%s\n' \
-              "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && GATES_RUN_ID=$RUN_ID GATES_OUT=/home/hatch/jv-gates-$RUN_ID ./tools/batch_gates/run_gates.sh $phase'" \
+              "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && GATES_RUN_ID=$RUN_ID GATES_OUT=/home/hatch/jv-gates-$RUN_ID ./tools/batch_gates/run_gates.sh $phase'" \
               | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["7200"]}))')"
             local cmd_id
             cmd_id="$(aws ssm send-command \

@@ -29,10 +29,20 @@ LIVE_PORT=3000
 [ -r /tmp/jv-prod-live-port ] && LIVE_PORT="$(tr -dc '0-9' < /tmp/jv-prod-live-port)"
 [ -n "$LIVE_PORT" ] || LIVE_PORT=3000
 
-if curl -fs -m 10 "http://127.0.0.1:$LIVE_PORT/health" >/dev/null 2>&1; then
-  echo "fails=0 cooldown_until=0" > "$STATE"
-  exit 0
-fi
+# Healthy if EITHER port answers: a mid-flip residue can leave
+# the live prod on the other port while the recorded port is
+# dead (2026-12-05 wedge). Self-heal the recorded port to the
+# answering one so deploys and nginx convergence see truth.
+for port in "$LIVE_PORT" 3000 3002; do
+  if curl -fs -m 10 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    if [ "$port" != "$LIVE_PORT" ]; then
+      log "prod healthy on :$port but recorded live port is :$LIVE_PORT; correcting record"
+      echo "$port" > /tmp/jv-prod-live-port 2>/dev/null || true
+    fi
+    echo "fails=0 cooldown_until=0" > "$STATE"
+    exit 0
+  fi
+done
 
 # Young prod process = still loading state; do not count.
 now=$(date +%s)

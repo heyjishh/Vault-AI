@@ -81,7 +81,7 @@ ssm_capture() {
 # and step 1b below flips nginx + stops the old process.
 echo "=== Deploying backend (b6e72cd+; box pulls main) ==="
 ssm_run "$BACKEND_INSTANCE_ID" "jv deploy backend $GITHUB_SHA" \
-  "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main && JV_DEPLOY_ORCHESTRATED=1 JV_PRESERVE_OVERRIDES=${JV_PRESERVE_OVERRIDES:-0} ./scripts/ci/deploy-backend.sh'"
+  "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && JV_DEPLOY_ORCHESTRATED=1 JV_PRESERVE_OVERRIDES=${JV_PRESERVE_OVERRIDES:-0} ./scripts/ci/deploy-backend.sh'"
 
 # === 1b. Blue-green flip (only when the backend warmed a new prod) =======
 BG_STATE="$(ssm_capture "$BACKEND_INSTANCE_ID" "jv bluegreen state $GITHUB_SHA" \
@@ -107,14 +107,13 @@ if [ -n "$BG_STATE" ]; then
     "[ -n \"\$CONF\" ] || { echo 'no nginx conf with proxy_pass found'; exit 1; }" \
     "echo \"nginx conf: \$CONF\"" \
     "grep -n 'proxy_pass\\|upstream\\|server 1' \"\$CONF\" || true" \
-    "grep -q ':$BG_OLD_PORT' \"\$CONF\" || { echo \"backend port :$BG_OLD_PORT not found in \$CONF\"; exit 1; }" \
     "cp \"\$CONF\" \"\$CONF.jv-bak-$GITHUB_SHA\"" \
-    "sed -i 's/:$BG_OLD_PORT\\([;/ ]\\|$\\)/:$BG_NEW_PORT\\1/g' \"\$CONF\"" \
+    "if grep -q ':$BG_OLD_PORT' \"\$CONF\"; then sed -i 's/:$BG_OLD_PORT\\([;/ ]\\|$\\)/:$BG_NEW_PORT\\1/g' \"\$CONF\"; elif grep -q ':$BG_NEW_PORT' \"\$CONF\"; then echo 'nginx already points at :$BG_NEW_PORT (diverged state); treating as flipped'; else echo \"neither :$BG_OLD_PORT nor :$BG_NEW_PORT found in \$CONF\"; exit 1; fi" \
     "grep -n 'proxy_pass\\|upstream\\|server 1' \"\$CONF\" || true" \
     "if ! nginx -t; then cp \"\$CONF.jv-bak-$GITHUB_SHA\" \"\$CONF\"; nginx -t; echo 'nginx -t failed; rolled back'; exit 1; fi" \
     "systemctl reload nginx" \
     "sleep 2" \
-    "if ! curl -fs --resolve jurisvault.ai:443:127.0.0.1 https://jurisvault.ai/api/v1/health >/dev/null; then cp \"\$CONF.jv-bak-$GITHUB_SHA\" \"\$CONF\"; nginx -t && systemctl reload nginx; echo 'public health failed after flip; rolled back'; exit 1; fi" \
+    "ok=0; for i in \$(seq 1 15); do if curl -fs -m 10 --resolve jurisvault.ai:443:127.0.0.1 https://jurisvault.ai/api/v1/health >/dev/null; then ok=1; break; fi; sleep 2; done; [ \"\$ok\" = 1 ] || { cp \"\$CONF.jv-bak-$GITHUB_SHA\" \"\$CONF\"; nginx -t && systemctl reload nginx; echo 'public health failed after flip (30s of retries); rolled back'; exit 1; }" \
     "echo \"flipped \$CONF :$BG_OLD_PORT -> :$BG_NEW_PORT; public health OK\""
 
   # Public path verified on the new prod: stop the old one and prove a

@@ -37,7 +37,7 @@ jobs:
           set -euo pipefail
           FLAG=""
           [ "${{ inputs.repair_apply }}" = "true" ] && FLAG="--repair-apply"
-          pull_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git pull --ff-only origin main'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["300"]}))')"
+          pull_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["300"]}))')"
           pull_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$pull_json" --comment "jv relaunch pull $GITHUB_SHA" --query "Command.CommandId" --output text)"
           aws ssm wait command-executed --command-id "$pull_id" --instance-id "$BACKEND_INSTANCE_ID" || true
           cmd_json="$(printf '%s\n' "python3 /home/hatch/workspace/legal-rag/scripts/ops/fleet_relaunch.py $FLAG" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["3600"]}))')"

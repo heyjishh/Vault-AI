@@ -25,6 +25,13 @@ set -euo pipefail
 cd /home/hatch/workspace/legal-rag
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# Keep the prod watchdog current: install if changed (the unit
+# runs /usr/local/bin/jv-watchdog.sh every 60s).
+if [ -f scripts/ops/jv-watchdog.sh ] && ! cmp -s scripts/ops/jv-watchdog.sh /usr/local/bin/jv-watchdog.sh 2>/dev/null; then
+  sudo -n install -m 755 scripts/ops/jv-watchdog.sh /usr/local/bin/jv-watchdog.sh 2>/dev/null \
+    && echo "→ watchdog updated" || echo "→ watchdog update skipped (no sudo)"
+fi
+
 # --- find the live prod ---------------------------------------------------
 # Prod is the legal-rag-server process LISTENING on :3000 or :3002 —
 # never pgrep, which returns the test instance (:3001) first and would
@@ -72,10 +79,47 @@ for CANDIDATE in "$RECORDED_PORT" 3000 3002; do
   fi
 done
 if is_prod_pid "$PID_3000" && is_prod_pid "$PID_3002"; then
-  echo "✗ legal-rag-server is listening on BOTH :3000 (PID $PID_3000) and :3002 (PID $PID_3002)"
-  echo "  A previous blue-green deploy stopped mid-flip. Refusing to guess which serves traffic;"
-  echo "  check the micro's nginx upstream, stop the stale PID, then re-run."
-  exit 1
+  # Mid-flip residue: a previous blue-green deploy warmed the new
+  # prod but its flip/verify failed, leaving both listeners.
+  # Converge instead of refusing (refusal wedged every later
+  # deploy on 2026-12-05): the recorded live port's listener is
+  # OLD (nginx still points there), the other is the warmed NEW.
+  # Orchestrated: re-emit the blue-green state so deploy.sh
+  # flips + stops OLD. Watchdog (non-orchestrated): stop NEW
+  # and keep serving on the recorded port.
+  if [ "$RECORDED_PORT" = "3002" ]; then
+    RES_OLD_PID="$PID_3002"; RES_OLD_PORT=3002
+    RES_NEW_PID="$PID_3000"; RES_NEW_PORT=3000
+  else
+    RES_OLD_PID="$PID_3000"; RES_OLD_PORT=3000
+    RES_NEW_PID="$PID_3002"; RES_NEW_PORT=3002
+  fi
+  echo "→ Mid-flip residue: OLD PID $RES_OLD_PID on :$RES_OLD_PORT, NEW PID $RES_NEW_PID on :$RES_NEW_PORT"
+  if [ "${JV_DEPLOY_ORCHESTRATED:-0}" = "1" ]; then
+    if ! curl -fs -m 10 "http://127.0.0.1:$RES_NEW_PORT/health" >/dev/null; then
+      echo "✗ warmed prod on :$RES_NEW_PORT is not healthy; refusing to flip to it"
+      exit 1
+    fi
+    {
+      echo "OLD_PID=$RES_OLD_PID"
+      echo "OLD_PORT=$RES_OLD_PORT"
+      echo "NEW_PID=$RES_NEW_PID"
+      echo "NEW_PORT=$RES_NEW_PORT"
+      echo "DEPLOY_SHA=$(git rev-parse HEAD 2>/dev/null || echo residue)"
+    } > /tmp/jv-deploy-bluegreen.state
+    echo "BLUEGREEN_READY old=$RES_OLD_PID:$RES_OLD_PORT new=$RES_NEW_PID:$RES_NEW_PORT (residue convergence)"
+    exit 0
+  fi
+  echo "→ Non-orchestrated: stopping warmed PID $RES_NEW_PID on :$RES_NEW_PORT, keeping :$RES_OLD_PORT"
+  kill "$RES_NEW_PID" 2>/dev/null || sudo -n kill "$RES_NEW_PID" 2>/dev/null || true
+  for _ in $(seq 1 30); do kill -0 "$RES_NEW_PID" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$RES_NEW_PID" 2>/dev/null; then
+    sudo -n kill -9 "$RES_NEW_PID" 2>/dev/null || kill -9 "$RES_NEW_PID" 2>/dev/null || true
+  fi
+  LIVE_PORT="$RES_OLD_PORT"
+  OLD_PID="$RES_OLD_PID"
+  PID_3000=""; PID_3002=""
+  [ "$LIVE_PORT" = "3000" ] && PID_3000="$OLD_PID" || PID_3002="$OLD_PID"
 fi
 if [ -n "$LIVE_PORT" ]; then
   echo "→ Live prod: PID $OLD_PID on :$LIVE_PORT"
