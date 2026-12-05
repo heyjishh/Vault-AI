@@ -18,7 +18,7 @@ import boto3
 BUCKET = "indian-tribunal-judgments-lex-149"
 PREFIX = "_bootstrap/jv-phasec"
 WINDOW_S = 900  # 15 min of 60s samples
-GUARD = {"ocr": (1400, 1260), "embed": (1200, 1080)}
+GUARD = {"ocr": (2200, 1980), "embed": (2450, 2205)}
 
 s3 = boto3.client("s3", region_name="ap-south-1")
 
