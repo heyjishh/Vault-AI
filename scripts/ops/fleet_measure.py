@@ -213,6 +213,9 @@ def main():
         st = " ".join(f"{k}={v.get('state') if isinstance(v, dict) else v}"
                       for k, v in sorted(stages.items()))
         print(f"   {m.get('shard_id')}: {st} counts={counts}")
+        if m.get("shard_id") == "SC-00007":
+            print(f"   SC-00007 ocr stage detail: {stages.get('ocr')}")
+            print(f"   SC-00007 embed stage detail: {stages.get('embed')}")
 
     # Failed-ledger reasons for SC-00007 (216 docs failed twice),
     # plus a per-doc payload diagnostic mirroring the server's
