@@ -53,9 +53,9 @@ jobs:
           echo "===== PREPARE (backend) ====="
           run_ssm "$BACKEND_INSTANCE_ID" "jv sc apply prepare $GITHUB_SHA" 1800 \
             "chown hatch:hatch /home/hatch/.jv-verify-creds.json 2>/dev/null; chmod 600 /home/hatch/.jv-verify-creds.json 2>/dev/null; su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && python3 scripts/ops/sc_apply_finish.py --phase prepare'"
-          echo "===== APPLY (driver) ====="
-          run_ssm "$DRIVER_INSTANCE_ID" "jv sc apply driver $GITHUB_SHA" 14400 \
-            "mkdir -p /tmp/sc-apply && cd /tmp/sc-apply && python3 -c \"import boto3; boto3.client('s3', region_name='ap-south-1').download_file('indian-tribunal-judgments-lex-149', '_bootstrap/jv-phasec/executor/sc_apply_finish.py', 'sc_apply_finish.py')\" && python3 sc_apply_finish.py --phase apply"
+          echo "===== APPLY (backend, streaming apply) ====="
+          run_ssm "$BACKEND_INSTANCE_ID" "jv sc apply run $GITHUB_SHA" 14400 \
+            "su hatch -c 'cd /home/hatch/workspace/legal-rag && python3 scripts/ops/sc_apply_finish.py --phase apply'"
           echo "===== FINISH (backend) ====="
           run_ssm "$BACKEND_INSTANCE_ID" "jv sc apply finish $GITHUB_SHA" 7200 \
             "su hatch -c 'cd /home/hatch/workspace/legal-rag && python3 scripts/ops/sc_apply_finish.py --phase finish'"

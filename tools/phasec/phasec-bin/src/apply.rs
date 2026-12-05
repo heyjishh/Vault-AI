@@ -43,7 +43,7 @@ use crate::contracts::{
 };
 use crate::manifest::save_manifest;
 use crate::parse::{dispositions, parse_merged_output, ChunkDisposition, ParsedItem};
-use crate::records::{load_chunk_sets, load_records};
+use crate::records::load_records;
 use crate::store::{read_jsonl, write_jsonl, PhasecStore};
 
 #[derive(Debug, Clone)]
@@ -618,38 +618,165 @@ pub fn build_chunk_first_payload(
 // Apply driver
 // ---------------------------------------------------------------------------
 
-async fn load_embeddings(
-    store: &dyn PhasecStore,
-    shard_id: &str,
-) -> Result<HashMap<String, Vec<f32>>> {
-    let mut map: HashMap<String, Vec<f32>> = HashMap::new();
-    for file in ["embeddings.jsonl", "aux_embeddings.jsonl"] {
-        let rows: Vec<EmbeddingRow> = read_jsonl(store, &shard_key(shard_id, file)).await?;
-        for row in rows {
-            map.insert(row.id, row.embedding);
-        }
-    }
-    // Embed stage writes checkpointed part files under embeddings/
-    // (and aux parts under aux_embeddings/); merge them like
-    // load_outputs does. Flat files above win on id collisions
-    // (they are the merged/operator-corrected form).
-    for base in ["embeddings", "aux_embeddings"] {
-        let part_prefix = shard_key(shard_id, &format!("{base}/"));
-        let mut parts: Vec<String> = store
-            .list(&part_prefix)
-            .await?
-            .into_iter()
-            .filter(|k| k.ends_with(".jsonl"))
-            .collect();
-        parts.sort();
-        for part in parts {
-            let rows: Vec<EmbeddingRow> = read_jsonl(store, &part).await?;
-            for row in rows {
-                map.entry(row.id).or_insert(row.embedding);
+/// Streaming embedding access: an id -> part index plus a small
+/// part cache, instead of the whole shard's vectors in one map
+/// (SC-00006: 1.77M children x 1024 dims ~= 7.3GB — OOM-killed
+/// apply on the backend, 2026-12-05). Precedence matches the old
+/// merge: flat files first (they win), then parts in sorted
+/// order, first occurrence of an id wins.
+struct EmbeddingIndex {
+    parts: Vec<String>,
+    index: HashMap<String, u32>,
+    first_dim: Option<usize>,
+    cache: Vec<(u32, HashMap<String, Vec<f32>>)>,
+}
+
+impl EmbeddingIndex {
+    async fn build(store: &dyn PhasecStore, shard_id: &str) -> Result<Self> {
+        let mut parts: Vec<String> = Vec::new();
+        for file in ["embeddings.jsonl", "aux_embeddings.jsonl"] {
+            let key = shard_key(shard_id, file);
+            if store.exists(&key).await? {
+                parts.push(key);
             }
         }
+        for base in ["embeddings", "aux_embeddings"] {
+            let part_prefix = shard_key(shard_id, &format!("{base}/"));
+            let mut ps: Vec<String> = store
+                .list(&part_prefix)
+                .await?
+                .into_iter()
+                .filter(|k| k.ends_with(".jsonl"))
+                .collect();
+            ps.sort();
+            parts.extend(ps);
+        }
+        let mut index: HashMap<String, u32> = HashMap::new();
+        let mut first_dim: Option<usize> = None;
+        for (pi, part) in parts.iter().enumerate() {
+            let rows: Vec<EmbeddingRow> = read_jsonl(store, part).await?;
+            for row in rows {
+                if first_dim.is_none() {
+                    first_dim = Some(row.embedding.len());
+                }
+                index.entry(row.id).or_insert(pi as u32);
+            }
+        }
+        Ok(Self { parts, index, first_dim, cache: Vec::new() })
     }
-    Ok(map)
+
+    async fn part(
+        &mut self,
+        store: &dyn PhasecStore,
+        pi: u32,
+    ) -> Result<&HashMap<String, Vec<f32>>> {
+        if let Some(pos) = self.cache.iter().position(|(p, _)| *p == pi) {
+            let entry = self.cache.remove(pos);
+            self.cache.push(entry);
+            return Ok(&self.cache.last().unwrap().1);
+        }
+        let rows: Vec<EmbeddingRow> =
+            read_jsonl(store, &self.parts[pi as usize]).await?;
+        let map: HashMap<String, Vec<f32>> =
+            rows.into_iter().map(|r| (r.id, r.embedding)).collect();
+        self.cache.push((pi, map));
+        if self.cache.len() > 4 {
+            self.cache.remove(0);
+        }
+        Ok(&self.cache.last().unwrap().1)
+    }
+
+    /// Fetch exactly the requested ids (missing ids stay absent,
+    /// so payload builders fail the doc as before).
+    async fn fetch(
+        &mut self,
+        store: &dyn PhasecStore,
+        ids: &[String],
+    ) -> Result<HashMap<String, Vec<f32>>> {
+        let mut by_part: HashMap<u32, Vec<String>> = HashMap::new();
+        for id in ids {
+            if let Some(&pi) = self.index.get(id) {
+                by_part.entry(pi).or_default().push(id.clone());
+            }
+        }
+        let mut out: HashMap<String, Vec<f32>> = HashMap::new();
+        for (pi, want) in by_part {
+            let part_map = self.part(store, pi).await?.clone();
+            for id in want {
+                if let Some(v) = part_map.get(&id) {
+                    out.insert(id, v.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Every embedding id a doc's payload may look up: parents,
+/// children, and each parent's #kw aux id.
+fn doc_embedding_ids(chunk_set: &ChunkSet) -> Vec<String> {
+    let mut ids = Vec::with_capacity(
+        chunk_set.chunks.len() * 2 + chunk_set.children.len());
+    for parent in &chunk_set.chunks {
+        ids.push(parent.chunk_id.clone());
+        ids.push(format!("{}#kw", parent.chunk_id));
+    }
+    for child in &chunk_set.children {
+        ids.push(child.chunk_id.clone());
+    }
+    ids
+}
+
+/// Stream chunk sets from chunks.jsonl via a temp file: the
+/// whole-shard Vec<ChunkSet> (all chunk texts) is the other
+/// half of apply's memory peak.
+struct ChunkSetStream {
+    lines: std::io::Lines<std::io::BufReader<std::fs::File>>,
+    tmp: std::path::PathBuf,
+}
+
+impl ChunkSetStream {
+    async fn open(store: &dyn PhasecStore, shard_id: &str) -> Result<Self> {
+        use std::io::BufRead;
+        let tmp = std::env::temp_dir().join(format!(
+            "phasec-chunks-{shard_id}-{}.jsonl",
+            std::process::id()));
+        let found = store
+            .get_to_file(&shard_key(shard_id, "chunks.jsonl"), &tmp)
+            .await?;
+        if !found {
+            std::fs::write(&tmp, b"")?;
+        }
+        let file = std::fs::File::open(&tmp)?;
+        Ok(Self {
+            lines: std::io::BufReader::new(file).lines(),
+            tmp,
+        })
+    }
+}
+
+impl Iterator for ChunkSetStream {
+    type Item = Result<ChunkSet>;
+    fn next(&mut self) -> Option<Self::Item> {
+        for line in self.lines.by_ref() {
+            match line {
+                Ok(l) if l.trim().is_empty() => continue,
+                Ok(l) => {
+                    return Some(
+                        serde_json::from_str::<ChunkSet>(&l)
+                            .map_err(anyhow::Error::from));
+                }
+                Err(e) => return Some(Err(e.into())),
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ChunkSetStream {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.tmp);
+    }
 }
 
 async fn post_payload(
@@ -690,11 +817,10 @@ pub async fn apply_shard(
 ) -> Result<ApplyOutcome> {
     let shard_id = manifest.shard_id.clone();
     let records = load_records(store, &shard_id).await?;
-    let chunk_sets = load_chunk_sets(store, &shard_id).await?;
     let dedupe: Vec<DedupeRow> = read_jsonl(store, &shard_key(&shard_id, "dedupe.jsonl")).await?;
     let (outputs, out_dups) = load_outputs(store, &shard_id, "outputs").await?;
     let (fallback_outputs, fb_dups) = load_outputs(store, &shard_id, "fallback_outputs").await?;
-    let embeddings = load_embeddings(store, &shard_id).await?;
+    let mut embeddings = EmbeddingIndex::build(store, &shard_id).await?;
     let mut applied: Vec<AppliedRow> =
         read_jsonl(store, &shard_key(&shard_id, "applied_docs.jsonl")).await?;
     let applied_docs: HashSet<String> = applied.iter().map(|r| r.doc_id.clone()).collect();
@@ -801,7 +927,10 @@ pub async fn apply_shard(
     let mut new_payloads: Vec<ApplyPayload> = Vec::new();
     let mut aux_needed: Vec<TextRow> = Vec::new();
     let mut newly_failed_docs: HashSet<String> = HashSet::new();
-    for chunk_set in &chunk_sets {
+    let mut chunk_stream = ChunkSetStream::open(store, &shard_id).await?;
+    while let Some(chunk_set) = chunk_stream.next() {
+        let chunk_set = chunk_set?;
+        let chunk_set = &chunk_set;
         if chunk_set.ocr_needed {
             counts.docs_ocr_pending += 1;
             continue;
@@ -822,7 +951,10 @@ pub async fn apply_shard(
             continue; // fallback_pending docs wait for the next round
         }
         let extractions = doc_extractions.get(&chunk_set.doc_id).cloned().unwrap_or_default();
-        match build_doc_payload(chunk_set, &extractions, &embeddings, &shard_id, cfg) {
+        let doc_embeddings = embeddings
+            .fetch(store, &doc_embedding_ids(chunk_set))
+            .await?;
+        match build_doc_payload(chunk_set, &extractions, &doc_embeddings, &shard_id, cfg) {
             Err(reason) => {
                 newly_failed_docs.insert(chunk_set.doc_id.clone());
                 failed.push(FailedRow {
@@ -957,8 +1089,7 @@ pub async fn apply_shard_chunk_first(
     cfg: &ApplyConfig,
 ) -> Result<ApplyOutcome> {
     let shard_id = manifest.shard_id.clone();
-    let chunk_sets = load_chunk_sets(store, &shard_id).await?;
-    let embeddings = load_embeddings(store, &shard_id).await?;
+    let mut embeddings = EmbeddingIndex::build(store, &shard_id).await?;
     let mut applied: Vec<AppliedRow> =
         read_jsonl(store, &shard_key(&shard_id, "applied_chunk_first.jsonl")).await?;
     let applied_docs: HashSet<String> = applied.iter().map(|r| r.doc_id.clone()).collect();
@@ -979,12 +1110,11 @@ pub async fn apply_shard_chunk_first(
     };
     // Wrong-model vectors must never reach the store: the first
     // embedding seen pins the shard's dimension.
-    if let Some((id, emb)) = embeddings.iter().next() {
-        if emb.len() != expected_dim {
+    if let Some(dim) = embeddings.first_dim {
+        if dim != expected_dim {
             anyhow::bail!(
-                "embedding {id} has {} dims, expected {expected_dim} \
-                 (manifest embed pin {embed_model}) — refusing chunk-first apply",
-                emb.len()
+                "embeddings have {dim} dims, expected {expected_dim} \
+                 (manifest embed pin {embed_model}) — refusing chunk-first apply"
             );
         }
     }
@@ -992,7 +1122,10 @@ pub async fn apply_shard_chunk_first(
     let client = reqwest::Client::new();
     let mut counts = ApplyCounts::default();
     let mut new_payloads: Vec<ApplyPayload> = Vec::new();
-    for chunk_set in &chunk_sets {
+    let mut chunk_stream = ChunkSetStream::open(store, &shard_id).await?;
+    while let Some(chunk_set) = chunk_stream.next() {
+        let chunk_set = chunk_set?;
+        let chunk_set = &chunk_set;
         if chunk_set.ocr_needed {
             counts.docs_ocr_pending += 1;
             continue;
@@ -1007,9 +1140,12 @@ pub async fn apply_shard_chunk_first(
         } else {
             crate::contracts::CHUNKER_VERSION.to_string()
         };
+        let doc_embeddings = embeddings
+            .fetch(store, &doc_embedding_ids(chunk_set))
+            .await?;
         match build_chunk_first_payload(
             chunk_set,
-            &embeddings,
+            &doc_embeddings,
             &shard_id,
             &embed_model,
             &chunker_version,
