@@ -222,8 +222,13 @@ def repair_shard(s3, rep):
     os.unlink(path)
     # 3. Manifest (ETag-guarded; supervisors write manifests
     # concurrently, so retry with backoff, re-reading each time).
+    # Jittered short retries: a periodic writer (heartbeat ~30s)
+    # beats fixed 30s backoffs deterministically; many short
+    # jittered attempts win statistically (SC-00007 lost 20
+    # fixed-backoff races on 2026-12-05).
+    import random as _random
     import time as _time
-    for attempt in range(20):
+    for attempt in range(60):
         manifest, etag = get_json(s3, prefix + "manifest.json")
         counts = manifest.setdefault("counts", {})
         counts["docs_ocr"] = len(queue_rows)
@@ -245,10 +250,10 @@ def repair_shard(s3, rep):
                           IfMatch=etag)
             break
         except Exception:
-            _time.sleep(min(0.5 * (2 ** attempt), 30.0))
+            _time.sleep(_random.uniform(0.2, 2.0))
             continue
     else:
-        raise RuntimeError(f"{fam}/{sid}: manifest write lost race 20 times")
+        raise RuntimeError(f"{fam}/{sid}: manifest write lost race 60 times")
     # 4. Stale completion marker.
     if exists(s3, prefix + "DONE.json"):
         s3.delete_object(Bucket=BUCKET, Key=prefix + "DONE.json")

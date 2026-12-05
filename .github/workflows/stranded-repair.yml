@@ -54,7 +54,15 @@ jobs:
           # process (non -u form) kept running and racing the
           # replacement repair's manifest writes. Kill only the
           # non -u form; the live repair runs as `python3 -u`.
-          cmd_json="$(printf '%s\n' "pkill -f 'python3 scripts/ops/phasec_stranded_repair.py' || true; sleep 2; pgrep -af phasec_stranded_repair || echo 'no repair procs'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["120"]}))')"
+          # kill_stale=all kills every repair process (used to
+          # restart the full repair with largest-first ordering
+          # after SC-00007 lost 20 manifest races to the
+          # concurrent full repair + supervisors).
+          pattern='python3 scripts/ops/phasec_stranded_repair.py'
+          if [ "${{ inputs.kill_stale }}" = "all" ]; then
+            pattern='phasec_stranded_repair.py --apply'
+          fi
+          cmd_json="$(printf '%s\n' "pkill -f '$pattern' || true; sleep 2; pgrep -af phasec_stranded_repair || echo 'no repair procs'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["120"]}))')"
           cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv kill stale repair" --query "Command.CommandId" --output text)"
           echo "→ SSM $cmd_id (kill stale)"
           for i in $(seq 1 30); do
