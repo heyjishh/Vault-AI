@@ -74,10 +74,12 @@ pub fn router(state: AppState) -> Router {
     // Phase C apply: one prepared document per request — chunk
     // texts plus a JSON embedding per chunk (parents, children
     // and aux units), so a large judgment runs to tens of MB.
-    // Admin-only and boot-gated (the handler 404s while off).
+    // The largest SC judgment (1,006 pages, ~25k texts) exceeds
+    // 256 MB of JSON; 1 GiB covers it with headroom. Admin-only
+    // and boot-gated (the handler 404s while off).
     let phasec_apply = Router::new()
         .route("/api/v1/admin/phasec/apply-doc", post(phasec::apply_doc))
-        .layer(DefaultBodyLimit::max(256 * 1024 * 1024));
+        .layer(DefaultBodyLimit::max(1024 * 1024 * 1024));
     Router::new()
         .route("/", get(crate::frontend::index))
         .route("/admin", get(crate::frontend::admin_index))
