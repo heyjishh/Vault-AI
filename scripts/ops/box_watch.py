@@ -11,6 +11,7 @@ So this script reads what it can without SSM:
   3. EC2 Instance Connect probe (ephemeral key, read-only SSH) for
      uptime/nproc/processes on the fleet box, if policy + SG allow.
 """
+import json
 import subprocess
 
 import boto3
@@ -61,21 +62,43 @@ def count_lines(s3, key):
 
 def s3_state(s3):
     print("\n===== S3 STATE =====")
-    for prefix in ("_bootstrap/nclt", "_bootstrap/daily-sweep", "_bootstrap/sweep"):
-        keys = s3_keys(s3, prefix, max_keys=60)
-        print(f"\n-- {prefix}* ({len(keys)} keys shown) --")
-        for key, size, lm in keys[:25]:
-            print(f"  {lm:%Y-%m-%d %H:%M}Z {size:>12,} {key}")
-        metas = [(k, s) for k, s, _ in keys
-                 if "metadata" in k.lower() and k.endswith((".jsonl", ".ndjson"))]
-        if metas:
-            key, size = max(metas, key=lambda t: t[1])
+    # top-level _bootstrap prefixes (find sweep report home)
+    resp = s3.list_objects_v2(Bucket=BUCKET, Prefix="_bootstrap/", Delimiter="/")
+    prefs = [p["Prefix"] for p in resp.get("CommonPrefixes", [])]
+    print(f"-- _bootstrap/ prefixes ({len(prefs)}) --")
+    for p in prefs:
+        if any(t in p for t in ("sweep", "report", "nclt", "allin", "daily")):
+            print(f"  {p}")
+    # leg B + leg A state
+    for leg, meta_key, hs_key in (
+        ("LEG-B", "_bootstrap/nclt-pull-b/nclt_metadata.jsonl",
+         "_bootstrap/nclt-pull-b/harvest-state.json"),
+        ("LEG-A", "_bootstrap/nclt-pull/nclt_metadata.jsonl",
+         "_bootstrap/nclt-pull/harvest-state.json"),
+    ):
+        print(f"\n-- {leg} --")
+        for key in (meta_key, hs_key):
             try:
-                n = count_lines(s3, key)
-                print(f"  LEG-B-CANDIDATE {key} size={size:,} lines={n:,} "
-                      f"baseline={LEG_B_BASELINE:,} delta={n - LEG_B_BASELINE:+,}")
+                head = s3.head_object(Bucket=BUCKET, Key=key)
+                print(f"  {key} size={head['ContentLength']:,} "
+                      f"modified={head['LastModified']:%Y-%m-%d %H:%M:%SZ}")
             except Exception as e:  # noqa: BLE001
-                print(f"  count failed for {key}: {e}")
+                print(f"  {key}: {e}")
+        try:
+            n = count_lines(s3, meta_key)
+            print(f"  {leg} metadata lines={n:,} baseline={LEG_B_BASELINE:,} "
+                  f"delta={n - LEG_B_BASELINE:+,}")
+        except Exception as e:  # noqa: BLE001
+            print(f"  count failed: {e}")
+        try:
+            hs = json.loads(s3.get_object(Bucket=BUCKET, Key=hs_key)["Body"].read())
+            print(f"  harvest-state keys: {sorted(hs)[:20]}")
+            for k in ("updated_at", "last_run", "status", "windows_done",
+                      "windows_failed", "windows_total", "rows", "phase"):
+                if k in hs:
+                    print(f"    {k}={str(hs[k])[:200]}")
+        except Exception as e:  # noqa: BLE001
+            print(f"  harvest-state read failed: {e}")
 
 
 def instance_connect_probe(fleet_inst):
