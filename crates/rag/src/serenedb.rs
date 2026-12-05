@@ -662,7 +662,8 @@ mod tests {
             plan_record("wrong-dimensions", vec![1.0, 0.0]),
         ];
         records.extend(
-            (0..30).map(|i| plan_record(&format!("valid-{i}"), vec![0.0, 1.0, 0.0])),
+            (0..MAX_UPSERT_BATCH + 5)
+                .map(|i| plan_record(&format!("valid-{i}"), vec![0.0, 1.0, 0.0])),
         );
         records.push(plan_record("late-invalid", vec![1.0]));
 
@@ -675,9 +676,9 @@ mod tests {
             .iter()
             .flat_map(|batch| batch.iter().map(|record| record.id.as_str()))
             .collect();
-        assert_eq!(batched_ids.len(), 30);
+        assert_eq!(batched_ids.len(), MAX_UPSERT_BATCH + 5);
         assert!(batched_ids.contains(&"valid-0"));
-        assert!(batched_ids.contains(&"valid-29"));
+        assert!(batched_ids.contains(&format!("valid-{}", MAX_UPSERT_BATCH + 4).as_str()));
         for skipped in &plan.skipped {
             assert!(
                 !batched_ids.contains(&skipped.id.as_str()),
@@ -711,13 +712,13 @@ mod tests {
     }
 
     #[test]
-    fn plan_upsert_batches_valid_records_at_twenty_five() {
-        let records = (0..26)
+    fn plan_upsert_batches_valid_records_at_max_batch() {
+        let records = (0..MAX_UPSERT_BATCH + 1)
             .map(|i| plan_record(&format!("valid-{i}"), vec![1.0, 0.0]))
             .collect();
         let plan = plan_upsert(records, 2);
         let batch_sizes: Vec<usize> = plan.batches.iter().map(|batch| batch.len()).collect();
-        assert_eq!(batch_sizes, vec![25, 1]);
+        assert_eq!(batch_sizes, vec![MAX_UPSERT_BATCH, 1]);
         assert!(plan.skipped.is_empty());
 
         let only_invalid = plan_upsert(vec![plan_record("empty", Vec::new())], 2);
@@ -847,6 +848,8 @@ mod tests {
         let outcome = exercise_live_upsert_safety(&store).await;
         let cleanup = store
             .client
+            .read()
+            .await
             .batch_execute(&format!("DROP TABLE IF EXISTS {table}"))
             .await;
         assert!(cleanup.is_ok(), "scratch table cleanup failed: {:?}", cleanup.err());
