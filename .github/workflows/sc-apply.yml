@@ -65,5 +65,14 @@ jobs:
           run_ssm "$BACKEND_INSTANCE_ID" "jv sc apply run $GITHUB_SHA" 14400 \
             "su hatch -c 'cd /home/hatch/workspace/legal-rag && python3 scripts/ops/sc_apply_finish.py --phase apply'"
           echo "===== FINISH (backend) ====="
-          run_ssm "$BACKEND_INSTANCE_ID" "jv sc apply finish $GITHUB_SHA" 7200 \
-            "su hatch -c 'cd /home/hatch/workspace/legal-rag && python3 scripts/ops/sc_apply_finish.py --phase finish'"
+          # Finish is read/recompute-only (reconcile, citator
+          # backfill, retrieval proof): safe to retry once when
+          # the SSM agent drops the invocation (ipc timeout,
+          # 2026-12-06).
+          if ! run_ssm "$BACKEND_INSTANCE_ID" "jv sc apply finish $GITHUB_SHA" 7200 \
+            "su hatch -c 'cd /home/hatch/workspace/legal-rag && python3 scripts/ops/sc_apply_finish.py --phase finish'"; then
+            echo "finish SSM failed; retrying once after 60s"
+            sleep 60
+            run_ssm "$BACKEND_INSTANCE_ID" "jv sc apply finish retry $GITHUB_SHA" 7200 \
+              "su hatch -c 'cd /home/hatch/workspace/legal-rag && python3 scripts/ops/sc_apply_finish.py --phase finish'"
+          fi

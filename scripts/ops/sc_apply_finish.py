@@ -106,6 +106,35 @@ def reset_stage(sid, mode, reason):
     return False
 
 
+def embed_stale(sid):
+    """True when the newest embedding part predates texts.jsonl.
+
+    missing_embedding apply failures mean embed "done" did not
+    cover the current texts only when the parts are older than
+    the texts file (SC-00007 false-done, 2026-12-06). After a
+    re-embed the failed ledger still carries the old
+    missing_embedding entries; resetting embed again on those
+    stale entries loops forever (2026-12-06 14:08Z). Fresh
+    parts mean the shard is apply-ready: retry the failed docs.
+    """
+    try:
+        texts_mtime = s3.head_object(
+            Bucket=BUCKET,
+            Key=f"{PREFIX}/SC/{sid}/texts.jsonl")["LastModified"]
+    except Exception:
+        return True
+    newest = None
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(
+            Bucket=BUCKET, Prefix=f"{PREFIX}/SC/{sid}/embeddings/"):
+        for obj in page.get("Contents", []):
+            if newest is None or obj["LastModified"] > newest:
+                newest = obj["LastModified"]
+    if newest is None:
+        return True
+    return newest < texts_mtime
+
+
 def failed_reasons(sid):
     """Reason histogram of the shard's chunk-first failed ledger."""
     try:
@@ -220,9 +249,10 @@ def main():
         if not failed_n or stage_state(m, "embed") != "done":
             continue
         reasons = failed_reasons(sid)
-        if reasons.get("missing_embedding"):
+        if reasons.get("missing_embedding") and embed_stale(sid):
             print(f"{sid}: {reasons['missing_embedding']} docs failed "
-                  f"missing_embedding; resetting embed to pending "
+                  f"missing_embedding and embedding parts predate "
+                  f"texts.jsonl; resetting embed to pending "
                   f"(re-apply waits for re-embed)")
             reset_stage(sid, "embed", "missing_embedding_apply_failures")
             reset_stage(sid, "apply_chunk_first",
@@ -230,6 +260,10 @@ def main():
             if sid in targets:
                 targets.remove(sid)
             continue
+        if reasons.get("missing_embedding"):
+            print(f"{sid}: {reasons['missing_embedding']} docs failed "
+                  f"missing_embedding but embedding parts are fresh; "
+                  f"retrying apply")
         if sid in targets:
             continue
         print(f"{sid}: {failed_n} failed docs; resetting "
