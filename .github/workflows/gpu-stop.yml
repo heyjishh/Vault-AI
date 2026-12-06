@@ -1,0 +1,61 @@
+name: Stop GPU fleet (keep backend)
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  stop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+      DRIVER_INSTANCE_ID: i-0ca3be9ea975fba91
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-south-1
+      - name: List GPU instances + terminate probe (deploy role)
+        run: |
+          set +e
+          for region in ap-south-1 us-east-1; do
+            echo "== $region running GPU instances =="
+            aws ec2 describe-instances --region $region \
+              --filters "Name=instance-state-name,Values=running,pending" \
+              --query "Reservations[].Instances[].[InstanceId,InstanceType,LaunchTime]" \
+              --output text 2>&1 | grep -E "g4dn|g5\.|g6\.|g6e" || echo "(none or describe denied)"
+          done
+          echo "== terminate dry-run on driver =="
+          aws ec2 terminate-instances --region ap-south-1 --instance-ids "$DRIVER_INSTANCE_ID" --dry-run 2>&1 | head -2
+          echo "== stop dry-run on driver =="
+          aws ec2 stop-instances --region ap-south-1 --instance-ids "$DRIVER_INSTANCE_ID" --dry-run 2>&1 | head -2
+      - name: Terminate GPU workers + driver (deploy role)
+        run: |
+          set +e
+          for region in ap-south-1 us-east-1; do
+            ids="$(aws ec2 describe-instances --region $region \
+              --filters "Name=instance-state-name,Values=running,pending" \
+              --query "Reservations[].Instances[].[InstanceId,InstanceType]" \
+              --output text 2>/dev/null | grep -E "g4dn|g5\.|g6\.|g6e" | awk '{print $1}' | grep -v "$BACKEND_INSTANCE_ID")"
+            if [ -n "$ids" ]; then
+              echo "== terminating in $region: $ids =="
+              aws ec2 terminate-instances --region $region --instance-ids $ids 2>&1 | head -5
+            else
+              echo "== $region: no GPU workers listed =="
+            fi
+          done
+          echo "== terminating driver $DRIVER_INSTANCE_ID =="
+          aws ec2 terminate-instances --region ap-south-1 --instance-ids "$DRIVER_INSTANCE_ID" 2>&1 | head -5
+          sleep 20
+          for region in ap-south-1 us-east-1; do
+            echo "== $region GPU instances after =="
+            aws ec2 describe-instances --region $region \
+              --filters "Name=instance-state-name,Values=running,pending" \
+              --query "Reservations[].Instances[].[InstanceId,InstanceType,State.Name]" \
+              --output text 2>&1 | grep -E "g4dn|g5\.|g6\.|g6e" || echo "(none running)"
+          done
+          echo "== backend state =="
+          aws ec2 describe-instances --region ap-south-1 --instance-ids "$BACKEND_INSTANCE_ID" \
+            --query "Reservations[].Instances[].[InstanceId,InstanceType,State.Name]" --output text 2>&1 | head -3
