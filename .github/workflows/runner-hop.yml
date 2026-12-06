@@ -30,6 +30,7 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
       - name: Instance Connect + SSH restart
         run: |
+          set +e
           set -uo pipefail
           echo "== runner hop $(date -u +%FT%TZ) =="
           ssh-keygen -t ed25519 -N '' -f /tmp/jv-hop-key -q && echo keygen-ok
