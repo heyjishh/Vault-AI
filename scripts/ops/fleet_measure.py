@@ -131,7 +131,7 @@ def main():
             if d["gpu_mean"] < 5]
     if idle:
         print(f"\n-- idle worker diagnosis ({len(idle)} workers <5% GPU):")
-        for inst, d in sorted(idle)[:12]:
+        for inst, d in sorted(idle)[:6]:
             hb_raw = get_text(f"{PREFIX}/fleet-workers/{inst}.json")
             state = "?"
             if hb_raw:
@@ -152,7 +152,7 @@ def main():
             runner = get_text(f"{PREFIX}/fleet-workers/{inst}.runner.log")
             if runner:
                 tail = " | ".join(runner.strip().splitlines()[-10:])
-                print(f"      runner.log tail: {tail[:900]}")
+                print(f"      runner.log tail: {tail[:300]}")
             else:
                 print("      runner.log: <none>")
             exit_raw = get_text(f"{PREFIX}/fleet-workers/{inst}.exit.json")
