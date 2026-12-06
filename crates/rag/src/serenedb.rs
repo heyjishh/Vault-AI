@@ -180,6 +180,17 @@ impl SereneDbVectorStore {
             version: std::sync::atomic::AtomicU64::new(0),
         };
         store.ensure_schema(dims).await?;
+        // Warm the IVF index: the first ANN query after a restart
+        // loads inverted-index segments and took 86.6s live
+        // (2026-12-06 probe) vs 1.1s warm — past the 30s
+        // vector-leg bound. Pay it here, before the listener
+        // serves, bounded so a sick index cannot hang startup.
+        let warm = store.query(&search_sql(&store.table, &vec![0.0; dims], 1));
+        match tokio::time::timeout(std::time::Duration::from_secs(180), warm).await {
+            Ok(Ok(_)) => info!("serenedb vector index warmed"),
+            Ok(Err(e)) => warn!(error = %e, "serenedb vector warm-up failed"),
+            Err(_) => warn!("serenedb vector warm-up timed out"),
+        }
         info!(url = %mask_url(url), table = %table, "connected to serenedb");
         Ok(store)
     }
@@ -331,12 +342,28 @@ fn page_sql(table: &str, cols: &str, after: Option<&str>, page: usize) -> String
     }
 }
 
-/// Build the vector-search query (pure, unit-testable). The
-/// ORDER BY must carry the distance expression itself, not the
-/// `distance` alias: alias ordering defeats the IVF index scan
-/// and degrades to an exact scan over the whole table (prod
-/// retrieval timed out at the 30s vector-leg bound, 2026-12-06).
+/// Build the vector-search query (pure, unit-testable). SereneDB
+/// ANN runs against the inverted-index relation, not the table:
+/// `FROM {table}_vec_idx ORDER BY embedding <=> …` plans an
+/// IRESEARCH_SCAN with cosine_distance Top-N, while the same
+/// query against the table plans SEQ_SCAN + TOP_N — an exact
+/// scan over 10.4M rows that timed out past 150s live
+/// (2026-12-06 probe; prod vector leg bound is 30s). The index
+/// relation resolves non-indexed columns via table lookup, so
+/// full chunk rows come back in one query.
 fn search_sql(table: &str, query: &[f32], top_k: usize) -> String {
+    let lit = vector_literal(query);
+    format!(
+        "SELECT chunk_id, doc_id, ordinal, text, metadata, \
+         (embedding <=> '{lit}')::float8 AS distance \
+         FROM {table}_vec_idx ORDER BY embedding <=> '{lit}' ASC LIMIT {}",
+        top_k.max(1),
+    )
+}
+
+/// Exact-scan fallback for when the IVF index relation is
+/// unavailable (index creation is best-effort at connect).
+fn search_sql_table(table: &str, query: &[f32], top_k: usize) -> String {
     let lit = vector_literal(query);
     format!(
         "SELECT chunk_id, doc_id, ordinal, text, metadata, \
@@ -482,10 +509,23 @@ impl VectorStore for SereneDbVectorStore {
     async fn search(&self, query: &[f32], top_k: usize) -> Result<Vec<ScoredChunk>> {
         // The embedding is consumed in-database to compute distance; hit
         // records intentionally do not carry a copy back to callers.
-        let sql = search_sql(&self.table, query, top_k);
-        let rows = self.query(&sql).await.map_err(|e| {
-            legal_rag_common::Error::BadRequest(format!("serenedb search failed: {e}"))
-        })?;
+        // Primary path queries the IVF index relation; if that
+        // relation is unavailable (index creation is best-effort),
+        // fall back to the exact table scan rather than failing
+        // retrieval outright.
+        let rows = match self.query(&search_sql(&self.table, query, top_k)).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(error = %e, "serenedb index search failed; exact-scan fallback");
+                self.query(&search_sql_table(&self.table, query, top_k))
+                    .await
+                    .map_err(|e| {
+                        legal_rag_common::Error::BadRequest(format!(
+                            "serenedb search failed: {e}"
+                        ))
+                    })?
+            }
+        };
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let distance: f64 = row.try_get("distance").map_err(|e| {
@@ -708,9 +748,13 @@ mod tests {
     #[test]
     fn search_sql_orders_by_distance_expression() {
         let sql = search_sql("legal_chunks", &[0.5, -1.25], 200);
+        assert!(sql.contains("FROM legal_chunks_vec_idx"));
         assert!(sql.contains("ORDER BY embedding <=> '[0.5,-1.25]' ASC"));
         assert!(!sql.contains("ORDER BY distance"));
         assert!(sql.ends_with("LIMIT 200"));
+        let fb = search_sql_table("legal_chunks", &[0.5, -1.25], 200);
+        assert!(fb.contains("FROM legal_chunks ORDER BY"));
+        assert!(!fb.contains("_vec_idx"));
     }
 
     #[test]
