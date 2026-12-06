@@ -42,7 +42,9 @@ jobs:
             sleep 15; waited=$((waited + 15))
           done
           echo "→ probe status: $status"
-          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
-          echo "--- stderr ---"
-          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --output json || true
+          for cid in 9c97e736-d47d-4513-a309-883004e03d2c 773bc4d4-ff12-44b8-b16d-b1f899372489; do
+            echo "== invocation $cid =="
+            aws ssm get-command-invocation --command-id "$cid" --instance-id "$BACKEND_INSTANCE_ID" --query "{Status:Status,StatusDetails:StatusDetails,ResponseCode:ResponseCode,ExecutionStartDateTime:ExecutionStartDateTime,ExecutionEndDateTime:ExecutionEndDateTime}" --output json || true
+          done
           [ "$status" = "Success" ]
