@@ -1,0 +1,59 @@
+name: Frontend hop (SSM agent recovery)
+
+# Manual: backend SSM agent wedged (commands fail fast, empty
+# output) after overlapping relaunches. Frontend SSM still
+# works. Hop: frontend -> EC2 Instance Connect -> backend SSH
+# -> restart amazon-ssm-agent. Prod processes untouched.
+# Dispatch-only; prints every step's outcome.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  FRONTEND_INSTANCE_ID: i-013449c22485f1e01
+  BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+  BACKEND_PRIVATE_IP: 172.31.35.14
+
+jobs:
+  hop:
+    name: Restart backend SSM agent via frontend hop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Hop via frontend SSM
+        run: |
+          set -uo pipefail
+          cat > /tmp/hop.sh <<'EOS'
+          echo "== hop start $(date -u +%FT%TZ) =="
+          echo "-- identity --"
+          aws sts get-caller-identity 2>&1 | head -5 || echo "sts failed rc=$?"
+          echo "-- keygen --"
+          if [ ! -f /tmp/jv-hop-key ]; then ssh-keygen -t ed25519 -N '' -f /tmp/jv-hop-key -q && echo keygen-ok || echo "keygen failed rc=$?"; else echo key-exists; fi
+          echo "-- instance-connect send key (hatch) --"
+          aws ec2-instance-connect send-ssh-public-key --region ap-south-1 --instance-id i-0f00732467aa95b9c --instance-os-user hatch --ssh-public-key file:///tmp/jv-hop-key.pub 2>&1 | head -8; echo "send rc=${PIPESTATUS[0]}"
+          echo "-- ssh backend: agent state + restart --"
+          ssh -i /tmp/jv-hop-key -o StrictHostKeyChecking=no -o ConnectTimeout=15 -o BatchMode=yes hatch@172.31.35.14 'echo ssh-ok; systemctl is-active amazon-ssm-agent; sudo -n systemctl restart amazon-ssm-agent && echo restart-ok || echo "restart failed rc=$?"; sleep 5; systemctl is-active amazon-ssm-agent' 2>&1 | head -20; echo "ssh rc=${PIPESTATUS[0]}"
+          echo "== hop done =="
+          EOS
+          cmd_json="$(python3 -c 'import json; print(json.dumps({"commands": open("/tmp/hop.sh").read().splitlines(), "executionTimeout": ["600"]}))')"
+          cmd_id="$(aws ssm send-command --instance-ids "$FRONTEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv frontend hop ssm-agent restart" --query "Command.CommandId" --output text)"
+          echo "→ SSM $cmd_id on $FRONTEND_INSTANCE_ID"
+          status="" waited=0
+          while [ "$waited" -lt 600 ]; do
+            status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$FRONTEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
+            case "$status" in Success|Failed|Cancelled|TimedOut|Cancelling) break ;; esac
+            sleep 10; waited=$((waited + 10))
+          done
+          echo "→ SSM status: $status"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$FRONTEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
+          echo "--- stderr ---"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$FRONTEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
