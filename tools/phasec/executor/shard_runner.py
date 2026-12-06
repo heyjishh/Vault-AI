@@ -1691,6 +1691,21 @@ class ShardRunner:
             raise FatalEngineError(
                 f"embed incomplete: {len(missing)} of {len(all_rows)} "
                 f"texts have no embedding part")
+        # Texts can be rewritten under a running embed (OCR second
+        # pass re-derives texts.jsonl and resets the stage; a
+        # worker that downloaded the pre-pass snapshot computes
+        # pending=0 against old done-ids and would mark done with
+        # the new chunks unembedded — SC-00007, 2026-12-06: 216
+        # docs missing_embedding, zero new parts). Re-read texts
+        # fresh and require coverage of the CURRENT id set.
+        fresh = read_jsonl_stream(self.store, "texts.jsonl") or []
+        fresh_ids = {r["id"] for r in fresh}
+        uncovered = fresh_ids - covered
+        if uncovered:
+            raise FatalEngineError(
+                f"texts.jsonl changed during embed: {len(uncovered)} "
+                f"of {len(fresh_ids)} current texts have no "
+                f"embedding part; stage retries on fresh texts")
         self.write_done()
         print(f"embed DONE: {self.stats} "
               f"(apply driver merges embeddings/part-*.jsonl)", flush=True)

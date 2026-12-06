@@ -78,6 +78,55 @@ def stage_state(manifest, mode):
     return val.get("state") if isinstance(val, dict) else val
 
 
+def reset_stage(sid, mode, reason):
+    """Reset a manifest stage to pending via read-modify-write +
+    verify. The backend boto3 predates conditional writes:
+    put_object IfMatch raises ParamValidationError (the repair
+    saga's 8-hour "lost race" misread, 2026-12-05), so verify by
+    re-reading instead of conditioning the write."""
+    key = f"{PREFIX}/SC/{sid}/manifest.json"
+    for _ in range(10):
+        fresh = json.loads(s3.get_object(
+            Bucket=BUCKET, Key=key)["Body"].read())
+        stages = fresh.setdefault("stages", {})
+        cur = stages.get(mode)
+        if isinstance(cur, dict):
+            cur["state"] = "pending"
+            cur["worker"] = None
+            cur["reset_reason"] = reason
+        else:
+            stages[mode] = {"state": "pending", "reset_reason": reason}
+        s3.put_object(Bucket=BUCKET, Key=key,
+                      Body=json.dumps(fresh, indent=2).encode())
+        check = json.loads(s3.get_object(
+            Bucket=BUCKET, Key=key)["Body"].read())
+        if stage_state(check, mode) == "pending":
+            return True
+    print(f"{sid}: WARNING reset of {mode} did not verify")
+    return False
+
+
+def failed_reasons(sid):
+    """Reason histogram of the shard's chunk-first failed ledger."""
+    try:
+        raw = s3.get_object(
+            Bucket=BUCKET,
+            Key=f"{PREFIX}/SC/{sid}/failed_chunk_first.jsonl")["Body"].read()
+    except Exception:
+        return {}
+    reasons = {}
+    for line in raw.decode().splitlines():
+        if not line.strip():
+            continue
+        try:
+            reason = str(json.loads(line).get("reason", ""))
+        except Exception:
+            continue
+        key = reason.split(":", 1)[0]
+        reasons[key] = reasons.get(key, 0) + 1
+    return reasons
+
+
 def main():
     if PHASE == "apply":
         # Driver instance: no creds file, no local prod. State
@@ -162,38 +211,31 @@ def main():
     # Shards whose apply completed with failures (e.g. prod 502s
     # mid-apply) retry their failed docs: reset the stage so the
     # apply phase picks them up (applied-docs ledger skips the
-    # stored ones).
+    # stored ones). Failures for missing embeddings mean the
+    # embed stage's "done" did not cover the current texts
+    # (SC-00007, 2026-12-06): reset embed instead and keep the
+    # shard out of this run's targets until re-embed completes.
     for sid, m in manifests.items():
+        failed_n = (m.get("counts") or {}).get("cf_docs_failed") or 0
+        if not failed_n or stage_state(m, "embed") != "done":
+            continue
+        reasons = failed_reasons(sid)
+        if reasons.get("missing_embedding"):
+            print(f"{sid}: {reasons['missing_embedding']} docs failed "
+                  f"missing_embedding; resetting embed to pending "
+                  f"(re-apply waits for re-embed)")
+            reset_stage(sid, "embed", "missing_embedding_apply_failures")
+            reset_stage(sid, "apply_chunk_first",
+                        "missing_embedding_apply_failures")
+            if sid in targets:
+                targets.remove(sid)
+            continue
         if sid in targets:
             continue
-        failed_n = (m.get("counts") or {}).get("cf_docs_failed") or 0
-        if failed_n and stage_state(m, "embed") == "done":
-            print(f"{sid}: {failed_n} failed docs; resetting "
-                  "apply_chunk_first to pending for retry")
-            for _ in range(8):
-                fresh = json.loads(s3.get_object(
-                    Bucket=BUCKET,
-                    Key=f"{PREFIX}/SC/{sid}/manifest.json")["Body"].read())
-                etag = s3.head_object(
-                    Bucket=BUCKET,
-                    Key=f"{PREFIX}/SC/{sid}/manifest.json")["ETag"]
-                stages = fresh.setdefault("stages", {})
-                cur = stages.get("apply_chunk_first")
-                if isinstance(cur, dict):
-                    cur["state"] = "pending"
-                    cur["worker"] = None
-                else:
-                    stages["apply_chunk_first"] = {"state": "pending"}
-                try:
-                    s3.put_object(
-                        Bucket=BUCKET,
-                        Key=f"{PREFIX}/SC/{sid}/manifest.json",
-                        Body=json.dumps(fresh, indent=2).encode(),
-                        IfMatch=etag)
-                    break
-                except Exception:
-                    continue
-            targets.append(sid)
+        print(f"{sid}: {failed_n} failed docs; resetting "
+              "apply_chunk_first to pending for retry")
+        reset_stage(sid, "apply_chunk_first", "failed_docs_retry")
+        targets.append(sid)
     print("apply targets:", targets)
 
     if PHASE == "prepare":
