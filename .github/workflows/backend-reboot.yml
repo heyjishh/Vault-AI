@@ -1,0 +1,47 @@
+name: Backend reboot
+
+# SSM agent on the backend wedged (commands fail PT0S rc1,
+# empty output) after three overlapping fleet relaunches.
+# Check agent ping status, then reboot the instance if the
+# deploy role allows it. Prod watchdog + blue-green recover
+# service; fleet workers are separate instances.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+
+jobs:
+  reboot:
+    name: Reboot backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Agent status + reboot
+        run: |
+          set -euo pipefail
+          echo "== ssm instance info =="
+          aws ssm describe-instance-information \
+            --filters "Key=InstanceIds,Values=$BACKEND_INSTANCE_ID" \
+            --query "InstanceInformationList[].{PingStatus:PingStatus,AgentVersion:AgentVersion,LastPingDateTime:LastPingDateTime}" \
+            --output json || true
+          echo "== reboot =="
+          aws ec2 reboot-instances --instance-ids "$BACKEND_INSTANCE_ID"
+          echo "reboot issued"
+          sleep 90
+          aws ec2 describe-instance-status --instance-ids "$BACKEND_INSTANCE_ID" \
+            --query "InstanceStatuses[].{State:InstanceState.Name,System:SystemStatus.Status,Instance:InstanceStatus.Status}" \
+            --output json || true
+          aws ssm describe-instance-information \
+            --filters "Key=InstanceIds,Values=$BACKEND_INSTANCE_ID" \
+            --query "InstanceInformationList[].{PingStatus:PingStatus,LastPingDateTime:LastPingDateTime}" \
+            --output json || true
