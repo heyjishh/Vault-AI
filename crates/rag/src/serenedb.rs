@@ -276,10 +276,13 @@ impl SereneDbVectorStore {
     /// SELECT over ~1.7M chunks (embeddings included) db-errored
     /// against SereneDB's 5GB global limit and starved the single
     /// connection during apply (2026-12-05 citator backfills:
-    /// "serenedb all_chunks failed: db error"). Pages of 2,000
-    /// keep each query's server-side result small; the chunk_id
-    /// tiebreak makes OFFSET paging stable across the parent/
-    /// child ordinal overlap.
+    /// "serenedb all_chunks failed: db error"). OFFSET paging over
+    /// (doc_id, ordinal, chunk_id) then db-errored again at
+    /// offset 74,000 (2026-12-06): every page re-sorts the whole
+    /// table and discards the skipped prefix. Keyset paging on
+    /// the chunk_id primary key makes each page an index range
+    /// scan; consumers (citator, BM25 build, snapshot saver) are
+    /// order-insensitive.
     async fn chunks_paged(&self, with_embedding: bool) -> Result<Vec<ChunkRecord>> {
         const PAGE: usize = 2000;
         let cols = if with_embedding {
@@ -288,29 +291,59 @@ impl SereneDbVectorStore {
             "chunk_id, doc_id, ordinal, text, metadata"
         };
         let mut out: Vec<ChunkRecord> = Vec::new();
-        let mut offset = 0usize;
+        let mut after: Option<String> = None;
         loop {
-            let sql = format!(
-                "SELECT {cols} FROM {} ORDER BY doc_id ASC, ordinal ASC, \
-                 chunk_id ASC LIMIT {PAGE} OFFSET {offset}",
-                self.table
-            );
+            let sql = page_sql(&self.table, cols, after.as_deref(), PAGE);
             let rows = self.query(&sql).await.map_err(|e| {
                 legal_rag_common::Error::BadRequest(format!(
-                    "serenedb all_chunks failed at offset {offset}: {e}"
+                    "serenedb all_chunks failed after {:?}: {e}",
+                    after.as_deref().unwrap_or("<start>")
                 ))
             })?;
             let n = rows.len();
             for row in rows {
-                out.push(decode_chunk_row(&row, with_embedding)?);
+                let rec = decode_chunk_row(&row, with_embedding)?;
+                after = Some(rec.id.clone());
+                out.push(rec);
             }
             if n < PAGE {
                 break;
             }
-            offset += PAGE;
         }
         Ok(out)
     }
+}
+
+/// Build one keyset page query for the whole-corpus fetch (pure,
+/// unit-testable). `after` is the last chunk_id of the previous
+/// page; chunk_id is the primary key, so the predicate is an
+/// index range bound, not a scan-and-discard.
+fn page_sql(table: &str, cols: &str, after: Option<&str>, page: usize) -> String {
+    match after {
+        None => format!(
+            "SELECT {cols} FROM {table} ORDER BY chunk_id ASC LIMIT {page}"
+        ),
+        Some(id) => format!(
+            "SELECT {cols} FROM {table} WHERE chunk_id > '{}' \
+             ORDER BY chunk_id ASC LIMIT {page}",
+            esc(id)
+        ),
+    }
+}
+
+/// Build the vector-search query (pure, unit-testable). The
+/// ORDER BY must carry the distance expression itself, not the
+/// `distance` alias: alias ordering defeats the IVF index scan
+/// and degrades to an exact scan over the whole table (prod
+/// retrieval timed out at the 30s vector-leg bound, 2026-12-06).
+fn search_sql(table: &str, query: &[f32], top_k: usize) -> String {
+    let lit = vector_literal(query);
+    format!(
+        "SELECT chunk_id, doc_id, ordinal, text, metadata, \
+         (embedding <=> '{lit}')::float8 AS distance \
+         FROM {table} ORDER BY embedding <=> '{lit}' ASC LIMIT {}",
+        top_k.max(1),
+    )
 }
 
 /// Decode one legal_chunks row. SereneDB writes vectors from the
@@ -449,14 +482,7 @@ impl VectorStore for SereneDbVectorStore {
     async fn search(&self, query: &[f32], top_k: usize) -> Result<Vec<ScoredChunk>> {
         // The embedding is consumed in-database to compute distance; hit
         // records intentionally do not carry a copy back to callers.
-        let sql = format!(
-            "SELECT chunk_id, doc_id, ordinal, text, metadata, \
-             (embedding <=> '{}')::float8 AS distance \
-             FROM {} ORDER BY distance ASC LIMIT {}",
-            vector_literal(query),
-            self.table,
-            top_k.max(1),
-        );
+        let sql = search_sql(&self.table, query, top_k);
         let rows = self.query(&sql).await.map_err(|e| {
             legal_rag_common::Error::BadRequest(format!("serenedb search failed: {e}"))
         })?;
@@ -665,6 +691,26 @@ mod tests {
     #[test]
     fn vector_literal_format() {
         assert_eq!(vector_literal(&[0.5, -1.25]), "[0.5,-1.25]");
+    }
+
+    #[test]
+    fn page_sql_keysets_on_chunk_id() {
+        let first = page_sql("legal_chunks", "chunk_id", None, 2000);
+        assert!(first.contains("ORDER BY chunk_id ASC LIMIT 2000"));
+        assert!(!first.contains("WHERE"));
+        assert!(!first.contains("OFFSET"));
+        let next = page_sql("legal_chunks", "chunk_id", Some("doc-1#0"), 2000);
+        assert!(next.contains("WHERE chunk_id > 'doc-1#0'"));
+        assert!(next.contains("ORDER BY chunk_id ASC LIMIT 2000"));
+        assert!(!next.contains("OFFSET"));
+    }
+
+    #[test]
+    fn search_sql_orders_by_distance_expression() {
+        let sql = search_sql("legal_chunks", &[0.5, -1.25], 200);
+        assert!(sql.contains("ORDER BY embedding <=> '[0.5,-1.25]' ASC"));
+        assert!(!sql.contains("ORDER BY distance"));
+        assert!(sql.ends_with("LIMIT 200"));
     }
 
     #[test]
