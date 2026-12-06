@@ -15,7 +15,10 @@ def sh(cmd):
 
 
 def main():
-    print("== processes ==")
+    print("== git ==", flush=True)
+    print(sh("cd /home/hatch/workspace/legal-rag && git log --oneline -3 "
+             "&& git status --porcelain | head -20"), flush=True)
+    print("== processes ==", flush=True)
     print(sh("ps -eo pid,etime,pcpu,rss,args --sort=-pcpu | "
              "grep -E 'fleet_relaunch|stranded|phasec|supervisor|orchestrator' | "
              "grep -v grep | head -12") or "(none)")
