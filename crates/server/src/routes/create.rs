@@ -291,6 +291,26 @@ fn doc_citations(docs: &[(String, String, String)], chat: bool) -> Vec<Citation>
         .collect()
 }
 
+/// Draft corpus-grounding block: one `[doc:N] title — snippet` line
+/// per citation. Each label is the citation's own `doc_id`
+/// (`doc:0`, `doc:1`, … from query.rs), so it can never drift from
+/// the id the frontend resolves inline markers against. (Recomputed
+/// 1-based labels here made a Draft `[doc:1]` chip open the second
+/// source.)
+fn corpus_grounding(citations: &[Citation]) -> String {
+    citations
+        .iter()
+        .map(|c| {
+            format!(
+                "[{}] {} — {}\n",
+                c.doc_id,
+                c.doc_title.clone().unwrap_or_else(|| c.doc_id.clone()),
+                c.snippet
+            )
+        })
+        .collect()
+}
+
 /// Citations for confidential hits, mirroring Ask's query layer
 /// (query.rs): positional `private:N` ids, the decrypted excerpt as
 /// the snippet — returned only to the owning user's own session.
@@ -973,14 +993,7 @@ pub(crate) async fn generate_draft(
             )
             .await;
         if let Ok(answer) = answer {
-            for (i, c) in answer.citations.iter().enumerate() {
-                grounding.push_str(&format!(
-                    "[doc:{}] {} — {}\n",
-                    i + 1,
-                    c.doc_title.clone().unwrap_or_else(|| c.doc_id.clone()),
-                    c.snippet
-                ));
-            }
+            grounding.push_str(&corpus_grounding(&answer.citations));
             citations = answer.citations;
         }
     }
@@ -1264,6 +1277,25 @@ mod tests {
             title: title.to_string(),
             text: text.to_string(),
             score,
+        }
+    }
+
+    #[test]
+    fn corpus_grounding_labels_match_citation_doc_ids() {
+        let docs = vec![
+            ("id-a".to_string(), "Alpha".to_string(), "alpha text".to_string()),
+            ("id-b".to_string(), "Beta".to_string(), "beta text".to_string()),
+        ];
+        let citations = doc_citations(&docs, true);
+        let g = corpus_grounding(&citations);
+        // First source is [doc:0], aligned with citations[0].doc_id
+        // "doc:0" — a [doc:1] first label would open Beta's chip.
+        assert!(g.starts_with("[doc:0] Alpha — alpha text\n"), "{g}");
+        assert!(g.contains("[doc:1] Beta — beta text\n"), "{g}");
+        assert!(!g.contains("[doc:2]"), "{g}");
+        for (i, c) in citations.iter().enumerate() {
+            assert_eq!(c.doc_id, format!("doc:{i}"));
+            assert!(g.contains(&format!("[{}] ", c.doc_id)), "{g}");
         }
     }
 
