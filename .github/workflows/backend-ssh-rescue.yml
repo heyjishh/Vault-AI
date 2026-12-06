@@ -1,0 +1,45 @@
+name: Backend SSH rescue
+
+# SSM agent wedged on the backend (commands fail PT0S rc1).
+# Try EC2 Instance Connect: push a one-time SSH key, connect
+# to the public IP, restart amazon-ssm-agent, verify with a
+# probe command. Falls back to reporting the denial.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+  BACKEND_PUBLIC_IP: 65.0.74.238
+
+jobs:
+  rescue:
+    name: Restart SSM agent via Instance Connect
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Instance Connect + restart agent
+        run: |
+          set -uo pipefail
+          ssh-keygen -t ed25519 -N '' -f /tmp/rescue_key -q
+          echo "== send ssh public key =="
+          aws ec2-instance-connect send-ssh-public-key \
+            --instance-id "$BACKEND_INSTANCE_ID" \
+            --instance-os-user ubuntu \
+            --ssh-public-key "file:///tmp/rescue_key.pub" \
+            --output json || { echo "send-key failed"; exit 1; }
+          echo "== ssh: restart ssm agent =="
+          ssh -i /tmp/rescue_key -o StrictHostKeyChecking=no \
+            -o ConnectTimeout=20 -o BatchMode=yes \
+            "ubuntu@$BACKEND_PUBLIC_IP" \
+            'sudo systemctl restart amazon-ssm-agent && sleep 5 && systemctl is-active amazon-ssm-agent && uptime' \
+            || { echo "ssh failed"; exit 1; }
+          echo "agent restarted"
