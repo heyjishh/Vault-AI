@@ -28,7 +28,7 @@ jobs:
       - name: Probe via SSM
         run: |
           set -euo pipefail
-          cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && /tmp/jv-probe-venv/bin/python -u scripts/ops/sc00007_embed_probe.py'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["900"]}))')"
+          cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && /tmp/jv-probe-venv/bin/python -u scripts/ops/sc00007_embed_probe2.py'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["900"]}))')"
           cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv sc00007 probe" --query "Command.CommandId" --output text)"
           echo "→ SSM $cmd_id"
           for i in $(seq 1 90); do
