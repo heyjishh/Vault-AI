@@ -1,5 +1,13 @@
 name: Stabilize prod
 
+# Serialize heavy backend-SSM drivers: overlapping dispatches
+# saturated the backend SSM agent on 2026-12-06 (agent wedged
+# from 05:37Z). One shared group queues runs instead of
+# overlapping them; short read-only probes stay ungrouped.
+concurrency:
+  group: backend-ssm
+  cancel-in-progress: false
+
 # Manual stabilization: guardrails + watchdog prep on the
 # backend, then the orchestrated blue-green deploy (deploy.sh)
 # with pre-staged launch overrides, then verification.

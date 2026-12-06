@@ -1,5 +1,13 @@
 name: Bench embed backends
 
+# Serialize heavy backend-SSM drivers: overlapping dispatches
+# saturated the backend SSM agent on 2026-12-06 (agent wedged
+# from 05:37Z). One shared group queues runs instead of
+# overlapping them; short read-only probes stay ungrouped.
+concurrency:
+  group: backend-ssm
+  cancel-in-progress: false
+
 # Manual benchmark of the bge-m3 embedding backends (pytorch vs
 # onnx-trt / onnx-cuda / onnx-int8) on the production T4 box.
 # Dispatch-only: never runs on push. Reuses the deploy OIDC role +
