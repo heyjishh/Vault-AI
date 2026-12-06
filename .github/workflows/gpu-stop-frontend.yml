@@ -1,0 +1,72 @@
+name: Stop GPU fleet via frontend role
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  stop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      FRONTEND_INSTANCE_ID: i-013449c22485f1e01
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-south-1
+      - name: Terminate GPU workers via frontend SSM
+        run: |
+          set +e
+          cat > /tmp/gstop.sh <<'EOS'
+          echo "== identity =="
+          aws sts get-caller-identity --query Arn --output text 2>&1 | head -2
+          for region in ap-south-1 us-east-1; do
+            echo "== $region running GPU instances =="
+            aws ec2 describe-instances --region $region \
+              --filters "Name=instance-state-name,Values=running,pending" \
+              --query "Reservations[].Instances[].[InstanceId,InstanceType,LaunchTime]" \
+              --output text 2>&1 | grep -E "g4dn|g5\.|g6\.|g6e" || echo "(none or describe denied)"
+          done
+          echo "== terminate dry-run on driver =="
+          aws ec2 terminate-instances --region ap-south-1 --instance-ids i-0ca3be9ea975fba91 --dry-run 2>&1 | head -2
+          for region in ap-south-1 us-east-1; do
+            ids="$(aws ec2 describe-instances --region $region \
+              --filters "Name=instance-state-name,Values=running,pending" \
+              --query "Reservations[].Instances[].[InstanceId,InstanceType]" \
+              --output text 2>/dev/null | grep -E "g4dn|g5\.|g6\.|g6e" | awk '{print $1}' | grep -v i-0f00732467aa95b9c)"
+            if [ -n "$ids" ]; then
+              echo "== terminating in $region: $ids =="
+              aws ec2 terminate-instances --region $region --instance-ids $ids 2>&1 | head -8
+            else
+              echo "== $region: no GPU workers listed =="
+            fi
+          done
+          echo "== terminating driver i-0ca3be9ea975fba91 =="
+          aws ec2 terminate-instances --region ap-south-1 --instance-ids i-0ca3be9ea975fba91 2>&1 | head -5
+          sleep 25
+          for region in ap-south-1 us-east-1; do
+            echo "== $region GPU instances after =="
+            aws ec2 describe-instances --region $region \
+              --filters "Name=instance-state-name,Values=running,pending,shutting-down" \
+              --query "Reservations[].Instances[].[InstanceId,InstanceType,State.Name]" \
+              --output text 2>&1 | grep -E "g4dn|g5\.|g6\.|g6e" || echo "(none)"
+          done
+          echo "== backend state =="
+          aws ec2 describe-instances --region ap-south-1 --instance-ids i-0f00732467aa95b9c \
+            --query "Reservations[].Instances[].[InstanceId,InstanceType,State.Name]" --output text 2>&1 | head -3
+          EOS
+          cmd_json="$(python3 -c 'import json; print(json.dumps({"commands": open("/tmp/gstop.sh").read().splitlines(), "executionTimeout": ["900"]}))')"
+          cmd_id="$(aws ssm send-command --instance-ids "$FRONTEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv gpu stop $GITHUB_SHA" --query "Command.CommandId" --output text)"
+          echo "SSM $cmd_id on frontend"
+          status=""; waited=0
+          while [ "$waited" -lt 900 ]; do
+            status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$FRONTEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
+            case "$status" in Success|Failed|Cancelled|TimedOut) break ;; esac
+            sleep 15; waited=$((waited + 15))
+          done
+          echo "status: $status"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$FRONTEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
+          echo "--- stderr ---"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$FRONTEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
