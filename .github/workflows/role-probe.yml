@@ -1,0 +1,64 @@
+name: Role capability probe
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AWS_REGION: ap-south-1
+      FRONTEND_INSTANCE_ID: i-013449c22485f1e01
+      BACKEND_INSTANCE_ID: i-0f00732467aa95b9c
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-south-1
+      - name: Deploy-role dry-runs (runner)
+        run: |
+          set +e
+          echo "== identity =="
+          aws sts get-caller-identity --query Arn --output text
+          echo "== reboot dry-run =="
+          aws ec2 reboot-instances --instance-ids "$BACKEND_INSTANCE_ID" --dry-run 2>&1 | head -2
+          echo "== stop dry-run =="
+          aws ec2 stop-instances --instance-ids "$BACKEND_INSTANCE_ID" --dry-run 2>&1 | head -2
+          echo "== run-instances dry-run (g6.xlarge) =="
+          aws ec2 run-instances --image-id ami-00000000000000000 --instance-type g6.xlarge --count 1 --dry-run 2>&1 | head -3
+          echo "== serial console key send attempt =="
+          ssh-keygen -t ed25519 -N '' -f /tmp/sc-key -q
+          aws ec2-instance-connect send-serial-console-ssh-public-key --region ap-south-1 --instance-id "$BACKEND_INSTANCE_ID" --ssh-public-key file:///tmp/sc-key.pub 2>&1 | head -3
+          echo "== ssm start-session dry check (list documents) =="
+          aws ssm describe-instance-information --max-results 5 2>&1 | head -3
+      - name: Frontend-role dry-runs (via frontend SSM)
+        run: |
+          set +e
+          cat > /tmp/fprobe.sh <<'EOS'
+          echo "== frontend identity =="
+          aws sts get-caller-identity --query Arn --output text 2>&1 | head -2
+          echo "== reboot dry-run =="
+          aws ec2 reboot-instances --instance-ids i-0f00732467aa95b9c --dry-run 2>&1 | head -2
+          echo "== run-instances dry-run =="
+          aws ec2 run-instances --image-id ami-00000000000000000 --instance-type g6.xlarge --count 1 --dry-run 2>&1 | head -3
+          echo "== s3 phasec bucket list (head) =="
+          aws s3 ls s3://indian-tribunal-judgments-lex-149/_bootstrap/jv-phasec/ 2>&1 | head -3
+          echo "== backend ssh port =="
+          timeout 5 bash -c "cat < /dev/null > /dev/tcp/172.31.35.14/22" && echo "port22 open" || echo "port22 closed/filtered"
+          EOS
+          cmd_json="$(python3 -c 'import json; print(json.dumps({"commands": open("/tmp/fprobe.sh").read().splitlines(), "executionTimeout": ["600"]}))')"
+          cmd_id="$(aws ssm send-command --instance-ids "$FRONTEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv role probe $GITHUB_SHA" --query "Command.CommandId" --output text)"
+          echo "SSM $cmd_id on frontend"
+          status=""; waited=0
+          while [ "$waited" -lt 600 ]; do
+            status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$FRONTEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
+            case "$status" in Success|Failed|Cancelled|TimedOut) break ;; esac
+            sleep 15; waited=$((waited + 15))
+          done
+          echo "status: $status"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$FRONTEND_INSTANCE_ID" --query "StandardOutputContent" --output text || true
+          echo "--- stderr ---"
+          aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$FRONTEND_INSTANCE_ID" --query "StandardErrorContent" --output text || true
