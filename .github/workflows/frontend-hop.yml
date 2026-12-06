@@ -39,9 +39,9 @@ jobs:
           echo "-- keygen --"
           if [ ! -f /tmp/jv-hop-key ]; then ssh-keygen -t ed25519 -N '' -f /tmp/jv-hop-key -q && echo keygen-ok || echo "keygen failed rc=$?"; else echo key-exists; fi
           echo "-- instance-connect send key (hatch) --"
-          aws ec2-instance-connect send-ssh-public-key --region ap-south-1 --instance-id i-0f00732467aa95b9c --instance-os-user hatch --ssh-public-key file:///tmp/jv-hop-key.pub 2>&1 | head -8; echo "send rc=${PIPESTATUS[0]}"
+          aws ec2-instance-connect send-ssh-public-key --region ap-south-1 --instance-id i-0f00732467aa95b9c --instance-os-user hatch --ssh-public-key file:///tmp/jv-hop-key.pub > /tmp/send.out 2>&1; echo "send rc=$?"; head -8 /tmp/send.out
           echo "-- ssh backend: agent state + restart --"
-          ssh -i /tmp/jv-hop-key -o StrictHostKeyChecking=no -o ConnectTimeout=15 -o BatchMode=yes hatch@172.31.35.14 'echo ssh-ok; systemctl is-active amazon-ssm-agent; sudo -n systemctl restart amazon-ssm-agent && echo restart-ok || echo "restart failed rc=$?"; sleep 5; systemctl is-active amazon-ssm-agent' 2>&1 | head -20; echo "ssh rc=${PIPESTATUS[0]}"
+          ssh -i /tmp/jv-hop-key -o StrictHostKeyChecking=no -o ConnectTimeout=15 -o BatchMode=yes hatch@172.31.35.14 'echo ssh-ok; systemctl is-active amazon-ssm-agent; sudo -n systemctl restart amazon-ssm-agent && echo restart-ok || echo restart-failed; sleep 5; systemctl is-active amazon-ssm-agent' > /tmp/ssh.out 2>&1; echo "ssh rc=$?"; head -20 /tmp/ssh.out
           echo "== hop done =="
           EOS
           cmd_json="$(python3 -c 'import json; print(json.dumps({"commands": open("/tmp/hop.sh").read().splitlines(), "executionTimeout": ["600"]}))')"
