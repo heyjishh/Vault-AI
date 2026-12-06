@@ -40,8 +40,8 @@ def main():
         60, "corpus-doc-count")
     emb = run("SELECT embedding FROM legal_chunks LIMIT 1", 30, "one-embedding")
     lit = emb.splitlines()[0].strip() if emb else ""
-    if lit and not lit.startswith("["):
-        lit = "[" + lit.strip("()") + "]"
+    if lit.startswith("{") and lit.endswith("}"):
+        lit = "[" + lit[1:-1] + "]"
     if not lit:
         print("no embedding literal; skipping search timing")
         return 0
@@ -52,10 +52,19 @@ def main():
     direct_sql = (
         "SELECT chunk_id, (embedding <=> '" + lit + "')::float8 AS distance "
         "FROM legal_chunks ORDER BY embedding <=> '" + lit + "' ASC LIMIT 200")
+    idx_sql = (
+        "SELECT chunk_id, (embedding <=> '" + lit + "')::float8 AS distance "
+        "FROM legal_chunks_vec_idx ORDER BY embedding <=> '" + lit + "' ASC LIMIT 200")
+    idx_full_sql = (
+        "SELECT chunk_id, doc_id, ordinal, text, metadata, "
+        "(embedding <=> '" + lit + "')::float8 AS distance "
+        "FROM legal_chunks_vec_idx ORDER BY embedding <=> '" + lit + "' ASC LIMIT 200")
+    run("EXPLAIN " + idx_sql, 60, "explain-index")
+    run(idx_sql, 90, "search-index")
+    run(idx_full_sql, 90, "search-index-fullcols")
     run("EXPLAIN " + alias_sql, 60, "explain-alias")
     run("EXPLAIN " + direct_sql, 60, "explain-direct")
-    run(alias_sql, 90, "search-alias")
-    run(direct_sql, 90, "search-direct")
+    run(direct_sql, 150, "search-direct-table")
     run("SELECT chunk_id, doc_id, ordinal FROM legal_chunks "
         "ORDER BY doc_id ASC, ordinal ASC, chunk_id ASC "
         "LIMIT 2000 OFFSET 74000", 90, "page-offset-74000")
