@@ -14,12 +14,26 @@ import sys
 import urllib.request
 
 def _api_base():
+    # Blue-green: recorded live port can lag the listener during
+    # a deploy; probe /health on each candidate (same approach
+    # as sc_apply_finish.health()).
+    ports = []
     try:
-        port = open("/tmp/jv-prod-live-port").read().strip()
-        if port.isdigit():
-            return f"http://127.0.0.1:{port}"
+        ports.append(open("/tmp/jv-prod-live-port").read().strip())
     except OSError:
         pass
+    ports += ["3000", "3002"]
+    for port in ports:
+        if not port.isdigit():
+            continue
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/health", timeout=10) as r:
+                if r.status == 200:
+                    print(f"api base: 127.0.0.1:{port}")
+                    return f"http://127.0.0.1:{port}"
+        except Exception:
+            continue
     return "http://127.0.0.1:3002"
 
 
