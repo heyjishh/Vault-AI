@@ -32,7 +32,7 @@ jobs:
       - name: Run backend probe via SSM
         run: |
           set -euo pipefail
-          cmd_json="$(printf '%s\n' "echo == ps ==; ps -eo pid,etime,pcpu,rss,args --sort=-pcpu | head -20; echo == relaunch procs ==; pgrep -af 'fleet_relaunch|stranded|orchestrator' || echo none; echo == git ==; cd /home/hatch/workspace/legal-rag && git log --oneline -3; git status --porcelain | head -20; ls .git/index.lock 2>/dev/null || echo no-index-lock; echo == supervisors ==; systemctl is-active jv-fleet-supervisor.service jv-embed-supervisor.service; systemctl show jv-fleet-supervisor.service jv-embed-supervisor.service -p Id -p ActiveEnterTimestamp" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["600"]}))')"
+          cmd_json="$(printf '%s\n' "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main >/dev/null 2>&1; git merge --ff-only origin/main >/dev/null 2>&1; python3 scripts/ops/backend_probe.py'" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["600"]}))')"
           cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv backend probe $GITHUB_SHA" --query "Command.CommandId" --output text)"
           echo "→ SSM $cmd_id"
           status="" waited=0
