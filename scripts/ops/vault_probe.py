@@ -13,7 +13,17 @@ import os
 import sys
 import urllib.request
 
-API = "http://127.0.0.1:3002"
+def _api_base():
+    try:
+        port = open("/tmp/jv-prod-live-port").read().strip()
+        if port.isdigit():
+            return f"http://127.0.0.1:{port}"
+    except OSError:
+        pass
+    return "http://127.0.0.1:3002"
+
+
+API = _api_base()
 TARGET = sys.argv[1] if len(sys.argv) > 1 else "doc-6389eb46db08"
 CREDS = "/home/hatch/.jv-verify-creds.json"
 BUCKET = "indian-tribunal-judgments-lex-149"
