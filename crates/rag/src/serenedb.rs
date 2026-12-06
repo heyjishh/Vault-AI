@@ -185,7 +185,9 @@ impl SereneDbVectorStore {
         // (2026-12-06 probe) vs 1.1s warm — past the 30s
         // vector-leg bound. Pay it here, before the listener
         // serves, bounded so a sick index cannot hang startup.
-        let warm = store.query(&search_sql(&store.table, &vec![0.0; dims], 1));
+        let zero = vec![0.0; dims];
+        let warm_sql = search_sql(&store.table, &zero, 1);
+        let warm = store.query(&warm_sql);
         match tokio::time::timeout(std::time::Duration::from_secs(180), warm).await {
             Ok(Ok(_)) => info!("serenedb vector index warmed"),
             Ok(Err(e)) => warn!(error = %e, "serenedb vector warm-up failed"),
