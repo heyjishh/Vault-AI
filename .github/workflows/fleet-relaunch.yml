@@ -32,7 +32,8 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-      - name: Relaunch via SSM
+      - name: Dispatch relaunch via SSM
+        id: dispatch
         run: |
           set -euo pipefail
           FLAG=""
@@ -43,8 +44,20 @@ jobs:
           cmd_json="$(printf '%s\n' "python3 /home/hatch/workspace/legal-rag/scripts/ops/fleet_relaunch.py $FLAG" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["3600"]}))')"
           cmd_id="$(aws ssm send-command --instance-ids "$BACKEND_INSTANCE_ID" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "jv fleet relaunch $GITHUB_SHA" --query "Command.CommandId" --output text)"
           echo "→ SSM $cmd_id"
+          echo "cmd_id=$cmd_id" >> "$GITHUB_OUTPUT"
+      # Fresh OIDC token for the wait: the relaunch SSM can run
+      # up to an hour, and the first token expired mid-wait on
+      # 2026-12-06 (run 47602088909), masking the real status.
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Wait for relaunch
+        run: |
+          set -euo pipefail
+          cmd_id="${{ steps.dispatch.outputs.cmd_id }}"
           status="" waited=0
-          while [ "$waited" -lt 3600 ]; do
+          while [ "$waited" -lt 3300 ]; do
             status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$BACKEND_INSTANCE_ID" --query "Status" --output text 2>/dev/null || echo Pending)"
             case "$status" in Success|Failed|Cancelled|TimedOut|Cancelling) break ;; esac
             sleep 20; waited=$((waited + 20))
