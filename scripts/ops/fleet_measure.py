@@ -126,6 +126,24 @@ def main():
     hb = list_keys(f"{PREFIX}/fleet-workers/")
     print(f"\n-- heartbeat files: {len(hb)}")
 
+    # ---- SC-00007 early state (SSM output truncates ~24KB;
+    # the full SC section below can fall off the end) ----
+    m7_raw = get_text(f"{PREFIX}/SC/SC-00007/manifest.json")
+    if m7_raw:
+        try:
+            m7 = json.loads(m7_raw)
+            st7 = " ".join(
+                f"{k}={v.get('state') if isinstance(v, dict) else v}"
+                for k, v in sorted(m7.get("stages", {}).items()))
+            c7 = m7.get("counts", {})
+            print(f"\n-- SC-00007 early: {st7} "
+                  f"chunks_total={c7.get('chunks_total')} "
+                  f"ocr_resolved={c7.get('ocr_resolved')} "
+                  f"second_pass={c7.get('ocr_second_pass_runs')} "
+                  f"cf_failed={c7.get('cf_docs_failed')}")
+        except Exception as exc:
+            print(f"\n-- SC-00007 early: unreadable ({exc})")
+
     # ---- diagnose idle workers: heartbeat state + setup log ----
     idle = [(inst, d) for inst, d in per_inst.items()
             if d["gpu_mean"] < 5]
