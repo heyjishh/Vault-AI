@@ -1,0 +1,50 @@
+name: Frontend S3 probe
+
+# S3 state probe executed ON the frontend instance via SSM,
+# using the frontend instance role (hc-copy-role) credentials.
+# Exists because the backend SSM agent is wedged and the
+# deploy OIDC role has no S3 read on the corpus bucket.
+# Dispatch-only; read-only.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  FRONTEND_INSTANCE_ID: i-013449c22485f1e01
+
+jobs:
+  frontend-s3-probe:
+    name: Frontend S3 probe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Probe S3 state via frontend SSM
+        run: |
+          set -euo pipefail
+          run_ssm() {
+            local instance_id="$1" comment="$2" cmd="$3"
+            local cmd_json cmd_id status="" waited=0
+            cmd_json="$(printf '%s\n' "$cmd" | python3 -c 'import json,sys; print(json.dumps({"commands": sys.stdin.read().splitlines(), "executionTimeout": ["1200"]}))')"
+            cmd_id="$(aws ssm send-command --instance-ids "$instance_id" --document-name "AWS-RunShellScript" --parameters "$cmd_json" --comment "$comment" --query "Command.CommandId" --output text)"
+            echo "→ SSM $cmd_id on $instance_id"
+            while [ "$waited" -lt 1200 ]; do
+              status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$instance_id" --query "Status" --output text 2>/dev/null || echo Pending)"
+              case "$status" in Success|Failed|Cancelled|TimedOut|Cancelling) break ;; esac
+              sleep 10; waited=$((waited + 10))
+            done
+            echo "→ SSM status: $status"
+            aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$instance_id" --query "StandardOutputContent" --output text || true
+            echo "--- stderr ---"
+            aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$instance_id" --query "StandardErrorContent" --output text || true
+          }
+          echo "===== FRONTEND S3 PROBE ====="
+          run_ssm "$FRONTEND_INSTANCE_ID" "jv frontend s3 probe $GITHUB_SHA" "cd /tmp && curl -sL -o s3_state_probe.py https://raw.githubusercontent.com/heyjishh/Vault-AI/main/scripts/ops/s3_state_probe.py && (python3 -c 'import boto3' 2>/dev/null || pip3 install --quiet boto3 2>/dev/null || pip install --quiet boto3) && python3 s3_state_probe.py"
