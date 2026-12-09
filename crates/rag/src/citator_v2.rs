@@ -827,8 +827,16 @@ pub struct StoredV2Edge {
 /// V1's `TreatmentStore` semantics: deduped insert, chunk-scoped
 /// removal on document deletion, snapshot/restore for persistence.
 #[derive(Debug, Default)]
+struct V2Inner {
+    edges: Vec<StoredV2Edge>,
+    // Dedup keys maintained incrementally (same quadratic-add
+    // fix as TreatmentStore, 2026-12-09).
+    keys: std::collections::HashSet<String>,
+}
+
+#[derive(Debug, Default)]
 pub struct V2EdgeStore {
-    edges: std::sync::RwLock<Vec<StoredV2Edge>>,
+    inner: std::sync::RwLock<V2Inner>,
 }
 
 impl V2EdgeStore {
@@ -848,13 +856,11 @@ impl V2EdgeStore {
 
     /// Insert edges, skipping exact duplicates. Returns new count.
     pub fn add(&self, edges: Vec<StoredV2Edge>) -> usize {
-        let mut guard = self.edges.write().expect("lock poisoned");
-        let mut known: std::collections::HashSet<String> =
-            guard.iter().map(Self::edge_key).collect();
+        let mut guard = self.inner.write().expect("lock poisoned");
         let mut added = 0usize;
         for e in edges {
-            if known.insert(Self::edge_key(&e)) {
-                guard.push(e);
+            if guard.keys.insert(Self::edge_key(&e)) {
+                guard.edges.push(e);
                 added += 1;
             }
         }
@@ -862,11 +868,11 @@ impl V2EdgeStore {
     }
 
     pub fn all(&self) -> Vec<StoredV2Edge> {
-        self.edges.read().expect("lock poisoned").clone()
+        self.inner.read().expect("lock poisoned").edges.clone()
     }
 
     pub fn count(&self) -> usize {
-        self.edges.read().expect("lock poisoned").len()
+        self.inner.read().expect("lock poisoned").edges.len()
     }
 
     pub fn snapshot(&self) -> Vec<StoredV2Edge> {
@@ -874,7 +880,8 @@ impl V2EdgeStore {
     }
 
     pub fn restore(&self, edges: Vec<StoredV2Edge>) {
-        *self.edges.write().expect("lock poisoned") = edges;
+        let keys = edges.iter().map(Self::edge_key).collect();
+        *self.inner.write().expect("lock poisoned") = V2Inner { edges, keys };
     }
 
     /// Drop edges sourced from deleted chunks (document removal).
@@ -882,10 +889,13 @@ impl V2EdgeStore {
     pub fn remove_chunks(&self, chunk_ids: &[String]) -> usize {
         let removed: std::collections::HashSet<&str> =
             chunk_ids.iter().map(|s| s.as_str()).collect();
-        let mut guard = self.edges.write().expect("lock poisoned");
-        let before = guard.len();
-        guard.retain(|e| !removed.contains(e.source_chunk_id.as_str()));
-        before - guard.len()
+        let mut guard = self.inner.write().expect("lock poisoned");
+        let before = guard.edges.len();
+        guard
+            .edges
+            .retain(|e| !removed.contains(e.source_chunk_id.as_str()));
+        guard.keys = guard.edges.iter().map(Self::edge_key).collect();
+        before - guard.edges.len()
     }
 }
 

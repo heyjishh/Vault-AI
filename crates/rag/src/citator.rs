@@ -185,8 +185,18 @@ impl CitationTreatment {
 /// In-memory treatment store, shared between the ingest pipeline
 /// (writer) and the query service (reader) behind one Arc.
 #[derive(Debug, Default)]
+struct TreatmentInner {
+    edges: Vec<TreatmentEdge>,
+    // Dedup keys maintained incrementally: rebuilding the set
+    // from every edge on each add() made corpus backfill
+    // quadratic (chunks x edges) and it never finished at
+    // 10M-chunk scale (2026-12-09).
+    keys: HashSet<String>,
+}
+
+#[derive(Debug, Default)]
 pub struct TreatmentStore {
-    edges: RwLock<Vec<TreatmentEdge>>,
+    inner: RwLock<TreatmentInner>,
 }
 
 impl TreatmentStore {
@@ -205,12 +215,11 @@ impl TreatmentStore {
 
     /// Insert edges, skipping exact duplicates. Returns new count.
     pub fn add(&self, edges: Vec<TreatmentEdge>) -> usize {
-        let mut guard = self.edges.write().expect("lock poisoned");
-        let mut known: HashSet<String> = guard.iter().map(Self::edge_key).collect();
+        let mut guard = self.inner.write().expect("lock poisoned");
         let mut added = 0usize;
         for e in edges {
-            if known.insert(Self::edge_key(&e)) {
-                guard.push(e);
+            if guard.keys.insert(Self::edge_key(&e)) {
+                guard.edges.push(e);
                 added += 1;
             }
         }
@@ -218,11 +227,11 @@ impl TreatmentStore {
     }
 
     pub fn all(&self) -> Vec<TreatmentEdge> {
-        self.edges.read().expect("lock poisoned").clone()
+        self.inner.read().expect("lock poisoned").edges.clone()
     }
 
     pub fn count(&self) -> usize {
-        self.edges.read().expect("lock poisoned").len()
+        self.inner.read().expect("lock poisoned").edges.len()
     }
 
     pub fn snapshot(&self) -> Vec<TreatmentEdge> {
@@ -230,31 +239,36 @@ impl TreatmentStore {
     }
 
     pub fn restore(&self, edges: Vec<TreatmentEdge>) {
-        *self.edges.write().expect("lock poisoned") = edges;
+        let keys = edges.iter().map(Self::edge_key).collect();
+        *self.inner.write().expect("lock poisoned") = TreatmentInner { edges, keys };
     }
 
     /// Drop edges sourced from deleted chunks (document removal).
     /// Returns removed count.
     pub fn remove_chunks(&self, chunk_ids: &[String]) -> usize {
         let removed: HashSet<&str> = chunk_ids.iter().map(|s| s.as_str()).collect();
-        let mut guard = self.edges.write().expect("lock poisoned");
-        let before = guard.len();
-        guard.retain(|e| !removed.contains(e.source_chunk_id.as_str()));
-        before - guard.len()
+        let mut guard = self.inner.write().expect("lock poisoned");
+        let before = guard.edges.len();
+        guard
+            .edges
+            .retain(|e| !removed.contains(e.source_chunk_id.as_str()));
+        guard.keys = guard.edges.iter().map(Self::edge_key).collect();
+        before - guard.edges.len()
     }
 
     /// Drop edges whose target is their own source document
     /// (self-treatment, e.g. backfilled before the self-edge guard).
     /// `titles` maps source doc id -> display title. Returns removed.
     pub fn prune_self_edges(&self, titles: &std::collections::HashMap<String, String>) -> usize {
-        let mut guard = self.edges.write().expect("lock poisoned");
-        let before = guard.len();
-        guard.retain(|e| {
+        let mut guard = self.inner.write().expect("lock poisoned");
+        let before = guard.edges.len();
+        guard.edges.retain(|e| {
             titles
                 .get(e.source_doc_id.as_str())
                 .is_none_or(|t| !names_match(&e.target, t))
         });
-        before - guard.len()
+        guard.keys = guard.edges.iter().map(Self::edge_key).collect();
+        before - guard.edges.len()
     }
 }
 
