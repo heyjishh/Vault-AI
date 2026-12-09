@@ -200,20 +200,54 @@ impl SereneDbVectorStore {
         // the retrieval proof 502'd on the 30s leg bound). A
         // periodic top-1 search pays that load within one
         // interval of any apply instead of on a user query.
+        //
+        // The probe set must span the vector space: a zero-vector
+        // probe only warms the IVF lists nearest zero. After the
+        // citator backfills scanned 10.4M chunk texts (evicting
+        // index pages from SereneDB's cache), real queries still
+        // paid 18.5s cold vs 0.06s warm (2026-12-09) and 502'd
+        // past the 30s leg bound. Probes are real stored
+        // embeddings sampled across the doc-id hex space.
         {
             let client = store.client.clone();
             let table = store.table.clone();
             tokio::spawn(async move {
                 let zero = vec![0.0; dims];
-                let sql = search_sql(&table, &zero, 1);
+                let zero_sql = search_sql(&table, &zero, 1);
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-                    let res = {
+                    let probes = {
                         let c = client.read().await;
-                        c.query(&sql, &[]).await
+                        let mut out: Vec<Vec<f32>> = Vec::new();
+                        for hex in "0123456789abcdef".chars() {
+                            let sql = format!(
+                                "SELECT embedding FROM {table} WHERE chunk_id > 'doc-{hex}' ORDER BY chunk_id ASC LIMIT 1"
+                            );
+                            if let Ok(rows) = c.query(&sql, &[]).await {
+                                if let Some(row) = rows.first() {
+                                    if let Ok(v) = row.try_get::<usize, Vec<f32>>(0) {
+                                        if v.len() == dims {
+                                            out.push(v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        out
                     };
-                    if let Err(e) = res {
-                        warn!(error = %e, "serenedb periodic warm-up failed");
+                    let mut sqls: Vec<String> = vec![zero_sql.clone()];
+                    for p in &probes {
+                        sqls.push(search_sql(&table, p, 5));
+                    }
+                    for sql in &sqls {
+                        let res = {
+                            let c = client.read().await;
+                            c.query(sql, &[]).await
+                        };
+                        if let Err(e) = res {
+                            warn!(error = %e, "serenedb periodic warm-up failed");
+                            break;
+                        }
                     }
                 }
             });
