@@ -246,6 +246,35 @@ impl S3Source {
         Ok(true)
     }
 
+    /// Open an object as a streaming reader: the body is consumed
+    /// incrementally, never materialized on local disk. Returns
+    /// None when the key is absent. Sequential consumers (JSONL
+    /// line streams) use this instead of download_to_file so a
+    /// shard's chunks never land in /tmp (2026-12-09: killed
+    /// applies leaked 19G of staging and filled the root disk).
+    pub async fn download_stream(
+        &self,
+        key: &str,
+    ) -> Result<Option<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>>> {
+        let resp = match self
+            .retry_transient(|| self.client.get_object().bucket(&self.bucket).key(key).send())
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                let not_found = e
+                    .as_service_error()
+                    .map(|se| se.is_no_such_key())
+                    .unwrap_or(false);
+                if not_found {
+                    return Ok(None);
+                }
+                return Err(Error::Upstream(format!("s3 get failed for {key}: {e}")));
+            }
+        };
+        Ok(Some(Box::pin(resp.body.into_async_read())))
+    }
+
     /// Upload a local file via multipart (64 MiB parts), for
     /// artifacts beyond single-PutObject memory/size limits.
     /// Part uploads retry transient dispatch failures; the

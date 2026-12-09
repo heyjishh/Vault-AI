@@ -278,7 +278,7 @@ pub async fn reconcile_chunk_first(
     let mut chunk_doc_ids: HashSet<String> = HashSet::new();
     let mut ocr_ids: HashSet<String> = HashSet::new();
     let mut stream = crate::apply::ChunkSetStream::open(store, shard_id).await?;
-    while let Some(cs) = stream.next() {
+    while let Some(cs) = stream.next().await {
         let cs = cs?;
         if cs.ocr_needed {
             ocr_ids.insert(cs.doc_id.clone());

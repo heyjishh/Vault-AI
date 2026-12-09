@@ -727,55 +727,44 @@ fn doc_embedding_ids(chunk_set: &ChunkSet) -> Vec<String> {
     ids
 }
 
-/// Stream chunk sets from chunks.jsonl via a temp file: the
-/// whole-shard Vec<ChunkSet> (all chunk texts) is the other
-/// half of apply's memory peak.
+/// Stream chunk sets from chunks.jsonl directly off the store:
+/// the whole-shard Vec<ChunkSet> (all chunk texts) is the other
+/// half of apply's memory peak, and materializing the object
+/// in /tmp leaked staging on killed applies (19G by
+/// 2026-12-09, root disk full). Lines are consumed from the
+/// S3 body stream; nothing touches local disk.
 pub(crate) struct ChunkSetStream {
-    lines: std::io::Lines<std::io::BufReader<std::fs::File>>,
-    tmp: std::path::PathBuf,
+    lines: tokio::io::Lines<
+        tokio::io::BufReader<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>>,
+    >,
 }
 
 impl ChunkSetStream {
     pub(crate) async fn open(store: &dyn PhasecStore, shard_id: &str) -> Result<Self> {
-        use std::io::BufRead;
-        let tmp = std::env::temp_dir().join(format!(
-            "phasec-chunks-{shard_id}-{}.jsonl",
-            std::process::id()));
-        let found = store
-            .get_to_file(&shard_key(shard_id, "chunks.jsonl"), &tmp)
-            .await?;
-        if !found {
-            std::fs::write(&tmp, b"")?;
-        }
-        let file = std::fs::File::open(&tmp)?;
+        use tokio::io::AsyncBufReadExt;
+        let reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>> =
+            match store.get_stream(&shard_key(shard_id, "chunks.jsonl")).await? {
+                Some(r) => r,
+                None => Box::pin(std::io::Cursor::new(Vec::new())),
+            };
         Ok(Self {
-            lines: std::io::BufReader::new(file).lines(),
-            tmp,
+            lines: tokio::io::BufReader::new(reader).lines(),
         })
     }
-}
 
-impl Iterator for ChunkSetStream {
-    type Item = Result<ChunkSet>;
-    fn next(&mut self) -> Option<Self::Item> {
-        for line in self.lines.by_ref() {
-            match line {
-                Ok(l) if l.trim().is_empty() => continue,
-                Ok(l) => {
+    pub(crate) async fn next(&mut self) -> Option<Result<ChunkSet>> {
+        loop {
+            match self.lines.next_line().await {
+                Ok(Some(l)) if l.trim().is_empty() => continue,
+                Ok(Some(l)) => {
                     return Some(
                         serde_json::from_str::<ChunkSet>(&l)
                             .map_err(anyhow::Error::from));
                 }
+                Ok(None) => return None,
                 Err(e) => return Some(Err(e.into())),
             }
         }
-        None
-    }
-}
-
-impl Drop for ChunkSetStream {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.tmp);
     }
 }
 
@@ -968,7 +957,7 @@ pub async fn apply_shard(
     let mut aux_needed: Vec<TextRow> = Vec::new();
     let mut newly_failed_docs: HashSet<String> = HashSet::new();
     let mut chunk_stream = ChunkSetStream::open(store, &shard_id).await?;
-    while let Some(chunk_set) = chunk_stream.next() {
+    while let Some(chunk_set) = chunk_stream.next().await {
         let chunk_set = chunk_set?;
         let chunk_set = &chunk_set;
         if chunk_set.ocr_needed || chunk_set.chunks.is_empty() {
@@ -1166,7 +1155,7 @@ pub async fn apply_shard_chunk_first(
     let mut counts = ApplyCounts::default();
     let mut new_payloads: Vec<ApplyPayload> = Vec::new();
     let mut chunk_stream = ChunkSetStream::open(store, &shard_id).await?;
-    while let Some(chunk_set) = chunk_stream.next() {
+    while let Some(chunk_set) = chunk_stream.next().await {
         let chunk_set = chunk_set?;
         let chunk_set = &chunk_set;
         if chunk_set.ocr_needed {

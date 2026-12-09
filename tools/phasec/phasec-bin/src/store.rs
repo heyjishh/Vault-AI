@@ -31,6 +31,19 @@ pub trait PhasecStore: Send + Sync {
             .with_context(|| format!("read {}", path.display()))?;
         self.put(key, bytes).await
     }
+    /// Open an object as a streaming reader (no local
+    /// materialization). Returns None when the key is absent.
+    /// Default via get(); S3Store overrides with a true S3 body
+    /// stream, LocalStore with a file handle.
+    async fn get_stream(
+        &self,
+        key: &str,
+    ) -> Result<Option<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>>> {
+        match self.get(key).await? {
+            Some(bytes) => Ok(Some(Box::pin(std::io::Cursor::new(bytes)))),
+            None => Ok(None),
+        }
+    }
     /// Download to a local file (bounded memory). Returns false
     /// when the key is absent. Default via get(); S3Store
     /// overrides with a streamed download.
@@ -142,6 +155,17 @@ impl PhasecStore for LocalStore {
         out.sort();
         Ok(out)
     }
+
+    async fn get_stream(
+        &self,
+        key: &str,
+    ) -> Result<Option<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>>> {
+        match tokio::fs::File::open(self.path(key)).await {
+            Ok(f) => Ok(Some(Box::pin(f))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("open {key}")),
+        }
+    }
 }
 
 async fn collect_files(dir: &Path, root: &Path, out: &mut Vec<String>) -> Result<()> {
@@ -204,6 +228,13 @@ impl PhasecStore for S3Store {
 
     async fn get_to_file(&self, key: &str, path: &Path) -> Result<bool> {
         self.source.download_to_file(key, path).await.map_err(Into::into)
+    }
+
+    async fn get_stream(
+        &self,
+        key: &str,
+    ) -> Result<Option<std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>>> {
+        Ok(self.source.download_stream(key).await?)
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {

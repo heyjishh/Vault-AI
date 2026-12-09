@@ -22,6 +22,22 @@ BUCKET = "indian-tribunal-judgments-lex-149"
 PREFIX = "_bootstrap/jv-phasec"
 BASE = "https://jurisvault.ai"
 PHASEC = "/tmp/phasec-apply"
+
+# Apply staging (any residual temp files) goes to the NVMe
+# instance-store scratch, never the root EBS: killed applies
+# leaked 19G into /tmp and filled the root disk (2026-12-09).
+SCRATCH = "/mnt/nvme/phasec-tmp"
+
+
+def apply_env():
+    import os
+    env = dict(os.environ)
+    try:
+        os.makedirs(SCRATCH, exist_ok=True)
+        env["TMPDIR"] = SCRATCH
+    except Exception:
+        pass
+    return env
 STATE_KEY = f"{PREFIX}/sc-apply-finish-state.json"
 PHASE = "all"
 
@@ -178,7 +194,7 @@ def main():
                    "--family", "SC", "--server-url", BASE,
                    "--admin-token", token, "--chunk-first"]
             out = subprocess.run(cmd, capture_output=True, text=True,
-                                 timeout=7200)
+                                 timeout=7200, env=apply_env())
             print(out.stdout[-2500:])
             if out.returncode != 0:
                 print(f"apply {sid} rc={out.returncode} "
@@ -305,7 +321,7 @@ def main():
                    "--family", "SC", "--server-url", BASE,
                    "--admin-token", token, "--chunk-first"]
             out = subprocess.run(cmd, capture_output=True, text=True,
-                                 timeout=7200)
+                                 timeout=7200, env=apply_env())
             print(out.stdout[-2500:])
             if out.returncode != 0:
                 print(f"apply {sid} rc={out.returncode} "
