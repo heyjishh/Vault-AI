@@ -523,6 +523,42 @@ def _regex_ids_from_download(store, name, id_field):
         return ids
 
 
+def _done_index_name(subdir):
+    return f"{subdir}/done_ids.txt"
+
+
+def _read_done_index(store, subdir):
+    """Done-ids index: header line {"parts": N} + one id per
+    line. Returns the id set when the stamp matches the current
+    part count, else None (caller scans and rewrites). S3 Select
+    is MethodNotAllowed on the phasec bucket, so the scan
+    fallback downloads every ~160MB part — 148 parts held the
+    backend embed worker at 0% GPU for 12+ min per shard
+    (2026-12-09). The index makes resume O(ids), not O(bytes).
+    A part written without its index update (crash between the
+    two PUTs) breaks the stamp and forces a rescan — never a
+    silent skip."""
+    text = store.read_text(_done_index_name(subdir))
+    if text is None:
+        return None
+    lines = text.splitlines()
+    if not lines:
+        return None
+    try:
+        stamp = json.loads(lines[0])
+        if int(stamp["parts"]) != len(part_names(store, subdir)):
+            return None
+    except Exception:
+        return None
+    return {ln for ln in lines[1:] if ln}
+
+
+def _write_done_index(store, subdir, ids, n_parts):
+    body = json.dumps({"parts": n_parts, "ids": len(ids)}) + "\n" \
+        + "\n".join(sorted(ids)) + "\n"
+    store.write_text(_done_index_name(subdir), body)
+
+
 def load_done_ids(store, subdir, id_field, row_ok=None):
     """Ids already present in part files (the resume skip-set).
 
@@ -555,6 +591,12 @@ def load_done_ids(store, subdir, id_field, row_ok=None):
                       f"parts, {len(done)} ids", flush=True)
         return done
 
+    indexed = _read_done_index(store, subdir)
+    if indexed is not None:
+        print(f"[done-ids] {subdir}: index hit, {len(indexed)} ids",
+              flush=True)
+        return indexed
+
     t0 = _time.time()
 
     def scan(name):
@@ -571,6 +613,11 @@ def load_done_ids(store, subdir, id_field, row_ok=None):
                       f"parts, {len(done)} ids", flush=True)
     print(f"[done-ids] {subdir}: {len(names)} parts, {len(done)} ids "
           f"in {_time.time() - t0:.0f}s", flush=True)
+    try:
+        _write_done_index(store, subdir, done, len(names))
+    except Exception as exc:  # index is an accelerator, never fatal
+        print(f"[done-ids] index write failed ({exc}); scan stands",
+              flush=True)
     return done
 
 
@@ -1740,6 +1787,23 @@ class ShardRunner:
         inflight = []
         write_errors = []
         max_inflight = 4
+        # Done-ids index upkeep: each landed part extends the
+        # cumulative id set and rewrites the index (stamp =
+        # parts on the store after this write). Serialized under
+        # a lock; a crash between part PUT and index PUT breaks
+        # the stamp and the next load rescans — safe direction.
+        import threading as _th
+        index_lock = _th.Lock()
+        index_state = {"ids": set(done), "parts": part_idx}
+
+        def write_part_and_index(name, rows):
+            write_jsonl(self.store, name, rows)
+            with index_lock:
+                index_state["ids"].update(r["id"] for r in rows)
+                index_state["parts"] += 1
+                _write_done_index(self.store, "embeddings",
+                                  index_state["ids"],
+                                  index_state["parts"])
 
         def reap(block):
             while inflight and (block or len(inflight) >= max_inflight):
@@ -1759,7 +1823,7 @@ class ShardRunner:
                       f"{time.time() - _bt0:.1f}s done="
                       f"{self.stats['records_done'] + len(rows)}", flush=True)
                 inflight.append(writer.submit(
-                    write_jsonl, self.store,
+                    write_part_and_index,
                     part_name("embeddings", part_idx), rows))
                 part_idx += 1
                 self.stats["records_done"] += len(rows)
