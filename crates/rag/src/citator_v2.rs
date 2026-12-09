@@ -974,14 +974,18 @@ fn resolve_below(
     target: &str,
     source_forum: Forum,
     domain: Domain,
-    judgments: &[Judgment],
+    index: &citator_v2::index::MatterIndex,
     source_id: &str,
 ) -> EdgeTarget {
     let source_rank = citator_v2::ladders::rank_in_domain(source_forum, domain);
-    let mut matches: Vec<&Judgment> = judgments
-        .iter()
+    // Indexed candidate lookup: identical matches to a full
+    // same_matter scan (see MatterIndex), without the
+    // edges × judgments quadratic that wedged Ask at corpus
+    // scale (2026-12-09: 48k edges × 36k judgments).
+    let mut matches: Vec<&Judgment> = index
+        .matching(target)
+        .into_iter()
         .filter(|j| j.id != source_id)
-        .filter(|j| citator_v2::normalize::same_matter(&j.case_name, target))
         .filter(|j| match (source_rank, citator_v2::ladders::rank_in_domain(j.forum, domain)) {
             (Some(sr), Some(cr)) => cr < sr,
             _ => true,
@@ -1116,9 +1120,13 @@ pub fn resolve_v2(
             None => true,
         })
         .collect();
+    // Known-id set: the per-edge `iter().any` scan was
+    // O(edges × judgments) — 48k × 36k at corpus scale.
+    let mut known_ids: std::collections::HashSet<String> =
+        judgments.iter().map(|j| j.id.clone()).collect();
     for e in &visible_edges {
         let source_title = e.source_title.clone().unwrap_or_default();
-        if !judgments.iter().any(|j| j.id == e.source_doc_id) {
+        if known_ids.insert(e.source_doc_id.clone()) {
             let sj = judgment_from_meta(&e.source_doc_id, &source_title, meta);
             judgments.push(sj);
             if !source_title.is_empty() {
@@ -1128,7 +1136,7 @@ pub fn resolve_v2(
     }
     for e in &visible_stored {
         let source_title = e.source_title.clone().unwrap_or_default();
-        if !judgments.iter().any(|j| j.id == e.source_doc_id) {
+        if known_ids.insert(e.source_doc_id.clone()) {
             let sj = judgment_from_meta(&e.source_doc_id, &source_title, meta);
             judgments.push(sj);
             if !source_title.is_empty() {
@@ -1180,25 +1188,35 @@ pub fn resolve_v2(
     let domain = best_fit_domain(&judgments.iter().map(|j| j.forum).collect::<Vec<_>>());
 
     // Forum of an edge's source, from its (metadata-aware) judgment
-    // when synthesized, else title inference.
+    // when synthesized, else title inference. Map lookup, not a
+    // per-edge linear scan.
+    let forum_by_id: HashMap<&str, Forum> =
+        judgments.iter().map(|j| (j.id.as_str(), j.forum)).collect();
     let source_forum_of = |source_doc_id: &str, source_title: &str| -> Forum {
-        judgments
-            .iter()
-            .find(|j| j.id == source_doc_id)
-            .map(|j| j.forum)
+        forum_by_id
+            .get(source_doc_id)
+            .copied()
             .unwrap_or_else(|| infer_forum(source_title))
     };
+    let matter_index = citator_v2::index::MatterIndex::new(&judgments);
 
     // Convert V1 edges, resolving name targets against the judgment set
     // with the nearest-below rule (see `resolve_below`). Sources are
     // canonicalized so a cited source is found by its canonical id
     // (source exclusion and the self-only guard both key on it).
     let mut edges: Vec<V2Edge> = Vec::new();
+    let mut edge_keys: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
     for e in &visible_edges {
         let source_title = e.source_title.clone().unwrap_or_default();
         let source_id = canonicalize(&e.source_doc_id);
         let source_forum = source_forum_of(&source_id, &source_title);
-        let target = resolve_below(&e.target, source_forum, domain, &judgments, &source_id);
+        let target = resolve_below(&e.target, source_forum, domain, &matter_index, &source_id);
+        edge_keys.insert((
+            source_id.clone(),
+            format!("{:?}", map_kind(e.kind)),
+            format!("{target:?}"),
+        ));
         edges.push(V2Edge {
             target,
             kind: map_kind(e.kind),
@@ -1222,12 +1240,14 @@ pub fn resolve_v2(
         let source_forum = source_forum_of(&source_id, &source_title);
         let target = match &e.target_doc_id {
             Some(id) => EdgeTarget::JudgmentId(canonicalize(id)),
-            None => resolve_below(&e.target_name, source_forum, domain, &judgments, &source_id),
+            None => resolve_below(&e.target_name, source_forum, domain, &matter_index, &source_id),
         };
         let kind = stored_kind_to_engine(e.kind);
-        let dup = edges.iter().any(|x| {
-            x.source_doc_id == source_id && x.kind == kind && x.target == target
-        });
+        let dup = !edge_keys.insert((
+            source_id.clone(),
+            format!("{kind:?}"),
+            format!("{target:?}"),
+        ));
         if !dup {
             edges.push(V2Edge {
                 target,
@@ -1272,16 +1292,19 @@ pub fn resolve_v2(
             .collect();
         let mut snippet_edges = detect_reversals(&c.snippet, src, &candidates);
         snippet_edges.extend(detect_treatments(&c.snippet, src));
+        let cited_index = citator_v2::index::MatterIndex::new(&cited_judgments);
         for mut e in snippet_edges {
             if let EdgeTarget::CaseName(name) = &e.target {
-                e.target = resolve_below(name, src.forum, domain, &cited_judgments, &src.id);
+                e.target = resolve_below(name, src.forum, domain, &cited_index, &src.id);
             }
             // Don't duplicate an edge the V1 conversion already
             // produced (same source, kind, and target); the V1
             // passage (from ingest) wins over the snippet passage.
-            let dup = edges.iter().any(|x| {
-                x.source_doc_id == e.source_doc_id && x.kind == e.kind && x.target == e.target
-            });
+            let dup = !edge_keys.insert((
+                e.source_doc_id.clone(),
+                format!("{:?}", e.kind),
+                format!("{:?}", e.target),
+            ));
             if !dup {
                 edges.push(e);
             }

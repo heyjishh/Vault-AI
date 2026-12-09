@@ -10,6 +10,7 @@
 //!   national, or both states unknown). A chain never crosses jurisdictions
 //!   except upward to the Supreme Court.
 
+use crate::index::MatterIndex;
 use crate::ladders::{is_above, rank_in_domain};
 use crate::normalize::same_matter;
 use crate::types::{
@@ -25,13 +26,19 @@ pub fn resolve_target<'a>(
     target: &EdgeTarget,
     judgments: &'a [Judgment],
 ) -> Option<&'a Judgment> {
+    resolve_target_indexed(target, &MatterIndex::new(judgments))
+}
+
+/// `resolve_target` against a prebuilt matter index (identical
+/// result; avoids a full same-matter scan per edge).
+pub fn resolve_target_indexed<'a>(
+    target: &EdgeTarget,
+    index: &MatterIndex<'a>,
+) -> Option<&'a Judgment> {
     match target {
-        EdgeTarget::JudgmentId(id) => judgments.iter().find(|j| &j.id == id),
+        EdgeTarget::JudgmentId(id) => index.by_id(id),
         EdgeTarget::CaseName(name) => {
-            let matches: Vec<&Judgment> = judgments
-                .iter()
-                .filter(|j| same_matter(name, &j.case_name))
-                .collect();
+            let matches = index.matching(name);
             if matches.len() == 1 {
                 matches.into_iter().next()
             } else {
@@ -47,12 +54,14 @@ pub fn edges_targeting<'a>(
     edges: &'a [TreatmentEdge],
     judgments: &'a [Judgment],
 ) -> Vec<&'a TreatmentEdge> {
+    let index = MatterIndex::new(judgments);
     edges
         .iter()
         .filter(|e| match &e.target {
             EdgeTarget::JudgmentId(id) => id == &judgment.id,
             EdgeTarget::CaseName(name) => same_matter(name, &judgment.case_name)
-                && resolve_target(&e.target, judgments).map_or(false, |j| j.id == judgment.id),
+                && resolve_target_indexed(&e.target, &index)
+                    .map_or(false, |j| j.id == judgment.id),
         })
         .collect()
 }
@@ -145,6 +154,7 @@ pub fn build_chain(
     }];
     let mut visited = vec![judgment.id.clone()];
     let mut current = judgment.clone();
+    let index = MatterIndex::new(judgments);
     loop {
         // Candidate next steps: appellate-outcome edges targeting `current`.
         let mut candidates: Vec<(&TreatmentEdge, &Judgment)> = Vec::new();
@@ -152,9 +162,9 @@ pub fn build_chain(
             if !matches!(edge.kind, TreatmentKind::Reversed | TreatmentKind::Affirmed) {
                 continue;
             }
-            let target = resolve_target(&edge.target, judgments);
+            let target = resolve_target_indexed(&edge.target, &index);
             if target.map_or(false, |t| t.id == current.id) {
-                if let Some(src) = judgments.iter().find(|j| j.id == edge.source_doc_id) {
+                if let Some(src) = index.by_id(&edge.source_doc_id) {
                     if step_valid(src, &current, domain) && !visited.contains(&src.id) {
                         candidates.push((edge, src));
                     }

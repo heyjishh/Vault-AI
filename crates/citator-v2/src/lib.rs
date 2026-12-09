@@ -24,6 +24,7 @@
 //! domain means adding a table row, not touching resolution logic.
 
 pub mod chain;
+pub mod index;
 pub mod conclude;
 pub mod detect;
 pub mod ladders;
