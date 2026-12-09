@@ -27,6 +27,15 @@ def main():
              "jv-embed-supervisor.service 2>&1"))
     print(sh("systemctl show jv-fleet-supervisor.service "
              "jv-embed-supervisor.service -p Id -p ActiveEnterTimestamp 2>&1"))
+    print("== headroom ==")
+    print(sh("uptime; echo -n 'nproc: '; nproc; free -m | head -2; "
+             "df -h / | tail -1"))
+    print(sh("nvidia-smi --query-gpu=name,utilization.gpu,memory.used,"
+             "memory.total,temperature.gpu --format=csv,noheader 2>&1"))
+    print(sh("ps -eo pid,etime,pcpu,rss,args --sort=-rss | head -10"))
+    print(sh("for p in 3000 3002; do echo -n \"port $p /health: \"; "
+             "curl -s -m 5 http://127.0.0.1:$p/health || echo unreachable; "
+             "echo; done"))
     import boto3
     s3 = boto3.client("s3", region_name="ap-south-1")
     print("== executor staging ==")
