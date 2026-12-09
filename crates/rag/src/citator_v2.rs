@@ -1048,12 +1048,12 @@ pub(crate) fn judgment_from_meta(
 fn is_self_only_target(
     name: &str,
     source_id: &str,
-    judgments: &[Judgment],
+    index: &citator_v2::index::MatterIndex,
 ) -> bool {
-    let matches: Vec<&Judgment> = judgments
-        .iter()
-        .filter(|j| citator_v2::normalize::same_matter(name, &j.case_name))
-        .collect();
+    // Indexed lookup — the full same_matter scan here was the
+    // third edges × judgments quadratic in resolve_v2 (live
+    // stack 2026-12-09: retain -> is_self_only_target).
+    let matches = index.matching(name);
     matches.len() == 1 && matches[0].id == source_id
 }
 
@@ -1317,7 +1317,7 @@ pub fn resolve_v2(
     // affirmances by design, so this is the check that stops one from
     // self-affirming when no lower judgment shares the caption.
     edges.retain(|e| match &e.target {
-        EdgeTarget::CaseName(name) => !is_self_only_target(name, &e.source_doc_id, &judgments),
+        EdgeTarget::CaseName(name) => !is_self_only_target(name, &e.source_doc_id, &matter_index),
         EdgeTarget::JudgmentId(_) => true,
     });
 
