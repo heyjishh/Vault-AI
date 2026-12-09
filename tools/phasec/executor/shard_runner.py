@@ -1604,16 +1604,97 @@ class ShardRunner:
 
     # -- embed ---------------------------------------------------------------
 
+    def _download_jsonl_file(self, name):
+        """Parallel-download one shard jsonl to a temp file that
+        outlives this call (streaming parse reads it after).
+        Returns the path, or None when the object is absent."""
+        import tempfile as _tf
+        td = _tf.mkdtemp(prefix="phasec-embed-read-")
+        path = Path(td) / "obj.jsonl"
+        size = self.store.download_to_file(name, path)
+        if size is None:
+            return None
+        print(f"[jsonl] {name}: {size / 1e6:.0f}MB downloaded "
+              f"(streaming parse)", flush=True)
+        return path
+
     def run_embed(self):
-        texts = read_jsonl_stream(self.store, "texts.jsonl")
-        if texts is None:
+        # Streaming producer/consumer: downloads (texts + aux +
+        # done-ids) run in parallel, then a producer thread parses
+        # texts line-by-line and emits batches while the main
+        # thread encodes. The old serial read-then-encode left the
+        # GPU at 0% for the whole download+parse of every shard
+        # (measured 2026-12-09: 55s+ idle tail per shard boundary
+        # on the backend T4). Semantics preserved: aux wins on id
+        # clash, done-ids skipped, empty texts fails the stage,
+        # end-of-run coverage + fresh-texts checks unchanged.
+        import queue as _queue
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=3,
+                                thread_name_prefix="embed-read") as rd:
+            f_texts = rd.submit(self._download_jsonl_file, "texts.jsonl")
+            f_aux = rd.submit(self._download_jsonl_file, "aux_texts.jsonl")
+            f_done = rd.submit(load_done_ids, self.store, "embeddings", "id")
+            texts_path = f_texts.result()
+            aux_path = f_aux.result()
+            done = f_done.result()
+        if texts_path is None:
             raise FatalEngineError("texts.jsonl not found in shard prefix")
-        aux = read_jsonl_stream(self.store, "aux_texts.jsonl") or []
-        by_id = {}
-        for row in texts + aux:  # aux ids are distinct; last wins on clash
-            by_id[row["id"]] = row
-        all_rows = list(by_id.values())
-        if not all_rows:
+
+        aux_by_id = {}
+        if aux_path is not None:
+            with open(aux_path, encoding="utf-8") as f:
+                for row in _parse_jsonl_lines(f, "aux_texts.jsonl"):
+                    aux_by_id[row["id"]] = row
+
+        batch_q: _queue.Queue = _queue.Queue(maxsize=4)
+        prod_state = {"ids": set(), "n_texts": 0, "error": None}
+
+        def produce():
+            try:
+                batch = []
+                seen = set()
+                with open(texts_path, encoding="utf-8") as f:
+                    for row in _parse_jsonl_lines(f, "texts.jsonl"):
+                        prod_state["n_texts"] += 1
+                        rid = row["id"]
+                        if rid in seen:
+                            continue
+                        seen.add(rid)
+                        prod_state["ids"].add(rid)
+                        row = aux_by_id.pop(rid, row)
+                        if rid in done:
+                            continue
+                        batch.append(row)
+                        if len(batch) >= self.batch_records:
+                            batch_q.put(batch)
+                            batch = []
+                for rid, row in aux_by_id.items():
+                    prod_state["ids"].add(rid)
+                    if rid in done:
+                        continue
+                    batch.append(row)
+                    if len(batch) >= self.batch_records:
+                        batch_q.put(batch)
+                        batch = []
+                if batch:
+                    batch_q.put(batch)
+            except Exception as exc:  # surfaced in main thread
+                prod_state["error"] = exc
+            finally:
+                batch_q.put(None)
+
+        import threading
+        producer = threading.Thread(target=produce, daemon=True,
+                                    name="embed-producer")
+        producer.start()
+        # First batch (or producer completion) decides the
+        # empty-texts gate before any encode work is reported.
+        first = batch_q.get()
+        producer.join(timeout=0)
+        if first is None and prod_state["error"] is None \
+                and not prod_state["ids"]:
             # texts.jsonl present but empty: the shard's texts have
             # not landed yet (embed claimed ahead of chunk/OCR
             # output). Fail the stage so it retries later instead
@@ -1622,16 +1703,24 @@ class ShardRunner:
             # SC-00008 + 3 Acts + 3 Trib, all missing_embedding).
             raise FatalEngineError(
                 "texts.jsonl has no rows; embed cannot complete")
-        done = load_done_ids(self.store, "embeddings", "id")
-        pending = [r for r in all_rows if r["id"] not in done]
-        self.stats["records_total"] = len(all_rows)
-        self.stats["records_done"] = len(all_rows) - len(pending)
-        batches = list(self._batches(pending))
-        self.stats["batches_total"] = len(batches)
-        print(f"embed: {len(all_rows)} texts ({len(texts)} + {len(aux)} aux), "
-              f"{len(done)} already done, {len(pending)} pending", flush=True)
+        if prod_state["error"] is not None and first is None:
+            raise FatalEngineError(
+                f"texts parse failed: {prod_state['error']}")
+        self.stats["records_done"] = 0
         self.write_heartbeat(-1)
         self.write_progress()
+
+        def batch_stream():
+            if first is None:
+                return  # sentinel already consumed: zero batches
+            yield first
+            while True:
+                b = batch_q.get()
+                if b is None:
+                    return
+                yield b
+
+        batches = batch_stream()
         part_idx = next_part_index(self.store, "embeddings")
         # Async part writer: JSON serialization + S3 PUT of a
         # 1000-text part (~16 MB of float JSON) took as long as
@@ -1660,11 +1749,10 @@ class ShardRunner:
             for batch_idx, batch in enumerate(batches):
                 _bt0 = time.time()
                 rows = self._encode_batch_rows(batch, batch_idx)
-                print(f"[embed] batch {batch_idx + 1}/{len(batches)} "
+                print(f"[embed] batch {batch_idx + 1} "
                       f"rows={len(rows)} encode="
                       f"{time.time() - _bt0:.1f}s done="
-                      f"{self.stats['records_done'] + len(rows)}/"
-                      f"{self.stats['records_total']}", flush=True)
+                      f"{self.stats['records_done'] + len(rows)}", flush=True)
                 inflight.append(writer.submit(
                     write_jsonl, self.store,
                     part_name("embeddings", part_idx), rows))
@@ -1685,11 +1773,26 @@ class ShardRunner:
                 f"embedding part write failed: {write_errors[0]}")
         if rc is not None:
             return rc
+        producer.join()
+        import shutil as _sh
+        for _p in (texts_path, aux_path):
+            if _p is not None:
+                _sh.rmtree(Path(_p).parent, ignore_errors=True)
+        if prod_state["error"] is not None:
+            raise FatalEngineError(
+                f"texts parse failed: {prod_state['error']}")
+        all_ids = prod_state["ids"]
+        self.stats["records_total"] = len(all_ids)
+        self.stats["records_done"] = len(all_ids & done) \
+            + self.stats["records_done"]
+        print(f"embed: {prod_state['n_texts']} texts streamed, "
+              f"{len(all_ids)} unique ids, {len(done)} already done",
+              flush=True)
         covered = load_done_ids(self.store, "embeddings", "id")
-        missing = [r["id"] for r in all_rows if r["id"] not in covered]
+        missing = [i for i in all_ids if i not in covered]
         if missing:
             raise FatalEngineError(
-                f"embed incomplete: {len(missing)} of {len(all_rows)} "
+                f"embed incomplete: {len(missing)} of {len(all_ids)} "
                 f"texts have no embedding part")
         # Texts can be rewritten under a running embed (OCR second
         # pass re-derives texts.jsonl and resets the stage; a
