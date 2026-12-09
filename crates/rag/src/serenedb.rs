@@ -151,7 +151,8 @@ pub struct SereneDbVectorStore {
     // closes sessions under load (checkpoint/compaction), and a bare
     // tokio_postgres Client never recovers — every later query fails
     // "connection closed" (SC apply 2026-12-04: 2,412 http_500s).
-    client: tokio::sync::RwLock<tokio_postgres::Client>,
+    // Arc so the periodic warm-up task can share the client.
+    client: std::sync::Arc<tokio::sync::RwLock<tokio_postgres::Client>>,
     url: String,
     table: String,
     dims: usize,
@@ -173,7 +174,7 @@ impl SereneDbVectorStore {
             }
         });
         let store = Self {
-            client: tokio::sync::RwLock::new(client),
+            client: std::sync::Arc::new(tokio::sync::RwLock::new(client)),
             url: url.to_string(),
             table: table.to_string(),
             dims,
@@ -192,6 +193,30 @@ impl SereneDbVectorStore {
             Ok(Ok(_)) => info!("serenedb vector index warmed"),
             Ok(Err(e)) => warn!(error = %e, "serenedb vector warm-up failed"),
             Err(_) => warn!("serenedb vector warm-up timed out"),
+        }
+        // Keep the index warm: an apply batch adds fresh segments
+        // and the next search pays the segment load again (38s
+        // live 2026-12-09 after the SC-00007 apply, vs 0.2s warm;
+        // the retrieval proof 502'd on the 30s leg bound). A
+        // periodic top-1 search pays that load within one
+        // interval of any apply instead of on a user query.
+        {
+            let client = store.client.clone();
+            let table = store.table.clone();
+            tokio::spawn(async move {
+                let zero = vec![0.0; dims];
+                let sql = search_sql(&table, &zero, 1);
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                    let res = {
+                        let c = client.read().await;
+                        c.query(&sql, &[]).await
+                    };
+                    if let Err(e) = res {
+                        warn!(error = %e, "serenedb periodic warm-up failed");
+                    }
+                }
+            });
         }
         info!(url = %mask_url(url), table = %table, "connected to serenedb");
         Ok(store)
