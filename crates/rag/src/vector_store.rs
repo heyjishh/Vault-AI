@@ -67,6 +67,27 @@ pub trait VectorStore: Send + Sync {
     async fn all_chunks_text(&self) -> Result<Vec<ChunkRecord>> {
         self.all_chunks().await
     }
+    /// One keyset page of the text projection, ordered by chunk
+    /// id: rows with id > `after` (None = from the start), at
+    /// most `limit`. Whole-corpus text consumers (citator
+    /// backfills) stream pages and drop each after use — holding
+    /// every chunk text at once OOM-killed prod at 10.4M chunks
+    /// (2026-12-09: server anon-rss 6.0GB next to SereneDB's
+    /// 5.3GB on a 16GB box). Default slices a full fetch;
+    /// backends with a paged query override.
+    async fn chunks_text_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ChunkRecord>> {
+        let mut all = self.all_chunks_text().await?;
+        all.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(all
+            .into_iter()
+            .filter(|c| after.map(|a| c.id.as_str() > a).unwrap_or(true))
+            .take(limit)
+            .collect())
+    }
     /// Chunk count per document (doc_id -> held chunks). One grouped
     /// pass, no text transfer: the hollow check runs this at boot, on
     /// every snapshot save and per /health request, so it must never

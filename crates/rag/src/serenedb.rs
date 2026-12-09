@@ -734,6 +734,26 @@ impl VectorStore for SereneDbVectorStore {
     async fn all_chunks_text(&self) -> Result<Vec<ChunkRecord>> {
         self.chunks_paged(false).await
     }
+
+    async fn chunks_text_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ChunkRecord>> {
+        let sql = page_sql(
+            &self.table,
+            "chunk_id, doc_id, ordinal, text, metadata",
+            after,
+            limit,
+        );
+        let rows = self.query(&sql).await.map_err(|e| {
+            legal_rag_common::Error::BadRequest(format!(
+                "serenedb chunks_text_page failed after {:?}: {e}",
+                after.unwrap_or("<start>")
+            ))
+        })?;
+        rows.iter().map(|row| decode_chunk_row(row, false)).collect()
+    }
 }
 
 #[cfg(test)]

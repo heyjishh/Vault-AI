@@ -657,15 +657,45 @@ impl RagAnything {
     /// they duplicate parent text). Idempotent: re-running adds
     /// nothing already present. Also prunes self-edges (e.g. edges
     /// backfilled before the self-edge guard). Returns new edges added.
+    /// Stream parent chunks page by page (keyset on chunk_id),
+    /// dropping each page after use. Whole-corpus backfills must
+    /// never hold every chunk text at once: at 10.4M chunks the
+    /// full Vec pushed server anon-rss to 6.0GB and the kernel
+    /// OOM-killed prod next to SereneDB (2026-12-09).
+    async fn for_each_parent_chunk<F: FnMut(&ChunkRecord)>(
+        &self,
+        mut f: F,
+    ) -> Result<()> {
+        const PAGE: usize = 5000;
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .chunks_text_page(after.as_deref(), PAGE)
+                .await?;
+            let n = page.len();
+            for chunk in &page {
+                if matches!(
+                    chunk.metadata.get("pc").map(|s| s.as_str()),
+                    None | Some("parent")
+                ) {
+                    f(chunk);
+                }
+            }
+            match page.last() {
+                Some(last) => after = Some(last.id.clone()),
+                None => break,
+            }
+            if n < PAGE {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn backfill_treatments(&self) -> Result<usize> {
-        let chunks = self.store.all_chunks_text().await?;
         let mut added = 0usize;
-        for chunk in chunks.iter().filter(|c| {
-            matches!(
-                c.metadata.get("pc").map(|s| s.as_str()),
-                None | Some("parent")
-            )
-        }) {
+        self.for_each_parent_chunk(|chunk| {
             let edges = crate::citator::detect_treatments(
                 &chunk.text,
                 &chunk.doc_id,
@@ -673,7 +703,8 @@ impl RagAnything {
                 self.doc_title(&chunk.doc_id).as_deref(),
             );
             added += self.treatments.add(edges);
-        }
+        })
+        .await?;
         let titles: std::collections::HashMap<String, String> = self
             .list_documents()
             .into_iter()
@@ -690,23 +721,18 @@ impl RagAnything {
     /// overrides are never overwritten — so re-running is a no-op.
     /// Returns documents changed.
     pub async fn backfill_doc_meta(&self) -> Result<usize> {
-        let chunks = self.store.all_chunks_text().await?;
         // First parent chunk per document (lowest ordinal) = header source.
         let mut first_parent: std::collections::HashMap<String, (usize, String)> =
             std::collections::HashMap::new();
-        for chunk in chunks.iter().filter(|c| {
-            matches!(
-                c.metadata.get("pc").map(|s| s.as_str()),
-                None | Some("parent")
-            )
-        }) {
+        self.for_each_parent_chunk(|chunk| {
             let entry = first_parent
                 .entry(chunk.doc_id.clone())
                 .or_insert((chunk.ordinal, chunk.text.clone()));
             if chunk.ordinal < entry.0 {
                 *entry = (chunk.ordinal, chunk.text.clone());
             }
-        }
+        })
+        .await?;
         let mut changed = 0usize;
         let mut docs = self.documents.write().expect("lock poisoned");
         for (doc_id, info) in docs.iter_mut() {
@@ -762,32 +788,28 @@ impl RagAnything {
             .iter()
             .map(|d| crate::citator_v2::judgment_from_meta(&d.id, &d.title, &registry_meta))
             .collect();
-        let chunks = self.store.all_chunks_text().await?;
+        let by_id: std::collections::HashMap<&str, &citator_v2::Judgment> =
+            judgments.iter().map(|j| (j.id.as_str(), j)).collect();
+        // Candidates = the full judgments slice: detect_reversals
+        // and resolve_below both exclude the source by id, so no
+        // per-chunk filtered clone (the old code cloned ~36k
+        // judgments for every one of 10.4M chunks).
         let mut added = 0usize;
-        for chunk in chunks.iter().filter(|c| {
-            matches!(
-                c.metadata.get("pc").map(|s| s.as_str()),
-                None | Some("parent")
-            )
-        }) {
-            let Some(source) = judgments.iter().find(|j| j.id == chunk.doc_id) else {
-                continue;
+        self.for_each_parent_chunk(|chunk| {
+            let Some(source) = by_id.get(chunk.doc_id.as_str()) else {
+                return;
             };
-            let candidates: Vec<citator_v2::Judgment> = judgments
-                .iter()
-                .filter(|j| j.id != source.id)
-                .cloned()
-                .collect();
             let title = self.doc_title(&chunk.doc_id);
             let edges = crate::citator_v2::detect_v2_edges_for_chunk(
                 &chunk.text,
                 source,
-                &candidates,
+                &judgments,
                 &chunk.id,
                 title.as_deref(),
             );
             added += self.v2_treatments.add(edges);
-        }
+        })
+        .await?;
         Ok(added)
     }
 
