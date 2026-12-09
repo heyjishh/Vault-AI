@@ -403,16 +403,21 @@ def _parse_jsonl_lines(lines, name):
     """Streaming twin of read_jsonl's tolerant decode: fast
     per-line json.loads, with raw_decode accumulation for the
     raw-newline spans older writers left. A corrupt span is
-    skipped to the next record start and counted, never silent."""
+    skipped to the next record start and counted, never silent.
+    Yields records one at a time — callers that need a list wrap
+    with list(). (Materializing the full list inside the embed
+    producer defeated streaming and OOM-killed the 4G-capped
+    backend worker on large Acts shards, 2026-12-09.)"""
     dec = json.JSONDecoder(strict=False)
-    recs, failed = [], 0
+    n_read, failed = 0, 0
     buf = None
     for line in lines:
         if buf is None:
             if not line.strip():
                 continue
             try:
-                recs.append(json.loads(line))
+                n_read += 1
+                yield json.loads(line)
                 continue
             except Exception:
                 buf = line
@@ -427,15 +432,15 @@ def _parse_jsonl_lines(lines, name):
                 nxt = buf.find("\n{", 1)
                 buf = buf[nxt + 1:] if nxt != -1 else None
             continue
-        recs.append(obj)
+        n_read += 1
+        yield obj
         rest = s[j:]
         buf = rest if rest.strip() else None
     if buf is not None and buf.strip():
         failed += 1
     if failed:
         print(f"[jsonl] {name}: {failed} unrecoverable span(s) "
-              f"skipped, {len(recs)} records read", flush=True)
-    return recs
+              f"skipped, {n_read} records read", flush=True)
 
 
 def read_jsonl_stream(store, name):
@@ -453,7 +458,7 @@ def read_jsonl_stream(store, name):
             return None
         t_dl = _time.time() - t0
         with path.open(encoding="utf-8") as f:
-            recs = _parse_jsonl_lines(f, name)
+            recs = list(_parse_jsonl_lines(f, name))
     print(f"[jsonl] {name}: {size / 1e6:.0f}MB downloaded in "
           f"{t_dl:.0f}s, {len(recs)} records parsed in "
           f"{_time.time() - t0:.0f}s total", flush=True)
@@ -1648,7 +1653,7 @@ class ShardRunner:
                 for row in _parse_jsonl_lines(f, "aux_texts.jsonl"):
                     aux_by_id[row["id"]] = row
 
-        batch_q: _queue.Queue = _queue.Queue(maxsize=4)
+        batch_q: _queue.Queue = _queue.Queue(maxsize=2)
         prod_state = {"ids": set(), "n_texts": 0, "error": None}
 
         def produce():
