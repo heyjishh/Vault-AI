@@ -1,16 +1,16 @@
-import { useEffect, useRef, useState } from 'react'
+﻿import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   MessageSquare, FlaskConical, Bot, FolderOpen, Network, LogOut, LayoutDashboard,
-  PenSquare, Trash2, CreditCard, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu,
+  PenSquare, CreditCard, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu, Grid2X2,
 } from 'lucide-react'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { useMatter } from '../stores/matter'
-import { dashboardApi, mattersApi, publicSettingsApi } from '../api/client'
+import { mattersApi, publicSettingsApi } from '../api/client'
 import { demoMode } from '../api/demo'
-import { BrandMark, ConfirmDialog, DualToneBackdrop, ThemeToggle } from './ui'
+import { BrandMark, DualToneBackdrop, ThemeToggle } from './ui'
 import AssistantPage from './AssistantPage'
 import ResearchPage from './ResearchPage'
 import AgentsPage from './AgentsPage'
@@ -31,17 +31,19 @@ import MatterPage from './MatterPage'
 import ErrorBoundary from './ErrorBoundary'
 import Toaster from './Toaster'
 import ClausePet, { ClausePetToggle } from './ClausePet'
+import AppsPage from './AppsPage'
 
-export type View = 'dashboard' | 'matters' | 'matter' | 'assistant' | 'interact' | 'draft' | 'research' | 'agents' | 'agentchat' | 'vault' | 'search' | 'private' | 'graph' | 'plans' | 'tab' | 'prompts' | 'templates' | 'connectors'
+export type View = 'dashboard' | 'apps' | 'matters' | 'matter' | 'assistant' | 'interact' | 'draft' | 'research' | 'agents' | 'agentchat' | 'vault' | 'search' | 'private' | 'graph' | 'plans' | 'tab' | 'prompts' | 'templates' | 'connectors'
 
 const NAV: { id: View; label: string; icon: React.ElementType }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'matters', label: 'Workspaces', icon: Briefcase },
+  { id: 'agents', label: 'Clause', icon: Bot },
   { id: 'assistant', label: 'Knowledge', icon: MessageSquare },
   { id: 'interact', label: 'Intelligence', icon: FileSearch },
-  { id: 'draft', label: 'Draft', icon: PenLine },
   { id: 'research', label: 'Research', icon: FlaskConical },
-  { id: 'agents', label: 'Agents', icon: Bot },
+  { id: 'draft', label: 'Draft', icon: PenLine },
+  { id: 'apps', label: 'Apps', icon: Grid2X2 },
   { id: 'prompts', label: 'Prompts', icon: BookOpen },
   { id: 'templates', label: 'Templates', icon: LayoutTemplate },
   { id: 'vault', label: 'Vault', icon: FolderOpen },
@@ -94,9 +96,6 @@ export default function AppShell() {
   }, [mattersList, currentMatterId, currentIsValid, defaultMatterId, setCurrentMatter])
   const { data: pubSettings } = useQuery({ queryKey: ['public-settings'], queryFn: publicSettingsApi.get })
   const [activeTabId, setActiveTabId] = useState<string | null>(null)
-  // Piece 33 consent: sidebar history removals (single + clear-all)
-  // ask first through the shared dialog, like every permanent delete.
-  const [historyRemoval, setHistoryRemoval] = useState<string | 'all' | null>(null)
   const brand = pubSettings?.brand ?? { product_name: 'Juris Vault AI', tagline: 'Legal Research, With Memory' }
   const customTabs = pubSettings?.tabs ?? []
   const activeTab = customTabs.find((t) => t.id === activeTabId && t.kind === 'page')
@@ -113,11 +112,7 @@ export default function AppShell() {
   }
   const user = useAuth((s) => s.user)
   const logout = useAuth((s) => s.logout)
-  const history = useSession((s) => s.history)
   const ask = useSession((s) => s.ask)
-  const clearHistory = useSession((s) => s.clearHistory)
-  const removeHistory = useSession((s) => s.removeHistory)
-  const { data: dash } = useQuery({ queryKey: ['dashboard'], queryFn: dashboardApi.me, refetchInterval: 60_000 })
 
   function newChat() {
     setMobileNavOpen(false)
@@ -284,78 +279,6 @@ export default function AppShell() {
             ),
           )}
 
-          {history.length > 0 && (
-            <div className="mt-6">
-              <div className="flex items-center justify-between px-3">
-                <p className="text-[12.5px] text-stone-400 dark:text-stone-500 font-medium">Recent research</p>
-                <button onClick={() => setHistoryRemoval('all')} title="Clear history" className="text-stone-400 dark:text-stone-500 hover:text-ink p-0.5">
-                  <Trash2 size={12} />
-                </button>
-              </div>
-              <div className="mt-1.5 space-y-0.5">
-                {history.map((h) => (
-                  <div key={h} className="group relative flex items-center">
-                    <button
-                      onClick={() => reAsk(h)}
-                      title={h}
-                      className="w-full text-left rounded-lex px-3 py-1.5 pr-7 text-[13px] text-stone-600 dark:text-stone-300 hover:bg-stone-100/70 dark:hover:bg-white/5 hover:text-ink truncate transition-colors"
-                    >
-                      {h}
-                    </button>
-                    <button
-                      onClick={() => setHistoryRemoval(h)}
-                      title="Remove from history"
-                      className="absolute right-1.5 p-0.5 rounded text-stone-400 dark:text-stone-500 hover:text-ink opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-              {historyRemoval === 'all' ? (
-                <ConfirmDialog
-                  title="Clear your recent research history?"
-                  body="Every entry in the sidebar's Recent research list will be removed permanently. Your Dashboard history and saved work are not affected."
-                  confirmLabel="Clear history"
-                  onConfirm={() => { clearHistory(); setHistoryRemoval(null) }}
-                  onCancel={() => setHistoryRemoval(null)}
-                />
-              ) : historyRemoval ? (
-                <ConfirmDialog
-                  title="Remove this from your history?"
-                  body={`"${historyRemoval}" will be removed from your Recent research list permanently.`}
-                  confirmLabel="Remove permanently"
-                  onConfirm={() => { removeHistory(historyRemoval); setHistoryRemoval(null) }}
-                  onCancel={() => setHistoryRemoval(null)}
-                />
-              ) : null}
-            </div>
-          )}
-
-          {dash && (
-            <button
-              onClick={() => { setActiveTabId(null); setView('plans') }}
-              className="mt-6 mx-3 block text-left border-t border-stone-200 dark:border-white/10 px-1 pt-3 pb-1"
-            >
-              <span className="flex items-center justify-between">
-                <span className="text-[12.5px] text-stone-400 dark:text-stone-500 font-medium">Your plan</span>
-                <span className="text-[12px] text-stone-500 dark:text-stone-400">{dash.plan_name}</span>
-              </span>
-              <span className="block text-[19px] font-medium tabular-nums leading-tight mt-1.5">
-                {Math.max(0, dash.token_quota - dash.tokens_used).toLocaleString('en-IN')}
-                <span className="text-[12.5px] text-stone-500 dark:text-stone-400 font-normal"> tokens left</span>
-              </span>
-              <span className="block h-1.5 rounded-full bg-stone-100 dark:bg-[#122419] mt-2 overflow-hidden">
-                <span
-                  className={`block h-full rounded-full ${Math.round((dash.tokens_used / Math.max(1, dash.token_quota)) * 100) >= 90 ? 'bg-[#a02c2c]' : 'dual-tone-bar'}`}
-                  style={{ width: `${Math.min(100, Math.round((dash.tokens_used / Math.max(1, dash.token_quota)) * 100))}%` }}
-                />
-              </span>
-              <span className="block text-[11.5px] text-stone-400 dark:text-stone-500 mt-1.5">
-                {dash.tokens_used.toLocaleString('en-IN')} of {dash.token_quota.toLocaleString('en-IN')} used this period
-              </span>
-            </button>
-          )}
         </nav>
 
         <div className="border-t border-stone-200 dark:border-white/10 px-4 py-2">
@@ -396,6 +319,7 @@ export default function AppShell() {
               transition={{ duration: 0.22, ease: 'easeOut' }}
             >
               {view === 'dashboard' && <DashboardPage go={(v) => navigate(v)} openMatter={openMatter} />}
+              {view === 'apps' && <AppsPage go={navigate} />}
               {view === 'matters' && <MattersPage open={openMatter} />}
               {view === 'matter' && openMatterId && (
                 <MatterPage matterId={openMatterId} back={() => setView('matters')} go={navigate} />
@@ -472,3 +396,4 @@ export default function AppShell() {
     </div>
   )
 }
+

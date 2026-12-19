@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+﻿import { useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, LayoutTemplate, Search, Star, X } from 'lucide-react'
 import { promptsApi, type PromptItem } from '../api/client'
@@ -112,6 +112,13 @@ function PromptPicker({ onClose, onUse }: { onClose: () => void; onUse: (body: s
   const qc = useQueryClient()
   const [q, setQ] = useState('')
   const [group, setGroup] = useState('All')
+  const [usedPromptIds, setUsedPromptIds] = useState<Set<string>>(() => {
+    try {
+      return new Set(JSON.parse(localStorage.getItem('vault-used-prompts') || '[]'))
+    } catch {
+      return new Set()
+    }
+  })
   const groups = useMemo(() => {
     const cats = (data?.categories ?? []).filter((c) => c !== 'Suggested Prompts')
     return ['All', 'Suggested', 'Created By Me', 'Starred', 'Shared With Me', ...cats]
@@ -160,7 +167,7 @@ function PromptPicker({ onClose, onUse }: { onClose: () => void; onUse: (body: s
           ))}
         </div>
         <div className="overflow-y-auto px-3 py-2">
-          {isLoading && <p className="px-2 py-6 text-[13px] text-stone-400">Loading prompts…</p>}
+          {isLoading && <p className="px-2 py-6 text-[13px] text-stone-400">Loading prompts...</p>}
           {!isLoading && filtered.length === 0 && (
             <p className="px-2 py-6 text-[13px] text-stone-400">No prompts here yet. Create your own from the Prompts page in the sidebar.</p>
           )}
@@ -181,7 +188,10 @@ function PromptPicker({ onClose, onUse }: { onClose: () => void; onUse: (body: s
                 <Star size={15} fill={p.starred ? 'currentColor' : 'none'} />
               </button>
               <button
-                onClick={() => onUse(p.body)}
+                onClick={() => {
+                  onUse(p.body)
+                  onClose()
+                }}
                 className="btn-brand shrink-0 rounded-lex text-ivory px-3.5 py-1.5 text-[12.5px] font-medium"
               >
                 Use
@@ -193,3 +203,6 @@ function PromptPicker({ onClose, onUse }: { onClose: () => void; onUse: (body: s
     </div>
   )
 }
+
+
+

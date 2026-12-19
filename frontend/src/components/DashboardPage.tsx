@@ -1,31 +1,35 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ArrowRight, ArrowUp, Bot, Briefcase, Check, FileSearch, FlaskConical, ListChecks, Lock, MessageSquare, PenLine, Search, Sparkles, Trash2, Upload, X,
+  ArrowRight, ArrowUp, BookOpen, Bot, Brain, BrainCircuit, Briefcase, CalendarCheck, Check, Eye, FilePenLine,
+  FileSearch, FileSearch2, FileSignature, FileText, FlaskConical, FolderLock, ListChecks,
+  MessageSquare, PenLine, Presentation, Scale, Search, Sparkles, Table, TextCursorInput,
+  Trash2, Upload, WalletCards, WandSparkles, X,
 } from 'lucide-react'
-import { dashboardApi, mattersApi, type ActivityEvent } from '../api/client'
+import { billingApi, dashboardApi, mattersApi, type ActivityEvent } from '../api/client'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import type { View } from './AppShell'
+import { APP_DEFINITIONS, AppInformationModal, type AppDefinition } from './AppsPage'
 import { ConfirmDialog, DateChips, dateInRange, EmptyState, Pager, Spinner, usePagination, type DateRange } from './ui'
 
 const KIND_META: Record<string, { label: string; icon: React.ElementType; view: View }> = {
-  query: { label: 'Asked', icon: MessageSquare, view: 'assistant' },
   research: { label: 'Researched', icon: FlaskConical, view: 'research' },
-  workflow: { label: 'Agent run', icon: Bot, view: 'agents' },
+  query: { label: 'Asked', icon: MessageSquare, view: 'assistant' },
   interact: { label: 'Interacted', icon: FileSearch, view: 'interact' },
+  workflow: { label: 'Agent run', icon: Bot, view: 'agents' },
   draft: { label: 'Drafted', icon: PenLine, view: 'draft' },
   upload: { label: 'Uploaded', icon: Upload, view: 'vault' },
 }
 
 /** Noun labels for the history type-filter chips (KIND_META uses verbs). */
 const KIND_FILTER_LABELS: Record<string, string> = {
-  query: 'Knowledge',
   research: 'Research',
-  workflow: 'Agents',
+  query: 'Knowledge',
   interact: 'Intelligence',
+  workflow: 'Clause',
   draft: 'Draft',
-  upload: 'Uploads',
+  upload: 'Upload',
 }
 
 function when(iso: string): string {
@@ -54,13 +58,35 @@ const SUGGESTIONS = [
   'Draft a legal notice for a delayed payment',
 ]
 
-const ACTIONS: { view: View; icon: React.ElementType; title: string; hint: string }[] = [
-  { view: 'assistant', icon: MessageSquare, title: 'Knowledge', hint: 'Cited answers from your vault' },
-  { view: 'research', icon: FlaskConical, title: 'Research', hint: 'Hypotheses tested against evidence' },
-  { view: 'agents', icon: Bot, title: 'Agents', hint: 'Contract review, due diligence, memos' },
-  { view: 'interact', icon: FileSearch, title: 'Intelligence', hint: 'Summaries, chronologies, clause maps' },
-  { view: 'draft', icon: PenLine, title: 'Draft', hint: 'Notices, agreements, petitions' },
-  { view: 'private', icon: Lock, title: 'Private Vault', hint: 'Sealed documents only you can open' },
+function ClauseAppIcon({ className }: { className: string }) {
+  return (
+    <span className="relative inline-flex h-[21.6px] w-[21.6px] shrink-0">
+      <FileText size={19.2} strokeWidth={1.7} className={className} />
+      <Scale size={10.2} strokeWidth={1.7} className={`absolute -right-1 -bottom-0.5 ${className}`} />
+    </span>
+  )
+}
+
+const ACTIONS: { view: View; icon: React.ElementType; iconClass: string; iconBackgroundClass: string; title: string; hint: string }[] = [
+  { view: 'research', icon: Search, iconClass: 'text-blue-600 dark:text-blue-400', iconBackgroundClass: 'bg-blue-100 dark:bg-blue-900/40', title: 'Research', hint: 'Investigate legal questions with evidence-backed reports.' },
+  { view: 'assistant', icon: BookOpen, iconClass: 'text-violet-600 dark:text-violet-400', iconBackgroundClass: 'bg-violet-100 dark:bg-violet-900/40', title: 'Knowledge', hint: 'Get cited answers from your documents and vault.' },
+  { view: 'interact', icon: Brain, iconClass: 'text-green-600 dark:text-green-400', iconBackgroundClass: 'bg-green-100 dark:bg-green-900/40', title: 'Intelligence', hint: 'Explore summaries, chronologies, and clause maps.' },
+  { view: 'draft', icon: FilePenLine, iconClass: 'text-orange-600 dark:text-orange-400', iconBackgroundClass: 'bg-orange-100 dark:bg-orange-900/40', title: 'Draft', hint: 'Create legal notices, agreements, and petitions.' },
+  { view: 'apps', icon: WandSparkles, iconClass: 'text-fuchsia-600 dark:text-fuchsia-400', iconBackgroundClass: 'bg-fuchsia-100 dark:bg-fuchsia-900/40', title: 'Transform', hint: 'Transform documents and legal content.' },
+  { view: 'agents', icon: ClauseAppIcon, iconClass: 'text-emerald-700 dark:text-emerald-400', iconBackgroundClass: 'bg-emerald-100 dark:bg-emerald-900/40', title: 'Clause', hint: 'Review contracts and work with legal agents.' },
+  { view: 'apps', icon: FileText, iconClass: 'text-sky-600 dark:text-sky-400', iconBackgroundClass: 'bg-sky-100 dark:bg-sky-900/40', title: 'ADD-INS', hint: 'Work with Vault-AI from Microsoft Word.' },
+  { view: 'vault', icon: FolderLock, iconClass: 'text-emerald-700 dark:text-emerald-400', iconBackgroundClass: 'bg-teal-100 dark:bg-teal-900/40', title: 'Vault', hint: 'Browse and manage documents in your workspace.' },
+  { view: 'apps', icon: Table, iconClass: 'text-green-600 dark:text-green-400', iconBackgroundClass: 'bg-green-100 dark:bg-green-900/40', title: 'Extract to Table', hint: 'Extract structured information into tables.' },
+  { view: 'apps', icon: Presentation, iconClass: 'text-orange-600 dark:text-orange-400', iconBackgroundClass: 'bg-orange-100 dark:bg-orange-900/40', title: 'Briefing', hint: 'Prepare concise briefings from your materials.' },
+  { view: 'apps', icon: TextCursorInput, iconClass: 'text-teal-600 dark:text-teal-400', iconBackgroundClass: 'bg-teal-100 dark:bg-teal-900/40', title: 'Fill in the Blanks', hint: 'Complete documents using your saved information.' },
+  { view: 'apps', icon: WalletCards, iconClass: 'text-green-700 dark:text-green-400', iconBackgroundClass: 'bg-green-100 dark:bg-green-900/40', title: 'Case Management', hint: 'Coming Soon; specific functionality is not yet available.' },
+  { view: 'apps', icon: FileSignature, iconClass: 'text-rose-600 dark:text-rose-400', iconBackgroundClass: 'bg-rose-100 dark:bg-rose-900/40', title: 'Contract', hint: 'Manage contract workflows and key details.' },
+  { view: 'apps', icon: CalendarCheck, iconClass: 'text-blue-600 dark:text-blue-400', iconBackgroundClass: 'bg-blue-100 dark:bg-blue-900/40', title: 'Compliance Calendar', hint: 'Keep track of important compliance dates.' },
+  { view: 'apps', icon: Scale, iconClass: 'text-red-600 dark:text-red-400', iconBackgroundClass: 'bg-red-100 dark:bg-red-900/40', title: "Devil's Advocate", hint: 'Test your position with a considered counterargument.' },
+  { view: 'apps', icon: Eye, iconClass: 'text-cyan-700 dark:text-cyan-300', iconBackgroundClass: 'bg-cyan-100 dark:bg-cyan-900/40', title: 'Truth & Dare', hint: 'Explore questions and challenges for your matter.' },
+  { view: 'apps', icon: ListChecks, iconClass: 'text-amber-700 dark:text-amber-300', iconBackgroundClass: 'bg-amber-100 dark:bg-amber-900/40', title: 'Task', hint: 'Organize and follow up on work to be done.' },
+  { view: 'apps', icon: FileSearch2, iconClass: 'text-blue-700 dark:text-blue-300', iconBackgroundClass: 'bg-blue-100 dark:bg-blue-900/40', title: 'Due Diligence', hint: 'Review materials for a due diligence process.' },
+  { view: 'apps', icon: BrainCircuit, iconClass: 'text-violet-600 dark:text-violet-400', iconBackgroundClass: 'bg-violet-100 dark:bg-violet-900/40', title: 'Memories', hint: 'Coming Soon; specific functionality is not yet available.' },
 ]
 
 function ActivityRow({ e, go, selecting = false, checked = false, onToggle }: {
@@ -190,7 +216,7 @@ function UsageRing({ pct }: { pct: number }) {
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center">
         <span className="text-[22px] font-medium tabular-nums leading-none">{pct}%</span>
-        <span className="text-[11px] text-stone-400 dark:text-stone-500 mt-0.5">used</span>
+        <span className="text-[11px] text-stone-400 dark:text-stone-500 mt-0.5">Uses</span>
       </div>
     </div>
   )
@@ -200,6 +226,9 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   const user = useAuth((s) => s.user)
   const askBridge = useSession((s) => s.ask)
   const dash = useQuery({ queryKey: ['dashboard'], queryFn: dashboardApi.me })
+  const [planDetailsOpen, setPlanDetailsOpen] = useState(false)
+  const [selectedApp, setSelectedApp] = useState<AppDefinition | null>(null)
+  const billing = useQuery({ queryKey: ['billing-me'], queryFn: billingApi.me })
   const matters = useQuery({ queryKey: ['matters'], queryFn: mattersApi.list })
   const [heroQ, setHeroQ] = useState('')
   const [range, setRange] = useState<DateRange>('all')
@@ -207,6 +236,18 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   // composing with the date-range chips above the list.
   const [kindFilter, setKindFilter] = useState<string>('all')
   const [histQuery, setHistQuery] = useState('')
+  const [selectMenuOpen, setSelectMenuOpen] = useState(false)
+  const [showDatePicker, setShowDatePicker] = useState(false)
+  const [dateToChoose, setDateToChoose] = useState('')
+  const [specificDate, setSpecificDate] = useState('')
+  useEffect(() => {
+    if (!planDetailsOpen) return
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPlanDetailsOpen(false)
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [planDetailsOpen])
   const kindCounts = new Map<string, number>()
   for (const e of dash.data?.recent_activity ?? []) {
     kindCounts.set(e.kind, (kindCounts.get(e.kind) ?? 0) + 1)
@@ -215,11 +256,13 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   const histQueryNorm = histQuery.trim().toLowerCase()
   const filteredActivity = (dash.data?.recent_activity ?? []).filter(
     (e) =>
-      dateInRange(e.created_at, range) &&
+      (specificDate
+        ? new Date(e.created_at).toDateString() === new Date(`${specificDate}T00:00:00`).toDateString()
+        : dateInRange(e.created_at, range)) &&
       (kindFilter === 'all' || e.kind === kindFilter) &&
       (!histQueryNorm || e.title.toLowerCase().includes(histQueryNorm)),
   )
-  const filtersActive = kindFilter !== 'all' || histQueryNorm !== ''
+  const filtersActive = kindFilter !== 'all' || histQueryNorm !== '' || !!specificDate
   const act = usePagination(filteredActivity, 5)
   // Piece 64: multi-select delete for the history list.
   const qc = useQueryClient()
@@ -255,7 +298,7 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
     }
   }
 
-  if (dash.isLoading) return <Spinner label="Loading your dashboard…" />
+  if (dash.isLoading) return <Spinner label="Loading your dashboard..." />
   if (dash.isError || !dash.data) return <EmptyState title="Dashboard unavailable" hint="Please try again in a moment." />
   const d = dash.data
   const pct = Math.min(100, Math.round((d.tokens_used / Math.max(1, d.token_quota)) * 100))
@@ -274,6 +317,91 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
 
   return (
     <div className="w-full px-6 py-8">
+      {selectedApp && (
+        <AppInformationModal
+          app={selectedApp}
+          icon={ACTIONS.find((action) => action.title === selectedApp.name)?.icon}
+          iconClass={ACTIONS.find((action) => action.title === selectedApp.name)?.iconClass}
+          iconBackgroundClass={ACTIONS.find((action) => action.title === selectedApp.name)?.iconBackgroundClass}
+          onClose={() => setSelectedApp(null)}
+          onOpen={go}
+        />
+      )}
+      {planDetailsOpen && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-ink/40 p-4"
+          onClick={() => setPlanDetailsOpen(false)}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="current-plan-title"
+            className="w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] p-6 shadow-lex-lg"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="text-meta text-stone-500 dark:text-stone-400">Current subscription</p>
+                <h2 id="current-plan-title" className="font-display text-2xl tracking-tight mt-1">
+                  {billing.data?.plan.name ?? d.plan_name}
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close plan details"
+                onClick={() => setPlanDetailsOpen(false)}
+                className="rounded-lex p-1.5 text-stone-400 hover:text-ink dark:hover:text-white"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            {billing.isLoading ? (
+              <p className="text-meta2 text-stone-500 dark:text-stone-400 mt-5">Loading current plan details…</p>
+            ) : billing.isError || !billing.data ? (
+              <p role="alert" className="text-meta2 text-[#a02c2c] mt-5">Could not load plan details. Please try again later.</p>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-3 mt-5">
+                  <div className="rounded-lex border border-stone-200 dark:border-white/10 p-3">
+                    <p className="text-meta text-stone-500 dark:text-stone-400">Monthly price</p>
+                    <p className="text-[14px] font-medium mt-1">
+                      {billing.data.plan.price_inr === 0 ? 'Free' : `₹${billing.data.plan.price_inr.toLocaleString('en-IN')} / month`}
+                    </p>
+                  </div>
+                  <div className="rounded-lex border border-stone-200 dark:border-white/10 p-3">
+                    <p className="text-meta text-stone-500 dark:text-stone-400">Plan token allowance</p>
+                    <p className="text-[14px] font-medium mt-1">{billing.data.plan.monthly_tokens.toLocaleString('en-IN')}</p>
+                  </div>
+                  <div className="rounded-lex border border-stone-200 dark:border-white/10 p-3 col-span-2">
+                    <p className="text-meta text-stone-500 dark:text-stone-400">Current account quota</p>
+                    <p className="text-[14px] font-medium mt-1">{billing.data.token_quota.toLocaleString('en-IN')} tokens</p>
+                  </div>
+                </div>
+                <h3 className="text-[14px] font-medium mt-5">Included features</h3>
+                {billing.data.plan.features.length > 0 ? (
+                  <ul className="mt-2 space-y-2">
+                    {billing.data.plan.features.map((feature) => (
+                      <li key={feature} className="flex items-start gap-2 text-[13px] text-stone-600 dark:text-stone-300">
+                        <Check size={15} className="mt-0.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+                        {feature}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-meta2 text-stone-500 dark:text-stone-400 mt-2">No feature details are available for this plan.</p>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setPlanDetailsOpen(false)}
+              className="btn-brand mt-6 rounded-lex px-4 py-2 text-[13px] font-medium text-ivory"
+            >
+              Close
+            </button>
+          </section>
+        </div>
+      )}
       {/* ——— Clause hero ——— */}
       <div className="relative overflow-hidden rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-6 py-6 sm:px-8">
         {/* Piece 36: no local glow here — AppShell's fixed layer glows
@@ -309,7 +437,7 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
       <input
         value={heroQ}
         onChange={(e) => setHeroQ(e.target.value)}
-        placeholder="Ask Clause anything…"
+        placeholder="Ask Clause Anything..."
         className="flex-1 min-w-0 bg-transparent outline-none text-[14.5px] placeholder:text-stone-400"
       />
       <button
@@ -340,14 +468,27 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
       <UsageRing pct={pct} />
       <div className="min-w-0">
         <p className="flex flex-wrap items-center gap-2">
-          <span className="text-[13px] text-stone-500 dark:text-stone-400 font-medium">Subscription</span>
-          <span className="text-[12px] text-stone-500 dark:text-stone-400">{d.plan_name}</span>
+          <span className="text-[13px] text-stone-500 dark:text-stone-400 font-medium">Plan -</span>
+          <button
+            type="button"
+            onClick={() => setPlanDetailsOpen(true)}
+            className="text-[12px] text-stone-500 dark:text-stone-400 underline decoration-stone-300 underline-offset-2 hover:text-ink dark:hover:text-white"
+          >
+            {billing.data?.plan.name ?? d.plan_name}
+          </button>
+          <button
+            type="button"
+            onClick={() => go('plans')}
+            className="text-[12px] font-medium text-stone-500 dark:text-stone-400 hover:text-ink dark:hover:text-white"
+          >
+            All Plans
+          </button>
         </p>
         <p className="text-[24px] font-medium tabular-nums leading-tight mt-1.5">
-          {remaining.toLocaleString('en-IN')} <span className="text-[14px] font-normal text-stone-500 dark:text-stone-400">tokens left</span>
+          {remaining.toLocaleString('en-IN')} <span className="whitespace-nowrap text-[14px] font-normal text-stone-500 dark:text-stone-400">Tokens Remaining</span>
         </p>
         <p className="text-[12px] text-stone-500 dark:text-stone-400 mt-0.5">
-          {d.tokens_used.toLocaleString('en-IN')} of {d.token_quota.toLocaleString('en-IN')} used · renews {fmtDate(d.period_end)}
+          {d.tokens_used.toLocaleString('en-IN')} of {d.token_quota.toLocaleString('en-IN')} Tokens Used · Renews on {fmtDate(d.period_end)}
         </p>
       </div>
     </div>
@@ -356,15 +497,15 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
       onClick={() => go('plans')}
       className="btn-brand mt-3 inline-flex items-center gap-1.5 rounded-lex text-ivory px-4 py-2 text-[13px] font-medium transition-colors"
     >
-      {isFree ? 'Upgrade your plan' : 'Manage subscription'} <ArrowRight size={13} />
+      {isFree ? 'Upgrade your plan' : 'Manage Subscription'} <ArrowRight size={15} />
     </button>
 
     <div className="grid grid-cols-4 gap-x-3 mt-5 pt-4">
   {[
-    { n: d.counts.queries, first: 'questions', second: 'answered' },
-    { n: d.counts.researches, first: 'research', second: 'reports' },
-    { n: d.counts.drafts, first: 'drafts', second: 'created' },
-    { n: d.counts.workflows, first: 'agent', second: 'runs' },
+    { n: d.counts.queries, first: 'Questions', second: 'Answered' },
+    { n: d.counts.researches, first: 'Legal Research', second: 'Reports' },
+    { n: d.counts.drafts, first: 'Drafts', second: 'Created' },
+    { n: d.counts.workflows, first: 'AI Agent', second: 'Runs' },
   ].map((s) => (
     <div key={s.first} className="min-w-0">
       <p className="text-[22px] font-medium tabular-nums leading-none">
@@ -382,58 +523,61 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
 </div>
     {/* ——— What would you like to do? ——— */}
       <h2 className="font-display text-xl mt-9 mb-3">What would you like to do?</h2>
-      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-        {ACTIONS.map((c) => (
-          <button
-            key={c.view}
-            onClick={() => go(c.view)}
-            className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4 text-left hover:border-ink transition-colors group"
+    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+        {ACTIONS.map(({ icon: Icon, iconClass, iconBackgroundClass, ...c }) => (
+          <article
+            key={c.title}
+          className={`group relative min-h-[108px] rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white/80 dark:bg-[#0a1a12]/80 p-3 pb-11 transition-colors ${
+              c.view === 'apps'
+                ? 'cursor-default'
+                : 'cursor-pointer hover:border-emerald-200 hover:shadow-sm'
+            }`}
           >
-            <span className="flex items-center justify-between">
-              <c.icon size={18} className="text-stone-500 dark:text-stone-400 group-hover:text-ink transition-colors" />
-              <ArrowRight size={14} className="text-stone-300 group-hover:text-ink group-hover:translate-x-0.5 transition-all" />
+            <button
+              type="button"
+              disabled={c.view === 'apps'}
+              aria-label={`Open ${c.title}`}
+              onClick={() => go(c.view)}
+              className="absolute inset-0 z-0 rounded-lex-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500"
+            />
+            <button
+              type="button"
+              aria-label={`Read More about ${c.title}`}
+              onClick={(event) => {
+                event.stopPropagation()
+                const app = APP_DEFINITIONS.find((item) => item.name === c.title)
+                if (app) setSelectedApp(app)
+              }}
+              className="absolute bottom-3 right-3 z-20 inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-0.5 py-1 text-[10px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 hover:text-emerald-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:border-emerald-800/50 dark:bg-emerald-900/20 dark:text-emerald-300 dark:hover:bg-emerald-900/40 dark:hover:text-emerald-200"
+            >
+              Read More
+            </button>
+            <span className="pointer-events-none relative z-10 block">
+              <span className="flex items-center gap-2.5">
+                <span className={`flex h-[28.8px] w-[28.8px] shrink-0 items-center justify-center rounded-lg ${iconBackgroundClass}`}>
+                  <Icon size={19.2} strokeWidth={1.7} className={iconClass} />
+                </span>
+                <span className="min-w-0 flex-1 font-display text-[15px] leading-tight">{c.title}</span>
+              </span>
+              <span className="mt-1 block text-[12px] leading-4 text-stone-500 dark:text-stone-400">{c.hint}</span>
             </span>
-            <p className="font-display text-lg mt-2.5">{c.title}</p>
-            <p className="text-[13px] text-stone-500 dark:text-stone-400">{c.hint}</p>
-          </button>
+            {c.view === 'apps' && (
+              <span className="pointer-events-none absolute bottom-3 left-3 z-10 whitespace-nowrap rounded-full border border-amber-200/80 bg-transparent px-0.5 py-0.5 text-[10px] font-medium leading-none text-blue-700 dark:border-amber-800/40 dark:bg-transparent dark:text-blue-300">
+                Beta Version
+              </span>
+            )}
+          </article>
         ))}
       </div>
 
       {/* ——— Recent work + workspaces ——— */}
       <div className="grid lg:grid-cols-5 gap-6 mt-9">
         <div className="lg:col-span-3">
-                <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
-            <h2 className="font-display text-xl">Pick up where you left off</h2>
-            <div className="flex items-center gap-2 flex-wrap">
-              <DateChips value={range} onChange={(r) => { setRange(r); act.setPage(1) }} />
-              {!selecting && filteredActivity.length > 0 && (
-                <button
-                  onClick={() => setSelecting(true)}
-                  title="Select several history entries to delete them together"
-                  className="flex items-center gap-1.5 rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-3 py-1.5 text-[12.5px] font-medium text-stone-500 dark:text-stone-400 hover:text-ink hover:border-stone-300 transition-colors"
-                >
-                  <ListChecks size={13} /> Select
-                </button>
-              )}
-            </div>
-          </div>
-          <div className="flex items-center gap-2 flex-wrap mb-3">
-            <div className="flex items-center gap-2 rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-3 py-1.5 min-w-[180px] max-w-xs flex-1">
-              <Search size={13} className="text-stone-400 dark:text-stone-500 shrink-0" />
-              <input
-                value={histQuery}
-                onChange={(e) => { setHistQuery(e.target.value); act.setPage(1) }}
-                placeholder="Filter history…"
-                className="flex-1 min-w-0 bg-transparent outline-none text-[13px] placeholder:text-stone-400"
-              />
-              {histQuery && (
-                <button onClick={() => { setHistQuery(''); act.setPage(1) }} title="Clear search" className="text-stone-400 hover:text-ink shrink-0">
-                  <X size={13} />
-                </button>
-              )}
-            </div>
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {[{ id: 'all', label: 'All' }, ...presentKinds.map((k) => ({ id: k, label: KIND_FILTER_LABELS[k] ?? k }))].map((chip) => (
+        
+          <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
+            <h2 className="font-display text-xl shrink-0">Pick up where you left off</h2>
+            <div className="flex items-center justify-end gap-1.5 flex-wrap ml-auto">
+              {[{ id: 'all', label: 'All Activity' }, ...presentKinds.map((k) => ({ id: k, label: KIND_FILTER_LABELS[k] ?? k }))].map((chip) => (
                 <button
                   key={chip.id}
                   onClick={() => { setKindFilter(chip.id); act.setPage(1) }}
@@ -445,11 +589,105 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
               ))}
             </div>
           </div>
+
+          <div className="flex items-center gap-2 flex-wrap mb-3">
+            <div className="flex items-center gap-2 rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-3 py-1.5 min-w-[180px] max-w-xs flex-1">
+              <Search size={13} className="text-stone-400 dark:text-stone-500 shrink-0" />
+              <input
+                value={histQuery}
+                onChange={(e) => { setHistQuery(e.target.value); act.setPage(1) }}
+                placeholder="Search Activity History..."
+                className="flex-1 min-w-0 bg-transparent outline-none text-[13px] placeholder:text-stone-400"
+              />
+              {histQuery && (
+                <button onClick={() => { setHistQuery(''); act.setPage(1) }} title="Clear search" className="text-stone-400 hover:text-ink shrink-0">
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap ml-auto">
+              <DateChips value={range} onChange={(r) => { setRange(r); setSpecificDate(''); act.setPage(1) }} />
+
+              {!selecting && filteredActivity.length > 0 && (
+                <div className="relative">
+                  <button
+                    onClick={() => setSelectMenuOpen((v) => !v)}
+                    title="Select History Entries"
+                    className="flex items-center gap-1.5 rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-3 py-1.5 text-[12.5px] font-medium text-stone-500 dark:text-stone-400 hover:text-ink hover:border-stone-300 transition-colors"
+                  >
+                    <ListChecks size={13} /> Select Date Range
+                  </button>
+
+                  {selectMenuOpen && (
+                    <div className="absolute right-0 top-full mt-2 z-30 min-w-[170px] rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] p-1.5 shadow-xl">
+                      <button
+                        onClick={() => { setSelecting(true); setSelected(new Set()); setSelectMenuOpen(false) }}
+                        className="w-full text-left rounded-md px-3 py-2 text-[13px] text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-white/10"
+                      >
+                        Select
+                      </button>
+                      <button
+                        onClick={() => { setSelecting(true); setSelected(new Set(filteredActivity.map((e) => e.id))); setSelectMenuOpen(false) }}
+                        className="w-full text-left rounded-md px-3 py-2 text-[13px] text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-white/10"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        onClick={() => { setShowDatePicker(true); setSelectMenuOpen(false) }}
+                        className="w-full text-left rounded-md px-3 py-2 text-[13px] text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-white/10"
+                      >
+                        Choose Date
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {showDatePicker && (
+            <div className="flex items-center gap-2 flex-wrap mb-3 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-4 py-3">
+              <label className="text-[13px] font-medium text-stone-600 dark:text-stone-300">Choose Date</label>
+              <input
+                type="date"
+                value={dateToChoose}
+                onChange={(e) => setDateToChoose(e.target.value)}
+                className="rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-3 py-1.5 text-[13px] text-ink dark:text-stone-200"
+              />
+              <button
+                disabled={!dateToChoose}
+                onClick={() => {
+                  const matching = (dash.data?.recent_activity ?? []).filter(
+                    (e) => new Date(e.created_at).toDateString() === new Date(`${dateToChoose}T00:00:00`).toDateString()
+                  )
+                  setRange('all')
+                  setKindFilter('all')
+                  setHistQuery('')
+                  setSpecificDate(dateToChoose)
+                  setSelected(new Set(matching.map((e) => e.id)))
+                  setSelecting(true)
+                  setShowDatePicker(false)
+                  act.setPage(1)
+                }}
+                className="rounded-lex bg-ink text-ivory px-3 py-1.5 text-[12.5px] font-medium disabled:opacity-40"
+              >
+                Select Entries
+              </button>
+              <button
+                onClick={() => { setShowDatePicker(false); setDateToChoose('') }}
+                className="rounded-lex border border-stone-200 dark:border-white/10 px-3 py-1.5 text-[12.5px] text-stone-500 dark:text-stone-300"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
           {selecting && (
             <div className="flex items-center gap-2 flex-wrap mb-3 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-4 py-2.5">
-              <span className="text-[13px] font-medium">{selected.size} selected</span>
+              <span className="text-[13px] font-medium">{selected.size} Selected</span>
               <button
-                onClick={() => setSelected((prev) => new Set([...prev, ...act.pageItems.map((e) => e.id)]))}
+                onClick={() => setSelected(new Set(filteredActivity.map((e) => e.id)))}
                 className="rounded-lex border border-stone-200 dark:border-white/10 px-2.5 py-1 text-[12px] text-stone-600 dark:text-stone-300 hover:text-ink hover:border-stone-300 transition-colors"
               >
                 Select All
@@ -467,7 +705,7 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
                   disabled={selected.size === 0}
                   className="flex items-center gap-1.5 rounded-lex bg-[#a02c2c] text-white px-3 py-1.5 text-[12.5px] font-medium hover:bg-[#8a2424] transition-colors disabled:opacity-40"
                 >
-                  <Trash2 size={13} /> Delete selected
+                  <Trash2 size={13} /> Delete Selected
                 </button>
                 <button
                   onClick={exitSelecting}
@@ -511,9 +749,9 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
         </div>
         <div className="lg:col-span-2">
           <div className="flex items-baseline justify-between mb-3">
-            <h2 className="font-display text-xl">Your workspaces</h2>
+            <h2 className="font-display text-xl">Your Workspaces</h2>
             <button onClick={() => go('matters')} className="text-[13px] text-stone-500 dark:text-stone-400 hover:text-ink inline-flex items-center gap-1">
-              All workspaces <ArrowRight size={13} />
+              All Workspaces <ArrowRight size={13} />
             </button>
           </div>
           {(matters.data ?? []).length === 0 ? (
@@ -559,6 +797,14 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
           )}
         </div>
       </div>
+      <footer className="mt-10 border-t border-stone-200/70 pt-5 pb-2 text-center dark:border-white/10">
+        <p className="text-[12px] text-stone-500 dark:text-stone-400">
+          Powered By Organic Vanaspati India Pvt. Ltd.
+        </p>
+      </footer>
     </div>
   )
 }
+
+
+
