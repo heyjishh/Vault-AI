@@ -34,7 +34,7 @@ function kindLabel(kind: string): string {
     case 'autonomous_orchestrated':
       return 'Research team'
     case 'autonomous_tools':
-      return 'Agent'
+      return 'Clause'
     case 'document_edit':
       return 'Document edit'
     case 'document_create':
@@ -44,7 +44,7 @@ function kindLabel(kind: string): string {
     case 'autonomous':
       return 'Autonomous'
     default:
-      return 'Agent'
+      return 'Clause'
   }
 }
 
@@ -101,7 +101,7 @@ function RunHistory({ tick, go }: { tick: number; go?: (view: string) => void })
       <h2 className="font-display text-xl tracking-tight flex items-center gap-2">
         <History size={18} className="text-stone-500 dark:text-stone-400" /> Run history
       </h2>
-      <p className="text-meta text-stone-500 dark:text-stone-400 mt-1">Every workflow and agent run is recorded — status, steps, tokens, and the full report.</p>
+      <p className="text-meta text-stone-500 dark:text-stone-400 mt-1">Every workflow and Clause run is recorded — status, steps, tokens, and the full report.</p>
       {history.isLoading ? (
         <Spinner label="Loading run history…" />
       ) : !history.data || history.data.length === 0 ? (
@@ -165,8 +165,8 @@ export default function AgentsPage({ go }: { go?: (view: string) => void } = {})
     <>
       <AgentChatPanel
         go={go}
-        heading="Agents"
-        subheading="One agent, one box: ask a question, commission research, draft a document, run a workflow, or hand a goal to the research team — the agent picks its own tools and shows its work. Document edits are always proposed first and written back only on your approval."
+        heading="Clause"
+        subheading="One Clause, one box: ask a question, commission research, draft a document, run a workflow, or hand a goal to the research team — Clause picks its own tools and shows its work. Document edits are always proposed first and written back only on your approval."
         suggestions={SUGGESTIONS}
         onTurnDone={() => setHistoryTick((t) => t + 1)}
       />

@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, Check, FileText, FolderUp, ListChecks, Paperclip, Trash2, X } from 'lucide-react'
-import { dashboardApi, mattersApi, vaultApi } from '../api/client'
+import { ArrowLeft, BarChart3, Check, FileText, FolderUp, ListChecks, Paperclip, Scale, Search, Trash2, X } from 'lucide-react'
+import { connectorsApi, dashboardApi, mattersApi, vaultApi } from '../api/client'
 import { demoMode } from '../api/demo'
 import { useSession } from '../stores/session'
 import { useAuth } from '../stores/auth'
@@ -11,17 +11,41 @@ import AlertsPanel from './AlertsPanel'
 import AssistantPage from './AssistantPage'
 import InteractPage from './InteractPage'
 import DraftPage from './DraftPage'
+import ResearchPage from './ResearchPage'
+import CloudFileBrowser from './CloudFileBrowser'
 import {
   UploadProgressList, applyBatchCaps, batchLabelFor, UPLOAD_ACCEPT,
   UPLOAD_FORMATS_HINT, MAX_BATCH_FILES, MAX_BATCH_FOLDERS, type ProgressItemView,
 } from './UploadProgress'
 
-const TABS = ['Overview', 'Documents', 'Knowledge', 'Intelligence', 'Draft', 'History', 'Alerts', 'Notes'] as const
+const TABS = ['Overview', 'Documents', 'Knowledge', 'Intelligence', 'Draft', 'Research', 'History', 'Alerts', 'Notes'] as const
 type Tab = (typeof TABS)[number]
 
 const KIND_LABEL: Record<string, string> = {
   query: 'Asked', research: 'Researched', workflow: 'Workflow', interact: 'Intelligence',
   draft: 'Draft', upload: 'Upload', document: 'Document filed', created: 'Created',
+}
+
+const HISTORY_CATEGORIES = [
+  { id: 'all', label: 'All', icon: ListChecks },
+  { id: 'research', label: 'Research', icon: Search },
+  { id: 'draft', label: 'Draft', icon: FileText },
+  { id: 'intelligence', label: 'Intelligence', icon: BarChart3 },
+  { id: 'clause', label: 'Clause', icon: Scale },
+] as const
+
+type HistoryCategory = typeof HISTORY_CATEGORIES[number]['id']
+
+function matchesHistoryCategory(item: import('../api/types').TimelineItem, category: HistoryCategory): boolean {
+  if (category === 'all') return true
+  const kind = item.kind.toLowerCase()
+  if (category === 'research') return kind === 'research'
+  if (category === 'draft') return kind === 'draft'
+  if (category === 'intelligence') return kind === 'interact' || kind === 'intelligence'
+  return kind === 'clause'
+    || kind === 'clauses'
+    || kind === 'autonomous_tools'
+    || /\bclauses?\b/i.test(`${item.title} ${item.detail} ${item.excerpt}`)
 }
 
 export default function MatterPage({ matterId, back, go }: { matterId: string; back: () => void; go?: (view: string) => void }) {
@@ -68,10 +92,11 @@ export default function MatterPage({ matterId, back, go }: { matterId: string; b
 
           <div className="mt-6">
             {tab === 'Overview' && <Overview matterId={matterId} notes={m.notes} />}
-            {tab === 'Documents' && <Documents matterId={matterId} />}
+            {tab === 'Documents' && <Documents matterId={matterId} go={go} />}
             {tab === 'Knowledge' && <AssistantPage matterId={matterId} />}
             {tab === 'Intelligence' && <InteractPage matterId={matterId} go={go} />}
             {tab === 'Draft' && <DraftPage matterId={matterId} />}
+            {tab === 'Research' && <ResearchPage matterId={matterId} go={go} />}
             {tab === 'History' && <History matterId={matterId} />}
             {tab === 'Alerts' && <AlertsPanel matterId={matterId} />}
             {tab === 'Notes' && <Notes matterId={matterId} initial={m.notes} />}
@@ -182,18 +207,22 @@ function TimelineList({ items, loading, matterId, full = false }: {
   // Piece 69 state (used only in full mode).
   const [range, setRange] = useState<DateRange>('all')
   const [kindFilter, setKindFilter] = useState('all')
+  const [categoryFilter, setCategoryFilter] = useState<HistoryCategory>('all')
   const [selecting, setSelecting] = useState(false)
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
   const [confirmingBulk, setConfirmingBulk] = useState(false)
   const [deletingBulk, setDeletingBulk] = useState(false)
   const kinds = [...new Set(items.map((t) => t.kind))]
   const filtered = full
-    ? items.filter((t) => dateInRange(t.at, range) && (kindFilter === 'all' || t.kind === kindFilter))
+    ? items.filter((t) =>
+      matchesHistoryCategory(t, categoryFilter)
+      && dateInRange(t.at, range)
+      && (kindFilter === 'all' || t.kind === kindFilter))
     : items
   const pg = usePagination(filtered, 5)
   const shown = full ? pg.pageItems : items
   if (loading) return <Spinner />
-  if (items.length === 0) return <EmptyState title="Nothing here yet" hint="Work done inside this workspace will appear in its history." />
+  if (items.length === 0 && !full) return <EmptyState title="Nothing here yet" hint="Work done inside this workspace will appear in its history." />
   const deletable = (t: import('../api/types').TimelineItem) => !!t.id && !!myEmail && t.user_email === myEmail
   async function remove(id: string) {
     setDeleting(true)
@@ -237,10 +266,34 @@ function TimelineList({ items, loading, matterId, full = false }: {
     }
   }
   return (
-    <div>
+    <div className={full ? 'rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] p-4 sm:p-5' : ''}>
       {full && (
         <>
-          <div className="flex items-center gap-2 flex-wrap mb-3">
+          <div className="border-b border-stone-200 dark:border-white/10 pb-3">
+            <h2 className="font-display text-[18px] font-semibold">Matter History</h2>
+            <div className="mt-3 flex items-center gap-2 flex-wrap">
+              {HISTORY_CATEGORIES.map((category) => {
+                const Icon = category.icon
+                const active = categoryFilter === category.id
+                return (
+                  <button
+                    key={category.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => { setCategoryFilter(category.id); pg.setPage(1) }}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
+                      active
+                        ? 'border-[#21c063] bg-[#21c063] text-white'
+                        : 'border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] text-stone-600 dark:text-stone-300 hover:border-[#21c063] hover:text-ink'
+                    }`}
+                  >
+                    <Icon size={14} /> {category.label}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap border-b border-stone-200 dark:border-white/10 py-3 mb-3">
             <DateChips value={range} onChange={(r) => { setRange(r); pg.setPage(1) }} />
             <select
               value={kindFilter}
@@ -297,7 +350,12 @@ function TimelineList({ items, loading, matterId, full = false }: {
         </>
       )}
       {full && filtered.length === 0 ? (
-        <EmptyState title="Nothing in this period" hint="Try a wider date range or a different type — the workspace's older history is still here." />
+        <EmptyState
+          title={items.length === 0 ? 'Nothing here yet' : `No ${HISTORY_CATEGORIES.find((category) => category.id === categoryFilter)?.label ?? 'matching'} history records`}
+          hint={items.length === 0
+            ? 'Work done inside this workspace will appear in its history.'
+            : 'Try another category, date range, or type filter.'}
+        />
       ) : (
     <div className="space-y-2">
       {shown.map((t, i) => {
@@ -371,7 +429,7 @@ function History({ matterId }: { matterId: string }) {
   return <TimelineList items={timeline.data ?? []} loading={timeline.isLoading} matterId={matterId} full />
 }
 
-function Documents({ matterId }: { matterId: string }) {
+function Documents({ matterId, go }: { matterId: string; go?: (view: string) => void }) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
   const detail = useQuery({ queryKey: ['matter', matterId], queryFn: () => mattersApi.get(matterId) })
@@ -545,28 +603,51 @@ function Documents({ matterId }: { matterId: string }) {
               }}
             />
           </label>
-          <span className="text-[12.5px] text-stone-400 dark:text-stone-500">
-            up to {MAX_BATCH_FILES} files and {MAX_BATCH_FOLDERS} folders per batch · {UPLOAD_FORMATS_HINT}
-          </span>
-          {unfiled.length > 0 && (
-            <div className="flex items-center gap-2">
-              <select
-                value={attachId} onChange={(e) => setAttachId(e.target.value)}
-                className="rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-2.5 py-2 text-[13px] outline-none max-w-[240px]"
-              >
-                <option value="">File an existing Vault document…</option>
-                {unfiled.map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
-              </select>
-              <button
-                disabled={!attachId || attach.isPending}
-                onClick={() => attach.mutate()}
-                className="flex items-center gap-1.5 rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[13px] font-medium disabled:opacity-40 hover:border-stone-300"
-              >
-                <Paperclip size={13} /> File it
-              </button>
-            </div>
-          )}
+          <CloudFileBrowser
+            variant="dropdown"
+            destination={detail.data?.title ? `Matter: ${detail.data.title}` : 'this Matter'}
+            importLabel="Downloading and indexing file…"
+            onOpenConnectors={() => go?.('connectors')}
+            onImport={async (provider, file) => {
+              const result = await connectorsApi.importFile(provider, file, matterId)
+              await Promise.all([
+                qc.invalidateQueries({ queryKey: ['docs'] }),
+                qc.invalidateQueries({ queryKey: ['vault-docs'] }),
+                qc.invalidateQueries({ queryKey: ['dashboard'] }),
+                qc.invalidateQueries({ queryKey: ['stats'] }),
+                qc.invalidateQueries({ queryKey: ['graph'] }),
+                qc.invalidateQueries({ queryKey: ['matters'] }),
+                qc.invalidateQueries({ queryKey: ['matter', matterId] }),
+                qc.invalidateQueries({ queryKey: ['matter-memory', matterId] }),
+                qc.invalidateQueries({ queryKey: ['matter-timeline', matterId] }),
+              ])
+              return demoMode
+                ? `Demo import simulated for “${file.name}”; no external file was accessed or saved.`
+                : `Imported “${file.name}” into ${detail.data?.title ?? 'this Matter'} (${result.chunks} chunks indexed).`
+            }}
+          />
         </div>
+        <p className="mt-2 text-[12.5px] text-stone-400 dark:text-stone-500">
+          Up to {MAX_BATCH_FILES} files and {MAX_BATCH_FOLDERS} folders per batch · {UPLOAD_FORMATS_HINT}
+        </p>
+        {unfiled.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <select
+              value={attachId} onChange={(e) => setAttachId(e.target.value)}
+              className="rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-2.5 py-2 text-[13px] outline-none max-w-[240px]"
+            >
+              <option value="">File an existing Vault document…</option>
+              {unfiled.map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
+            </select>
+            <button
+              disabled={!attachId || attach.isPending}
+              onClick={() => attach.mutate()}
+              className="flex items-center gap-1.5 rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[13px] font-medium disabled:opacity-40 hover:border-stone-300"
+            >
+              <Paperclip size={13} /> File it
+            </button>
+          </div>
+        )}
         <input
           value={pasteTitle} onChange={(e) => setPasteTitle(e.target.value)}
           placeholder="Title for pasted text (optional)"

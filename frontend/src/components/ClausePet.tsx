@@ -188,7 +188,7 @@ const PAGES: Record<string, PageInfo> = {
   research: {
     name: 'Research',
     mood: 'thinking',
-    greet: 'Research mode: I frame the claims, hunt evidence for and against, then adjudicate.',
+    greet: "Need help? I'm here!",
     tips: [
       'Each hypothesis is tested separately — the verdict tells you which ones survived.',
       'Web evidence is blended in with authority tiers: courts and gazettes outrank blogs.',
@@ -196,7 +196,7 @@ const PAGES: Record<string, PageInfo> = {
     actions: [{ label: 'Back to Knowledge', kind: 'go', view: 'assistant' }],
   },
   agents: {
-    name: 'Agents',
+    name: 'Clause',
     mood: 'happy',
     greet: 'Fixed, auditable workflows: contract review, due diligence, IRAC memo drafting.',
     tips: [
@@ -582,6 +582,7 @@ export default function ClausePet({ view, go, askQuestion, startNewChat }: Claus
   if (!on) return null
 
   const bubbleShown = menuOpen || bubbleText !== null
+  const showBubble = bubbleShown && !(view === 'research' && window.innerWidth < 640 && !menuOpen)
 
   /* The bubble is absolutely positioned against the pet — never in
      flow, so it can no longer push him off screen when it opens. It
@@ -591,7 +592,10 @@ export default function ClausePet({ view, go, askQuestion, startNewChat }: Claus
   const px = pos ? pos.x : window.innerWidth - 20 - size
   const py = pos ? pos.y : window.innerHeight - 20 - size * 1.3
   const bubbleBelow = py < 380
-  const bubbleLeft = px < 240
+  const researchBubbleWidth = Math.max(0, Math.min(190, window.innerWidth - 24))
+  const bubbleLeft = view === 'research'
+    ? px + size + researchBubbleWidth + 8 <= window.innerWidth - EDGE
+    : px < 240
 
   const runAction = (a: PetAction) => {
     setMenuOpen(false)
@@ -613,16 +617,16 @@ export default function ClausePet({ view, go, askQuestion, startNewChat }: Claus
       }
     >
       <AnimatePresence>
-        {bubbleShown && (
+        {showBubble && (
           <motion.div
             initial={{ opacity: 0, y: 6, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 4, scale: 0.97 }}
             transition={{ duration: 0.18 }}
-            className={`absolute z-10 w-[268px] rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] shadow-lex-md px-3.5 py-2.5 ${bubbleBelow ? 'top-[calc(100%+8px)]' : 'bottom-[calc(100%+8px)]'} ${bubbleLeft ? 'left-0' : 'right-0'}`}
+            className={`absolute z-10 ${view === 'research' ? 'w-[190px] max-w-[calc(100vw-24px)] px-3 py-2' : 'w-[268px] px-3.5 py-2.5'} rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] shadow-lex-md ${bubbleBelow ? 'top-[calc(100%+8px)]' : 'bottom-[calc(100%+8px)]'} ${bubbleLeft ? 'left-0' : 'right-0'}`}
           >
             <p className="text-[10px] font-semibold uppercase tracking-wider text-stone-400 dark:text-stone-500">
-              Clause · {page.name}
+              {page.name === 'Clause' ? 'Clause' : `Clause · ${page.name}`}
             </p>
             <p className="text-[12.5px] leading-snug text-stone-600 dark:text-stone-300 mt-0.5">
               {menuOpen ? 'At your service — here’s what I can do on this page:' : bubbleText}

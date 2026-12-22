@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+﻿import { useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { BookOpen, Gavel, Moon, PenLine, Scale, Sparkles, Sun, Trash2, X } from 'lucide-react'
 import type { Citation } from '../api/types'
@@ -271,8 +271,8 @@ export function DateChips({ value, onChange }: { value: DateRange; onChange: (r:
   const opts: { id: DateRange; label: string }[] = [
     { id: 'all', label: 'All time' },
     { id: 'today', label: 'Today' },
-    { id: 'week', label: 'This week' },
-    { id: 'month', label: 'This month' },
+    { id: 'week', label: 'This Week' },
+    { id: 'month', label: 'This Month' },
   ]
   return (
     <div className="flex flex-wrap gap-1.5">
@@ -454,3 +454,4 @@ export function Spinner({ label }: { label?: string }) {
     </div>
   )
 }
+

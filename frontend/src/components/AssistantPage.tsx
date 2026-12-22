@@ -53,7 +53,10 @@ const FOLLOW_UPS = [
 
 let turnId = 0
 
-export default function AssistantPage({ matterId: fixedMatterId, go }: { matterId?: string; go?: (view: string) => void } = {}) {
+export default function AssistantPage({ matterId: fixedMatterId, go }: {
+  matterId?: string
+  go?: (view: string) => void
+} = {}) {
   const storeMatterId = useMatter((s) => s.currentMatterId)
   const setStoreMatter = useMatter((s) => s.setCurrentMatter)
   const scopeMatterId = fixedMatterId ?? storeMatterId
@@ -274,11 +277,11 @@ export default function AssistantPage({ matterId: fixedMatterId, go }: { matterI
       {empty ? (
         <div className="pt-16">
           <motion.div initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}>
-            <h1 className="font-display text-[2.7rem] leading-[1.12] tracking-tight text-center mt-3">
-              What would you like<br />to <em className="italic">research</em> today?
+            <h1 className="font-display text-[2.4rem] sm:text-[2.7rem] leading-[1.12] tracking-tight text-center mt-3">
+              Legal knowledge.<br /><em className="italic text-emerald-800 dark:text-emerald-300">Document intelligence.</em>
             </h1>
             <p className="text-center text-stone-500 dark:text-stone-400 mt-4 text-[15px] max-w-md mx-auto">
-              Grounded answers from your Vault, streamed as they're drafted — every claim cited to its source.
+              Search your Vault for clear, evidence-backed answers, with every claim cited to its source.
             </p>
           </motion.div>
           <Composer
@@ -795,13 +798,23 @@ function Composer(props: {
   busy: boolean; onSubmit: () => void; onStop: () => void
 }) {
   const { input, setInput, sources, setSources, web, setWeb, priv, setPriv, privAvailable, briefVault, setBriefVault, briefAvailable, briefName, refineCtl, asOf, setAsOf, jurisdiction, setJurisdiction, busy, onSubmit, onStop } = props
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const [srcOpen, setSrcOpen] = useState(false)
   const [lawOpen, setLawOpen] = useState(false)
   const lawActive = !!(asOf || jurisdiction.trim())
+  useEffect(() => {
+    const textarea = textareaRef.current
+    if (!textarea) return
+    const maxHeight = 320
+    textarea.style.height = 'auto'
+    textarea.style.height = `${Math.min(textarea.scrollHeight, maxHeight)}px`
+    textarea.style.overflowY = textarea.scrollHeight > maxHeight ? 'auto' : 'hidden'
+  }, [input])
   return (
     <div className="running-border mt-8 rounded-lex-lg border border-stone-300 dark:border-white/10 bg-white dark:bg-[#0a1a12]">
       <textarea
         id="ask-composer-input"
+        ref={textareaRef}
         value={input}
         onChange={(e) => setInput(e.target.value)}
         onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); onSubmit() } }}

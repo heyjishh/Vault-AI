@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, Check, ChevronDown, ChevronRight, Cloud, Download, ExternalLink, FileText, Loader2, RefreshCw, Search } from 'lucide-react'
 import { connectorsApi, type RemoteFile } from '../api/client'
@@ -15,12 +15,14 @@ export default function CloudFileBrowser({
   disabledReason,
   onImport,
   onOpenConnectors,
+  variant = 'panel',
 }: {
   destination: string
   importLabel: string
   disabledReason?: string
   onImport: (provider: string, file: RemoteFile) => Promise<string>
   onOpenConnectors: () => void
+  variant?: 'panel' | 'dropdown'
 }) {
   const queryClient = useQueryClient()
   const toast = useSession((s) => s.toast)
@@ -31,6 +33,8 @@ export default function CloudFileBrowser({
   const [bulkImporting, setBulkImporting] = useState(false)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [importError, setImportError] = useState<string | null>(null)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
   const providers = useQuery({ queryKey: ['connectors'], queryFn: connectorsApi.list })
   const activeProvider = providers.data?.find((provider) => provider.id === expanded && provider.connected)
   const files = useQuery({
@@ -45,6 +49,15 @@ export default function CloudFileBrowser({
   )
   const allSelected = filesData.length > 0 && filesData.every((file) => selectedIds.includes(file.id))
 
+  useEffect(() => {
+    if (!menuOpen) return
+    const onPointerDown = (event: MouseEvent) => {
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) setMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    return () => document.removeEventListener('mousedown', onPointerDown)
+  }, [menuOpen])
+
   async function importFile(provider: string, file: RemoteFile, quiet = false): Promise<boolean> {
     if (importing || (bulkImporting && !quiet)) return false
     if (disabledReason) {
@@ -57,6 +70,7 @@ export default function CloudFileBrowser({
       const message = await onImport(provider, file)
       setImportError(null)
       setSelectedIds((ids) => ids.filter((id) => id !== file.id))
+      if (variant === 'dropdown') setMenuOpen(false)
       if (!quiet) toast('success', message)
       return true
     } catch (error) {
@@ -103,22 +117,42 @@ export default function CloudFileBrowser({
         setImportError(message)
         toast('error', message)
       }
+      if (variant === 'dropdown' && imported > 0 && failures.length === 0) setMenuOpen(false)
     } finally {
       setBulkImporting(false)
     }
   }
 
   return (
-    <section className="rounded-lex-lg border border-emerald-200/80 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/10 p-4 sm:p-5">
+    <div ref={rootRef} className={variant === 'dropdown' ? 'relative inline-block' : 'w-full'}>
+      {variant === 'dropdown' && (
+        <button
+          type="button"
+          onClick={() => setMenuOpen((open) => !open)}
+          aria-expanded={menuOpen}
+          className="inline-flex items-center gap-2 rounded-lex border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-[#0a1a12] px-3.5 py-2 text-[13px] font-medium text-emerald-900 dark:text-emerald-200 hover:border-emerald-500 transition-colors"
+        >
+          <Cloud size={15} className="text-emerald-700 dark:text-emerald-300" />
+          Import from Cloud
+          <ChevronDown size={14} className={`transition-transform ${menuOpen ? 'rotate-180' : ''}`} />
+        </button>
+      )}
+      {(variant === 'panel' || menuOpen) && (
+      <section className={variant === 'dropdown'
+        ? 'absolute left-0 top-full z-50 mt-2 max-h-[75vh] w-[min(90vw,640px)] overflow-y-auto rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] p-3 shadow-lex-md'
+        : 'rounded-lex-lg border border-emerald-200/80 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/10 p-4 sm:p-5'}>
       <div className="flex flex-wrap items-center gap-2">
-        <Cloud size={17} className="text-emerald-800 dark:text-emerald-300" />
+        {variant === 'panel' && <Cloud size={17} className="text-emerald-800 dark:text-emerald-300" />}
         <div>
-          <h3 className="font-display text-[16px]">Import from Cloud</h3>
+          <h3 className="font-display text-[16px]">{variant === 'dropdown' ? 'Choose a cloud provider' : 'Import from Cloud'}</h3>
           <p className="text-[12px] text-stone-500 dark:text-stone-400">Browse connected services and import into {destination}.</p>
         </div>
         <button
           type="button"
-          onClick={onOpenConnectors}
+          onClick={() => {
+            if (variant === 'dropdown') setMenuOpen(false)
+            onOpenConnectors()
+          }}
           className="ml-auto inline-flex items-center gap-1.5 rounded-lex border border-emerald-200 dark:border-emerald-900/60 bg-white/80 dark:bg-[#0a1a12] px-3 py-1.5 text-[12px] font-medium text-emerald-900 dark:text-emerald-200 hover:border-emerald-400"
         >
           Manage connections <ExternalLink size={12} />
@@ -136,14 +170,14 @@ export default function CloudFileBrowser({
           <button onClick={() => void providers.refetch()} className="ml-auto underline">Retry</button>
         </div>
       ) : (
-        <div className="mt-4 grid gap-2 md:grid-cols-3">
+        <div className={variant === 'dropdown' ? 'mt-3 grid gap-1.5' : 'mt-4 grid gap-2 md:grid-cols-3'}>
           {PROVIDER_ORDER.map((id) => {
             const provider = providers.data?.find((item) => item.id === id)
             if (!provider) return null
             const isExpanded = expanded === id
             return (
-              <div key={id} className={`min-w-0 ${isExpanded ? 'md:col-span-3' : ''}`}>
-                <div className={`rounded-lex-lg border bg-white dark:bg-[#0a1a12] p-3 ${
+              <div key={id} className={`min-w-0 ${variant === 'panel' && isExpanded ? 'md:col-span-3' : ''}`}>
+                <div className={`rounded-lex-lg border bg-white dark:bg-[#0a1a12] ${variant === 'dropdown' ? 'px-2.5 py-2' : 'p-3'} ${
                   isExpanded ? 'border-emerald-500/60 shadow-sm' : 'border-stone-200 dark:border-white/10'
                 }`}>
                 <div className="flex items-center gap-2">
@@ -184,7 +218,10 @@ export default function CloudFileBrowser({
                   {!provider.connected && (
                     <button
                       type="button"
-                      onClick={onOpenConnectors}
+                      onClick={() => {
+                        if (variant === 'dropdown') setMenuOpen(false)
+                        onOpenConnectors()
+                      }}
                       className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-ink dark:text-stone-300 dark:hover:text-white"
                     >
                       Connect <ExternalLink size={11} />
@@ -326,6 +363,8 @@ export default function CloudFileBrowser({
           })}
         </div>
       )}
-    </section>
+      </section>
+      )}
+    </div>
   )
 }
