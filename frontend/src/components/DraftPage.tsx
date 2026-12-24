@@ -189,6 +189,7 @@ export default function DraftPage({ matterId: fixedMatterId, go }: { matterId?: 
     queryFn: () => mattersApi.get(matterId!),
     enabled: !!matterId,
   })
+  const matterFolders = matterDetail.data?.folders ?? []
   const { data: vaultStatus } = useQuery({ queryKey: ['private-vault-status'], queryFn: privateVaultApi.status })
   const privAvailable = vaultStatus?.unlocked === true
   const [fileSearch, setFileSearch] = useState('')
@@ -214,6 +215,7 @@ export default function DraftPage({ matterId: fixedMatterId, go }: { matterId?: 
     enabled: !!matterId,
   })
   const [result, setResult] = useState<DraftResponse | null>(null)
+  const resultCitations = result?.citations ?? []
   const [modalCitation, setModalCitation] = useState<Citation | null>(null)
   // History restore: reopen the exact draft.
   const restore = useSession((s) => s.restore)
@@ -481,9 +483,9 @@ export default function DraftPage({ matterId: fixedMatterId, go }: { matterId?: 
             {matterDetail.data && (
               <div className="px-2.5 py-2.5">
                 <p className="flex items-center gap-2 text-[12px] font-medium text-stone-600 dark:text-stone-300">
-                  <FolderOpen size={14} /> Folders ({matterDetail.data.folders.length})
+                  <FolderOpen size={14} /> Folders ({matterFolders.length})
                 </p>
-                {matterDetail.data.folders
+                {matterFolders
                   .filter((folder) => folder.name.toLowerCase().includes(fileSearch.trim().toLowerCase()))
                   .map((folder) => (
                     <div key={folder.id} className="mt-1 flex items-center gap-2 rounded-lex px-2 py-2 text-[13px] text-stone-600 dark:text-stone-300">
@@ -700,17 +702,17 @@ export default function DraftPage({ matterId: fixedMatterId, go }: { matterId?: 
             <div className="prose-lex mt-3 text-[14.5px] leading-relaxed">
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
-                components={citeMarkdownComponents(result.citations, setModalCitation)}
+                components={citeMarkdownComponents(resultCitations, setModalCitation)}
               >
-                {linkifyCitations(result.draft, result.citations)}
+                {linkifyCitations(result.draft, resultCitations)}
               </ReactMarkdown>
             </div>
             </div>
-            {result.citations.length > 0 && (
+            {resultCitations.length > 0 && (
               <div className="mt-4">
                 <p className="text-[13px] text-stone-500 dark:text-stone-400 font-medium mb-2">Sources used</p>
                 <div className="grid md:grid-cols-2 gap-2.5">
-                  {result.citations.map((c, i) => <CitationCard key={c.chunk_id + i} citation={c} go={go} />)}
+                  {resultCitations.map((c, i) => <CitationCard key={c.chunk_id + i} citation={c} go={go} />)}
                 </div>
               </div>
             )}
