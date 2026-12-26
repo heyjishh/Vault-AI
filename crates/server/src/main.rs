@@ -671,6 +671,7 @@ async fn main() -> anyhow::Result<()> {
         default_llm_model: config.llm.model.clone(),
         boot_embedding_model: boot_embedding_model.clone(),
         phasec_apply_enabled: env::var("LEGAL_RAG_PHASEC_APPLY").map(|v| v == "1").unwrap_or(false),
+        translate: legal_rag_server::translate::TranslateStore::new(),
     };
     if state.phasec_apply_enabled {
         info!("phasec apply endpoint enabled (LEGAL_RAG_PHASEC_APPLY=1)");

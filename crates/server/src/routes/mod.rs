@@ -28,6 +28,7 @@ pub mod uploads;
 pub mod settings;
 pub mod vault;
 pub mod phasec;
+pub mod translate;
 
 /// Shared citator context normalization for the Ask-family routes
 /// (Ask, research, draft, autonomous): state through the shared
@@ -61,6 +62,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/vault/documents", post(vault::upload_document))
         .route("/api/v1/private-vault/documents", post(private_vault::upload_document))
         .layer(DefaultBodyLimit::max(145 * 1024 * 1024));
+    // Translate upload: whole PDF as multipart, handler caps at 500 MB.
+    let translate_upload = Router::new()
+        .route("/api/v1/translate/jobs", post(translate::create_job))
+        .layer(DefaultBodyLimit::max(510 * 1024 * 1024));
     let chunked_uploads = Router::new()
         .route("/api/v1/vault/uploads", post(uploads::vault_init))
         .route("/api/v1/vault/uploads/{id}/parts/{index}", post(uploads::vault_part))
@@ -151,6 +156,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/knowledge/interact", post(create::interact))
         .route("/api/v1/knowledge/interact/stream", post(create::interact_stream))
         .route("/api/v1/knowledge/draft", post(create::draft))
+        .route("/api/v1/translate/status", get(translate::status))
+        .route("/api/v1/translate/jobs", get(translate::list_jobs))
+        .route("/api/v1/translate/jobs/{id}", get(translate::get_job))
+        .route("/api/v1/translate/jobs/{id}/download", get(translate::download))
+        .route("/api/v1/translate/jobs/{id}/view", get(translate::view))
         // Matters: workspaces with living memory.
         .route("/api/v1/matters", get(matters::list_matters).post(matters::create_matter))
         .route(
@@ -264,6 +274,7 @@ pub fn router(state: AppState) -> Router {
         .merge(big_uploads)
         .merge(chunked_uploads)
         .merge(phasec_apply)
+        .merge(translate_upload)
         .with_state(state)
         .fallback(crate::frontend::fallback)
 }
