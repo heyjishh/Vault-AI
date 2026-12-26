@@ -506,6 +506,20 @@ def cmd_rebuild_shaped(args):
     orig = pymupdf.open(args.original)
     with open(args.blocks, encoding="utf-8") as f:
         blocks = json.load(f)
+    deduped, seen_prev = [], None
+    for b in blocks:
+        plain = re.sub(r"<[^>]+>", "", b.get("html", "")).strip()
+        # Drop a duplicated final sentence inside one block.
+        parts = re.split(r"(?<=[.!?।])\s+", plain)
+        if len(parts) >= 2 and parts[-1] and parts[-1] == parts[-2]:
+            b = dict(b); b["html"] = " ".join(parts[:-1])
+            plain = b["html"].strip()
+        key = (plain, round(b.get("y", 0)))
+        if plain and key == seen_prev:
+            continue
+        seen_prev = key
+        deduped.append(b)
+    blocks = deduped
     page = orig[0]
     rect = page.rect
     # Redact original text + link underlines, keep everything else.
@@ -760,6 +774,87 @@ def cmd_merge(args):
     emit({"pages": len(out), "bytes": os.path.getsize(args.output)})
 
 
+def cmd_image_to_pdf(args):
+    """Wrap an image (png/jpg/webp/bmp/tiff/gif) as a 1-page PDF sized
+    to the image, so the scanned/OCR pipeline handles it unchanged."""
+    doc = pymupdf.open()
+    img = pymupdf.open(args.input)
+    page_src = img[0]
+    rect = page_src.rect
+    page = doc.new_page(width=rect.width, height=rect.height)
+    page.show_pdf_page(rect, img, 0)
+    doc.save(args.output, garbage=3, deflate=True)
+    emit({"ok": True, "pages": 1, "width": rect.width, "height": rect.height})
+
+
+# --- DOCX (stdlib zip + XML; no new dependency) ---------------------------
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+def _docx_paragraphs(zf):
+    """[(part_name, root, [paragraph elements])] for document/headers/footers."""
+    import xml.etree.ElementTree as ET
+    out = []
+    for name in zf.namelist():
+        if re.match(r"word/(document|header\d*|footer\d*)\.xml$", name):
+            root = ET.fromstring(zf.read(name))
+            out.append((name, root, root.iter(_W_NS + "p")))
+    return out
+
+def _para_text(p):
+    return "".join(t.text or "" for t in p.iter(_W_NS + "t"))
+
+def cmd_docx_extract(args):
+    """Emit JSON list of paragraph strings (document + headers/footers,
+    tables included via w:p) in stable order for LLM translation."""
+    import zipfile
+    with zipfile.ZipFile(args.input) as zf:
+        if "word/document.xml" not in zf.namelist():
+            raise SystemExit("not a .docx (word/document.xml missing)")
+        texts = []
+        for _name, _root, paras in _docx_paragraphs(zf):
+            for p in paras:
+                texts.append(_para_text(p))
+    with open(args.output, "w", encoding="utf-8") as f:
+        json.dump(texts, f, ensure_ascii=False)
+    emit({"ok": True, "paragraphs": len(texts),
+          "nonempty": sum(1 for t in texts if t.strip())})
+
+def cmd_docx_rebuild(args):
+    """Replace paragraph texts with translations (same order/count as
+    docx-extract). First run keeps its formatting; other runs cleared.
+    All other package parts copied byte-for-byte."""
+    import io
+    import zipfile
+    import xml.etree.ElementTree as ET
+    ET.register_namespace("w", _W_NS.strip("{}"))
+    with open(args.texts, encoding="utf-8") as f:
+        texts = json.load(f)
+    zin = zipfile.ZipFile(args.input)
+    changed = {}
+    idx = 0
+    for name, root, paras in _docx_paragraphs(zin):
+        for p in paras:
+            if idx >= len(texts):
+                break
+            new = texts[idx]; idx += 1
+            runs = [t for t in p.iter(_W_NS + "t")]
+            if not runs:
+                continue
+            runs[0].text = new
+            runs[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            for t in runs[1:]:
+                t.text = ""
+        changed[name] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = changed.get(item.filename)
+            zout.writestr(item, data if data is not None else zin.read(item.filename))
+    with open(args.output, "wb") as f:
+        f.write(buf.getvalue())
+    emit({"ok": True, "paragraphs": idx, "bytes": len(buf.getvalue())})
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -779,6 +874,9 @@ def main():
     p = sub.add_parser("ocr"); p.add_argument("input"); p.add_argument("output"); p.add_argument("--page", type=int, default=1); p.set_defaults(fn=cmd_ocr)
     p = sub.add_parser("mock-blocks"); p.add_argument("input"); p.add_argument("output"); p.set_defaults(fn=cmd_mock_blocks)
     p = sub.add_parser("clean-template"); p.add_argument("input"); p.add_argument("output"); p.set_defaults(fn=cmd_clean_template)
+    p = sub.add_parser("image-to-pdf"); p.add_argument("input"); p.add_argument("output"); p.set_defaults(fn=cmd_image_to_pdf)
+    p = sub.add_parser("docx-extract"); p.add_argument("input"); p.add_argument("output"); p.set_defaults(fn=cmd_docx_extract)
+    p = sub.add_parser("docx-rebuild"); p.add_argument("input"); p.add_argument("texts"); p.add_argument("output"); p.set_defaults(fn=cmd_docx_rebuild)
     p = sub.add_parser("merge"); p.add_argument("output"); p.add_argument("inputs", nargs="+")
     p.set_defaults(fn=cmd_merge)
     args = ap.parse_args()

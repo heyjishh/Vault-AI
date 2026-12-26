@@ -48,6 +48,52 @@ pub struct TranslateJob {
     pub current_chunk: String,
     pub error: Option<String>,
     pub created_at: String,
+    /// pdf | image | docx | txt
+    #[serde(default = "default_format")]
+    pub input_format: String,
+    /// pdf | docx | txt (image/pdf -> pdf, docx -> docx, txt -> txt)
+    #[serde(default = "default_format")]
+    pub output_format: String,
+    /// upload | vault | private_vault
+    #[serde(default = "default_source_kind")]
+    pub source_kind: String,
+}
+
+fn default_format() -> String { "pdf".into() }
+fn default_source_kind() -> String { "upload".into() }
+
+/// Detect input format by magic bytes first, extension second.
+/// Returns (input_format, stored extension). Clear error otherwise.
+pub fn detect_format(bytes: &[u8], filename: &str) -> Result<(&'static str, &'static str), String> {
+    let ext = filename.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    if bytes.starts_with(b"%PDF-") { return Ok(("pdf", "pdf")); }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) { return Ok(("image", "png")); }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) { return Ok(("image", "jpg")); }
+    if bytes.starts_with(b"GIF8") { return Ok(("image", "gif")); }
+    if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok(("image", "webp"));
+    }
+    if bytes.starts_with(b"BM") { return Ok(("image", "bmp")); }
+    if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00]) || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A]) {
+        return Ok(("image", "tiff"));
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        // DOCX is a zip containing word/document.xml; scan local headers.
+        if bytes.windows(17).any(|w| w == b"word/document.xml") {
+            return Ok(("docx", "docx"));
+        }
+        return Err("zip file is not a Word .docx document".into());
+    }
+    if ext == "txt" || ext == "text" || std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0) {
+        if std::str::from_utf8(bytes).is_ok() { return Ok(("txt", "txt")); }
+    }
+    Err(format!(
+        "unsupported file type '{ext}': translate accepts PDF, images (png/jpg/webp/bmp/tiff/gif), Word .docx and .txt"
+    ))
+}
+
+pub fn output_format_for(input: &str) -> &'static str {
+    match input { "docx" => "docx", "txt" => "txt", _ => "pdf" }
 }
 
 pub struct TranslateStore {
@@ -485,6 +531,114 @@ async fn llm_typed_chunk(
     Ok(())
 }
 
+/// Shared unchanged-guard for plain-text routes: never return the
+/// original as a successful translation (PR #8 guard, extended).
+fn verify_translated(orig: &[String], out: &[String], source: &str, target: &str) -> Result<(), String> {
+    let mut checked = 0usize;
+    let mut unchanged = 0usize;
+    for (o, t) in orig.iter().zip(out) {
+        if o.chars().any(|c| c.is_alphabetic()) {
+            checked += 1;
+            if t.trim() == o.trim() { unchanged += 1; }
+        }
+    }
+    if checked > 0 && unchanged == checked
+        && !source.eq_ignore_ascii_case(target)
+        && target.to_ascii_lowercase() != "en"
+    {
+        return Err(format!(
+            "translation verification failed: all {checked} text blocks returned unchanged (original would pass through)"
+        ));
+    }
+    Ok(())
+}
+
+async fn translate_texts_batched(
+    llm: &dyn legal_rag_rag::LlmClient,
+    texts: &[String], source: &str, target: &str,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(texts.len());
+    let mut batch: Vec<String> = Vec::new();
+    let mut chars = 0usize;
+    for t in texts {
+        if !batch.is_empty() && chars + t.len() > 6000 {
+            out.extend(llm_translate_batch(llm, &batch, source, target).await?);
+            batch.clear(); chars = 0;
+        }
+        chars += t.len();
+        batch.push(t.clone());
+    }
+    if !batch.is_empty() {
+        out.extend(llm_translate_batch(llm, &batch, source, target).await?);
+    }
+    Ok(out)
+}
+
+async fn process_txt(
+    store: &TranslateStore, llm: &dyn legal_rag_rag::LlmClient,
+    id: &str, job_dir: &PathBuf, source: &str, target: &str,
+) -> Result<(), String> {
+    store.update(id, |j| { j.status = "translating".into(); j.message = "Translating text".into(); });
+    let raw = fs::read_to_string(job_dir.join("original.txt")).await
+        .map_err(|e| format!("read txt: {e}"))?;
+    if raw.trim().is_empty() { return Err("text file is empty".into()); }
+    let paras: Vec<String> = raw.split("\n\n").map(|s| s.to_string()).collect();
+    let nonempty: Vec<String> = paras.iter().filter(|p| !p.trim().is_empty()).cloned().collect();
+    let translated = translate_texts_batched(llm, &nonempty, source, target).await?;
+    verify_translated(&nonempty, &translated, source, target)?;
+    let mut it = translated.into_iter();
+    let out: Vec<String> = paras.iter()
+        .map(|p| if p.trim().is_empty() { String::new() } else { it.next().unwrap_or_default() })
+        .collect();
+    fs::write(job_dir.join("final.txt"), out.join("\n\n")).await.map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(job_dir.join("original.txt")).await;
+    store.update(id, |j| {
+        j.status = "done".into(); j.current_chunk = String::new();
+        j.message = "Done. Text translated (.txt).".into();
+    });
+    Ok(())
+}
+
+async fn process_docx(
+    store: &TranslateStore, llm: &dyn legal_rag_rag::LlmClient,
+    id: &str, job_dir: &PathBuf, source: &str, target: &str,
+) -> Result<(), String> {
+    let root = &store.tools_root;
+    let py = python_bin(root);
+    let worker = root.join("worker/pdf_worker.py").to_string_lossy().to_string();
+    store.update(id, |j| { j.status = "translating".into(); j.message = "Translating Word document".into(); });
+    let texts_path = job_dir.join("docx-texts.json");
+    run_cmd(&py, &[worker.clone(), "docx-extract".into(),
+                   job_dir.join("original.docx").to_string_lossy().to_string(),
+                   texts_path.to_string_lossy().to_string()], root).await?;
+    let raw = fs::read_to_string(&texts_path).await.map_err(|e| e.to_string())?;
+    let texts: Vec<String> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let nonempty: Vec<String> = texts.iter().filter(|t| !t.trim().is_empty()).cloned().collect();
+    if nonempty.is_empty() { return Err("Word document has no text to translate".into()); }
+    let translated = translate_texts_batched(llm, &nonempty, source, target).await?;
+    verify_translated(&nonempty, &translated, source, target)?;
+    let mut it = translated.into_iter();
+    let out: Vec<String> = texts.iter()
+        .map(|t| if t.trim().is_empty() { t.clone() } else { it.next().unwrap_or_default() })
+        .collect();
+    let out_path = job_dir.join("docx-translated.json");
+    fs::write(&out_path, serde_json::to_string(&out).map_err(|e| e.to_string())?)
+        .await.map_err(|e| e.to_string())?;
+    run_cmd(&py, &[worker, "docx-rebuild".into(),
+                   job_dir.join("original.docx").to_string_lossy().to_string(),
+                   out_path.to_string_lossy().to_string(),
+                   job_dir.join("final.docx").to_string_lossy().to_string()], root).await?;
+    let _ = fs::remove_file(job_dir.join("original.docx")).await;
+    let _ = fs::remove_file(&texts_path).await;
+    let _ = fs::remove_file(&out_path).await;
+    store.update(id, |j| {
+        j.status = "done".into(); j.current_chunk = String::new();
+        j.message = "Done. Word document translated (.docx, formatting preserved).".into();
+    });
+    Ok(())
+}
+
+
 pub async fn process_job(
     store: Arc<TranslateStore>,
     llm: Arc<dyn legal_rag_rag::LlmClient>,
@@ -506,11 +660,39 @@ async fn process_inner(
     id: &str,
     job_dir: &PathBuf,
 ) -> Result<(), String> {
-    let (source, target) = {
+    let (source, target, input_format) = {
         let map = store.jobs.lock().unwrap();
         let j = map.get(id).ok_or("job vanished")?;
-        (j.source.clone(), j.target.clone())
+        (j.source.clone(), j.target.clone(), j.input_format.clone())
     };
+    match input_format.as_str() {
+        "txt" => return process_txt(store, llm, id, job_dir, &source, &target).await,
+        "docx" => return process_docx(store, llm, id, job_dir, &source, &target).await,
+        "image" => {
+            // Wrap image as 1-page PDF; scanned/OCR pipeline does the rest.
+            let root = &store.tools_root;
+            let py = python_bin(root);
+            let worker = root.join("worker/pdf_worker.py").to_string_lossy().to_string();
+            let mut img = None;
+            let mut rd = fs::read_dir(job_dir).await.map_err(|e| e.to_string())?;
+            while let Some(e) = rd.next_entry().await.map_err(|e| e.to_string())? {
+                if e.file_name().to_string_lossy().starts_with("original.") {
+                    img = Some(e.path());
+                }
+            }
+            let img = img.ok_or("image file missing")?;
+            store.update(id, |j| {
+                j.status = "translating".into();
+                j.message = "Image received, OCR + translate".into();
+            });
+            run_cmd(&py, &[worker, "image-to-pdf".into(),
+                           img.to_string_lossy().to_string(),
+                           job_dir.join("original.pdf").to_string_lossy().to_string()],
+                    root).await?;
+            let _ = fs::remove_file(&img).await;
+        }
+        _ => {}
+    }
     let root = &store.tools_root;
     let py = python_bin(root);
     let worker = root.join("worker/pdf_worker.py").to_string_lossy().to_string();

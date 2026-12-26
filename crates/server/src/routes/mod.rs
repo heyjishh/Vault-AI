@@ -157,6 +157,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/knowledge/interact/stream", post(create::interact_stream))
         .route("/api/v1/knowledge/draft", post(create::draft))
         .route("/api/v1/translate/status", get(translate::status))
+        .route("/api/v1/translate/sources", get(translate::sources))
+        .route("/api/v1/translate/jobs/from-vault", post(translate::create_job_from_vault))
         .route("/api/v1/translate/jobs", get(translate::list_jobs))
         .route("/api/v1/translate/jobs/{id}", get(translate::get_job))
         .route("/api/v1/translate/jobs/{id}/download", get(translate::download))
