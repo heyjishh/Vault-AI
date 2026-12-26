@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   MessageSquare, FlaskConical, Bot, FolderOpen, Network, LogOut, LayoutDashboard,
-  PenSquare, CreditCard, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu, Grid2X2,
+  PenSquare, CreditCard, Languages, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu, Grid2X2,
 } from 'lucide-react'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
@@ -20,6 +20,7 @@ import PlansPage from './PlansPage'
 import DashboardPage from './DashboardPage'
 import InteractPage from './InteractPage'
 import DraftPage from './DraftPage'
+import TranslatePage from './TranslatePage'
 import MattersPage from './MattersPage'
 import PrivateVaultPage from './PrivateVaultPage'
 import CustomTabPage from './CustomTabPage'
@@ -33,7 +34,7 @@ import Toaster from './Toaster'
 import ClausePet, { ClausePetToggle } from './ClausePet'
 import AppsPage from './AppsPage'
 
-export type View = 'dashboard' | 'apps' | 'matters' | 'matter' | 'assistant' | 'interact' | 'draft' | 'research' | 'agents' | 'agentchat' | 'vault' | 'search' | 'private' | 'graph' | 'plans' | 'tab' | 'prompts' | 'templates' | 'connectors'
+export type View = 'dashboard' | 'apps' | 'matters' | 'matter' | 'assistant' | 'interact' | 'draft' | 'translate' | 'research' | 'agents' | 'agentchat' | 'vault' | 'search' | 'private' | 'graph' | 'plans' | 'tab' | 'prompts' | 'templates' | 'connectors'
 
 const NAV: { id: View; label: string; icon: React.ElementType }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -43,6 +44,7 @@ const NAV: { id: View; label: string; icon: React.ElementType }[] = [
   { id: 'interact', label: 'Intelligence', icon: FileSearch },
   { id: 'research', label: 'Research', icon: FlaskConical },
   { id: 'draft', label: 'Draft', icon: PenLine },
+  { id: 'translate', label: 'Translate', icon: Languages },
   { id: 'apps', label: 'Apps', icon: Grid2X2 },
   { id: 'prompts', label: 'Prompts', icon: BookOpen },
   { id: 'templates', label: 'Templates', icon: LayoutTemplate },
@@ -334,6 +336,7 @@ export default function AppShell() {
                 <InteractPage matterId={effectiveMatterId ?? undefined} go={navigate} />
               )}
               {view === 'draft' && <DraftPage go={navigate} />}
+              {view === 'translate' && <TranslatePage />}
               {view === 'research' && <ResearchPage go={navigate} />}
               {view === 'agents' && <AgentsPage go={navigate} />}
               {/* Piece 89: the old standalone chat route aliases to the one-box Agents page (merged, not removed). */}

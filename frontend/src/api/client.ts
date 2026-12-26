@@ -1291,3 +1291,69 @@ export async function agentChatStream(
   }
   return attempt(false)
 }
+
+export interface TranslateJob {
+  id: string
+  filename: string
+  status: 'queued' | 'splitting' | 'translating' | 'rebuilding' | 'merging' | 'done' | 'failed'
+  message: string
+  source: string
+  target: string
+  total_pages: number
+  chunks_total: number
+  chunks_done: number
+  current_chunk: string
+  error: string | null
+  created_at: string
+}
+
+export interface TranslateRuntime {
+  ready: boolean
+  missing: string[]
+}
+
+export const translateApi = {
+  async status(): Promise<TranslateRuntime> {
+    const r = await api.get<TranslateRuntime>('/translate/status')
+    return r.data
+  },
+  async create(file: File, source: string, target: string, onProgress?: (pct: number) => void): Promise<{ id: string }> {
+    const form = new FormData()
+    form.append('file', file)
+    form.append('source', source)
+    form.append('target', target)
+    try {
+      const r = await api.post<{ id: string }>('/translate/jobs', form, {
+        onUploadProgress: (e) => {
+          if (onProgress && e.total) onProgress(Math.round((e.loaded / e.total) * 100))
+        },
+      })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async list(): Promise<TranslateJob[]> {
+    const r = await api.get<TranslateJob[]>('/translate/jobs')
+    return r.data
+  },
+  async get(id: string): Promise<TranslateJob> {
+    const r = await api.get<TranslateJob>(`/translate/jobs/${id}`)
+    return r.data
+  },
+  async download(id: string): Promise<void> {
+    const r = await api.get<Blob>(`/translate/jobs/${id}/download`, { responseType: 'blob' })
+    const disposition = (r.headers?.['content-disposition'] as string | undefined) ?? ''
+    const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? 'translated.pdf'
+    const url = URL.createObjectURL(r.data)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    a.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  },
+  async openView(id: string): Promise<void> {
+    const r = await api.get<Blob>(`/translate/jobs/${id}/view`, { responseType: 'blob' })
+    const url = URL.createObjectURL(r.data)
+    window.open(url, '_blank', 'noopener')
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  },
+}

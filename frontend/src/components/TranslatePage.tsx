@@ -1,0 +1,247 @@
+import { useRef, useState, type DragEvent } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ArrowRight, CheckCircle2, Download, FileText, Languages, Printer, Upload, XCircle } from 'lucide-react'
+import { translateApi, type TranslateJob } from '../api/client'
+import { Spinner } from './ui'
+
+const LANGUAGES = [
+  { code: 'en', label: 'English' },
+  { code: 'hi', label: 'Hindi — हिन्दी' },
+  { code: 'bn', label: 'Bengali — বাংলা' },
+  { code: 'mr', label: 'Marathi — मराठी' },
+  { code: 'te', label: 'Telugu — తెలుగు' },
+  { code: 'ta', label: 'Tamil — தமிழ்' },
+  { code: 'kn', label: 'Kannada — ಕನ್ನಡ' },
+  { code: 'ml', label: 'Malayalam — മലയാളം' },
+  { code: 'gu', label: 'Gujarati — ગુજરાતી' },
+  { code: 'pa', label: 'Punjabi — ਪੰਜਾਬੀ' },
+  { code: 'ur', label: 'Urdu — اردو' },
+  { code: 'or', label: 'Odia — ଓଡ଼ିଆ' },
+  { code: 'as', label: 'Assamese — অসমীয়া' },
+] as const
+
+const langLabel = (code: string) =>
+  code === 'auto' ? 'Auto-detect' : (LANGUAGES.find((l) => l.code === code)?.label ?? code)
+
+function progressPct(job: TranslateJob): number {
+  if (job.status === 'done') return 100
+  if (job.chunks_total > 0) return Math.round((job.chunks_done / job.chunks_total) * 100)
+  return job.status === 'queued' ? 2 : 8
+}
+
+export default function TranslatePage() {
+  const queryClient = useQueryClient()
+  const [file, setFile] = useState<File | null>(null)
+  const [source, setSource] = useState('auto')
+  const [target, setTarget] = useState('hi')
+  const [uploadPct, setUploadPct] = useState<number | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [dragOver, setDragOver] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  const { data: runtime } = useQuery({ queryKey: ['translate-status'], queryFn: translateApi.status })
+  const { data: jobs } = useQuery({
+    queryKey: ['translate-jobs'],
+    queryFn: translateApi.list,
+    refetchInterval: (q) =>
+      (q.state.data ?? []).some((j) => j.status !== 'done' && j.status !== 'failed') ? 2500 : false,
+  })
+
+  const create = useMutation({
+    mutationFn: () => {
+      if (!file) throw new Error('Choose a PDF first')
+      setUploadPct(0)
+      return translateApi.create(file, source, target, setUploadPct)
+    },
+    onSuccess: () => {
+      setFile(null)
+      setUploadPct(null)
+      setError(null)
+      void queryClient.invalidateQueries({ queryKey: ['translate-jobs'] })
+    },
+    onError: (e: Error) => {
+      setUploadPct(null)
+      setError(e.message)
+    },
+  })
+
+  function pick(f: File | undefined) {
+    if (!f) return
+    if (!f.name.toLowerCase().endsWith('.pdf') && f.type !== 'application/pdf') {
+      setError('Only PDF files can be translated.')
+      return
+    }
+    setError(null)
+    setFile(f)
+  }
+
+  function onDrop(e: DragEvent) {
+    e.preventDefault()
+    setDragOver(false)
+    pick(e.dataTransfer.files?.[0])
+  }
+
+  const selectCls =
+    'w-full rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-2.5 py-2 text-[13px] outline-none focus:border-stone-400'
+
+  return (
+    <div className="mx-auto w-full max-w-5xl px-6 py-8">
+      <div className="flex items-center gap-4">
+        <span className="flex h-16 w-16 shrink-0 items-center justify-center rounded-lex-lg border border-emerald-200 bg-white text-emerald-700 shadow-sm dark:border-emerald-900/60 dark:bg-[#0a1a12] dark:text-emerald-400">
+          <Languages size={28} />
+        </span>
+        <div>
+          <h1 className="font-display text-[2rem] leading-tight tracking-tight">Translate</h1>
+          <p className="text-[13px] text-stone-500 dark:text-stone-400">
+            Translate a PDF into another language with the exact original format — page size, tables,
+            images and layout stay untouched, only the text changes. Scanned and handwritten pages are
+            read with OCR first.
+          </p>
+        </div>
+      </div>
+
+      {runtime && !runtime.ready && (
+        <div className="mt-6 rounded-lex-lg border border-amber-500/30 bg-amber-50/80 px-4 py-3 text-[13px] text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+          Translation runtime is not ready on this server yet. Missing: {runtime.missing.join(', ')}.
+          Jobs cannot start until it is installed.
+        </div>
+      )}
+
+      <section className="mt-6 rounded-lex-lg border border-stone-200 bg-white p-5 dark:border-white/10 dark:bg-[#0a1a12]">
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => inputRef.current?.click()}
+          onKeyDown={(e) => { if (e.key === 'Enter') inputRef.current?.click() }}
+          onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={onDrop}
+          className={`flex cursor-pointer flex-col items-center justify-center rounded-lex-lg border border-dashed px-4 py-10 text-center transition-colors ${
+            dragOver
+              ? 'border-emerald-600 bg-emerald-50/60 dark:bg-emerald-950/30'
+              : 'border-stone-300 hover:bg-stone-50 dark:border-white/15 dark:hover:bg-white/5'
+          }`}
+        >
+          <Upload size={26} className="text-stone-400" />
+          {file ? (
+            <>
+              <p className="mt-3 flex items-center gap-2 text-[14px] font-medium">
+                <FileText size={15} /> {file.name}
+              </p>
+              <p className="mt-1 text-[12px] text-stone-500 dark:text-stone-400">
+                {(file.size / (1024 * 1024)).toFixed(2)} MB — click to choose a different file
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="mt-3 text-[14px] font-medium">Drop a PDF here, or click to choose</p>
+              <p className="mt-1 text-[12px] text-stone-500 dark:text-stone-400">
+                Up to 500 MB. Large documents are translated in rounds of at most 250 pages / 9 MB.
+              </p>
+            </>
+          )}
+          <input
+            ref={inputRef}
+            type="file"
+            accept="application/pdf,.pdf"
+            className="hidden"
+            onChange={(e) => pick(e.target.files?.[0])}
+          />
+        </div>
+
+        <div className="mt-5 grid grid-cols-[1fr_auto_1fr] items-end gap-3">
+          <label className="block">
+            <span className="mb-1.5 block text-[12.5px] font-medium text-stone-500 dark:text-stone-400">From</span>
+            <select value={source} onChange={(e) => setSource(e.target.value)} className={selectCls}>
+              <option value="auto">Auto-detect</option>
+              {LANGUAGES.map((l) => (
+                <option key={l.code} value={l.code}>{l.label}</option>
+              ))}
+            </select>
+          </label>
+          <ArrowRight size={16} className="mb-2.5 text-stone-400" />
+          <label className="block">
+            <span className="mb-1.5 block text-[12.5px] font-medium text-stone-500 dark:text-stone-400">To</span>
+            <select value={target} onChange={(e) => setTarget(e.target.value)} className={selectCls}>
+              {LANGUAGES.map((l) => (
+                <option key={l.code} value={l.code}>{l.label}</option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        {error && <p className="mt-4 text-[13px] text-red-600 dark:text-red-400">{error}</p>}
+
+        <button
+          onClick={() => create.mutate()}
+          disabled={!file || create.isPending || (runtime ? !runtime.ready : false)}
+          className="btn-brand mt-5 inline-flex items-center gap-2 rounded-lex px-4 py-2.5 text-[14px] font-medium disabled:opacity-40"
+        >
+          {create.isPending ? <Spinner /> : <Languages size={15} />}
+          {create.isPending
+            ? uploadPct !== null && uploadPct < 100
+              ? `Uploading… ${uploadPct}%`
+              : 'Starting…'
+            : 'Translate PDF'}
+        </button>
+      </section>
+
+      {(jobs ?? []).length > 0 && (
+        <section className="mt-6 space-y-3">
+          <h2 className="text-[13px] font-medium uppercase tracking-[0.08em] text-stone-400">Your translations</h2>
+          {(jobs ?? []).map((job) => (
+            <div
+              key={job.id}
+              className="rounded-lex-lg border border-stone-200 bg-white p-4 dark:border-white/10 dark:bg-[#0a1a12]"
+            >
+              <div className="flex flex-wrap items-center gap-3">
+                {job.status === 'done' ? (
+                  <CheckCircle2 size={17} className="shrink-0 text-emerald-600" />
+                ) : job.status === 'failed' ? (
+                  <XCircle size={17} className="shrink-0 text-red-500" />
+                ) : (
+                  <Spinner />
+                )}
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[14px] font-medium">{job.filename}</p>
+                  <p className="text-[12px] text-stone-500 dark:text-stone-400">
+                    {langLabel(job.source)} → {langLabel(job.target)}
+                    {job.total_pages > 0 && ` · ${job.total_pages} pages`}
+                    {job.chunks_total > 1 && ` · chunk ${Math.min(job.chunks_done + (job.status === 'done' ? 0 : 1), job.chunks_total)} of ${job.chunks_total}`}
+                  </p>
+                </div>
+                {job.status === 'done' && (
+                  <span className="flex shrink-0 gap-2">
+                    <button
+                      onClick={() => void translateApi.openView(job.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lex border border-stone-300 px-2.5 py-1.5 text-[12px] font-medium hover:bg-stone-100 dark:border-white/10 dark:hover:bg-white/10"
+                    >
+                      <Printer size={13} /> View / Print
+                    </button>
+                    <button
+                      onClick={() => void translateApi.download(job.id)}
+                      className="btn-brand inline-flex items-center gap-1.5 rounded-lex px-2.5 py-1.5 text-[12px]"
+                    >
+                      <Download size={13} /> Download
+                    </button>
+                  </span>
+                )}
+              </div>
+              <p className={`mt-2 text-[12.5px] ${job.status === 'failed' ? 'text-red-600 dark:text-red-400' : 'text-stone-500 dark:text-stone-400'}`}>
+                {job.error ?? job.message}
+              </p>
+              {job.status !== 'failed' && (
+                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-stone-100 dark:bg-white/10">
+                  <div
+                    className="h-full rounded-full bg-emerald-700 transition-all duration-500"
+                    style={{ width: `${progressPct(job)}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
+    </div>
+  )
+}

@@ -26,3 +26,7 @@ tools/pdf-decrypt-pylibs/
 # local data backups — never commit
 data-backup-*/
 .taste-skill/
+
+# Translate tooling deps (installed on host, not committed)
+tools/translate/node_modules/
+tools/translate/.venv/

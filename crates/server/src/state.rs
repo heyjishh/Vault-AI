@@ -75,6 +75,8 @@ pub struct AppState {
     /// keeps prod behavior unchanged: the route answers 404
     /// before any auth or body handling.
     pub phasec_apply_enabled: bool,
+    /// PDF translation jobs (Translate feature).
+    pub translate: Arc<crate::translate::TranslateStore>,
 }
 
 impl FromRef<AppState> for Arc<AuthService> {
