@@ -21,8 +21,9 @@
 //! `final.pdf`, `manifest.json` and per-chunk reports survive a
 //! finished job; the original upload is deleted at the end.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -69,11 +70,66 @@ pub struct TranslateJob {
     /// upload | vault | private_vault
     #[serde(default = "default_source_kind")]
     pub source_kind: String,
+    /// exact | txt — user-chosen output format (txt skips rebuild).
+    #[serde(default = "default_output_choice")]
+    pub output_choice: String,
+    /// Per-page state: pending | working | done (pages grid in UI).
+    #[serde(default)]
+    pub pages_state: Vec<String>,
+    /// Parallel workers assigned to this job (autoscaled by size).
+    #[serde(default)]
+    pub workers: u64,
+    /// Position in the global job queue (0 = running).
+    #[serde(default)]
+    pub queue_position: u64,
+    /// Measured throughput once pages start completing.
+    #[serde(default)]
+    pub pages_per_min: f64,
 }
 
 fn default_format() -> String { "pdf".into() }
 fn default_source_kind() -> String { "upload".into() }
 fn default_unit() -> String { "pages".into() }
+fn default_output_choice() -> String { "exact".into() }
+
+/// Autoscale: spawn-and-close worker count by job size. Small jobs
+/// stay light (cost), >50 pages scale up in seconds, hard cap keeps
+/// prod RAM/CPU + LLM rate limits safe. Env override for ops.
+pub fn workers_for_pages(pages: u64) -> usize {
+    if let Ok(v) = std::env::var("LEGAL_RAG_TRANSLATE_WORKERS") {
+        if let Ok(n) = v.parse::<usize>() { return n.clamp(1, 16); }
+    }
+    match pages {
+        0..=10 => 2,
+        11..=50 => 4,
+        51..=200 => 8,
+        _ => 12,
+    }
+}
+
+/// Global LLM concurrency cap (all jobs/users): parallel, non-blocking,
+/// round-robin fairness comes from the semaphore queue.
+fn llm_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let n = std::env::var("LEGAL_RAG_TRANSLATE_LLM_CONCURRENCY")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).clamp(1, 32);
+        tokio::sync::Semaphore::new(n)
+    })
+}
+
+/// Global job queue: at most N jobs run at once; the rest wait queued
+/// (spawn on upload, close when done — no idle workers).
+fn job_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        let n = std::env::var("LEGAL_RAG_TRANSLATE_MAX_JOBS")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(4usize).clamp(1, 16);
+        tokio::sync::Semaphore::new(n)
+    })
+}
+static QUEUE_SEQ: AtomicU64 = AtomicU64::new(0);
+static QUEUE_DONE: AtomicU64 = AtomicU64::new(0);
 
 impl TranslateJob {
     pub fn recompute_progress(&mut self) {
@@ -123,6 +179,7 @@ pub fn output_format_for(input: &str) -> &'static str {
 
 pub struct TranslateStore {
     jobs: Mutex<HashMap<String, TranslateJob>>,
+    cancelled: Mutex<HashSet<String>>,
     pub work_root: PathBuf,
     pub tools_root: PathBuf,
 }
@@ -141,6 +198,7 @@ impl TranslateStore {
             .unwrap_or_else(|_| PathBuf::from("tools/translate"));
         Arc::new(Self {
             jobs: Mutex::new(HashMap::new()),
+            cancelled: Mutex::new(HashSet::new()),
             work_root,
             tools_root,
         })
@@ -172,8 +230,45 @@ impl TranslateStore {
         out
     }
 
+    /// Delete a job (owner-scoped): removes record, marks cancelled so
+    /// a running worker stops at its next checkpoint, caller removes files.
+    pub fn remove(&self, owner: &str, id: &str) -> bool {
+        let mut map = self.jobs.lock().unwrap();
+        match map.get(id) {
+            Some(j) if j.owner == owner => {
+                map.remove(id);
+                self.cancelled.lock().unwrap().insert(id.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        self.cancelled.lock().unwrap().contains(id)
+    }
+
     pub fn job_dir(&self, id: &str) -> PathBuf {
         self.work_root.join(id)
+    }
+
+    /// Mark pages [start..=end] (1-based) done/working + throughput.
+    fn mark_pages(&self, id: &str, start: u64, end: u64, state: &str, started: std::time::Instant) {
+        self.update(id, |j| {
+            if j.pages_state.len() < j.total_pages as usize {
+                j.pages_state.resize(j.total_pages as usize, "pending".into());
+            }
+            for pg in start..=end {
+                if pg >= 1 && (pg as usize) <= j.pages_state.len() {
+                    j.pages_state[(pg - 1) as usize] = state.into();
+                }
+            }
+            j.pages_done = j.pages_state.iter().filter(|s| *s == "done").count() as u64;
+            let mins = started.elapsed().as_secs_f64() / 60.0;
+            if mins > 0.01 && j.pages_done > 0 {
+                j.pages_per_min = (j.pages_done as f64 / mins * 10.0).round() / 10.0;
+            }
+        });
     }
 
     fn update(&self, id: &str, f: impl FnOnce(&mut TranslateJob)) {
@@ -410,10 +505,26 @@ async fn llm_translate_batch(
         lang_name(target),
     );
     let user = serde_json::to_string(texts).map_err(|e| e.to_string())?;
-    let raw = llm
-        .complete_json(&system, &user)
-        .await
-        .map_err(|e| format!("LLM translation failed: {e}"))?;
+    // Retry with backoff on provider rate limits (429) so parallel
+    // workers degrade gracefully instead of failing the job.
+    let mut attempt = 0u32;
+    let raw = loop {
+        attempt += 1;
+        let _permit = llm_semaphore().acquire().await
+            .map_err(|e| format!("LLM queue closed: {e}"))?;
+        match llm.complete_json(&system, &user).await {
+            Ok(r) => break r,
+            Err(e) => {
+                let msg = e.to_string();
+                let rate = msg.contains("429") || msg.to_ascii_lowercase().contains("rate");
+                if !rate || attempt >= 4 {
+                    return Err(format!("LLM translation failed: {msg}"));
+                }
+                drop(_permit);
+                tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
+            }
+        }
+    };
     // Tolerant parse: first '[' .. last ']'.
     let start = raw.find('[').ok_or("LLM translation: no JSON array in reply")?;
     let end = raw.rfind(']').ok_or("LLM translation: unterminated JSON array")?;
@@ -482,12 +593,18 @@ async fn llm_translate_blocks(
     }
     let mut checked = 0usize;
     let mut unchanged = 0usize;
-    for batch in batches {
-        let texts: Vec<String> = batch
-            .iter()
+    // Parallel batches: simultaneous non-blocking LLM calls, bounded
+    // by the global semaphore (round-robin across jobs/users).
+    let batch_texts: Vec<Vec<String>> = batches.iter().map(|batch| {
+        batch.iter()
             .map(|&i| strip_tags(blocks[i]["html"].as_str().unwrap_or_default()))
-            .collect();
-        let translated = llm_translate_batch(llm, &texts, source, target).await?;
+            .collect()
+    }).collect();
+    let results = futures::future::join_all(
+        batch_texts.iter().map(|texts| llm_translate_batch(llm, texts, source, target)),
+    ).await;
+    for ((batch, texts), result) in batches.iter().zip(batch_texts.iter()).zip(results) {
+        let translated = result?;
         for ((&i, t), orig) in batch.iter().zip(translated).zip(texts.iter()) {
             // Only judge strings with letters; numbers/citations may
             // legitimately pass through unchanged.
@@ -674,26 +791,31 @@ async fn translate_texts_batched(
     texts: &[String], source: &str, target: &str,
     progress: Option<(&TranslateStore, &str)>,
 ) -> Result<Vec<String>, String> {
-    let mut out = Vec::with_capacity(texts.len());
+    let mut batches: Vec<Vec<String>> = Vec::new();
     let mut batch: Vec<String> = Vec::new();
     let mut chars = 0usize;
     for t in texts {
         if !batch.is_empty() && chars + t.len() > 6000 {
-            out.extend(llm_translate_batch(llm, &batch, source, target).await?);
-            batch.clear(); chars = 0;
-            if let Some((store, id)) = progress {
-                let done = out.len() as u64;
-                store.update(id, |j| {
-                    j.pages_done = done;
-                    j.message = format!("Translating: {done}/{} paragraphs done", j.total_pages);
-                });
-            }
+            batches.push(std::mem::take(&mut batch));
+            chars = 0;
         }
         chars += t.len();
         batch.push(t.clone());
     }
-    if !batch.is_empty() {
-        out.extend(llm_translate_batch(llm, &batch, source, target).await?);
+    if !batch.is_empty() { batches.push(batch); }
+    let results = futures::future::join_all(
+        batches.iter().map(|b| llm_translate_batch(llm, b, source, target)),
+    ).await;
+    let mut out = Vec::with_capacity(texts.len());
+    for r in results {
+        out.extend(r?);
+        if let Some((store, id)) = progress {
+            let done = out.len() as u64;
+            store.update(id, |j| {
+                j.pages_done = done;
+                j.message = format!("Translating: {done}/{} paragraphs done", j.total_pages);
+            });
+        }
     }
     Ok(out)
 }
@@ -787,13 +909,317 @@ async fn process_docx(
 }
 
 
+/// One chunk worker: spawned per chunk, dispatched round-robin to a
+/// free pool slot (semaphore), closes when its chunk is done. Typed
+/// pages go LLM shaped-rebuild; scanned go OCR+LLM; Google Chrome is
+/// fallback only (captcha-walled from datacenter IPs).
+#[allow(clippy::too_many_arguments)]
+async fn process_chunk(
+    store: Arc<TranslateStore>,
+    llm: Arc<dyn legal_rag_rag::LlmClient>,
+    id: String,
+    job_dir: PathBuf,
+    chunk: serde_json::Value,
+    chunks_total: usize,
+    total_pages: u64,
+    source: String,
+    target: String,
+    mock: bool,
+    started: std::time::Instant,
+) -> Result<String, String> {
+    if store.is_cancelled(&id) { return Err("job deleted".into()); }
+    let root = store.tools_root.clone();
+    let py = python_bin(&root);
+    let worker = root.join("worker/pdf_worker.py").to_string_lossy().to_string();
+    let parts_dir = job_dir.join("parts");
+    let idx = chunk["index"].as_u64().unwrap_or(0);
+    let start = chunk["start_page"].as_u64().unwrap_or(0);
+    let end = chunk["end_page"].as_u64().unwrap_or(0);
+    let chunk_path = chunk["path"].as_str().unwrap_or_default().to_string();
+    let label = format!("chunk {idx} of {}, pages {start}-{end}", chunks_total);
+    store.mark_pages(&id, start, end, "working", started);
+    let google_out = job_dir.join(format!("google-{idx:03}.pdf"));
+    let part_out = parts_dir.join(format!("part-{idx:03}.pdf"));
+    let report = job_dir.join(format!("report-{idx:03}.json"));
+
+    // Scanned/handwritten route: no text layer -> OCR blocks,
+    // translate text, shaped rebuild on the original page.
+    let detect_out = run_cmd(&py, &[worker.clone(), "detect".into(), chunk_path.clone()], &root).await?;
+    let needs_ocr = last_json(&detect_out)?["needs_ocr"].as_bool() == Some(true);
+    if needs_ocr {
+        store.update(&id, |j| {
+            j.status = "translating".into();
+            j.current_chunk = label.clone();
+            j.message = format!("Handwritten/scanned page detected, OCR: {label}");
+        });
+        let pages_dir = job_dir.join(format!("ocr-pages-{idx:03}"));
+        let plan_out = run_cmd(
+            &py,
+            &[
+                worker.clone(), "plan".into(), chunk_path.clone(),
+                "--out-dir".into(), pages_dir.to_string_lossy().to_string(),
+                "--max-pages".into(), "1".into(),
+                "--max-bytes".into(), "9437184".into(),
+            ],
+            &root,
+        )
+        .await?;
+        let page_chunks = last_json(&plan_out)?["chunks"].as_array().cloned().unwrap_or_default();
+        let mut page_parts: Vec<String> = Vec::new();
+        for pc in &page_chunks {
+            let pidx = pc["index"].as_u64().unwrap_or(0);
+            let page_path = pc["path"].as_str().unwrap_or_default().to_string();
+            let blocks = job_dir.join(format!("ocr-blocks-{idx:03}-{pidx:03}.json"));
+            let translated = job_dir.join(format!("ocr-translated-{idx:03}-{pidx:03}.json"));
+            let page_part = parts_dir.join(format!("part-{idx:03}-{pidx:03}.pdf"));
+            run_cmd(&py, &[worker.clone(), "ocr".into(), page_path.clone(),
+                           blocks.to_string_lossy().to_string()], &root).await?;
+            if mock {
+                run_cmd(&py, &[worker.clone(), "mock-blocks".into(),
+                               blocks.to_string_lossy().to_string(),
+                               translated.to_string_lossy().to_string()], &root).await?;
+            } else if let Err(llm_err) = llm_translate_blocks_file(
+                &*llm, &blocks, &translated, &source, &target, Some((&store, &id)),
+            ).await {
+                // Fallback only: Google Translate text UI (blocked
+                // from datacenter IPs, works from residential).
+                run_cmd("node", &[
+                    root.join("browser/translate-text.mjs").to_string_lossy().to_string(),
+                    blocks.to_string_lossy().to_string(),
+                    translated.to_string_lossy().to_string(),
+                    source.clone(), target.clone(),
+                ], &root).await.map_err(|e| format!("{llm_err}; Google fallback also failed: {e}"))?;
+            }
+            let out = run_cmd(&py, &[
+                worker.clone(), "rebuild-shaped".into(), page_path.clone(),
+                translated.to_string_lossy().to_string(),
+                page_part.to_string_lossy().to_string(),
+                "--target".into(), target.clone(),
+                "--whiteout-blocks".into(),
+            ], &root).await?;
+            if last_json(&out)?["ok"].as_bool() != Some(true) {
+                return Err(format!("{label}: OCR rebuild verification failed"));
+            }
+            page_parts.push(page_part.to_string_lossy().to_string());
+            {
+                let done_pages = start + pidx - 1;
+                store.update(&id, |j| {
+                    j.pages_done = done_pages;
+                    j.message = format!("OCR {label}: {done_pages}/{total_pages} pages done");
+                });
+            }
+            let _ = fs::remove_file(&blocks).await;
+            let _ = fs::remove_file(&translated).await;
+        }
+        let mut margs = vec![worker.clone(), "merge".into(),
+                             part_out.to_string_lossy().to_string()];
+        margs.extend(page_parts.iter().cloned());
+        run_cmd(&py, &margs, &root).await?;
+        for pp in &page_parts { let _ = fs::remove_file(pp).await; }
+        let _ = fs::remove_dir_all(&pages_dir).await;
+        fs::write(&report, "{\"mode\":\"ocr_shaped_rebuild\",\"ok\":true}")
+            .await.map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&chunk_path).await;
+        return Ok(part_out.to_string_lossy().to_string());
+        store.update(&id, |j| {
+            j.chunks_done = idx;
+            j.pages_done = end;
+            j.message = format!("Done {label} (OCR): {end}/{total_pages} pages done, cleaned, re-initiating");
+        });
+        return Ok(part_out.to_string_lossy().to_string());
+    }
+
+    if !mock {
+        store.update(&id, |j| {
+            j.status = "translating".into();
+            j.current_chunk = label.clone();
+            j.message = format!("Translating (LLM): {label}");
+        });
+        match llm_typed_chunk(
+            Some((&store, &id, start, total_pages)),
+            &*llm, &py, &worker, &root, &job_dir, &chunk_path, &part_out, idx,
+            &source, &target,
+        ).await {
+            Ok(()) => {
+                fs::write(&report, "{\"mode\":\"llm_shaped_rebuild\",\"ok\":true}")
+                    .await.map_err(|e| e.to_string())?;
+                let _ = fs::remove_file(&chunk_path).await;
+                return Ok(part_out.to_string_lossy().to_string());
+                store.update(&id, |j| {
+                    j.chunks_done = idx;
+                    j.pages_done = end;
+                    j.message = format!("Done {label}: {end}/{total_pages} pages done, cleaned, re-initiating");
+                });
+                return Ok(part_out.to_string_lossy().to_string());
+            }
+            Err(e) => {
+                store.update(&id, |j| {
+                    j.message = format!("LLM route failed ({e}); trying Google fallback: {label}");
+                });
+            }
+        }
+    }
+    store.update(&id, |j| {
+        j.status = "translating".into();
+        j.current_chunk = label.clone();
+        j.message = format!("Google Translate: {label}");
+    });
+    if mock {
+        run_cmd(&py, &[worker.clone(), "mock-translate".into(),
+                       chunk_path.clone(),
+                       google_out.to_string_lossy().to_string()], &root).await?;
+    } else {
+        run_cmd("node", &[
+            root.join("browser/translate.mjs").to_string_lossy().to_string(),
+            chunk_path.clone(),
+            google_out.to_string_lossy().to_string(),
+            source.clone(), target.clone(),
+        ], &root)
+        .await
+        .map_err(|e| format!("{label}: {e} (screenshot saved next to google output if available)"))?;
+    }
+
+    store.update(&id, |j| {
+        j.status = "rebuilding".into();
+        j.message = format!("Rebuilding exact format: {label}");
+    });
+    let stdout = run_cmd(&py, &[
+        worker.clone(), "rebuild".into(),
+        chunk_path.clone(),
+        google_out.to_string_lossy().to_string(),
+        part_out.to_string_lossy().to_string(),
+        "--report".into(), report.to_string_lossy().to_string(),
+        "--target".into(), target.clone(),
+    ], &root).await?;
+    let rep = last_json(&stdout)?;
+    if rep["ok"].as_bool() != Some(true) {
+        return Err(format!("{label}: exact-format verification failed: {rep}"));
+    }
+    // Zero mapped blocks with no quality-gate reason means the
+    // original text passed through untranslated — never "done".
+    if rep["blocks_mapped"].as_u64() == Some(0) && rep.get("reason").is_none() {
+        return Err(format!(
+            "{label}: translation verification failed: 0 blocks mapped, original would pass through: {rep}"
+        ));
+    }
+    let _ = fs::remove_file(&chunk_path).await;
+    let _ = fs::remove_file(&google_out).await;
+    store.mark_pages(&id, start, end, "done", started);
+    store.update(&id, |j| {
+        j.chunks_done += 1;
+        j.message = format!("Done {label}: {}/{total_pages} pages done", j.pages_done);
+    });
+    Ok(part_out.to_string_lossy().to_string())
+}
+
+/// TXT output: extract per-page text (OCR image-only pages), parallel
+/// LLM translate, write final.txt. Skips document reconstruction —
+/// the fast path. Pages marked done as batches complete.
+async fn process_pdf_txt(
+    store: &TranslateStore, llm: &dyn legal_rag_rag::LlmClient,
+    id: &str, job_dir: &PathBuf, source: &str, target: &str,
+) -> Result<(), String> {
+    let root = &store.tools_root;
+    let py = python_bin(root);
+    let worker = root.join("worker/pdf_worker.py").to_string_lossy().to_string();
+    let started = std::time::Instant::now();
+    store.update(id, |j| {
+        j.status = "translating".into();
+        j.message = "Extracting text (TXT output, no reconstruction)".into();
+    });
+    let pages_path = job_dir.join("pages-text.json");
+    run_cmd(&py, &[worker.clone(), "pdf-text".into(),
+                   job_dir.join("original.pdf").to_string_lossy().to_string(),
+                   pages_path.to_string_lossy().to_string()], root).await?;
+    let raw = fs::read_to_string(&pages_path).await.map_err(|e| e.to_string())?;
+    let pages: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let total = pages.len() as u64;
+    let workers = workers_for_pages(total);
+    store.update(id, |j| {
+        j.total_pages = total; j.pages_done = 0; j.workers = workers as u64;
+        j.progress_unit = "pages".into(); j.chunks_total = 1;
+        j.pages_state = vec!["pending".into(); total as usize];
+        j.message = format!("{total} pages, {workers} parallel workers (TXT)");
+    });
+    // OCR image-only pages in parallel (bounded by worker pool).
+    let mut texts: Vec<String> = pages.iter()
+        .map(|p| p["text"].as_str().unwrap_or_default().to_string()).collect();
+    let ocr_pages: Vec<usize> = pages.iter().enumerate()
+        .filter(|(_, p)| p["image_only"].as_bool() == Some(true))
+        .map(|(i, _)| i).collect();
+    if !ocr_pages.is_empty() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(workers));
+        let futs: Vec<_> = ocr_pages.iter().map(|&i| {
+            let (sem, py, worker, root, job_dir) =
+                (sem.clone(), py.clone(), worker.clone(), root.clone(), job_dir.clone());
+            async move {
+                let _p = sem.acquire().await.map_err(|e| e.to_string())?;
+                let blocks = job_dir.join(format!("txt-ocr-{i:04}.json"));
+                run_cmd(&py, &[worker, "ocr".into(),
+                               job_dir.join("original.pdf").to_string_lossy().to_string(),
+                               blocks.to_string_lossy().to_string(),
+                               "--page".into(), (i + 1).to_string()], &root).await?;
+                let raw = fs::read_to_string(&blocks).await.map_err(|e| e.to_string())?;
+                let _ = fs::remove_file(&blocks).await;
+                let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                let text = v.as_array().map(|a| a.iter()
+                    .filter_map(|b| b["html"].as_str().or_else(|| b["text"].as_str()))
+                    .collect::<Vec<_>>().join("\n")).unwrap_or_default();
+                Ok::<(usize, String), String>((i, text))
+            }
+        }).collect();
+        for r in futures::future::join_all(futs).await {
+            let (i, t) = r?;
+            texts[i] = t;
+        }
+    }
+    if source.eq_ignore_ascii_case("auto") {
+        let detected = resolve_source(&texts, source);
+        store.update(id, |j| { j.source = detected.clone(); });
+    }
+    // Translate page-by-page in parallel batches; mark pages done.
+    let nonempty: Vec<usize> = texts.iter().enumerate()
+        .filter(|(_, t)| !t.trim().is_empty()).map(|(i, _)| i).collect();
+    if nonempty.is_empty() { return Err("no text found to translate".into()); }
+    let src_texts: Vec<String> = nonempty.iter().map(|&i| texts[i].clone()).collect();
+    let translated = translate_texts_batched(llm, &src_texts, source, target, None).await?;
+    verify_translated(&src_texts, &translated, source, target)?;
+    let mut out = texts.clone();
+    for (&i, t) in nonempty.iter().zip(translated) { out[i] = t; }
+    let body = out.iter().enumerate()
+        .map(|(i, t)| format!("--- Page {} ---\n{}", i + 1, t.trim()))
+        .collect::<Vec<_>>().join("\n\n");
+    fs::write(job_dir.join("final.txt"), body).await.map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&pages_path).await;
+    let _ = fs::remove_file(job_dir.join("original.pdf")).await;
+    store.mark_pages(id, 1, total, "done", started);
+    store.update(id, |j| {
+        j.status = "done".into(); j.current_chunk = String::new();
+        j.chunks_done = 1; j.output_format = "txt".into();
+        j.message = format!("Done. {total}/{total} pages translated (.txt, {:.1} pages/min).", j.pages_per_min);
+    });
+    Ok(())
+}
+
 pub async fn process_job(
     store: Arc<TranslateStore>,
     llm: Arc<dyn legal_rag_rag::LlmClient>,
     id: String,
 ) {
     let job_dir = store.job_dir(&id);
-    if let Err(e) = process_inner(&store, &*llm, &id, &job_dir).await {
+    // Global queue: spawn on upload, wait for a free slot, close after.
+    let seq = QUEUE_SEQ.fetch_add(1, Ordering::SeqCst);
+    store.update(&id, |j| {
+        j.queue_position = seq.saturating_sub(QUEUE_DONE.load(Ordering::SeqCst));
+        if j.queue_position > 0 {
+            j.message = format!("Queued (position {})", j.queue_position);
+        }
+    });
+    let _slot = job_semaphore().acquire().await;
+    QUEUE_DONE.fetch_add(1, Ordering::SeqCst);
+    store.update(&id, |j| { j.queue_position = 0; });
+    if store.is_cancelled(&id) { return; }
+    if let Err(e) = process_inner(store.clone(), llm.clone(), &id, &job_dir).await {
         store.update(&id, |j| {
             j.status = "failed".into();
             j.error = Some(e.clone());
@@ -803,19 +1229,61 @@ pub async fn process_job(
 }
 
 async fn process_inner(
-    store: &TranslateStore,
-    llm: &dyn legal_rag_rag::LlmClient,
+    store: Arc<TranslateStore>,
+    llm: Arc<dyn legal_rag_rag::LlmClient>,
     id: &str,
     job_dir: &PathBuf,
 ) -> Result<(), String> {
-    let (source, target, input_format) = {
+    let (source, target, input_format, output_choice) = {
         let map = store.jobs.lock().unwrap();
         let j = map.get(id).ok_or("job vanished")?;
-        (j.source.clone(), j.target.clone(), j.input_format.clone())
+        (j.source.clone(), j.target.clone(), j.input_format.clone(), j.output_choice.clone())
     };
+    // Retain source so user can change language / format without
+    // re-upload (deleted only when the job is deleted).
+    {
+        let mut rd = fs::read_dir(job_dir).await.map_err(|e| e.to_string())?;
+        while let Some(e) = rd.next_entry().await.map_err(|e| e.to_string())? {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(ext) = name.strip_prefix("original.") {
+                let retained = job_dir.join(format!("retained.{ext}"));
+                if !retained.exists() {
+                    let _ = fs::copy(e.path(), &retained).await;
+                }
+            }
+        }
+    }
+    if output_choice == "txt" && input_format == "docx" {
+        // docx -> txt: extract paragraphs, translate, final.txt.
+        let root = &store.tools_root;
+        let py = python_bin(root);
+        let worker = root.join("worker/pdf_worker.py").to_string_lossy().to_string();
+        let texts_path = job_dir.join("docx-texts.json");
+        run_cmd(&py, &[worker, "docx-extract".into(),
+                       job_dir.join("original.docx").to_string_lossy().to_string(),
+                       texts_path.to_string_lossy().to_string()], root).await?;
+        let raw = fs::read_to_string(&texts_path).await.map_err(|e| e.to_string())?;
+        let texts: Vec<String> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let nonempty: Vec<String> = texts.iter().filter(|t| !t.trim().is_empty()).cloned().collect();
+        if nonempty.is_empty() { return Err("Word document has no text".into()); }
+        store.update(id, |j| {
+            j.total_pages = nonempty.len() as u64; j.progress_unit = "paragraphs".into();
+            j.status = "translating".into();
+        });
+        let translated = translate_texts_batched(&*llm, &nonempty, &source, &target, Some((&store, id))).await?;
+        verify_translated(&nonempty, &translated, &source, &target)?;
+        fs::write(job_dir.join("final.txt"), translated.join("\n\n")).await.map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(job_dir.join("original.docx")).await;
+        store.update(id, |j| {
+            j.status = "done".into(); j.output_format = "txt".into();
+            j.pages_done = j.total_pages;
+            j.message = "Done. Translated (.txt).".into();
+        });
+        return Ok(());
+    }
     match input_format.as_str() {
-        "txt" => return process_txt(store, llm, id, job_dir, &source, &target).await,
-        "docx" => return process_docx(store, llm, id, job_dir, &source, &target).await,
+        "txt" => return process_txt(&store, &*llm, id, job_dir, &source, &target).await,
+        "docx" => return process_docx(&store, &*llm, id, job_dir, &source, &target).await,
         "image" => {
             // Wrap image as 1-page PDF; scanned/OCR pipeline does the rest.
             let root = &store.tools_root;
@@ -841,6 +1309,9 @@ async fn process_inner(
         }
         _ => {}
     }
+    if output_choice == "txt" {
+        return process_pdf_txt(&store, &*llm, id, job_dir, &source, &target).await;
+    }
     let root = &store.tools_root;
     let py = python_bin(root);
     let worker = root.join("worker/pdf_worker.py").to_string_lossy().to_string();
@@ -854,7 +1325,7 @@ async fn process_inner(
         j.status = "splitting".into();
         j.message = "Splitting PDF into chunks (max 250 pages / 9 MB each)".into();
     });
-    let max_pages = env_u64("TRANSLATE_MAX_PAGES", MAX_PAGES_DEFAULT);
+    let max_pages = env_u64("TRANSLATE_MAX_PAGES", 10).min(MAX_PAGES_DEFAULT);
     let max_bytes = env_u64("TRANSLATE_MAX_MB", MAX_MB_DEFAULT) * 1024 * 1024;
     let stdout = run_cmd(
         &py,
@@ -891,187 +1362,34 @@ async fn process_inner(
         .map_err(|e| e.to_string())?;
 
     let mock = std::env::var("TRANSLATE_MODE").unwrap_or_default() == "mock_test";
+
+    // Worker pool: spawn-and-close per chunk, round-robin to free
+    // slots; autoscaled by page count (>50 pages scales up).
+    let workers = workers_for_pages(total_pages);
+    let started = std::time::Instant::now();
+    store.update(id, |j| {
+        j.workers = workers as u64;
+        j.pages_state = vec!["pending".into(); total_pages as usize];
+        j.message = format!("{total_pages} pages, {} chunk(s), {workers} parallel workers", chunks.len());
+    });
+    let pool = Arc::new(tokio::sync::Semaphore::new(workers));
+    let store_arc = store.clone();
+    let llm_arc = llm.clone();
+    let futs: Vec<_> = chunks.iter().cloned().map(|chunk| {
+        let (st, lm, pool) = (store_arc.clone(), llm_arc.clone(), pool.clone());
+        let (jid, jd, src, tgt) = (id.to_string(), job_dir.clone(), source.clone(), target.clone());
+        let n = chunks.len();
+        async move {
+            let _permit = pool.acquire().await.map_err(|e| e.to_string())?;
+            process_chunk(st, lm, jid, jd, chunk, n, total_pages, src, tgt, mock, started).await
+        }
+    }).collect();
     let mut part_paths: Vec<String> = Vec::new();
-
-    for chunk in &chunks {
-        let idx = chunk["index"].as_u64().unwrap_or(0);
-        let start = chunk["start_page"].as_u64().unwrap_or(0);
-        let end = chunk["end_page"].as_u64().unwrap_or(0);
-        let chunk_path = chunk["path"].as_str().unwrap_or_default().to_string();
-        let label = format!("chunk {idx} of {}, pages {start}-{end}", chunks.len());
-        let google_out = job_dir.join(format!("google-{idx:03}.pdf"));
-        let part_out = parts_dir.join(format!("part-{idx:03}.pdf"));
-        let report = job_dir.join(format!("report-{idx:03}.json"));
-
-        // Scanned/handwritten route: no text layer -> OCR blocks,
-        // translate text, shaped rebuild on the original page.
-        let detect_out = run_cmd(&py, &[worker.clone(), "detect".into(), chunk_path.clone()], root).await?;
-        let needs_ocr = last_json(&detect_out)?["needs_ocr"].as_bool() == Some(true);
-        if needs_ocr {
-            store.update(id, |j| {
-                j.status = "translating".into();
-                j.current_chunk = label.clone();
-                j.message = format!("Handwritten/scanned page detected, OCR: {label}");
-            });
-            let pages_dir = job_dir.join(format!("ocr-pages-{idx:03}"));
-            let plan_out = run_cmd(
-                &py,
-                &[
-                    worker.clone(), "plan".into(), chunk_path.clone(),
-                    "--out-dir".into(), pages_dir.to_string_lossy().to_string(),
-                    "--max-pages".into(), "1".into(),
-                    "--max-bytes".into(), "9437184".into(),
-                ],
-                root,
-            )
-            .await?;
-            let page_chunks = last_json(&plan_out)?["chunks"].as_array().cloned().unwrap_or_default();
-            let mut page_parts: Vec<String> = Vec::new();
-            for pc in &page_chunks {
-                let pidx = pc["index"].as_u64().unwrap_or(0);
-                let page_path = pc["path"].as_str().unwrap_or_default().to_string();
-                let blocks = job_dir.join(format!("ocr-blocks-{idx:03}-{pidx:03}.json"));
-                let translated = job_dir.join(format!("ocr-translated-{idx:03}-{pidx:03}.json"));
-                let page_part = parts_dir.join(format!("part-{idx:03}-{pidx:03}.pdf"));
-                run_cmd(&py, &[worker.clone(), "ocr".into(), page_path.clone(),
-                               blocks.to_string_lossy().to_string()], root).await?;
-                if mock {
-                    run_cmd(&py, &[worker.clone(), "mock-blocks".into(),
-                                   blocks.to_string_lossy().to_string(),
-                                   translated.to_string_lossy().to_string()], root).await?;
-                } else if let Err(llm_err) = llm_translate_blocks_file(
-                    llm, &blocks, &translated, &source, &target, Some((store, id)),
-                ).await {
-                    // Fallback only: Google Translate text UI (blocked
-                    // from datacenter IPs, works from residential).
-                    run_cmd("node", &[
-                        root.join("browser/translate-text.mjs").to_string_lossy().to_string(),
-                        blocks.to_string_lossy().to_string(),
-                        translated.to_string_lossy().to_string(),
-                        source.clone(), target.clone(),
-                    ], root).await.map_err(|e| format!("{llm_err}; Google fallback also failed: {e}"))?;
-                }
-                let out = run_cmd(&py, &[
-                    worker.clone(), "rebuild-shaped".into(), page_path.clone(),
-                    translated.to_string_lossy().to_string(),
-                    page_part.to_string_lossy().to_string(),
-                    "--target".into(), target.clone(),
-                    "--whiteout-blocks".into(),
-                ], root).await?;
-                if last_json(&out)?["ok"].as_bool() != Some(true) {
-                    return Err(format!("{label}: OCR rebuild verification failed"));
-                }
-                page_parts.push(page_part.to_string_lossy().to_string());
-                {
-                    let done_pages = start + pidx - 1;
-                    store.update(id, |j| {
-                        j.pages_done = done_pages;
-                        j.message = format!("OCR {label}: {done_pages}/{total_pages} pages done");
-                    });
-                }
-                let _ = fs::remove_file(&blocks).await;
-                let _ = fs::remove_file(&translated).await;
-            }
-            let mut margs = vec![worker.clone(), "merge".into(),
-                                 part_out.to_string_lossy().to_string()];
-            margs.extend(page_parts.iter().cloned());
-            run_cmd(&py, &margs, root).await?;
-            for pp in &page_parts { let _ = fs::remove_file(pp).await; }
-            let _ = fs::remove_dir_all(&pages_dir).await;
-            fs::write(&report, "{\"mode\":\"ocr_shaped_rebuild\",\"ok\":true}")
-                .await.map_err(|e| e.to_string())?;
-            let _ = fs::remove_file(&chunk_path).await;
-            part_paths.push(part_out.to_string_lossy().to_string());
-            store.update(id, |j| {
-                j.chunks_done = idx;
-                j.pages_done = end;
-                j.message = format!("Done {label} (OCR): {end}/{total_pages} pages done, cleaned, re-initiating");
-            });
-            continue;
-        }
-
-        if !mock {
-            store.update(id, |j| {
-                j.status = "translating".into();
-                j.current_chunk = label.clone();
-                j.message = format!("Translating (LLM): {label}");
-            });
-            match llm_typed_chunk(
-                Some((store, id, start, total_pages)),
-                llm, &py, &worker, root, job_dir, &chunk_path, &part_out, idx,
-                &source, &target,
-            ).await {
-                Ok(()) => {
-                    fs::write(&report, "{\"mode\":\"llm_shaped_rebuild\",\"ok\":true}")
-                        .await.map_err(|e| e.to_string())?;
-                    let _ = fs::remove_file(&chunk_path).await;
-                    part_paths.push(part_out.to_string_lossy().to_string());
-                    store.update(id, |j| {
-                        j.chunks_done = idx;
-                        j.pages_done = end;
-                        j.message = format!("Done {label}: {end}/{total_pages} pages done, cleaned, re-initiating");
-                    });
-                    continue;
-                }
-                Err(e) => {
-                    store.update(id, |j| {
-                        j.message = format!("LLM route failed ({e}); trying Google fallback: {label}");
-                    });
-                }
-            }
-        }
-        store.update(id, |j| {
-            j.status = "translating".into();
-            j.current_chunk = label.clone();
-            j.message = format!("Google Translate: {label}");
-        });
-        if mock {
-            run_cmd(&py, &[worker.clone(), "mock-translate".into(),
-                           chunk_path.clone(),
-                           google_out.to_string_lossy().to_string()], root).await?;
-        } else {
-            run_cmd("node", &[
-                root.join("browser/translate.mjs").to_string_lossy().to_string(),
-                chunk_path.clone(),
-                google_out.to_string_lossy().to_string(),
-                source.clone(), target.clone(),
-            ], root)
-            .await
-            .map_err(|e| format!("{label}: {e} (screenshot saved next to google output if available)"))?;
-        }
-
-        store.update(id, |j| {
-            j.status = "rebuilding".into();
-            j.message = format!("Rebuilding exact format: {label}");
-        });
-        let stdout = run_cmd(&py, &[
-            worker.clone(), "rebuild".into(),
-            chunk_path.clone(),
-            google_out.to_string_lossy().to_string(),
-            part_out.to_string_lossy().to_string(),
-            "--report".into(), report.to_string_lossy().to_string(),
-            "--target".into(), target.clone(),
-        ], root).await?;
-        let rep = last_json(&stdout)?;
-        if rep["ok"].as_bool() != Some(true) {
-            return Err(format!("{label}: exact-format verification failed: {rep}"));
-        }
-        // Zero mapped blocks with no quality-gate reason means the
-        // original text passed through untranslated — never "done".
-        if rep["blocks_mapped"].as_u64() == Some(0) && rep.get("reason").is_none() {
-            return Err(format!(
-                "{label}: translation verification failed: 0 blocks mapped, original would pass through: {rep}"
-            ));
-        }
-        let _ = fs::remove_file(&chunk_path).await;
-        let _ = fs::remove_file(&google_out).await;
-        part_paths.push(part_out.to_string_lossy().to_string());
-        store.update(id, |j| {
-            j.chunks_done = idx;
-            j.pages_done = end;
-            j.message = format!("Done {label}: {end}/{total_pages} pages done, cleaned, re-initiating");
-        });
+    for r in futures::future::join_all(futs).await {
+        part_paths.push(r?);
     }
+    part_paths.sort();
+
 
     store.update(id, |j| {
         j.status = "merging".into();
@@ -1115,6 +1433,33 @@ mod detect_tests {
         assert_eq!(detect_source_lang(&["আদালত আপিল খারিজ করেছে।".into()]), Some("bn"));
         assert_eq!(detect_source_lang(&["The court dismissed the appeal.".into()]), Some("en"));
         assert_eq!(detect_source_lang(&["12345".into()]), None);
+    }
+    #[test]
+    fn autoscale_workers_by_pages() {
+        std::env::remove_var("LEGAL_RAG_TRANSLATE_WORKERS");
+        assert_eq!(workers_for_pages(1), 2);
+        assert_eq!(workers_for_pages(50), 4);
+        assert_eq!(workers_for_pages(51), 8);
+        assert_eq!(workers_for_pages(480), 12);
+    }
+    #[test]
+    fn detect_all_indic_scripts() {
+        for (text, code) in [
+            ("न्यायालय", "hi"), ("আদালত", "bn"), ("ਅਦਾਲਤ", "pa"),
+            ("અદાલત", "gu"), ("ଅଦାଲତ", "or"), ("நீதிமன்றம்", "ta"),
+            ("న్యాయస్థానం", "te"), ("ನ್ಯಾಯಾಲಯ", "kn"), ("കോടതി", "ml"),
+            ("عدالت", "ur"), ("Court", "en"),
+        ] {
+            assert_eq!(detect_source_lang(&[text.into()]), Some(code), "{code}");
+        }
+    }
+    #[test]
+    fn format_detection_matrix() {
+        assert_eq!(detect_format(b"%PDF-1.7", "a.pdf").unwrap().0, "pdf");
+        assert_eq!(detect_format(&[0x89,b'P',b'N',b'G'], "a.png").unwrap().0, "image");
+        assert_eq!(detect_format(b"hello world", "a.txt").unwrap().0, "txt");
+        assert!(detect_format(b"\x00\x01\x02", "a.bin").is_err());
+        assert_eq!(output_format_for("docx"), "docx");
     }
     #[test]
     fn guard_hi_to_en_unchanged_fails() {

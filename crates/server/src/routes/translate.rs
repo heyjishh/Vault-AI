@@ -65,6 +65,7 @@ pub async fn create_job(
         .map_err(|e| bad(&e.to_string()))?;
     let mut source = "auto".to_string();
     let mut target = "hi".to_string();
+    let mut output_choice = "exact".to_string();
     let mut filename = "document.pdf".to_string();
     let mut saved = false;
     let mut input_format = "pdf".to_string();
@@ -76,6 +77,10 @@ pub async fn create_job(
         match field.name().unwrap_or_default() {
             "source" => source = clean_lang(&field.text().await.unwrap_or_default(), "auto"),
             "target" => target = clean_lang(&field.text().await.unwrap_or_default(), "hi"),
+            "format" => {
+                let v = field.text().await.unwrap_or_default();
+                output_choice = if v.trim().eq_ignore_ascii_case("txt") { "txt".into() } else { "exact".into() };
+            }
             "file" => {
                 if let Some(name) = field.file_name() {
                     if !name.trim().is_empty() {
@@ -148,9 +153,11 @@ pub async fn create_job(
         error: None,
         created_at: chrono::Utc::now().to_rfc3339(),
         updated_at: chrono::Utc::now().to_rfc3339(),
-        output_format: output_format_for(&input_format).to_string(),
+        output_format: if output_choice == "txt" { "txt".into() } else { output_format_for(&input_format).to_string() },
         input_format,
         source_kind: "upload".into(),
+        output_choice: output_choice.clone(),
+        pages_state: Vec::new(), workers: 0, queue_position: 0, pages_per_min: 0.0,
     };
     state.translate.insert(job);
     let store = state.translate.clone();
@@ -310,6 +317,7 @@ pub struct FromVault {
     pub doc_id: String,
     pub source: Option<String>,
     pub target: Option<String>,
+    pub format: Option<String>,
 }
 
 /// POST /api/v1/translate/jobs/from-vault — pull caller's own Vault
@@ -330,6 +338,9 @@ pub async fn create_job_from_vault(
     }
     let source = clean_lang(body.source.as_deref().unwrap_or("auto"), "auto");
     let target = clean_lang(body.target.as_deref().unwrap_or("hi"), "hi");
+    let output_choice = if body.format.as_deref().unwrap_or("exact").eq_ignore_ascii_case("txt") {
+        "txt".to_string()
+    } else { "exact".to_string() };
     let (bytes, filename, source_kind) = if body.vault == "private" {
         if !state.private_vault.is_unlocked(&user.id) {
             return Err(bad("your confidential vault is locked — unlock it first"));
@@ -389,8 +400,10 @@ pub async fn create_job_from_vault(
         created_at: chrono::Utc::now().to_rfc3339(),
         updated_at: chrono::Utc::now().to_rfc3339(),
         input_format: fmt.to_string(),
-        output_format: output_format_for(fmt).to_string(),
+        output_format: if output_choice == "txt" { "txt".into() } else { output_format_for(fmt).to_string() },
         source_kind: source_kind.into(),
+        output_choice: output_choice.clone(),
+        pages_state: Vec::new(), workers: 0, queue_position: 0, pages_per_min: 0.0,
     };
     state.translate.insert(job);
     let store = state.translate.clone();
@@ -398,4 +411,88 @@ pub async fn create_job_from_vault(
     let job_id = id.clone();
     tokio::spawn(async move { process_job(store, llm, job_id).await });
     Ok(Json(serde_json::json!({ "id": id })))
+}
+
+/// DELETE /api/v1/translate/jobs/{id} — owner-scoped; removes the
+/// job, its retained source and all outputs. Running workers stop
+/// at their next checkpoint (cancelled set).
+pub async fn delete_job(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.translate.remove(&user.email, &id) {
+        return Err(not_found());
+    }
+    let _ = tokio::fs::remove_dir_all(state.translate.job_dir(&id)).await;
+    Ok(Json(serde_json::json!({ "deleted": id })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct Rerun {
+    pub target: Option<String>,
+    pub source: Option<String>,
+    pub format: Option<String>,
+}
+
+/// POST /api/v1/translate/jobs/{id}/rerun — change language and/or
+/// output format without re-upload: clones the retained source into
+/// a fresh queued job (owner-scoped).
+pub async fn rerun_job(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<Rerun>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let old = state.translate.get(&user.email, &id).ok_or_else(not_found)?;
+    let old_dir = state.translate.job_dir(&id);
+    let mut retained: Option<(std::path::PathBuf, String)> = None;
+    let mut rd = tokio::fs::read_dir(&old_dir).await.map_err(|_| not_found())?;
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some(ext) = name.strip_prefix("retained.") {
+            retained = Some((e.path(), ext.to_string()));
+        }
+    }
+    let (src_path, ext) = retained.ok_or_else(|| {
+        bad("source file was not retained for this job — please re-upload to change language")
+    })?;
+    let target = clean_lang(body.target.as_deref().unwrap_or(&old.target), &old.target);
+    let source = clean_lang(body.source.as_deref().unwrap_or("auto"), "auto");
+    let output_choice = match body.format.as_deref() {
+        Some(f) if f.eq_ignore_ascii_case("txt") => "txt".to_string(),
+        Some(_) => "exact".to_string(),
+        None => old.output_choice.clone(),
+    };
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let job_dir = state.translate.job_dir(&new_id);
+    tokio::fs::create_dir_all(&job_dir).await.map_err(|e| bad(&e.to_string()))?;
+    tokio::fs::copy(&src_path, job_dir.join(format!("original.{ext}")))
+        .await.map_err(|e| bad(&e.to_string()))?;
+    let job = TranslateJob {
+        id: new_id.clone(),
+        owner: user.email.clone(),
+        filename: old.filename.clone(),
+        status: "queued".into(),
+        message: "Queued".into(),
+        source,
+        target,
+        total_pages: 0, pages_done: 0, progress_pct: 0,
+        progress_unit: "pages".into(),
+        chunks_total: 0, chunks_done: 0,
+        current_chunk: String::new(), error: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+        input_format: old.input_format.clone(),
+        output_format: if output_choice == "txt" { "txt".into() } else { output_format_for(&old.input_format).to_string() },
+        source_kind: old.source_kind.clone(),
+        output_choice,
+        pages_state: Vec::new(), workers: 0, queue_position: 0, pages_per_min: 0.0,
+    };
+    state.translate.insert(job);
+    let store = state.translate.clone();
+    let llm = state.llm_uncached.clone();
+    let job_id = new_id.clone();
+    tokio::spawn(async move { process_job(store, llm, job_id).await });
+    Ok(Json(serde_json::json!({ "id": new_id })))
 }

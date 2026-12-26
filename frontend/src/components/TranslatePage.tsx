@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, CheckCircle2, Download, FileText, Languages, Lock, Printer, Upload, Vault, XCircle } from 'lucide-react'
+import { ArrowRight, CheckCircle2, Download, FileText, Languages, Lock, Printer, RefreshCw, Trash2, Upload, Vault, XCircle } from 'lucide-react'
 import { translateApi, type TranslateJob } from '../api/client'
 import { Spinner } from './ui'
 
@@ -50,6 +50,8 @@ export default function TranslatePage() {
   const [dragOver, setDragOver] = useState(false)
   const [tab, setTab] = useState<'upload' | 'vault' | 'private'>('upload')
   const [picked, setPicked] = useState<string>('')
+  const [format, setFormat] = useState<'exact' | 'txt'>('exact')
+  const [rerunTarget, setRerunTarget] = useState<Record<string, string>>({})
   const inputRef = useRef<HTMLInputElement>(null)
   const [now, setNow] = useState(Date.now())
   useEffect(() => {
@@ -75,11 +77,11 @@ export default function TranslatePage() {
     mutationFn: () => {
       if (tab !== 'upload') {
         if (!picked) throw new Error('Choose a document first')
-        return translateApi.createFromVault(tab, picked, source, target)
+        return translateApi.createFromVault(tab, picked, source, target, format)
       }
       if (!file) throw new Error('Choose a file first')
       setUploadPct(0)
-      return translateApi.create(file, source, target, setUploadPct)
+      return translateApi.create(file, source, target, setUploadPct, format)
     },
     onSuccess: () => {
       setFile(null)
@@ -248,6 +250,25 @@ export default function TranslatePage() {
           </label>
         </div>
 
+        <div className="mt-4 flex flex-wrap gap-2">
+          {([
+            ['exact', 'Exact format', 'Same layout, tables and pages — only text changes (PDF/DOCX)'],
+            ['txt', 'Text file (.txt)', 'Fast — skips document reconstruction, plain translated text'],
+          ] as const).map(([key, label, hint]) => (
+            <button key={key} onClick={() => setFormat(key)} title={hint}
+              className={`rounded-lex border px-3 py-1.5 text-[13px] font-medium ${
+                format === key
+                  ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                  : 'border-stone-300 hover:bg-stone-50 dark:border-white/10 dark:hover:bg-white/5'}`}>
+              {label}
+            </button>
+          ))}
+          <span className="self-center text-[12px] text-stone-500 dark:text-stone-400">
+            {format === 'txt' ? 'Fast path: no layout rebuild.' : 'Preserves original layout exactly.'}
+            {' '}Large files auto-scale parallel workers.
+          </span>
+        </div>
+
         {error && <p className="mt-4 text-[13px] text-red-600 dark:text-red-400">{error}</p>}
 
         <button
@@ -292,6 +313,34 @@ export default function TranslatePage() {
                     {job.status !== 'failed' && ` · ${progressPct(job)}%`}
                   </p>
                 </div>
+                <span className="flex shrink-0 flex-wrap items-center gap-2">
+                  <select
+                    value={rerunTarget[job.id] ?? job.target}
+                    onChange={(e) => setRerunTarget((m) => ({ ...m, [job.id]: e.target.value }))}
+                    className="rounded-lex border border-stone-300 bg-white px-2 py-1.5 text-[12px] dark:border-white/10 dark:bg-[#0a1a12]"
+                    title="Change language (reuses your uploaded file, no re-upload)"
+                  >
+                    {LANGUAGES.map((l) => (<option key={l.code} value={l.code}>{l.label}</option>))}
+                  </select>
+                  <button
+                    onClick={() => void translateApi.rerun(job.id, rerunTarget[job.id] ?? job.target, job.output_choice ?? 'exact')
+                      .then(() => queryClient.invalidateQueries({ queryKey: ['translate-jobs'] }))
+                      .catch((e: Error) => setError(e.message))}
+                    className="inline-flex items-center gap-1.5 rounded-lex border border-stone-300 px-2.5 py-1.5 text-[12px] font-medium hover:bg-stone-100 dark:border-white/10 dark:hover:bg-white/10"
+                    title="Translate again in the chosen language without re-uploading"
+                  >
+                    <RefreshCw size={13} /> Change language
+                  </button>
+                  <button
+                    onClick={() => void translateApi.remove(job.id)
+                      .then(() => queryClient.invalidateQueries({ queryKey: ['translate-jobs'] }))
+                      .catch((e: Error) => setError(e.message))}
+                    className="inline-flex items-center gap-1.5 rounded-lex border border-red-300 px-2.5 py-1.5 text-[12px] font-medium text-red-600 hover:bg-red-50 dark:border-red-900/60 dark:hover:bg-red-950/30"
+                    title="Delete this translation and its files"
+                  >
+                    <Trash2 size={13} /> Delete
+                  </button>
+                </span>
                 {job.status === 'done' && (
                   <span className="flex shrink-0 gap-2">
                     <button
@@ -328,6 +377,17 @@ export default function TranslatePage() {
                         chunks {job.chunks_done}/{job.chunks_total}
                       </span>
                     )}
+                    {(job.workers ?? 0) > 0 && (
+                      <span className="text-[12.5px] text-stone-500 dark:text-stone-400">
+                        {job.workers} parallel workers
+                        {(job.pages_per_min ?? 0) > 0 && ` · ${job.pages_per_min} pages/min`}
+                      </span>
+                    )}
+                    {(job.queue_position ?? 0) > 0 && (
+                      <span className="text-[12.5px] text-stone-500 dark:text-stone-400">
+                        queue position {job.queue_position}
+                      </span>
+                    )}
                     <span className="text-[12.5px] text-stone-500 dark:text-stone-400">
                       {STAGE_LABEL[job.status] ?? job.status}
                       {job.current_chunk ? ` · ${job.current_chunk}` : ''}
@@ -342,6 +402,17 @@ export default function TranslatePage() {
                       style={{ width: `${Math.max(progressPct(job), 2)}%` }}
                     />
                   </div>
+                  {(job.pages_state ?? []).length > 0 && (job.pages_state ?? []).length <= 1000 && (
+                    <div className="mt-2 flex flex-wrap gap-[3px]" title="Each square is a page: green done, pulsing working, grey pending">
+                      {(job.pages_state ?? []).map((st, i) => (
+                        <span key={i} title={`Page ${i + 1}: ${st}`}
+                          className={`h-2.5 w-2.5 rounded-[2px] ${
+                            st === 'done' ? 'bg-emerald-600'
+                            : st === 'working' ? 'animate-pulse bg-amber-400'
+                            : 'bg-stone-200 dark:bg-white/15'}`} />
+                      ))}
+                    </div>
+                  )}
                   {job.status !== 'done' && (
                     <p className="mt-1.5 flex items-center gap-1.5 text-[12px] text-stone-500 dark:text-stone-400">
                       <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
