@@ -9,7 +9,11 @@
 //!   3. Clean and re-initiate: each chunk's source/Google files and
 //!      browser context are deleted/closed before the next chunk.
 //! Scanned/handwritten chunks route through local OCR (RapidOCR)
-//! + Google Translate text mode + shaped rebuild.
+//! + backend-LLM block translation + shaped rebuild. Typed chunks
+//! extract text blocks per page, translate via the same LLM, and
+//! shaped-rebuild on the original template. Google Translate web
+//! automation is only a fallback: Google serves sorry/captcha walls
+//! to datacenter IPs, so it cannot be the primary path on prod.
 //!
 //! Jobs are in-memory (owner-scoped by email) with files under
 //! `LEGAL_RAG_TRANSLATE_DIR` (default `<data-dir>/translate-jobs`
@@ -178,11 +182,9 @@ pub async fn runtime_status(store: &TranslateStore) -> RuntimeStatus {
     if !python { missing.push("python3".into()); }
     if !pymupdf { missing.push("PyMuPDF (pip install PyMuPDF)".into()); }
     if !worker { missing.push("tools/translate worker scripts".into()); }
-    if !mock {
-        if !node { missing.push("node".into()); }
-        if !chrome { missing.push("Google Chrome/Chromium (or CHROME_PATH)".into()); }
-        if !playwright { missing.push("playwright-core (npm install in tools/translate)".into()); }
-    }
+    // node/chrome/playwright only serve the Google fallback route;
+    // the primary LLM route needs python + PyMuPDF + worker only.
+    let _ = mock;
     RuntimeStatus {
         ready: missing.is_empty(),
         python,
@@ -224,9 +226,272 @@ fn last_json(stdout: &str) -> Result<serde_json::Value, String> {
     Err(format!("no JSON in worker output: {stdout}"))
 }
 
-pub async fn process_job(store: Arc<TranslateStore>, id: String) {
+
+/// Display name for a language code, for the LLM prompt.
+fn lang_name(code: &str) -> String {
+    match code.to_ascii_lowercase().as_str() {
+        "auto" => "the source language (auto-detect)".into(),
+        "en" => "English".into(),
+        "hi" => "Hindi".into(),
+        "bn" => "Bengali".into(),
+        "mr" => "Marathi".into(),
+        "te" => "Telugu".into(),
+        "ta" => "Tamil".into(),
+        "kn" => "Kannada".into(),
+        "ml" => "Malayalam".into(),
+        "gu" => "Gujarati".into(),
+        "pa" => "Punjabi".into(),
+        "ur" => "Urdu".into(),
+        "or" | "od" => "Odia".into(),
+        "as" => "Assamese".into(),
+        "sa" => "Sanskrit".into(),
+        other => other.to_string(),
+    }
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Translate one batch of plain texts via the backend LLM.
+/// Returns exactly `texts.len()` translations, order preserved.
+async fn llm_translate_batch(
+    llm: &dyn legal_rag_rag::LlmClient,
+    texts: &[String],
+    source: &str,
+    target: &str,
+) -> Result<Vec<String>, String> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let system = format!(
+        "You are a professional legal-document translator. Translate each          string in the JSON array from {} to {}. Rules: return ONLY a JSON          array of strings, same length and order as the input; no commentary,          no markdown fences. Preserve numbers, dates, section/case citations,          proper names and formatting markers exactly. Translate faithfully and          completely; never summarize, never drop a string. If a string is          already in {} or is only numbers/symbols, return it unchanged.",
+        lang_name(source),
+        lang_name(target),
+        lang_name(target),
+    );
+    let user = serde_json::to_string(texts).map_err(|e| e.to_string())?;
+    let raw = llm
+        .complete_json(&system, &user)
+        .await
+        .map_err(|e| format!("LLM translation failed: {e}"))?;
+    // Tolerant parse: first '[' .. last ']'.
+    let start = raw.find('[').ok_or("LLM translation: no JSON array in reply")?;
+    let end = raw.rfind(']').ok_or("LLM translation: unterminated JSON array")?;
+    let parsed: Vec<String> = serde_json::from_str(&raw[start..=end])
+        .map_err(|e| format!("LLM translation: bad JSON array: {e}"))?;
+    if parsed.len() != texts.len() {
+        // Split and retry halves so one bad batch cannot sink the job.
+        if texts.len() == 1 {
+            return Err(format!(
+                "LLM translation: expected 1 string, got {}",
+                parsed.len()
+            ));
+        }
+        let mid = texts.len() / 2;
+        let mut out = Box::pin(llm_translate_batch(llm, &texts[..mid], source, target)).await?;
+        out.extend(Box::pin(llm_translate_batch(llm, &texts[mid..], source, target)).await?);
+        return Ok(out);
+    }
+    Ok(parsed)
+}
+
+/// Translate shaped blocks ([{x,y,w,size,html,...}]) in place via the
+/// backend LLM, batched by character budget. Block order, geometry and
+/// ids are untouched; only `html` changes (tags stripped before, plain
+/// translated text escaped after — same contract as translate-text.mjs).
+async fn llm_translate_blocks(
+    llm: &dyn legal_rag_rag::LlmClient,
+    blocks: &mut [serde_json::Value],
+    source: &str,
+    target: &str,
+) -> Result<(), String> {
+    const CHAR_BUDGET: usize = 6000;
+    let mut batch: Vec<usize> = Vec::new();
+    let mut batch_chars = 0usize;
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    for (i, b) in blocks.iter().enumerate() {
+        let text = strip_tags(b["html"].as_str().unwrap_or_default());
+        if text.is_empty() {
+            continue;
+        }
+        if !batch.is_empty() && batch_chars + text.len() > CHAR_BUDGET {
+            batches.push(std::mem::take(&mut batch));
+            batch_chars = 0;
+        }
+        batch_chars += text.len();
+        batch.push(i);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    let mut checked = 0usize;
+    let mut unchanged = 0usize;
+    for batch in batches {
+        let texts: Vec<String> = batch
+            .iter()
+            .map(|&i| strip_tags(blocks[i]["html"].as_str().unwrap_or_default()))
+            .collect();
+        let translated = llm_translate_batch(llm, &texts, source, target).await?;
+        for ((&i, t), orig) in batch.iter().zip(translated).zip(texts.iter()) {
+            // Only judge strings with letters; numbers/citations may
+            // legitimately pass through unchanged.
+            if orig.chars().any(|c| c.is_alphabetic()) {
+                checked += 1;
+                if t.trim() == orig.trim() {
+                    unchanged += 1;
+                }
+            }
+            blocks[i]["html"] = serde_json::Value::String(html_escape(t.trim()));
+        }
+    }
+    // Never silently return the original as a successful translation
+    // (observed: 1-page typed job "done" with untranslated output via
+    // the Google quality-gate passthrough). If every letter-bearing
+    // block came back identical and source != target, fail loudly so
+    // the fallback / job error surfaces instead.
+    if checked > 0
+        && unchanged == checked
+        && !source.eq_ignore_ascii_case(target)
+        && target.to_ascii_lowercase() != "en"
+    {
+        return Err(format!(
+            "translation verification failed: all {checked} text blocks returned unchanged (original would pass through)"
+        ));
+    }
+    Ok(())
+}
+
+/// Read blocks JSON, LLM-translate, write translated blocks JSON.
+async fn llm_translate_blocks_file(
+    llm: &dyn legal_rag_rag::LlmClient,
+    input: &PathBuf,
+    output: &PathBuf,
+    source: &str,
+    target: &str,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(input).await.map_err(|e| e.to_string())?;
+    let mut blocks: Vec<serde_json::Value> =
+        serde_json::from_str(&raw).map_err(|e| format!("blocks JSON: {e}"))?;
+    llm_translate_blocks(llm, &mut blocks, source, target).await?;
+    fs::write(output, serde_json::to_string(&blocks).map_err(|e| e.to_string())?)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+
+/// Typed-PDF route without Google: split chunk to pages, extract text
+/// blocks with exact geometry (worker extract-map), LLM-translate the
+/// blocks, shaped-rebuild each page on its original template (page
+/// size/count, tables, images untouched; only text changes), merge.
+#[allow(clippy::too_many_arguments)]
+async fn llm_typed_chunk(
+    llm: &dyn legal_rag_rag::LlmClient,
+    py: &str,
+    worker: &str,
+    root: &PathBuf,
+    job_dir: &PathBuf,
+    chunk_path: &str,
+    part_out: &PathBuf,
+    idx: u64,
+    source: &str,
+    target: &str,
+) -> Result<(), String> {
+    let pages_dir = job_dir.join(format!("typed-pages-{idx:03}"));
+    let plan_out = run_cmd(
+        py,
+        &[
+            worker.to_string(), "plan".into(), chunk_path.to_string(),
+            "--out-dir".into(), pages_dir.to_string_lossy().to_string(),
+            "--max-pages".into(), "1".into(),
+            "--max-bytes".into(), "9437184".into(),
+        ],
+        root,
+    )
+    .await?;
+    let page_chunks = last_json(&plan_out)?["chunks"].as_array().cloned().unwrap_or_default();
+    let mut page_parts: Vec<String> = Vec::new();
+    for pc in &page_chunks {
+        let pidx = pc["index"].as_u64().unwrap_or(0);
+        let page_path = pc["path"].as_str().unwrap_or_default().to_string();
+        let map_path = job_dir.join(format!("typed-map-{idx:03}-{pidx:03}.json"));
+        let blocks_path = job_dir.join(format!("typed-blocks-{idx:03}-{pidx:03}.json"));
+        let page_part = job_dir.join(format!("typed-part-{idx:03}-{pidx:03}.pdf"));
+        run_cmd(py, &[worker.to_string(), "extract-map".into(), page_path.clone(),
+                      map_path.to_string_lossy().to_string()], root).await?;
+        let raw = fs::read_to_string(&map_path).await.map_err(|e| e.to_string())?;
+        let map: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        // Convert extract units -> shaped blocks {x,y,w,size,html,bold?}.
+        let mut blocks: Vec<serde_json::Value> = Vec::new();
+        if let Some(pages) = map["pages"].as_array() {
+            for page in pages {
+                if let Some(units) = page.as_array() {
+                    for u in units {
+                        let bbox = u["bbox"].as_array().cloned().unwrap_or_default();
+                        let get = |i: usize| bbox.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let flags = u["flags"].as_i64().unwrap_or(0);
+                        let mut b = serde_json::json!({
+                            "x": get(0), "y": get(1),
+                            "w": (get(2) - get(0)).max(40.0),
+                            "size": u["size"].as_f64().unwrap_or(11.0),
+                            "html": u["text"].as_str().unwrap_or_default(),
+                        });
+                        // PyMuPDF span flags bit 4 (16) = bold.
+                        if flags & 16 != 0 { b["bold"] = serde_json::json!(true); }
+                        blocks.push(b);
+                    }
+                }
+            }
+        }
+        if blocks.is_empty() {
+            return Err("typed LLM route: no text blocks extracted from page".into());
+        }
+        llm_translate_blocks(llm, &mut blocks, source, target).await?;
+        fs::write(&blocks_path, serde_json::to_string(&blocks).map_err(|e| e.to_string())?)
+            .await.map_err(|e| e.to_string())?;
+        let out = run_cmd(py, &[
+            worker.to_string(), "rebuild-shaped".into(), page_path.clone(),
+            blocks_path.to_string_lossy().to_string(),
+            page_part.to_string_lossy().to_string(),
+            "--target".into(), target.to_string(),
+        ], root).await?;
+        if last_json(&out)?["ok"].as_bool() != Some(true) {
+            return Err("typed LLM rebuild verification failed".into());
+        }
+        page_parts.push(page_part.to_string_lossy().to_string());
+        let _ = fs::remove_file(&map_path).await;
+        let _ = fs::remove_file(&blocks_path).await;
+    }
+    let mut margs = vec![worker.to_string(), "merge".into(),
+                         part_out.to_string_lossy().to_string()];
+    margs.extend(page_parts.iter().cloned());
+    run_cmd(py, &margs, root).await?;
+    for pp in &page_parts { let _ = fs::remove_file(pp).await; }
+    let _ = fs::remove_dir_all(&pages_dir).await;
+    Ok(())
+}
+
+pub async fn process_job(
+    store: Arc<TranslateStore>,
+    llm: Arc<dyn legal_rag_rag::LlmClient>,
+    id: String,
+) {
     let job_dir = store.job_dir(&id);
-    if let Err(e) = process_inner(&store, &id, &job_dir).await {
+    if let Err(e) = process_inner(&store, &*llm, &id, &job_dir).await {
         store.update(&id, |j| {
             j.status = "failed".into();
             j.error = Some(e.clone());
@@ -237,6 +502,7 @@ pub async fn process_job(store: Arc<TranslateStore>, id: String) {
 
 async fn process_inner(
     store: &TranslateStore,
+    llm: &dyn legal_rag_rag::LlmClient,
     id: &str,
     job_dir: &PathBuf,
 ) -> Result<(), String> {
@@ -341,13 +607,17 @@ async fn process_inner(
                     run_cmd(&py, &[worker.clone(), "mock-blocks".into(),
                                    blocks.to_string_lossy().to_string(),
                                    translated.to_string_lossy().to_string()], root).await?;
-                } else {
+                } else if let Err(llm_err) = llm_translate_blocks_file(
+                    llm, &blocks, &translated, &source, &target,
+                ).await {
+                    // Fallback only: Google Translate text UI (blocked
+                    // from datacenter IPs, works from residential).
                     run_cmd("node", &[
                         root.join("browser/translate-text.mjs").to_string_lossy().to_string(),
                         blocks.to_string_lossy().to_string(),
                         translated.to_string_lossy().to_string(),
                         source.clone(), target.clone(),
-                    ], root).await?;
+                    ], root).await.map_err(|e| format!("{llm_err}; Google fallback also failed: {e}"))?;
                 }
                 let out = run_cmd(&py, &[
                     worker.clone(), "rebuild-shaped".into(), page_path.clone(),
@@ -380,6 +650,34 @@ async fn process_inner(
             continue;
         }
 
+        if !mock {
+            store.update(id, |j| {
+                j.status = "translating".into();
+                j.current_chunk = label.clone();
+                j.message = format!("Translating (LLM): {label}");
+            });
+            match llm_typed_chunk(
+                llm, &py, &worker, root, job_dir, &chunk_path, &part_out, idx,
+                &source, &target,
+            ).await {
+                Ok(()) => {
+                    fs::write(&report, "{\"mode\":\"llm_shaped_rebuild\",\"ok\":true}")
+                        .await.map_err(|e| e.to_string())?;
+                    let _ = fs::remove_file(&chunk_path).await;
+                    part_paths.push(part_out.to_string_lossy().to_string());
+                    store.update(id, |j| {
+                        j.chunks_done = idx;
+                        j.message = format!("Done {label}, cleaned, re-initiating for next pages");
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    store.update(id, |j| {
+                        j.message = format!("LLM route failed ({e}); trying Google fallback: {label}");
+                    });
+                }
+            }
+        }
         store.update(id, |j| {
             j.status = "translating".into();
             j.current_chunk = label.clone();
@@ -415,6 +713,13 @@ async fn process_inner(
         let rep = last_json(&stdout)?;
         if rep["ok"].as_bool() != Some(true) {
             return Err(format!("{label}: exact-format verification failed: {rep}"));
+        }
+        // Zero mapped blocks with no quality-gate reason means the
+        // original text passed through untranslated — never "done".
+        if rep["blocks_mapped"].as_u64() == Some(0) && rep.get("reason").is_none() {
+            return Err(format!(
+                "{label}: translation verification failed: 0 blocks mapped, original would pass through: {rep}"
+            ));
         }
         let _ = fs::remove_file(&chunk_path).await;
         let _ = fs::remove_file(&google_out).await;

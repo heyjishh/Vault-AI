@@ -132,8 +132,9 @@ pub async fn create_job(
     };
     state.translate.insert(job);
     let store = state.translate.clone();
+    let llm = state.llm_uncached.clone();
     let job_id = id.clone();
-    tokio::spawn(async move { process_job(store, job_id).await });
+    tokio::spawn(async move { process_job(store, llm, job_id).await });
     Ok(Json(serde_json::json!({ "id": id })))
 }
 
