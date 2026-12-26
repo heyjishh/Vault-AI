@@ -662,6 +662,19 @@ def cmd_rebuild_shaped(args):
     emit(report)
 
 
+def cmd_pdf_text(args):
+    """Per-page plain text JSON for TXT output (skips reconstruction).
+    Image-only pages are flagged so caller can OCR those pages."""
+    doc = pymupdf.open(args.input)
+    pages = [{"page": i + 1, "text": page.get_text().strip(),
+              "image_only": len(page.get_text().strip()) < 20}
+             for i, page in enumerate(doc)]
+    with open(args.output, "w", encoding="utf-8") as f:
+        json.dump(pages, f, ensure_ascii=False)
+    emit({"ok": True, "pages": len(pages),
+          "image_only_pages": [p["page"] for p in pages if p["image_only"]]})
+
+
 def cmd_detect(args):
     """Report per-page text layer. Image/handwritten pages have ~no text."""
     doc = pymupdf.open(args.input)
@@ -871,6 +884,7 @@ def main():
     p.set_defaults(fn=cmd_mock_translate)
     p = sub.add_parser("rebuild-shaped"); p.add_argument("original"); p.add_argument("blocks"); p.add_argument("output"); p.add_argument("--target", default=""); p.add_argument("--whiteout-blocks", action="store_true"); p.set_defaults(fn=cmd_rebuild_shaped)
     p = sub.add_parser("detect"); p.add_argument("input"); p.set_defaults(fn=cmd_detect)
+    p = sub.add_parser("pdf-text"); p.add_argument("input"); p.add_argument("output"); p.set_defaults(fn=cmd_pdf_text)
     p = sub.add_parser("ocr"); p.add_argument("input"); p.add_argument("output"); p.add_argument("--page", type=int, default=1); p.set_defaults(fn=cmd_ocr)
     p = sub.add_parser("mock-blocks"); p.add_argument("input"); p.add_argument("output"); p.set_defaults(fn=cmd_mock_blocks)
     p = sub.add_parser("clean-template"); p.add_argument("input"); p.add_argument("output"); p.set_defaults(fn=cmd_clean_template)

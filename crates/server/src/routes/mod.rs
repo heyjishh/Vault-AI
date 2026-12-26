@@ -160,7 +160,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/translate/sources", get(translate::sources))
         .route("/api/v1/translate/jobs/from-vault", post(translate::create_job_from_vault))
         .route("/api/v1/translate/jobs", get(translate::list_jobs))
-        .route("/api/v1/translate/jobs/{id}", get(translate::get_job))
+        .route("/api/v1/translate/jobs/{id}", get(translate::get_job).delete(translate::delete_job))
+        .route("/api/v1/translate/jobs/{id}/rerun", post(translate::rerun_job))
         .route("/api/v1/translate/jobs/{id}/download", get(translate::download))
         .route("/api/v1/translate/jobs/{id}/view", get(translate::view))
         // Matters: workspaces with living memory.

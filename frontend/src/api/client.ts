@@ -1312,6 +1312,11 @@ export interface TranslateJob {
   input_format?: string
   output_format?: string
   source_kind?: string
+  output_choice?: string
+  pages_state?: string[]
+  workers?: number
+  queue_position?: number
+  pages_per_min?: number
 }
 
 export interface TranslateSourceDoc {
@@ -1339,7 +1344,7 @@ export const translateApi = {
     const r = await api.get<TranslateRuntime>('/translate/status')
     return r.data
   },
-  async create(file: File, source: string, target: string, onProgress?: (pct: number) => void): Promise<{ id: string }> {
+  async create(file: File, source: string, target: string, onProgress?: (pct: number) => void, format: string = 'exact'): Promise<{ id: string }> {
     const form = new FormData()
     form.append('file', file)
     form.append('source', source)
@@ -1357,11 +1362,20 @@ export const translateApi = {
     const r = await api.get<TranslateSources>('/translate/sources')
     return r.data
   },
-  async createFromVault(vault: 'vault' | 'private', docId: string, source: string, target: string): Promise<{ id: string }> {
+  async createFromVault(vault: 'vault' | 'private', docId: string, source: string, target: string, format: string = 'exact'): Promise<{ id: string }> {
     try {
       const r = await api.post<{ id: string }>('/translate/jobs/from-vault', {
-        vault, doc_id: docId, source, target,
+        vault, doc_id: docId, source, target, format,
       })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async remove(id: string): Promise<void> {
+    try { await api.delete(`/translate/jobs/${id}`) } catch (e) { throw new Error(err(e)) }
+  },
+  async rerun(id: string, target: string, format: string): Promise<{ id: string }> {
+    try {
+      const r = await api.post<{ id: string }>(`/translate/jobs/${id}/rerun`, { target, format })
       return r.data
     } catch (e) { throw new Error(err(e)) }
   },
