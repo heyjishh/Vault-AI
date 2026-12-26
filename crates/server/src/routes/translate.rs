@@ -16,7 +16,9 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::translate::{process_job, runtime_status, TranslateJob};
+use crate::translate::{
+    detect_format, output_format_for, process_job, runtime_status, TranslateJob,
+};
 
 const MAX_UPLOAD_BYTES: u64 = 500 * 1024 * 1024;
 
@@ -65,6 +67,7 @@ pub async fn create_job(
     let mut target = "hi".to_string();
     let mut filename = "document.pdf".to_string();
     let mut saved = false;
+    let mut input_format = "pdf".to_string();
     while let Some(mut field) = multipart
         .next_field()
         .await
@@ -79,7 +82,7 @@ pub async fn create_job(
                         filename = name.to_string();
                     }
                 }
-                let path = job_dir.join("original.pdf");
+                let path = job_dir.join("original.bin");
                 let mut file = tokio::fs::File::create(&path)
                     .await
                     .map_err(|e| bad(&e.to_string()))?;
@@ -93,18 +96,30 @@ pub async fn create_job(
                     total += chunk.len() as u64;
                     if total > MAX_UPLOAD_BYTES {
                         let _ = tokio::fs::remove_dir_all(&job_dir).await;
-                        return Err(bad("PDF over 500 MB"));
+                        return Err(bad("file over 500 MB"));
                     }
-                    if head.len() < 5 {
-                        head.extend_from_slice(&chunk[..chunk.len().min(5 - head.len())]);
+                    if head.len() < 65536 {
+                        head.extend_from_slice(&chunk[..chunk.len().min(65536 - head.len())]);
                     }
                     file.write_all(&chunk)
                         .await
                         .map_err(|e| bad(&e.to_string()))?;
                 }
-                if head != b"%PDF-" {
-                    let _ = tokio::fs::remove_dir_all(&job_dir).await;
-                    return Err(bad("uploaded file is not a PDF"));
+                drop(file);
+                match detect_format(&head, &filename) {
+                    Ok((fmt, ext)) => {
+                        input_format = fmt.to_string();
+                        let dest = job_dir.join(format!("original.{ext}"));
+                        if dest != path {
+                            tokio::fs::rename(&path, &dest)
+                                .await
+                                .map_err(|e| bad(&e.to_string()))?;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+                        return Err(bad(&e));
+                    }
                 }
                 saved = total > 0;
             }
@@ -113,7 +128,7 @@ pub async fn create_job(
     }
     if !saved {
         let _ = tokio::fs::remove_dir_all(&job_dir).await;
-        return Err(bad("no PDF file uploaded"));
+        return Err(bad("no file uploaded (PDF, image, .docx or .txt)"));
     }
     let job = TranslateJob {
         id: id.clone(),
@@ -129,6 +144,9 @@ pub async fn create_job(
         current_chunk: String::new(),
         error: None,
         created_at: chrono::Utc::now().to_rfc3339(),
+        output_format: output_format_for(&input_format).to_string(),
+        input_format,
+        source_kind: "upload".into(),
     };
     state.translate.insert(job);
     let store = state.translate.clone();
@@ -167,22 +185,32 @@ async fn serve_final(
     if job.status != "done" {
         return Err(bad("translation is not finished yet"));
     }
-    let path = state.translate.job_dir(&id).join("final.pdf");
+    let ext = job.output_format.clone();
+    let path = state.translate.job_dir(&id).join(format!("final.{ext}"));
     let bytes = tokio::fs::read(&path).await.map_err(|_| not_found())?;
     let stem = job
         .filename
-        .trim_end_matches(".pdf")
-        .trim_end_matches(".PDF")
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&job.filename)
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect::<String>();
     let stem = if stem.is_empty() { "document".to_string() } else { stem };
     Ok((
         [
-            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (
+                header::CONTENT_TYPE,
+                match ext.as_str() {
+                    "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "txt" => "text/plain; charset=utf-8",
+                    _ => "application/pdf",
+                }
+                .to_string(),
+            ),
             (
                 header::CONTENT_DISPOSITION,
-                format!("{disposition}; filename=\"{stem}-{}-{}.pdf\"", job.source, job.target),
+                format!("{disposition}; filename=\"{stem}-{}-{}.{ext}\"", job.source, job.target),
             ),
         ],
         bytes,
@@ -204,4 +232,162 @@ pub async fn view(
     Path(id): Path<String>,
 ) -> Result<axum::response::Response, ApiError> {
     serve_final(state, user.email, id, "inline").await
+}
+
+/// GET /api/v1/translate/sources — caller's own Vault documents
+/// (non-corpus, owner-stamped; admin sees own + visible) and Private
+/// Vault documents (only while unlocked). Corpus never listed.
+pub async fn sources(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Json<serde_json::Value> {
+    let vault: Vec<serde_json::Value> = state
+        .rag
+        .list_documents()
+        .into_iter()
+        .filter(|d| !d.is_corpus())
+        .filter(|d| {
+            d.uploaded_by.as_deref() == Some(user.id.as_str())
+                || (user.role == "admin"
+                    && crate::routes::matters::doc_visible(&state, &user, &d.id))
+        })
+        .map(|d| {
+            let orig = crate::originals::resolve_original(&d.id);
+            let (filename, format) = match &orig {
+                Some((_, name, _)) => {
+                    let fmt = detect_format(&[], name)
+                        .map(|(f, _)| f)
+                        .unwrap_or("unsupported");
+                    // Extension-only guess is wrong for txt-vs-binary;
+                    // refine by extension directly.
+                    let ext = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+                    let fmt = match ext.as_str() {
+                        "pdf" => "pdf",
+                        "docx" => "docx",
+                        "txt" | "text" => "txt",
+                        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "gif" => "image",
+                        _ => fmt,
+                    };
+                    (name.clone(), fmt)
+                }
+                None => (d.title.clone(), "unsupported"),
+            };
+            serde_json::json!({
+                "id": d.id, "title": d.title, "filename": filename,
+                "format": format, "has_original": orig.is_some(),
+                "chars": d.chars,
+            })
+        })
+        .collect();
+    let private_locked = !state.private_vault.is_unlocked(&user.id);
+    let private: Vec<serde_json::Value> = if private_locked {
+        Vec::new()
+    } else {
+        state
+            .private_vault
+            .list_docs(&user.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| serde_json::json!({
+                "id": d.id, "title": d.title, "filename": format!("{}.txt", d.title),
+                "format": "txt", "has_original": true, "chars": 0,
+            }))
+            .collect()
+    };
+    Json(serde_json::json!({
+        "vault": vault, "private": private, "private_locked": private_locked,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+pub struct FromVault {
+    /// "vault" | "private"
+    pub vault: String,
+    pub doc_id: String,
+    pub source: Option<String>,
+    pub target: Option<String>,
+}
+
+/// POST /api/v1/translate/jobs/from-vault — pull caller's own Vault
+/// original (or decrypted Private Vault text while unlocked) as the
+/// job source. Owner-scoped; contents never logged.
+pub async fn create_job_from_vault(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<FromVault>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rt = runtime_status(&state.translate).await;
+    if !rt.ready {
+        return Err(legal_rag_common::Error::Upstream(format!(
+            "translation runtime not ready on this server; missing: {}",
+            rt.missing.join(", ")
+        ))
+        .into());
+    }
+    let source = clean_lang(body.source.as_deref().unwrap_or("auto"), "auto");
+    let target = clean_lang(body.target.as_deref().unwrap_or("hi"), "hi");
+    let (bytes, filename, source_kind) = if body.vault == "private" {
+        if !state.private_vault.is_unlocked(&user.id) {
+            return Err(bad("your confidential vault is locked — unlock it first"));
+        }
+        let (title, text) = state
+            .private_vault
+            .doc_text(&user.id, &body.doc_id)
+            .map_err(|_| not_found())?;
+        (text.into_bytes(), format!("{title}.txt"), "private_vault")
+    } else if body.vault == "vault" {
+        let doc = state.rag.doc_info(&body.doc_id).ok_or_else(not_found)?;
+        let own = doc.uploaded_by.as_deref() == Some(user.id.as_str());
+        if doc.is_corpus()
+            || !(own
+                || (user.role == "admin"
+                    && crate::routes::matters::doc_visible(&state, &user, &doc.id)))
+        {
+            return Err(not_found());
+        }
+        let (path, name, _) = crate::originals::resolve_original(&doc.id).ok_or_else(|| {
+            bad("original file not retained for this document — re-upload it to translate")
+        })?;
+        let bytes = tokio::fs::read(&path).await.map_err(|_| not_found())?;
+        (bytes, name, "vault")
+    } else {
+        return Err(bad("vault must be 'vault' or 'private'"));
+    };
+    if bytes.is_empty() {
+        return Err(bad("document is empty"));
+    }
+    let (fmt, ext) = detect_format(&bytes[..bytes.len().min(65536)], &filename)
+        .map_err(|e| bad(&e))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let job_dir = state.translate.job_dir(&id);
+    tokio::fs::create_dir_all(&job_dir)
+        .await
+        .map_err(|e| bad(&e.to_string()))?;
+    tokio::fs::write(job_dir.join(format!("original.{ext}")), &bytes)
+        .await
+        .map_err(|e| bad(&e.to_string()))?;
+    let job = TranslateJob {
+        id: id.clone(),
+        owner: user.email.clone(),
+        filename,
+        status: "queued".into(),
+        message: "Queued".into(),
+        source,
+        target,
+        total_pages: 0,
+        chunks_total: 0,
+        chunks_done: 0,
+        current_chunk: String::new(),
+        error: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        input_format: fmt.to_string(),
+        output_format: output_format_for(fmt).to_string(),
+        source_kind: source_kind.into(),
+    };
+    state.translate.insert(job);
+    let store = state.translate.clone();
+    let llm = state.llm_uncached.clone();
+    let job_id = id.clone();
+    tokio::spawn(async move { process_job(store, llm, job_id).await });
+    Ok(Json(serde_json::json!({ "id": id })))
 }

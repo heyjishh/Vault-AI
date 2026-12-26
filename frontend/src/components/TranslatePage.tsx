@@ -1,6 +1,6 @@
 import { useRef, useState, type DragEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, CheckCircle2, Download, FileText, Languages, Printer, Upload, XCircle } from 'lucide-react'
+import { ArrowRight, CheckCircle2, Download, FileText, Languages, Lock, Printer, Upload, Vault, XCircle } from 'lucide-react'
 import { translateApi, type TranslateJob } from '../api/client'
 import { Spinner } from './ui'
 
@@ -37,6 +37,8 @@ export default function TranslatePage() {
   const [uploadPct, setUploadPct] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
+  const [tab, setTab] = useState<'upload' | 'vault' | 'private'>('upload')
+  const [picked, setPicked] = useState<string>('')
   const inputRef = useRef<HTMLInputElement>(null)
 
   const { data: runtime } = useQuery({ queryKey: ['translate-status'], queryFn: translateApi.status })
@@ -47,14 +49,25 @@ export default function TranslatePage() {
       (q.state.data ?? []).some((j) => j.status !== 'done' && j.status !== 'failed') ? 2500 : false,
   })
 
+  const { data: sources } = useQuery({
+    queryKey: ['translate-sources'],
+    queryFn: translateApi.sources,
+    enabled: tab !== 'upload',
+  })
+
   const create = useMutation({
     mutationFn: () => {
-      if (!file) throw new Error('Choose a PDF first')
+      if (tab !== 'upload') {
+        if (!picked) throw new Error('Choose a document first')
+        return translateApi.createFromVault(tab, picked, source, target)
+      }
+      if (!file) throw new Error('Choose a file first')
       setUploadPct(0)
       return translateApi.create(file, source, target, setUploadPct)
     },
     onSuccess: () => {
       setFile(null)
+      setPicked('')
       setUploadPct(null)
       setError(null)
       void queryClient.invalidateQueries({ queryKey: ['translate-jobs'] })
@@ -67,8 +80,8 @@ export default function TranslatePage() {
 
   function pick(f: File | undefined) {
     if (!f) return
-    if (!f.name.toLowerCase().endsWith('.pdf') && f.type !== 'application/pdf') {
-      setError('Only PDF files can be translated.')
+    if (!/\.(pdf|png|jpe?g|webp|bmp|tiff?|gif|docx|txt)$/i.test(f.name)) {
+      setError('Supported: PDF, images (png/jpg/webp/bmp/tiff/gif), Word .docx and .txt.')
       return
     }
     setError(null)
@@ -93,9 +106,9 @@ export default function TranslatePage() {
         <div>
           <h1 className="font-display text-[2rem] leading-tight tracking-tight">Translate</h1>
           <p className="text-[13px] text-stone-500 dark:text-stone-400">
-            Translate a PDF into another language with the exact original format — page size, tables,
-            images and layout stay untouched, only the text changes. Scanned and handwritten pages are
-            read with OCR first.
+            Translate a PDF, image, Word document or text file — upload it, or pull it from your
+            Vault / Private Vault. PDFs and images keep the exact original format and download as PDF;
+            Word stays .docx, text stays .txt. Scanned and handwritten pages are read with OCR first.
           </p>
         </div>
       </div>
@@ -108,6 +121,53 @@ export default function TranslatePage() {
       )}
 
       <section className="mt-6 rounded-lex-lg border border-stone-200 bg-white p-5 dark:border-white/10 dark:bg-[#0a1a12]">
+        <div className="mb-4 flex gap-2">
+          {([
+            ['upload', 'Upload', Upload],
+            ['vault', 'From Vault', Vault],
+            ['private', 'From Private Vault', Lock],
+          ] as const).map(([key, label, Icon]) => (
+            <button
+              key={key}
+              onClick={() => { setTab(key); setPicked(''); setError(null) }}
+              className={`inline-flex items-center gap-1.5 rounded-lex border px-3 py-1.5 text-[13px] font-medium ${
+                tab === key
+                  ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                  : 'border-stone-300 hover:bg-stone-50 dark:border-white/10 dark:hover:bg-white/5'
+              }`}
+            >
+              <Icon size={14} /> {label}
+            </button>
+          ))}
+        </div>
+        {tab !== 'upload' ? (
+          <div>
+            {tab === 'private' && sources?.private_locked ? (
+              <p className="rounded-lex border border-amber-500/30 bg-amber-50/80 px-3 py-2.5 text-[13px] text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                Your Private Vault is locked — unlock it in the Private Vault section, then come back to pick a document.
+              </p>
+            ) : (
+              <label className="block">
+                <span className="mb-1.5 block text-[12.5px] font-medium text-stone-500 dark:text-stone-400">
+                  {tab === 'vault' ? 'Your Vault documents' : 'Your Private Vault documents'}
+                </span>
+                <select value={picked} onChange={(e) => setPicked(e.target.value)} className={selectCls}>
+                  <option value="">Choose a document…</option>
+                  {(tab === 'vault' ? sources?.vault ?? [] : sources?.private ?? []).map((d) => (
+                    <option key={d.id} value={d.id} disabled={!d.has_original || d.format === 'unsupported'}>
+                      {d.filename} ({d.format}{d.has_original ? '' : ' — original not retained'})
+                    </option>
+                  ))}
+                </select>
+                {tab === 'private' && (
+                  <span className="mt-1.5 block text-[12px] text-stone-500 dark:text-stone-400">
+                    Private Vault documents translate from their decrypted text and download as .txt.
+                  </span>
+                )}
+              </label>
+            )}
+          </div>
+        ) : (
         <div
           role="button"
           tabIndex={0}
@@ -134,20 +194,22 @@ export default function TranslatePage() {
             </>
           ) : (
             <>
-              <p className="mt-3 text-[14px] font-medium">Drop a PDF here, or click to choose</p>
+              <p className="mt-3 text-[14px] font-medium">Drop a PDF, image, Word or text file here, or click to choose</p>
               <p className="mt-1 text-[12px] text-stone-500 dark:text-stone-400">
-                Up to 500 MB. Large documents are translated in rounds of at most 250 pages / 9 MB.
+                PDF / image → translated PDF · .docx → .docx · .txt → .txt. Up to 500 MB; large PDFs
+                translate in rounds of at most 250 pages / 9 MB.
               </p>
             </>
           )}
           <input
             ref={inputRef}
             type="file"
-            accept="application/pdf,.pdf"
+            accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif,.docx,.txt,application/pdf,image/*"
             className="hidden"
             onChange={(e) => pick(e.target.files?.[0])}
           />
         </div>
+        )}
 
         <div className="mt-5 grid grid-cols-[1fr_auto_1fr] items-end gap-3">
           <label className="block">
@@ -174,7 +236,7 @@ export default function TranslatePage() {
 
         <button
           onClick={() => create.mutate()}
-          disabled={!file || create.isPending || (runtime ? !runtime.ready : false)}
+          disabled={(tab === 'upload' ? !file : !picked) || create.isPending || (runtime ? !runtime.ready : false)}
           className="btn-brand mt-5 inline-flex items-center gap-2 rounded-lex px-4 py-2.5 text-[14px] font-medium disabled:opacity-40"
         >
           {create.isPending ? <Spinner /> : <Languages size={15} />}
@@ -182,7 +244,7 @@ export default function TranslatePage() {
             ? uploadPct !== null && uploadPct < 100
               ? `Uploading… ${uploadPct}%`
               : 'Starting…'
-            : 'Translate PDF'}
+            : 'Translate'}
         </button>
       </section>
 
@@ -206,6 +268,8 @@ export default function TranslatePage() {
                   <p className="truncate text-[14px] font-medium">{job.filename}</p>
                   <p className="text-[12px] text-stone-500 dark:text-stone-400">
                     {langLabel(job.source)} → {langLabel(job.target)}
+                    {job.input_format && ` · ${job.input_format} → ${job.output_format ?? 'pdf'}`}
+                    {job.source_kind && job.source_kind !== 'upload' && ` · from ${job.source_kind === 'private_vault' ? 'Private Vault' : 'Vault'}`}
                     {job.total_pages > 0 && ` · ${job.total_pages} pages`}
                     {job.chunks_total > 1 && ` · chunk ${Math.min(job.chunks_done + (job.status === 'done' ? 0 : 1), job.chunks_total)} of ${job.chunks_total}`}
                   </p>

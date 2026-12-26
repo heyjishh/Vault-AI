@@ -1305,6 +1305,24 @@ export interface TranslateJob {
   current_chunk: string
   error: string | null
   created_at: string
+  input_format?: string
+  output_format?: string
+  source_kind?: string
+}
+
+export interface TranslateSourceDoc {
+  id: string
+  title: string
+  filename: string
+  format: string
+  has_original: boolean
+  chars: number
+}
+
+export interface TranslateSources {
+  vault: TranslateSourceDoc[]
+  private: TranslateSourceDoc[]
+  private_locked: boolean
 }
 
 export interface TranslateRuntime {
@@ -1327,6 +1345,18 @@ export const translateApi = {
         onUploadProgress: (e) => {
           if (onProgress && e.total) onProgress(Math.round((e.loaded / e.total) * 100))
         },
+      })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async sources(): Promise<TranslateSources> {
+    const r = await api.get<TranslateSources>('/translate/sources')
+    return r.data
+  },
+  async createFromVault(vault: 'vault' | 'private', docId: string, source: string, target: string): Promise<{ id: string }> {
+    try {
+      const r = await api.post<{ id: string }>('/translate/jobs/from-vault', {
+        vault, doc_id: docId, source, target,
       })
       return r.data
     } catch (e) { throw new Error(err(e)) }
