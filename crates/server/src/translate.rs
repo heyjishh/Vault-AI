@@ -322,6 +322,55 @@ fn lang_name(code: &str) -> String {
     }
 }
 
+/// Detect source language from script (Unicode block majority).
+/// Devanagari defaults Hindi (Marathi/Sanskrit share the script; the
+/// LLM prompt names Hindi and manual override remains available).
+/// Returns None when no alphabetic signal (numbers/symbols only).
+pub fn detect_source_lang(texts: &[String]) -> Option<&'static str> {
+    let mut counts: std::collections::HashMap<&'static str, usize> = Default::default();
+    for t in texts {
+        for c in t.chars() {
+            let code = match c {
+                '\u{0900}'..='\u{097F}' => "hi",
+                '\u{0980}'..='\u{09FF}' => "bn",
+                '\u{0A00}'..='\u{0A7F}' => "pa",
+                '\u{0A80}'..='\u{0AFF}' => "gu",
+                '\u{0B00}'..='\u{0B7F}' => "or",
+                '\u{0B80}'..='\u{0BFF}' => "ta",
+                '\u{0C00}'..='\u{0C7F}' => "te",
+                '\u{0C80}'..='\u{0CFF}' => "kn",
+                '\u{0D00}'..='\u{0D7F}' => "ml",
+                '\u{0600}'..='\u{06FF}' => "ur",
+                'a'..='z' | 'A'..='Z' => "en",
+                _ => continue,
+            };
+            *counts.entry(code).or_default() += 1;
+        }
+    }
+    // Non-Latin script wins over Latin boilerplate/citations unless
+    // Latin dominates overwhelmingly (>4x): Hindi docs carry English
+    // headers, case numbers and Latin proper names.
+    let latin = counts.get("en").copied().unwrap_or(0);
+    let best_non_latin = counts.iter().filter(|(k, _)| **k != "en")
+        .max_by_key(|(_, v)| *v).map(|(k, v)| (*k, *v));
+    match best_non_latin {
+        Some((code, n)) if n * 4 >= latin => Some(code),
+        _ if latin > 0 => Some("en"),
+        Some((code, _)) => Some(code),
+        None => None,
+    }
+}
+
+/// Resolve effective source: manual override respected; "auto" is
+/// detected from the actual text, never assumed English.
+pub fn resolve_source(texts: &[String], source: &str) -> String {
+    if !source.eq_ignore_ascii_case("auto") {
+        return source.to_string();
+    }
+    detect_source_lang(texts).unwrap_or("en").to_string()
+}
+
+
 fn strip_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
@@ -351,10 +400,13 @@ async fn llm_translate_batch(
     if texts.is_empty() {
         return Ok(Vec::new());
     }
+    let effective = resolve_source(texts, source);
+    let source = effective.as_str();
     let system = format!(
-        "You are a professional legal-document translator. Translate each          string in the JSON array from {} to {}. Rules: return ONLY a JSON          array of strings, same length and order as the input; no commentary,          no markdown fences. Preserve numbers, dates, section/case citations,          proper names and formatting markers exactly. Translate faithfully and          completely; never summarize, never drop a string. If a string is          already in {} or is only numbers/symbols, return it unchanged.",
+        "You are a professional legal-document translator. Translate each          string in the JSON array from {} to {}. Rules: return ONLY a JSON          array of strings, same length and order as the input; no commentary,          no markdown fences. Preserve numbers, dates, section/case citations,          proper names and formatting markers exactly. Translate faithfully and          completely; never summarize, never drop a string. If a string is          only numbers/symbols, return it unchanged. The input is in {};          every output string MUST be in {}, never copy the input language.",
         lang_name(source),
         lang_name(target),
+        lang_name(source),
         lang_name(target),
     );
     let user = serde_json::to_string(texts).map_err(|e| e.to_string())?;
@@ -392,7 +444,23 @@ async fn llm_translate_blocks(
     blocks: &mut [serde_json::Value],
     source: &str,
     target: &str,
+    progress: Option<(&TranslateStore, &str)>,
 ) -> Result<(), String> {
+    let all_texts: Vec<String> = blocks.iter()
+        .map(|b| strip_tags(b["html"].as_str().unwrap_or_default())).collect();
+    let effective = resolve_source(&all_texts, source);
+    if source.eq_ignore_ascii_case("auto") {
+        if let Some((store, id)) = progress {
+            let detected = effective.clone();
+            store.update(id, |j| {
+                if j.source.eq_ignore_ascii_case("auto") {
+                    j.source = detected.clone();
+                    j.message = format!("Detected source language: {}", lang_name(&detected));
+                }
+            });
+        }
+    }
+    let source = effective.as_str();
     const CHAR_BUDGET: usize = 6000;
     let mut batch: Vec<usize> = Vec::new();
     let mut batch_chars = 0usize;
@@ -440,7 +508,6 @@ async fn llm_translate_blocks(
     if checked > 0
         && unchanged == checked
         && !source.eq_ignore_ascii_case(target)
-        && target.to_ascii_lowercase() != "en"
     {
         return Err(format!(
             "translation verification failed: all {checked} text blocks returned unchanged (original would pass through)"
@@ -456,11 +523,12 @@ async fn llm_translate_blocks_file(
     output: &PathBuf,
     source: &str,
     target: &str,
+    progress: Option<(&TranslateStore, &str)>,
 ) -> Result<(), String> {
     let raw = fs::read_to_string(input).await.map_err(|e| e.to_string())?;
     let mut blocks: Vec<serde_json::Value> =
         serde_json::from_str(&raw).map_err(|e| format!("blocks JSON: {e}"))?;
-    llm_translate_blocks(llm, &mut blocks, source, target).await?;
+    llm_translate_blocks(llm, &mut blocks, source, target, progress).await?;
     fs::write(output, serde_json::to_string(&blocks).map_err(|e| e.to_string())?)
         .await
         .map_err(|e| e.to_string())
@@ -534,7 +602,7 @@ async fn llm_typed_chunk(
         if blocks.is_empty() {
             return Err("typed LLM route: no text blocks extracted from page".into());
         }
-        llm_translate_blocks(llm, &mut blocks, source, target).await?;
+        llm_translate_blocks(llm, &mut blocks, source, target, progress.map(|(st, i, _, _)| (st, i))).await?;
         fs::write(&blocks_path, serde_json::to_string(&blocks).map_err(|e| e.to_string())?)
             .await.map_err(|e| e.to_string())?;
         let out = run_cmd(py, &[
@@ -577,13 +645,26 @@ fn verify_translated(orig: &[String], out: &[String], source: &str, target: &str
             if t.trim() == o.trim() { unchanged += 1; }
         }
     }
+    let effective = resolve_source(orig, source);
     if checked > 0 && unchanged == checked
-        && !source.eq_ignore_ascii_case(target)
-        && target.to_ascii_lowercase() != "en"
+        && !effective.eq_ignore_ascii_case(target)
     {
         return Err(format!(
             "translation verification failed: all {checked} text blocks returned unchanged (original would pass through)"
         ));
+    }
+    // Target-script check: hi->en output must be Latin/English, not
+    // still Devanagari (and vice versa for Indic targets).
+    if let Some(out_lang) = detect_source_lang(out) {
+        let tgt = target.to_ascii_lowercase();
+        if (tgt == "en" && out_lang != "en")
+            || (tgt != "en" && out_lang == "en" && !effective.eq_ignore_ascii_case(target))
+        {
+            return Err(format!(
+                "translation verification failed: output script looks like {} but target is {}",
+                lang_name(out_lang), lang_name(target)
+            ));
+        }
     }
     Ok(())
 }
@@ -634,6 +715,10 @@ async fn process_txt(
         j.chunks_total = 1;
         j.message = format!("Translating text: 0/{total} paragraphs done");
     });
+    if source.eq_ignore_ascii_case("auto") {
+        let detected = resolve_source(&nonempty, source);
+        store.update(id, |j| { j.source = detected.clone(); });
+    }
     let translated = translate_texts_batched(llm, &nonempty, source, target, Some((store, id))).await?;
     verify_translated(&nonempty, &translated, source, target)?;
     let mut it = translated.into_iter();
@@ -673,6 +758,10 @@ async fn process_docx(
         j.chunks_total = 1;
         j.message = format!("Translating Word document: 0/{total} paragraphs done");
     });
+    if source.eq_ignore_ascii_case("auto") {
+        let detected = resolve_source(&nonempty, source);
+        store.update(id, |j| { j.source = detected.clone(); });
+    }
     let translated = translate_texts_batched(llm, &nonempty, source, target, Some((store, id))).await?;
     verify_translated(&nonempty, &translated, source, target)?;
     let mut it = translated.into_iter();
@@ -851,7 +940,7 @@ async fn process_inner(
                                    blocks.to_string_lossy().to_string(),
                                    translated.to_string_lossy().to_string()], root).await?;
                 } else if let Err(llm_err) = llm_translate_blocks_file(
-                    llm, &blocks, &translated, &source, &target,
+                    llm, &blocks, &translated, &source, &target, Some((store, id)),
                 ).await {
                     // Fallback only: Google Translate text UI (blocked
                     // from datacenter IPs, works from residential).
@@ -1008,4 +1097,30 @@ async fn process_inner(
         j.message = format!("Done. {total_pages}/{total_pages} pages translated, exact format preserved.");
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod detect_tests {
+    use super::*;
+    #[test]
+    fn hindi_detected_not_english() {
+        let t = vec!["न्यायालय ने अपील खारिज कर दी।".to_string(),
+                     "धारा 86 के तहत आवेदन। Case No. 123".to_string()];
+        assert_eq!(detect_source_lang(&t), Some("hi"));
+        assert_eq!(resolve_source(&t, "auto"), "hi");
+        assert_eq!(resolve_source(&t, "mr"), "mr"); // manual override
+    }
+    #[test]
+    fn bengali_and_english() {
+        assert_eq!(detect_source_lang(&["আদালত আপিল খারিজ করেছে।".into()]), Some("bn"));
+        assert_eq!(detect_source_lang(&["The court dismissed the appeal.".into()]), Some("en"));
+        assert_eq!(detect_source_lang(&["12345".into()]), None);
+    }
+    #[test]
+    fn guard_hi_to_en_unchanged_fails() {
+        let orig = vec!["न्यायालय ने अपील खारिज कर दी।".to_string()];
+        assert!(verify_translated(&orig, &orig, "auto", "en").is_err());
+        let out = vec!["The court dismissed the appeal.".to_string()];
+        assert!(verify_translated(&orig, &out, "auto", "en").is_ok());
+    }
 }
