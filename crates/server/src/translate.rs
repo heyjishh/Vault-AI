@@ -57,6 +57,9 @@ pub struct TranslateJob {
     pub current_chunk: String,
     pub error: Option<String>,
     pub created_at: String,
+    /// Heartbeat: refreshed on every progress update.
+    #[serde(default)]
+    pub updated_at: String,
     /// pdf | image | docx | txt
     #[serde(default = "default_format")]
     pub input_format: String,
@@ -177,6 +180,7 @@ impl TranslateStore {
         if let Ok(mut map) = self.jobs.lock() {
             if let Some(job) = map.get_mut(id) {
                 f(job);
+                job.updated_at = chrono::Utc::now().to_rfc3339();
                 job.recompute_progress();
             }
         }
