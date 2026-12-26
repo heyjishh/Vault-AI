@@ -1300,6 +1300,9 @@ export interface TranslateJob {
   source: string
   target: string
   total_pages: number
+  pages_done?: number
+  progress_pct?: number
+  progress_unit?: string
   chunks_total: number
   chunks_done: number
   current_chunk: string
