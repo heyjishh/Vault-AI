@@ -358,6 +358,7 @@ mod tests {
             private_embeddings: embeddings,
             private_llm: None,
             settings: Arc::new(crate::settings::SettingsStore::new()),
+            translate: crate::translate::TranslateStore::new(),
             dyn_llm: None,
             default_llm_model: "mock".to_string(),
             boot_embedding_model: "mock".to_string(),
