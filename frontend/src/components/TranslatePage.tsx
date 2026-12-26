@@ -25,6 +25,8 @@ const langLabel = (code: string) =>
 
 function progressPct(job: TranslateJob): number {
   if (job.status === 'done') return 100
+  if (typeof job.progress_pct === 'number' && job.progress_pct > 0) return job.progress_pct
+  if (job.total_pages > 0) return Math.round(((job.pages_done ?? 0) / job.total_pages) * 100)
   if (job.chunks_total > 0) return Math.round((job.chunks_done / job.chunks_total) * 100)
   return job.status === 'queued' ? 2 : 8
 }
@@ -270,8 +272,10 @@ export default function TranslatePage() {
                     {langLabel(job.source)} → {langLabel(job.target)}
                     {job.input_format && ` · ${job.input_format} → ${job.output_format ?? 'pdf'}`}
                     {job.source_kind && job.source_kind !== 'upload' && ` · from ${job.source_kind === 'private_vault' ? 'Private Vault' : 'Vault'}`}
-                    {job.total_pages > 0 && ` · ${job.total_pages} pages`}
-                    {job.chunks_total > 1 && ` · chunk ${Math.min(job.chunks_done + (job.status === 'done' ? 0 : 1), job.chunks_total)} of ${job.chunks_total}`}
+                    {job.total_pages > 0 &&
+                      ` · ${job.pages_done ?? 0}/${job.total_pages} ${job.progress_unit ?? 'pages'} done`}
+                    {job.chunks_total > 1 && ` · chunk ${job.chunks_done}/${job.chunks_total} done`}
+                    {job.status !== 'failed' && ` · ${progressPct(job)}%`}
                   </p>
                 </div>
                 {job.status === 'done' && (

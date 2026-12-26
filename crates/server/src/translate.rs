@@ -43,6 +43,15 @@ pub struct TranslateJob {
     pub source: String,
     pub target: String,
     pub total_pages: u64,
+    /// Pages (PDF/image) or paragraphs (docx/txt) finished so far.
+    #[serde(default)]
+    pub pages_done: u64,
+    /// 0-100, from pages_done/total_pages (chunks as fallback).
+    #[serde(default)]
+    pub progress_pct: u64,
+    /// "pages" | "paragraphs"
+    #[serde(default = "default_unit")]
+    pub progress_unit: String,
     pub chunks_total: u64,
     pub chunks_done: u64,
     pub current_chunk: String,
@@ -61,6 +70,19 @@ pub struct TranslateJob {
 
 fn default_format() -> String { "pdf".into() }
 fn default_source_kind() -> String { "upload".into() }
+fn default_unit() -> String { "pages".into() }
+
+impl TranslateJob {
+    pub fn recompute_progress(&mut self) {
+        self.progress_pct = if self.status == "done" {
+            100
+        } else if self.total_pages > 0 {
+            (self.pages_done.min(self.total_pages) * 100 / self.total_pages).min(99)
+        } else if self.chunks_total > 0 {
+            (self.chunks_done.min(self.chunks_total) * 100 / self.chunks_total).min(99)
+        } else { 0 };
+    }
+}
 
 /// Detect input format by magic bytes first, extension second.
 /// Returns (input_format, stored extension). Clear error otherwise.
@@ -155,6 +177,7 @@ impl TranslateStore {
         if let Ok(mut map) = self.jobs.lock() {
             if let Some(job) = map.get_mut(id) {
                 f(job);
+                job.recompute_progress();
             }
         }
     }
@@ -446,6 +469,7 @@ async fn llm_translate_blocks_file(
 /// size/count, tables, images untouched; only text changes), merge.
 #[allow(clippy::too_many_arguments)]
 async fn llm_typed_chunk(
+    progress: Option<(&TranslateStore, &str, u64, u64)>, // store, id, page offset, total
     llm: &dyn legal_rag_rag::LlmClient,
     py: &str,
     worker: &str,
@@ -519,6 +543,13 @@ async fn llm_typed_chunk(
             return Err("typed LLM rebuild verification failed".into());
         }
         page_parts.push(page_part.to_string_lossy().to_string());
+        if let Some((store, id, offset, total)) = progress {
+            let done_pages = offset + pidx - 1;
+            store.update(id, |j| {
+                j.pages_done = done_pages;
+                j.message = format!("Translating: {done_pages}/{total} pages done");
+            });
+        }
         let _ = fs::remove_file(&map_path).await;
         let _ = fs::remove_file(&blocks_path).await;
     }
@@ -556,6 +587,7 @@ fn verify_translated(orig: &[String], out: &[String], source: &str, target: &str
 async fn translate_texts_batched(
     llm: &dyn legal_rag_rag::LlmClient,
     texts: &[String], source: &str, target: &str,
+    progress: Option<(&TranslateStore, &str)>,
 ) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(texts.len());
     let mut batch: Vec<String> = Vec::new();
@@ -564,6 +596,13 @@ async fn translate_texts_batched(
         if !batch.is_empty() && chars + t.len() > 6000 {
             out.extend(llm_translate_batch(llm, &batch, source, target).await?);
             batch.clear(); chars = 0;
+            if let Some((store, id)) = progress {
+                let done = out.len() as u64;
+                store.update(id, |j| {
+                    j.pages_done = done;
+                    j.message = format!("Translating: {done}/{} paragraphs done", j.total_pages);
+                });
+            }
         }
         chars += t.len();
         batch.push(t.clone());
@@ -584,7 +623,14 @@ async fn process_txt(
     if raw.trim().is_empty() { return Err("text file is empty".into()); }
     let paras: Vec<String> = raw.split("\n\n").map(|s| s.to_string()).collect();
     let nonempty: Vec<String> = paras.iter().filter(|p| !p.trim().is_empty()).cloned().collect();
-    let translated = translate_texts_batched(llm, &nonempty, source, target).await?;
+    let total = nonempty.len() as u64;
+    store.update(id, |j| {
+        j.total_pages = total; j.pages_done = 0;
+        j.progress_unit = "paragraphs".into();
+        j.chunks_total = 1;
+        j.message = format!("Translating text: 0/{total} paragraphs done");
+    });
+    let translated = translate_texts_batched(llm, &nonempty, source, target, Some((store, id))).await?;
     verify_translated(&nonempty, &translated, source, target)?;
     let mut it = translated.into_iter();
     let out: Vec<String> = paras.iter()
@@ -594,7 +640,8 @@ async fn process_txt(
     let _ = fs::remove_file(job_dir.join("original.txt")).await;
     store.update(id, |j| {
         j.status = "done".into(); j.current_chunk = String::new();
-        j.message = "Done. Text translated (.txt).".into();
+        j.pages_done = j.total_pages; j.chunks_done = 1;
+        j.message = format!("Done. {}/{} paragraphs translated (.txt).", j.pages_done, j.total_pages);
     });
     Ok(())
 }
@@ -615,7 +662,14 @@ async fn process_docx(
     let texts: Vec<String> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let nonempty: Vec<String> = texts.iter().filter(|t| !t.trim().is_empty()).cloned().collect();
     if nonempty.is_empty() { return Err("Word document has no text to translate".into()); }
-    let translated = translate_texts_batched(llm, &nonempty, source, target).await?;
+    let total = nonempty.len() as u64;
+    store.update(id, |j| {
+        j.total_pages = total; j.pages_done = 0;
+        j.progress_unit = "paragraphs".into();
+        j.chunks_total = 1;
+        j.message = format!("Translating Word document: 0/{total} paragraphs done");
+    });
+    let translated = translate_texts_batched(llm, &nonempty, source, target, Some((store, id))).await?;
     verify_translated(&nonempty, &translated, source, target)?;
     let mut it = translated.into_iter();
     let out: Vec<String> = texts.iter()
@@ -633,7 +687,8 @@ async fn process_docx(
     let _ = fs::remove_file(&out_path).await;
     store.update(id, |j| {
         j.status = "done".into(); j.current_chunk = String::new();
-        j.message = "Done. Word document translated (.docx, formatting preserved).".into();
+        j.pages_done = j.total_pages; j.chunks_done = 1;
+        j.message = format!("Done. {}/{} paragraphs translated (.docx, formatting preserved).", j.pages_done, j.total_pages);
     });
     Ok(())
 }
@@ -729,6 +784,8 @@ async fn process_inner(
     let chunks = plan["chunks"].as_array().cloned().unwrap_or_default();
     store.update(id, |j| {
         j.total_pages = total_pages;
+        j.pages_done = 0;
+        j.progress_unit = "pages".into();
         j.chunks_total = chunks.len() as u64;
         j.message = format!("{total_pages} pages, {} chunk(s) to translate", chunks.len());
     });
@@ -812,6 +869,13 @@ async fn process_inner(
                     return Err(format!("{label}: OCR rebuild verification failed"));
                 }
                 page_parts.push(page_part.to_string_lossy().to_string());
+                {
+                    let done_pages = start + pidx - 1;
+                    store.update(id, |j| {
+                        j.pages_done = done_pages;
+                        j.message = format!("OCR {label}: {done_pages}/{total_pages} pages done");
+                    });
+                }
                 let _ = fs::remove_file(&blocks).await;
                 let _ = fs::remove_file(&translated).await;
             }
@@ -827,7 +891,8 @@ async fn process_inner(
             part_paths.push(part_out.to_string_lossy().to_string());
             store.update(id, |j| {
                 j.chunks_done = idx;
-                j.message = format!("Done {label} (OCR), cleaned, re-initiating for next pages");
+                j.pages_done = end;
+                j.message = format!("Done {label} (OCR): {end}/{total_pages} pages done, cleaned, re-initiating");
             });
             continue;
         }
@@ -839,6 +904,7 @@ async fn process_inner(
                 j.message = format!("Translating (LLM): {label}");
             });
             match llm_typed_chunk(
+                Some((store, id, start, total_pages)),
                 llm, &py, &worker, root, job_dir, &chunk_path, &part_out, idx,
                 &source, &target,
             ).await {
@@ -849,7 +915,8 @@ async fn process_inner(
                     part_paths.push(part_out.to_string_lossy().to_string());
                     store.update(id, |j| {
                         j.chunks_done = idx;
-                        j.message = format!("Done {label}, cleaned, re-initiating for next pages");
+                        j.pages_done = end;
+                        j.message = format!("Done {label}: {end}/{total_pages} pages done, cleaned, re-initiating");
                     });
                     continue;
                 }
@@ -908,7 +975,8 @@ async fn process_inner(
         part_paths.push(part_out.to_string_lossy().to_string());
         store.update(id, |j| {
             j.chunks_done = idx;
-            j.message = format!("Done {label}, cleaned, re-initiating for next pages");
+            j.pages_done = end;
+            j.message = format!("Done {label}: {end}/{total_pages} pages done, cleaned, re-initiating");
         });
     }
 
@@ -931,7 +999,9 @@ async fn process_inner(
     store.update(id, |j| {
         j.status = "done".into();
         j.current_chunk = String::new();
-        j.message = format!("Done. {total_pages} pages translated, exact format preserved.");
+        j.pages_done = total_pages;
+        j.chunks_done = j.chunks_total;
+        j.message = format!("Done. {total_pages}/{total_pages} pages translated, exact format preserved.");
     });
     Ok(())
 }
