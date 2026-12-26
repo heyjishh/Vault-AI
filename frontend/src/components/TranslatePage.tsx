@@ -1,4 +1,4 @@
-import { useRef, useState, type DragEvent } from 'react'
+import { useEffect, useRef, useState, type DragEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, CheckCircle2, Download, FileText, Languages, Lock, Printer, Upload, Vault, XCircle } from 'lucide-react'
 import { translateApi, type TranslateJob } from '../api/client'
@@ -31,6 +31,15 @@ function progressPct(job: TranslateJob): number {
   return job.status === 'queued' ? 2 : 8
 }
 
+const STAGE_LABEL: Record<string, string> = {
+  queued: 'Queued', splitting: 'Splitting into chunks', translating: 'Translating',
+  rebuilding: 'Rebuilding exact format', merging: 'Merging', done: 'Done', failed: 'Failed',
+}
+function fmtElapsed(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000))
+  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`
+}
+
 export default function TranslatePage() {
   const queryClient = useQueryClient()
   const [file, setFile] = useState<File | null>(null)
@@ -42,13 +51,18 @@ export default function TranslatePage() {
   const [tab, setTab] = useState<'upload' | 'vault' | 'private'>('upload')
   const [picked, setPicked] = useState<string>('')
   const inputRef = useRef<HTMLInputElement>(null)
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(t)
+  }, [])
 
   const { data: runtime } = useQuery({ queryKey: ['translate-status'], queryFn: translateApi.status })
   const { data: jobs } = useQuery({
     queryKey: ['translate-jobs'],
     queryFn: translateApi.list,
     refetchInterval: (q) =>
-      (q.state.data ?? []).some((j) => j.status !== 'done' && j.status !== 'failed') ? 2500 : false,
+      (q.state.data ?? []).some((j) => j.status !== 'done' && j.status !== 'failed') ? 1500 : false,
   })
 
   const { data: sources } = useQuery({
@@ -299,11 +313,48 @@ export default function TranslatePage() {
                 {job.error ?? job.message}
               </p>
               {job.status !== 'failed' && (
-                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-stone-100 dark:bg-white/10">
-                  <div
-                    className="h-full rounded-full bg-emerald-700 transition-all duration-500"
-                    style={{ width: `${progressPct(job)}%` }}
-                  />
+                <div className="mt-3">
+                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                    <span className="text-[20px] font-semibold leading-none text-emerald-700 dark:text-emerald-400">
+                      {progressPct(job)}%
+                    </span>
+                    <span className="text-[13px] font-medium">
+                      {job.total_pages > 0
+                        ? `${job.pages_done ?? 0} / ${job.total_pages} ${job.progress_unit ?? 'pages'} done`
+                        : 'Counting pages…'}
+                    </span>
+                    {job.chunks_total > 0 && (
+                      <span className="text-[12.5px] text-stone-500 dark:text-stone-400">
+                        chunks {job.chunks_done}/{job.chunks_total}
+                      </span>
+                    )}
+                    <span className="text-[12.5px] text-stone-500 dark:text-stone-400">
+                      {STAGE_LABEL[job.status] ?? job.status}
+                      {job.current_chunk ? ` · ${job.current_chunk}` : ''}
+                    </span>
+                    <span className="text-[12.5px] text-stone-500 dark:text-stone-400">
+                      elapsed {fmtElapsed(now - Date.parse(job.created_at))}
+                    </span>
+                  </div>
+                  <div className="mt-2 h-3 overflow-hidden rounded-full bg-stone-100 dark:bg-white/10">
+                    <div
+                      className={`h-full rounded-full bg-emerald-600 transition-all duration-700 ${job.status !== 'done' ? 'animate-pulse' : ''}`}
+                      style={{ width: `${Math.max(progressPct(job), 2)}%` }}
+                    />
+                  </div>
+                  {job.status !== 'done' && (
+                    <p className="mt-1.5 flex items-center gap-1.5 text-[12px] text-stone-500 dark:text-stone-400">
+                      <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
+                      {(() => {
+                        const age = job.updated_at ? Math.max(0, Math.floor((now - Date.parse(job.updated_at)) / 1000)) : null
+                        return age === null
+                          ? 'Working… progress updates live'
+                          : age <= 15
+                            ? `Working… updated ${age}s ago`
+                            : `Still working — this stage can take a while (last update ${fmtElapsed(age * 1000)} ago, not stuck)`
+                      })()}
+                    </p>
+                  )}
                 </div>
               )}
             </div>

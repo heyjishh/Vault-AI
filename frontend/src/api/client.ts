@@ -1308,6 +1308,7 @@ export interface TranslateJob {
   current_chunk: string
   error: string | null
   created_at: string
+  updated_at?: string
   input_format?: string
   output_format?: string
   source_kind?: string
