@@ -147,6 +147,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/matters/{id}",
             get(matters::get_matter).patch(matters::update_matter).delete(matters::delete_matter),
         )
+        .route("/api/v1/matters/{id}/folders", post(matters::create_folder))
         .route("/api/v1/matters/{id}/documents", post(matters::attach_document))
         .route("/api/v1/matters/{id}/documents/{doc_id}", delete(matters::detach_document))
         .route("/api/v1/matters/{id}/timeline", get(matters::matter_timeline))
@@ -176,7 +177,15 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/private-vault/documents",
             get(private_vault::list_documents),
         )
+        .route(
+            "/api/v1/private-vault/documents/{id}/content",
+            get(private_vault::get_document_text),
+        )
         .route("/api/v1/private-vault/documents/{id}", delete(private_vault::delete_document))
+        .route(
+            "/api/v1/private-vault/connectors/{provider}/import",
+            post(connectors::import_private_file),
+        )
         // Prompt library (Piece 63): curated collection + user prompts.
         .route("/api/v1/prompts", get(prompts::list_prompts).post(prompts::create_prompt))
         .route(

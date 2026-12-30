@@ -305,6 +305,35 @@ pub async fn attach_document(
         .ok_or_else(|| not_found("brief not found"))
 }
 
+#[derive(Deserialize)]
+pub struct CreateFolderRequest {
+    pub name: String,
+}
+
+/// Create a named folder inside a matter workspace.
+pub async fn create_folder(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<CreateFolderRequest>,
+) -> Result<Json<Matter>, ApiError> {
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(legal_rag_common::Error::BadRequest("folder name is empty".to_string()).into());
+    }
+    let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
+    require_edit(&state, &user, &matter)?;
+    match state.matters.create_folder(&id, name) {
+        Ok(matter) => Ok(Json(matter)),
+        Err(crate::matters::CreateFolderError::MatterNotFound) => {
+            Err(not_found("brief not found"))
+        }
+        Err(crate::matters::CreateFolderError::NameAlreadyExists) => {
+            Err(legal_rag_common::Error::Conflict("a folder with that name already exists".to_string()).into())
+        }
+    }
+}
+
 /// Remove a document from this matter (the document itself is
 /// kept). If this was the document's only filing, it is re-filed
 /// into the default brief — the brief-only vault has no unfiled

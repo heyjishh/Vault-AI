@@ -23,6 +23,43 @@ export type AppDefinition = {
   information: AppInformation
 }
 
+export type AppCollectionFilter = 'my' | 'all'
+
+export function filterAppDefinitions(apps: AppDefinition[], filter: AppCollectionFilter) {
+  return filter === 'my' ? apps.slice(0, 8) : apps
+}
+
+export function AppCollectionFilters({
+  value,
+  onChange,
+}: {
+  value: AppCollectionFilter
+  onChange: (value: AppCollectionFilter) => void
+}) {
+  return (
+    <div role="group" aria-label="App collection filter" className="inline-flex rounded-lex-lg border border-stone-200 bg-white/80 p-1 dark:border-white/10 dark:bg-[#0a1a12]">
+      {([
+        { id: 'my', label: 'My Apps' },
+        { id: 'all', label: 'All Apps' },
+      ] as const).map((filter) => (
+        <button
+          key={filter.id}
+          type="button"
+          aria-pressed={value === filter.id}
+          onClick={() => onChange(filter.id)}
+          className={`rounded-lex px-3 py-1.5 text-[12px] font-medium transition-colors ${
+            value === filter.id
+              ? 'bg-emerald-800 text-white shadow-sm dark:bg-emerald-700'
+              : 'text-stone-600 hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-white/5'
+          }`}
+        >
+          {filter.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 function ClauseAppIcon({ className }: { className: string }) {
   return (
     <span className="relative inline-flex h-[21.6px] w-[21.6px] shrink-0">
@@ -70,12 +107,12 @@ export const APP_DEFINITIONS: AppDefinition[] = [
     },
   },
   {
-    name: 'Transform', description: 'Transform documents and legal content.', icon: WandSparkles,
-    iconClass: 'text-fuchsia-600 dark:text-fuchsia-400', iconBackgroundClass: 'bg-fuchsia-100 dark:bg-fuchsia-900/40',
+    name: 'Transform', description: 'Translate text and documents across supported languages.', icon: WandSparkles,
+    iconClass: 'text-fuchsia-600 dark:text-fuchsia-400', iconBackgroundClass: 'bg-fuchsia-100 dark:bg-fuchsia-900/40', view: 'transform',
     information: {
-      introduction: 'Coming Soon. The planned purpose is to transform legal documents and content into useful formats or structured outputs; specific supported transformations are not yet available.',
-      points: ['Planned focus: transform legal content into other useful formats.', 'Planned focus: produce structured outputs from source material.', 'Supported formats and workflows have not yet been confirmed.'],
-      example: 'An intended use could be preparing a structured version of legal material; the available output types will be confirmed when the app launches.',
+      introduction: 'Translate legal documents and text inside JurisVault using the integrated Language Transform workspace.',
+      points: ['Translate between English and supported Indian languages.', 'Upload PDF, DOCX, or TXT documents and translate extracted text.', 'Associate translations with the currently selected JurisVault matter.'],
+      example: 'Upload an agreement, extract its text, and translate it into Marathi while keeping the translation associated with the selected matter.',
     },
   },
   {
@@ -341,44 +378,35 @@ export function AppInformationModal({
 
 export default function AppsPage({ go }: { go: (view: View) => void }) {
   const [selectedApp, setSelectedApp] = useState<AppDefinition | null>(null)
+  const [appFilter, setAppFilter] = useState<AppCollectionFilter>('my')
+  const visibleApps = filterAppDefinitions(APP_DEFINITIONS, appFilter)
 
   return (
     <div className="w-full px-6 py-6 pb-10">
-      <div className="mb-6">
-        <h1 className="font-display text-2xl tracking-tight">Apps</h1>
-        <p className="text-meta text-stone-500 dark:text-stone-400 mt-1">Explore your legal apps and learn how each can support your work.</p>
+      <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="font-display text-2xl tracking-tight">Apps</h1>
+          <p className="text-meta text-stone-500 dark:text-stone-400 mt-1">Explore your legal apps and learn how each can support your work.</p>
+        </div>
+        <AppCollectionFilters value={appFilter} onChange={setAppFilter} />
       </div>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {APP_DEFINITIONS.map((app) => {
+        {visibleApps.map((app) => {
           const Icon = app.icon
           const comingSoon = !app.view
           return (
             <article
               key={app.name}
               className={`group relative min-h-[108px] rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white/80 dark:bg-[#0a1a12]/80 p-3 pb-11 transition-colors ${
-                comingSoon
-                  ? 'cursor-default'
-                  : 'cursor-pointer hover:border-emerald-200 hover:shadow-sm'
+                comingSoon ? 'cursor-pointer' : 'cursor-pointer hover:border-emerald-200 hover:shadow-sm'
               }`}
             >
               <button
                 type="button"
-                disabled={comingSoon}
-                aria-label={`Open ${app.name}`}
-                onClick={() => { if (app.view) go(app.view) }}
+                aria-label={comingSoon ? `Learn more about ${app.name}` : `Open ${app.name}`}
+                onClick={() => app.view ? go(app.view) : setSelectedApp(app)}
                 className="absolute inset-0 z-0 rounded-lex-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500"
               />
-              <button
-                type="button"
-                onClick={(event) => {
-                  event.stopPropagation()
-                  setSelectedApp(app)
-                }}
-                aria-label={`Read More about ${app.name}`}
-                className="absolute bottom-3 right-3 z-20 inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-0.5 py-1 text-[10px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 hover:text-emerald-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:border-emerald-800/50 dark:bg-emerald-900/20 dark:text-emerald-300 dark:hover:bg-emerald-900/40 dark:hover:text-emerald-200"
-              >
-                Read More
-              </button>
               <div className="pointer-events-none relative z-10 flex items-center gap-2.5">
                 <span className={`flex h-[28.8px] w-[28.8px] shrink-0 items-center justify-center rounded-lg ${app.iconBackgroundClass}`}>
                   <Icon size={19.2} strokeWidth={1.7} className={app.iconClass} />

@@ -218,6 +218,7 @@ pub struct ImportRequest {
     pub file_id: String,
     pub name: String,
     pub mime_type: Option<String>,
+    pub size: Option<u64>,
     pub matter_id: Option<String>,
 }
 
@@ -237,11 +238,14 @@ pub async fn import_file(
     let token = conn::valid_token(&state.connectors, &user.email, def.id)
         .await
         .map_err(|e| legal_rag_common::Error::BadRequest(e))?;
+    if let Some(size) = body.size {
+        crate::routes::uploads::check_file_size(&body.name, size)?;
+    }
     let remote = conn::RemoteFile {
         id: body.file_id.clone(),
         name: body.name.clone(),
         mime_type: body.mime_type.clone(),
-        size: None,
+        size: body.size,
         modified: None,
     };
     let (bytes, file_name) = conn::download_file(&def, &token, &remote)
@@ -261,4 +265,84 @@ pub async fn import_file(
     .map_err(|e| legal_rag_common::Error::Config(e.to_string()))?;
     let report = crate::routes::vault::run_upload(&state, &user, upload, bytes, false).await?;
     Ok(Json(report))
+}
+
+/// Download and seal a connector file directly into the user's
+/// Confidential Vault. This deliberately does not call the shared-vault
+/// ingest route or retain an ordinary-vault original.
+pub async fn import_private_file(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(provider_id): Path<String>,
+    Json(body): Json<ImportRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    if !state.private_vault.is_unlocked(&user.id) {
+        return Err(legal_rag_common::Error::BadRequest(
+            "your confidential vault is locked — unlock it first".to_string(),
+        )
+        .into());
+    }
+    let def = conn::provider(&provider_id).ok_or_else(|| {
+        legal_rag_common::Error::NotFound(format!("provider {provider_id}"))
+    })?;
+    if body.file_id.trim().is_empty() || body.name.trim().is_empty() {
+        return Err(legal_rag_common::Error::BadRequest(
+            "remote file id and name are required".to_string(),
+        )
+        .into());
+    }
+    if let Some(size) = body.size {
+        crate::routes::uploads::check_file_size(&body.name, size)?;
+    }
+    let token = conn::valid_token(&state.connectors, &user.email, def.id)
+        .await
+        .map_err(legal_rag_common::Error::BadRequest)?;
+    let remote = conn::RemoteFile {
+        id: body.file_id,
+        name: body.name,
+        mime_type: body.mime_type,
+        size: body.size,
+        modified: None,
+    };
+    let (bytes, file_name) = conn::download_file(&def, &token, &remote)
+        .await
+        .map_err(legal_rag_common::Error::BadRequest)?;
+    crate::routes::uploads::check_file_size(&file_name, bytes.len() as u64)?;
+    if file_name.contains('/') || file_name.contains('\\') || file_name.chars().any(char::is_control) {
+        return Err(legal_rag_common::Error::BadRequest(
+            "the remote provider returned an invalid file name".to_string(),
+        )
+        .into());
+    }
+    let extension = file_name.rsplit_once('.').map(|(_, ext)| ext.to_lowercase());
+    let supported = [
+        "pdf", "txt", "md", "markdown", "rst", "doc", "docx", "docm", "odt", "rtf", "xls",
+        "xlsx", "xlsm", "xlsb", "ods", "csv", "tsv", "png", "jpg", "jpeg", "webp", "bmp",
+        "tif", "tiff", "gif",
+    ];
+    if !extension
+        .as_deref()
+        .map(|extension| supported.contains(&extension))
+        .unwrap_or(false)
+    {
+        return Err(legal_rag_common::Error::BadRequest(format!(
+            "unsupported file type: {}",
+            extension.as_deref().unwrap_or("unknown")
+        ))
+        .into());
+    }
+    let title = file_name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem.to_string())
+        .unwrap_or_else(|| file_name.clone());
+    let upload = crate::routes::private_vault::PrivateUpload {
+        title: Some(title),
+        file_name,
+        text: None,
+        content_base64: None,
+        file_password: None,
+    };
+    Ok(crate::routes::vault::streaming_ingest_response(async move {
+        crate::routes::private_vault::seal_upload(&state, &user, upload, bytes).await
+    }))
 }

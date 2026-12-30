@@ -377,6 +377,44 @@ pub struct RemoteFile {
     pub modified: Option<String>,
 }
 
+const MAX_REMOTE_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
+async fn bounded_response_bytes(response: reqwest::Response) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .map(|size| size > MAX_REMOTE_FILE_BYTES)
+        .unwrap_or(false)
+    {
+        return Err("remote file exceeds the 100 MB per-file limit".to_string());
+    }
+    let mut bytes = Vec::new();
+    let mut response = response;
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len() as u64 + chunk.len() as u64 > MAX_REMOTE_FILE_BYTES {
+            return Err("remote file exceeds the 100 MB per-file limit".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err("remote file is empty".to_string());
+    }
+    Ok(bytes)
+}
+
+fn provider_item_url(base: &str, id: &str, suffix: Option<&str>) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(base).map_err(|e| e.to_string())?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| "invalid provider download URL".to_string())?;
+        segments.push(id);
+        if let Some(suffix) = suffix {
+            segments.push(suffix);
+        }
+    }
+    Ok(url)
+}
+
 /// List files from a connected provider (name search when `q` is
 /// non-empty where the provider supports it; client-side otherwise).
 pub async fn list_files(
@@ -526,65 +564,65 @@ pub async fn download_file(
                 .map(|m| m.starts_with("application/vnd.google-apps."))
                 .unwrap_or(false);
             if is_workspace {
-                let bytes = client
-                    .get(format!(
-                        "https://www.googleapis.com/drive/v3/files/{}/export",
-                        file.id
-                    ))
+                let url = provider_item_url(
+                    "https://www.googleapis.com/drive/v3/files",
+                    &file.id,
+                    Some("export"),
+                )?;
+                let response = client
+                    .get(url)
                     .bearer_auth(access_token)
                     .query(&[("mimeType", "application/pdf")])
                     .send()
                     .await
                     .map_err(|e| e.to_string())?
                     .error_for_status()
-                    .map_err(|e| format!("Drive export failed: {e}"))?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("Drive export failed: {e}"))?;
+                let bytes = bounded_response_bytes(response).await?;
                 let name = if file.name.to_lowercase().ends_with(".pdf") {
                     file.name.clone()
                 } else {
                     format!("{}.pdf", file.name)
                 };
-                Ok((bytes.to_vec(), name))
+                Ok((bytes, name))
             } else {
-                let bytes = client
-                    .get(format!(
-                        "https://www.googleapis.com/drive/v3/files/{}",
-                        file.id
-                    ))
+                let url = provider_item_url(
+                    "https://www.googleapis.com/drive/v3/files",
+                    &file.id,
+                    None,
+                )?;
+                let response = client
+                    .get(url)
                     .bearer_auth(access_token)
                     .query(&[("alt", "media")])
                     .send()
                     .await
                     .map_err(|e| e.to_string())?
                     .error_for_status()
-                    .map_err(|e| format!("Drive download failed: {e}"))?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok((bytes.to_vec(), file.name.clone()))
+                    .map_err(|e| format!("Drive download failed: {e}"))?;
+                let bytes = bounded_response_bytes(response).await?;
+                Ok((bytes, file.name.clone()))
             }
         }
         "microsoft" => {
-            let bytes = client
-                .get(format!(
-                    "https://graph.microsoft.com/v1.0/me/drive/items/{}/content",
-                    file.id
-                ))
+            let url = provider_item_url(
+                "https://graph.microsoft.com/v1.0/me/drive/items",
+                &file.id,
+                Some("content"),
+            )?;
+            let response = client
+                .get(url)
                 .bearer_auth(access_token)
                 .send()
                 .await
                 .map_err(|e| e.to_string())?
                 .error_for_status()
-                .map_err(|e| format!("OneDrive download failed: {e}"))?
-                .bytes()
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((bytes.to_vec(), file.name.clone()))
+                .map_err(|e| format!("OneDrive download failed: {e}"))?;
+            let bytes = bounded_response_bytes(response).await?;
+            Ok((bytes, file.name.clone()))
         }
         "dropbox" => {
-            let bytes = client
+            let response = client
                 .post("https://content.dropboxapi.com/2/files/download")
                 .bearer_auth(access_token)
                 .header(
@@ -595,11 +633,9 @@ pub async fn download_file(
                 .await
                 .map_err(|e| e.to_string())?
                 .error_for_status()
-                .map_err(|e| format!("Dropbox download failed: {e}"))?
-                .bytes()
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((bytes.to_vec(), file.name.clone()))
+                .map_err(|e| format!("Dropbox download failed: {e}"))?;
+            let bytes = bounded_response_bytes(response).await?;
+            Ok((bytes, file.name.clone()))
         }
         _ => Err(format!("unknown provider {}", def.id)),
     }
@@ -608,6 +644,20 @@ pub async fn download_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_download_ids_are_encoded_as_single_path_segments() {
+        let url = provider_item_url(
+            "https://www.googleapis.com/drive/v3/files",
+            "id/with?reserved",
+            Some("export"),
+        )
+        .expect("valid provider URL");
+        assert_eq!(
+            url.as_str(),
+            "https://www.googleapis.com/drive/v3/files/id%2Fwith%3Freserved/export"
+        );
+    }
 
     fn store() -> (ConnectorStore, PathBuf) {
         let path = std::env::temp_dir().join(format!(

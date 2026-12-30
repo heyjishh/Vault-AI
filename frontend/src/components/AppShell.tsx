@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   MessageSquare, FlaskConical, Bot, FolderOpen, Network, LogOut, LayoutDashboard,
-  PenSquare, CreditCard, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu, Grid2X2,
+  PenSquare, CreditCard, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu, Grid2X2, Languages,
 } from 'lucide-react'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
@@ -32,8 +32,9 @@ import ErrorBoundary from './ErrorBoundary'
 import Toaster from './Toaster'
 import ClausePet, { ClausePetToggle } from './ClausePet'
 import AppsPage from './AppsPage'
+import LanguageTransformApp from './language-transform/App'
 
-export type View = 'dashboard' | 'apps' | 'matters' | 'matter' | 'assistant' | 'interact' | 'draft' | 'research' | 'agents' | 'agentchat' | 'vault' | 'search' | 'private' | 'graph' | 'plans' | 'tab' | 'prompts' | 'templates' | 'connectors'
+export type View = 'dashboard' | 'apps' | 'transform' | 'matters' | 'matter' | 'assistant' | 'interact' | 'draft' | 'research' | 'agents' | 'agentchat' | 'vault' | 'search' | 'private' | 'graph' | 'plans' | 'tab' | 'prompts' | 'templates' | 'connectors'
 
 const NAV: { id: View; label: string; icon: React.ElementType }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -44,6 +45,7 @@ const NAV: { id: View; label: string; icon: React.ElementType }[] = [
   { id: 'research', label: 'Research', icon: FlaskConical },
   { id: 'draft', label: 'Draft', icon: PenLine },
   { id: 'apps', label: 'Apps', icon: Grid2X2 },
+  { id: 'transform', label: 'Transform', icon: Languages },
   { id: 'prompts', label: 'Prompts', icon: BookOpen },
   { id: 'templates', label: 'Templates', icon: LayoutTemplate },
   { id: 'vault', label: 'Vault', icon: FolderOpen },
@@ -55,7 +57,7 @@ const NAV: { id: View; label: string; icon: React.ElementType }[] = [
 
 export default function AppShell() {
   const [view, setView] = useState<View>('dashboard')
-  const [vaultSection, setVaultSection] = useState<'vault' | 'private'>('vault')
+  const [vaultSection, setVaultSection] = useState<'vault' | 'private' | 'prompts' | 'templates'>('vault')
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [chatNonce, setChatNonce] = useState(0)
   const [openMatterId, setOpenMatterId] = useState<string | null>(null)
@@ -132,6 +134,11 @@ export default function AppShell() {
     setActiveTabId(null)
     if (nextView === 'private') {
       setVaultSection('private')
+      setView('vault')
+      return
+    }
+    if (nextView === 'prompts' || nextView === 'templates') {
+      setVaultSection(nextView)
       setView('vault')
       return
     }
@@ -227,10 +234,20 @@ export default function AppShell() {
                 setMobileNavOpen(false)
                 setActiveTabId(null)
                 if (id === 'vault') setVaultSection('vault')
-                setView(id)
+                if (id === 'prompts' || id === 'templates') {
+                  setVaultSection(id)
+                  setView('vault')
+                } else {
+                  setView(id)
+                }
               }}
               className={`w-full flex items-center gap-3 rounded-lex px-3 py-2 text-[14px] transition-colors active:scale-[.98] ${
-                view === id || (id === 'matters' && view === 'matter') || (id === 'vault' && view === 'private')
+                (view === id)
+                  || (view === 'vault' && (id === 'vault' && vaultSection === 'vault')
+                    || (id === 'vault' && vaultSection === 'private')
+                    || (id === 'prompts' && vaultSection === 'prompts')
+                    || (id === 'templates' && vaultSection === 'templates'))
+                  || (id === 'matters' && view === 'matter')
                   ? 'bg-stone-100 dark:bg-[#122419] text-ink dark:text-[#f4f2ee] font-medium shadow-[inset_2px_0_0_var(--bronze)]'
                   : 'text-stone-600 dark:text-stone-300 hover:bg-stone-100/70 dark:hover:bg-white/5 hover:text-ink'
               }`}
@@ -320,6 +337,13 @@ export default function AppShell() {
             >
               {view === 'dashboard' && <DashboardPage go={(v) => navigate(v)} openMatter={openMatter} />}
               {view === 'apps' && <AppsPage go={navigate} />}
+              {view === 'transform' && (
+                <LanguageTransformApp
+                  matterOptions={(mattersList ?? []).map((matter) => ({ id: matter.id, name: matter.title }))}
+                  selectedMatterId={effectiveMatterId ?? ''}
+                  onMatterChange={setCurrentMatter}
+                />
+              )}
               {view === 'matters' && <MattersPage open={openMatter} />}
               {view === 'matter' && openMatterId && (
                 <MatterPage matterId={openMatterId} back={() => setView('matters')} go={navigate} />
@@ -352,6 +376,8 @@ export default function AppShell() {
                       {([
                         { id: 'vault', label: 'Vault' },
                         { id: 'private', label: 'Private Vault' },
+                        { id: 'templates', label: 'Templates' },
+                        { id: 'prompts', label: 'Prompts' },
                       ] as const).map(({ id, label }) => (
                         <button
                           key={id}
@@ -374,7 +400,11 @@ export default function AppShell() {
                   <div role="tabpanel" aria-labelledby={`vault-tab-${vaultSection}`}>
                     {vaultSection === 'vault'
                       ? <VaultPage go={navigate} />
-                      : <PrivateVaultPage go={navigate} />}
+                      : vaultSection === 'private'
+                        ? <PrivateVaultPage go={navigate} />
+                        : vaultSection === 'templates'
+                          ? <TemplatesPage go={navigate} />
+                          : <PromptsPage go={navigate} />}
                   </div>
                 </>
               )}

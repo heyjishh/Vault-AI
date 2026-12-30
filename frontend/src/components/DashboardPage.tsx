@@ -10,7 +10,7 @@ import { billingApi, dashboardApi, mattersApi, type ActivityEvent } from '../api
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import type { View } from './AppShell'
-import { APP_DEFINITIONS, AppInformationModal, type AppDefinition } from './AppsPage'
+import { APP_DEFINITIONS, AppInformationModal, AppCollectionFilters, filterAppDefinitions, type AppCollectionFilter, type AppDefinition } from './AppsPage'
 import { ConfirmDialog, DateChips, dateInRange, EmptyState, Pager, Spinner, usePagination, type DateRange } from './ui'
 
 const KIND_META: Record<string, { label: string; icon: React.ElementType; view: View }> = {
@@ -66,28 +66,6 @@ function ClauseAppIcon({ className }: { className: string }) {
     </span>
   )
 }
-
-const ACTIONS: { view: View; icon: React.ElementType; iconClass: string; iconBackgroundClass: string; title: string; hint: string }[] = [
-  { view: 'research', icon: Search, iconClass: 'text-blue-600 dark:text-blue-400', iconBackgroundClass: 'bg-blue-100 dark:bg-blue-900/40', title: 'Research', hint: 'Investigate legal questions with evidence-backed reports.' },
-  { view: 'assistant', icon: BookOpen, iconClass: 'text-violet-600 dark:text-violet-400', iconBackgroundClass: 'bg-violet-100 dark:bg-violet-900/40', title: 'Knowledge', hint: 'Get cited answers from your documents and vault.' },
-  { view: 'interact', icon: Brain, iconClass: 'text-green-600 dark:text-green-400', iconBackgroundClass: 'bg-green-100 dark:bg-green-900/40', title: 'Intelligence', hint: 'Explore summaries, chronologies, and clause maps.' },
-  { view: 'draft', icon: FilePenLine, iconClass: 'text-orange-600 dark:text-orange-400', iconBackgroundClass: 'bg-orange-100 dark:bg-orange-900/40', title: 'Draft', hint: 'Create legal notices, agreements, and petitions.' },
-  { view: 'apps', icon: WandSparkles, iconClass: 'text-fuchsia-600 dark:text-fuchsia-400', iconBackgroundClass: 'bg-fuchsia-100 dark:bg-fuchsia-900/40', title: 'Transform', hint: 'Transform documents and legal content.' },
-  { view: 'agents', icon: ClauseAppIcon, iconClass: 'text-emerald-700 dark:text-emerald-400', iconBackgroundClass: 'bg-emerald-100 dark:bg-emerald-900/40', title: 'Clause', hint: 'Review contracts and work with legal agents.' },
-  { view: 'apps', icon: FileText, iconClass: 'text-sky-600 dark:text-sky-400', iconBackgroundClass: 'bg-sky-100 dark:bg-sky-900/40', title: 'ADD-INS', hint: 'Work with Vault-AI from Microsoft Word.' },
-  { view: 'vault', icon: FolderLock, iconClass: 'text-emerald-700 dark:text-emerald-400', iconBackgroundClass: 'bg-teal-100 dark:bg-teal-900/40', title: 'Vault', hint: 'Browse and manage documents in your workspace.' },
-  { view: 'apps', icon: Table, iconClass: 'text-green-600 dark:text-green-400', iconBackgroundClass: 'bg-green-100 dark:bg-green-900/40', title: 'Extract to Table', hint: 'Extract structured information into tables.' },
-  { view: 'apps', icon: Presentation, iconClass: 'text-orange-600 dark:text-orange-400', iconBackgroundClass: 'bg-orange-100 dark:bg-orange-900/40', title: 'Briefing', hint: 'Prepare concise briefings from your materials.' },
-  { view: 'apps', icon: TextCursorInput, iconClass: 'text-teal-600 dark:text-teal-400', iconBackgroundClass: 'bg-teal-100 dark:bg-teal-900/40', title: 'Fill in the Blanks', hint: 'Complete documents using your saved information.' },
-  { view: 'apps', icon: WalletCards, iconClass: 'text-green-700 dark:text-green-400', iconBackgroundClass: 'bg-green-100 dark:bg-green-900/40', title: 'Case Management', hint: 'Coming Soon; specific functionality is not yet available.' },
-  { view: 'apps', icon: FileSignature, iconClass: 'text-rose-600 dark:text-rose-400', iconBackgroundClass: 'bg-rose-100 dark:bg-rose-900/40', title: 'Contract', hint: 'Manage contract workflows and key details.' },
-  { view: 'apps', icon: CalendarCheck, iconClass: 'text-blue-600 dark:text-blue-400', iconBackgroundClass: 'bg-blue-100 dark:bg-blue-900/40', title: 'Compliance Calendar', hint: 'Keep track of important compliance dates.' },
-  { view: 'apps', icon: Scale, iconClass: 'text-red-600 dark:text-red-400', iconBackgroundClass: 'bg-red-100 dark:bg-red-900/40', title: "Devil's Advocate", hint: 'Test your position with a considered counterargument.' },
-  { view: 'apps', icon: Eye, iconClass: 'text-cyan-700 dark:text-cyan-300', iconBackgroundClass: 'bg-cyan-100 dark:bg-cyan-900/40', title: 'Truth & Dare', hint: 'Explore questions and challenges for your matter.' },
-  { view: 'apps', icon: ListChecks, iconClass: 'text-amber-700 dark:text-amber-300', iconBackgroundClass: 'bg-amber-100 dark:bg-amber-900/40', title: 'Task', hint: 'Organize and follow up on work to be done.' },
-  { view: 'apps', icon: FileSearch2, iconClass: 'text-blue-700 dark:text-blue-300', iconBackgroundClass: 'bg-blue-100 dark:bg-blue-900/40', title: 'Due Diligence', hint: 'Review materials for a due diligence process.' },
-  { view: 'apps', icon: BrainCircuit, iconClass: 'text-violet-600 dark:text-violet-400', iconBackgroundClass: 'bg-violet-100 dark:bg-violet-900/40', title: 'Memories', hint: 'Coming Soon; specific functionality is not yet available.' },
-]
 
 function ActivityRow({ e, go, selecting = false, checked = false, onToggle }: {
   e: ActivityEvent
@@ -190,34 +168,12 @@ function ActivityRow({ e, go, selecting = false, checked = false, onToggle }: {
   )
 }
 
-function UsageRing({ pct }: { pct: number }) {
-  const r = 34
-  const c = 2 * Math.PI * r
-  // Piece 34: the ring is a token-usage bar, so it takes the one data
-  // colour; Piece 35: that colour is now the dual-tone gradient;
-  // Piece 36: the stops read the --accent-a/--accent-b variables, so
-  // the ring flips lighter in dark like the reference page's accents.
-  // Red stays the ≥90% data signal.
+function UsageBox({ pct }: { pct: number }) {
   const over = pct >= 90
   return (
-    <div className="relative w-[92px] h-[92px] shrink-0">
-      <svg viewBox="0 0 84 84" className="w-full h-full -rotate-90">
-        <defs>
-          <linearGradient id="usage-ring-gradient" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" style={{ stopColor: 'var(--accent-a)' }} />
-            <stop offset="100%" style={{ stopColor: 'var(--accent-b)' }} />
-          </linearGradient>
-        </defs>
-        <circle cx="42" cy="42" r={r} fill="none" stroke="#eeece7" strokeWidth="8" className="usage-ring-track" />
-        <circle
-          cx="42" cy="42" r={r} fill="none" stroke={over ? '#a02c2c' : 'url(#usage-ring-gradient)'} strokeWidth="8" strokeLinecap="round"
-          strokeDasharray={c} strokeDashoffset={c - (c * Math.min(100, pct)) / 100}
-        />
-      </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center">
-        <span className="text-[22px] font-medium tabular-nums leading-none">{pct}%</span>
-        <span className="text-[11px] text-stone-400 dark:text-stone-500 mt-0.5">Uses</span>
-      </div>
+    <div className="w-[92px] shrink-0 rounded-lex border border-stone-200 bg-stone-50 px-3 py-3 text-center dark:border-white/10 dark:bg-white/5">
+      <span className={`block text-[22px] font-medium tabular-nums leading-none ${over ? 'text-[#a02c2c] dark:text-red-300' : 'text-ink dark:text-white'}`}>{pct}%</span>
+      <span className="mt-1.5 block text-[11px] text-stone-400 dark:text-stone-500">Usages</span>
     </div>
   )
 }
@@ -228,6 +184,7 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   const dash = useQuery({ queryKey: ['dashboard'], queryFn: dashboardApi.me })
   const [planDetailsOpen, setPlanDetailsOpen] = useState(false)
   const [selectedApp, setSelectedApp] = useState<AppDefinition | null>(null)
+  const [appFilter, setAppFilter] = useState<AppCollectionFilter>('my')
   const billing = useQuery({ queryKey: ['billing-me'], queryFn: billingApi.me })
   const matters = useQuery({ queryKey: ['matters'], queryFn: mattersApi.list })
   const [heroQ, setHeroQ] = useState('')
@@ -308,6 +265,7 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   const rawName = (user?.email ?? 'there').split('@')[0]
   const firstName = rawName ? rawName.charAt(0).toUpperCase() + rawName.slice(1) : 'there'
   const isFree = d.plan_id === 'free'
+  const visibleApps = filterAppDefinitions(APP_DEFINITIONS, appFilter)
 
   const askNow = (q: string) => {
     if (!q.trim()) return
@@ -320,9 +278,6 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
       {selectedApp && (
         <AppInformationModal
           app={selectedApp}
-          icon={ACTIONS.find((action) => action.title === selectedApp.name)?.icon}
-          iconClass={ACTIONS.find((action) => action.title === selectedApp.name)?.iconClass}
-          iconBackgroundClass={ACTIONS.find((action) => action.title === selectedApp.name)?.iconBackgroundClass}
           onClose={() => setSelectedApp(null)}
           onOpen={go}
         />
@@ -465,7 +420,7 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   {/* Right: Subscription and usage statistics */}
   <div className="px-2 py-2">
     <div className="flex items-center gap-5">
-      <UsageRing pct={pct} />
+      <UsageBox pct={pct} />
       <div className="min-w-0">
         <p className="flex flex-wrap items-center gap-2">
           <span className="text-[13px] text-stone-500 dark:text-stone-400 font-medium">Plan -</span>
@@ -521,53 +476,45 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   </div>
 </div>
 </div>
-    {/* ——— What would you like to do? ——— */}
-      <h2 className="font-display text-xl mt-9 mb-3">What would you like to do?</h2>
-    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-        {ACTIONS.map(({ icon: Icon, iconClass, iconBackgroundClass, ...c }) => (
+      {/* ——— Explore legal tools ——— */}
+      <div className="mt-9 mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <h2 className="font-display text-xl">Explore legal tools</h2>
+        <AppCollectionFilters value={appFilter} onChange={setAppFilter} />
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3">
+          {visibleApps.map((app) => {
+            const Icon = app.icon
+            const comingSoon = !app.view
+            return (
           <article
-            key={c.title}
-          className={`group relative min-h-[108px] rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white/80 dark:bg-[#0a1a12]/80 p-3 pb-11 transition-colors ${
-              c.view === 'apps'
-                ? 'cursor-default'
-                : 'cursor-pointer hover:border-emerald-200 hover:shadow-sm'
+              key={app.name}
+            className={`group relative min-h-[108px] rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white/80 dark:bg-[#0a1a12]/80 p-3 pb-11 transition-colors ${
+                comingSoon ? 'cursor-pointer' : 'cursor-pointer hover:border-emerald-200 hover:shadow-sm'
             }`}
           >
             <button
               type="button"
-              disabled={c.view === 'apps'}
-              aria-label={`Open ${c.title}`}
-              onClick={() => go(c.view)}
+                aria-label={comingSoon ? `Learn more about ${app.name}` : `Open ${app.name}`}
+                onClick={() => app.view ? go(app.view) : setSelectedApp(app)}
               className="absolute inset-0 z-0 rounded-lex-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-500"
             />
-            <button
-              type="button"
-              aria-label={`Read More about ${c.title}`}
-              onClick={(event) => {
-                event.stopPropagation()
-                const app = APP_DEFINITIONS.find((item) => item.name === c.title)
-                if (app) setSelectedApp(app)
-              }}
-              className="absolute bottom-3 right-3 z-20 inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-0.5 py-1 text-[10px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 hover:text-emerald-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 dark:border-emerald-800/50 dark:bg-emerald-900/20 dark:text-emerald-300 dark:hover:bg-emerald-900/40 dark:hover:text-emerald-200"
-            >
-              Read More
-            </button>
             <span className="pointer-events-none relative z-10 block">
               <span className="flex items-center gap-2.5">
-                <span className={`flex h-[28.8px] w-[28.8px] shrink-0 items-center justify-center rounded-lg ${iconBackgroundClass}`}>
-                  <Icon size={19.2} strokeWidth={1.7} className={iconClass} />
+                  <span className={`flex h-[28.8px] w-[28.8px] shrink-0 items-center justify-center rounded-lg ${app.iconBackgroundClass}`}>
+                    <Icon size={19.2} strokeWidth={1.7} className={app.iconClass} />
                 </span>
-                <span className="min-w-0 flex-1 font-display text-[15px] leading-tight">{c.title}</span>
+                  <span className="min-w-0 flex-1 font-display text-[15px] leading-tight">{app.name}</span>
               </span>
-              <span className="mt-1 block text-[12px] leading-4 text-stone-500 dark:text-stone-400">{c.hint}</span>
+                <span className="mt-1 block text-[12px] leading-4 text-stone-500 dark:text-stone-400">{app.description}</span>
             </span>
-            {c.view === 'apps' && (
+              {comingSoon && (
               <span className="pointer-events-none absolute bottom-3 left-3 z-10 whitespace-nowrap rounded-full border border-amber-200/80 bg-transparent px-0.5 py-0.5 text-[10px] font-medium leading-none text-blue-700 dark:border-amber-800/40 dark:bg-transparent dark:text-blue-300">
                 Beta Version
               </span>
             )}
           </article>
-        ))}
+            )
+          })}
       </div>
 
       {/* ——— Recent work + workspaces ——— */}
@@ -799,7 +746,7 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
       </div>
       <footer className="mt-10 border-t border-stone-200/70 pt-5 pb-2 text-center dark:border-white/10">
         <p className="text-[12px] text-stone-500 dark:text-stone-400">
-          Powered By Organic Vanaspati India Pvt. Ltd.
+          Powered by Organic Vanaspati India Pvt. Ltd.
         </p>
       </footer>
     </div>

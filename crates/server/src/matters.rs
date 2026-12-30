@@ -28,6 +28,8 @@ pub struct Matter {
     #[serde(default)]
     pub document_ids: Vec<String>,
     #[serde(default)]
+    pub folders: Vec<MatterFolder>,
+    #[serde(default)]
     pub is_default: bool,
     /// Owning Space (multi-tenant container). `None` = legacy brief with
     /// no space boundary — visible to every authenticated user.
@@ -36,6 +38,19 @@ pub struct Matter {
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatterFolder {
+    pub id: String,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CreateFolderError {
+    MatterNotFound,
+    NameAlreadyExists,
 }
 
 fn default_status() -> String {
@@ -112,6 +127,7 @@ impl MatterStore {
             status: "Active".to_string(),
             notes: notes.to_string(),
             document_ids: Vec::new(),
+            folders: Vec::new(),
             is_default: false,
             space_id,
             created_by: created_by.to_string(),
@@ -187,6 +203,31 @@ impl MatterStore {
         drop(matters);
         self.save();
         Some(out)
+    }
+
+    pub fn create_folder(&self, id: &str, name: &str) -> Result<Matter, CreateFolderError> {
+        let mut matters = self.matters.write().unwrap();
+        let matter = matters
+            .iter_mut()
+            .find(|matter| matter.id == id)
+            .ok_or(CreateFolderError::MatterNotFound)?;
+        if matter
+            .folders
+            .iter()
+            .any(|folder| folder.name.eq_ignore_ascii_case(name))
+        {
+            return Err(CreateFolderError::NameAlreadyExists);
+        }
+        matter.folders.push(MatterFolder {
+            id: legal_rag_common::new_id(),
+            name: name.to_string(),
+            created_at: Utc::now(),
+        });
+        matter.updated_at = Utc::now();
+        let out = matter.clone();
+        drop(matters);
+        self.save();
+        Ok(out)
     }
 
     pub fn remove_document(&self, id: &str, doc_id: &str) -> Option<Matter> {
@@ -303,6 +344,7 @@ impl MatterStore {
                     notes: "Default workspace for documents not filed under a specific workspace."
                         .to_string(),
                     document_ids: Vec::new(),
+                    folders: Vec::new(),
                     is_default: true,
                     space_id: None,
                     created_by: "system".to_string(),
@@ -388,6 +430,33 @@ mod tests {
             assert_eq!(from_disk.status, target);
             assert_eq!(from_disk.document_ids, vec!["doc-filed-1".to_string()]);
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn folders_are_persisted_and_names_are_unique_per_matter() {
+        let (store, path) = temp_store();
+        let matter = store.create("Folder test", "", "", "", "user-1", None);
+
+        let updated = store
+            .create_folder(&matter.id, "Contracts")
+            .expect("folder is created");
+        assert_eq!(updated.folders.len(), 1);
+        assert_eq!(updated.folders[0].name, "Contracts");
+        assert!(matches!(
+            store.create_folder(&matter.id, "contracts"),
+            Err(CreateFolderError::NameAlreadyExists)
+        ));
+
+        let reloaded = MatterStore::load(path.clone());
+        assert_eq!(
+            reloaded.get(&matter.id).unwrap().folders[0].name,
+            "Contracts"
+        );
+        assert!(matches!(
+            store.create_folder("missing-matter", "Contracts"),
+            Err(CreateFolderError::MatterNotFound)
+        ));
         let _ = std::fs::remove_file(&path);
     }
 

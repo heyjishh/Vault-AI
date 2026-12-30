@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+﻿import { useEffect } from 'react'
 import { useAuth } from './stores/auth'
 import AuthPage from './components/AuthPage'
 import AppShell from './components/AppShell'
@@ -10,5 +10,6 @@ export default function App() {
   useEffect(() => { hydrate() }, [hydrate])
 
   return authed ? <AppShell /> : <AuthPage />
+
 
 }

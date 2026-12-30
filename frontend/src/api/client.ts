@@ -463,6 +463,12 @@ export const vaultApi = {
   async chunks(id: string): Promise<ChunkAug[]> {
     const r = await api.get<ChunkAug[]>(`/vault/documents/${id}/chunks`); return r.data
   },
+  async content(id: string): Promise<{ title: string; text: string }> {
+    try {
+      const r = await api.post<SourceDocument>('/knowledge/source-document', { doc_id: id })
+      return { title: r.data.title ?? id, text: r.data.text }
+    } catch (e) { throw new Error(err(e)) }
+  },
   async updateMeta(id: string, meta: DocMeta): Promise<DocumentInfo> {
     try {
       const r = await api.patch<DocumentInfo>(`/vault/documents/${id}/metadata`, meta)
@@ -653,6 +659,12 @@ export const privateVaultApi = {
   async list(): Promise<PrivateDocMeta[]> {
     const r = await api.get<{ locked: boolean; documents: PrivateDocMeta[] }>('/private-vault/documents')
     return r.data.documents
+  },
+  async content(id: string): Promise<{ id: string; title: string; text: string }> {
+    try {
+      const r = await api.get<{ id: string; title: string; text: string }>(`/private-vault/documents/${id}/content`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
   },
   async upload(body: { title?: string; file_name: string; text?: string; content_base64?: string }): Promise<PrivateDocMeta> {
     try {

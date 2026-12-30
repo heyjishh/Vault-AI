@@ -116,6 +116,23 @@ pub async fn list_documents(
     Ok(Json(json!({ "locked": false, "documents": docs })))
 }
 
+/// Return one owner's decrypted private document text while their vault
+/// is unlocked. The content is never written to the shared corpus.
+pub async fn get_document_text(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !state.private_vault.is_unlocked(&user.id) {
+        return Err(locked());
+    }
+    let (title, text) = state
+        .private_vault
+        .doc_text(&user.id, &id)
+        .map_err(|_| ApiError(DomainError::NotFound("private document not found".to_string())))?;
+    Ok(Json(json!({ "id": id, "title": title, "text": text })))
+}
+
 #[derive(Deserialize)]
 pub struct PrivateUpload {
     pub title: Option<String>,

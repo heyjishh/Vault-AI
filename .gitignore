@@ -13,6 +13,7 @@ data-sdb/
 
 # Logs
 *.log
+.runtime/
 
 # Python caches
 **/__pycache__/
