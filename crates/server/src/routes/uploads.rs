@@ -30,13 +30,34 @@ use serde_json::{json, Value};
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// The per-file size cap the whole product promises: 100 MB.
+/// The per-file size cap the whole product promises: 100 MB
+/// (a 480-page legal binder fits comfortably). Env-tunable via
+/// `LEGAL_RAG_MAX_UPLOAD_BYTES`.
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// Largest single chunk part the server accepts (decoded bytes). The
 /// client sends 4 MiB parts; 8 MiB leaves retry/headroom while staying
 /// far below the tunnel's per-message ceiling.
 pub const MAX_PART_BYTES: usize = 8 * 1024 * 1024;
+/// Parts per session (default 1024; `LEGAL_RAG_MAX_UPLOAD_PARTS`).
+/// The client needs 25 parts for a max-size file at 4 MiB/part.
+const MAX_PARTS_DEFAULT: u64 = 1024;
+/// Concurrent unfinished sessions per user (default 8;
+/// `LEGAL_RAG_MAX_UPLOAD_SESSIONS_PER_USER`). Bounds staged disk per
+/// user to sessions × per-file cap.
+const MAX_SESSIONS_PER_USER_DEFAULT: u64 = 8;
 const SESSION_TTL: Duration = Duration::from_secs(2 * 3600);
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+fn max_file_bytes() -> u64 {
+    env_u64("LEGAL_RAG_MAX_UPLOAD_BYTES", MAX_FILE_BYTES)
+}
 
 fn bad_request(msg: impl Into<String>) -> ApiError {
     ApiError(DomainError::BadRequest(msg.into()))
@@ -45,13 +66,15 @@ fn not_found() -> ApiError {
     ApiError(DomainError::NotFound("upload session not found".to_string()))
 }
 
-/// Reject a declared/received size above the 100 MB per-file cap, with
+/// Reject a declared/received size above the per-file cap, with
 /// the message the client also shows before sending.
 pub fn check_file_size(file_name: &str, len: u64) -> Result<(), ApiError> {
-    if len > MAX_FILE_BYTES {
+    let cap = max_file_bytes();
+    if len > cap {
         return Err(bad_request(format!(
-            "{file_name} is {:.1} MB — the limit is 100 MB per file",
-            len as f64 / 1_048_576.0
+            "{file_name} is {:.1} MB — the limit is {:.0} MB per file",
+            len as f64 / 1_048_576.0,
+            cap as f64 / 1_048_576.0
         )));
     }
     Ok(())
@@ -105,10 +128,6 @@ fn create_session(
     if file_name.trim().is_empty() {
         return Err(bad_request("file_name is required"));
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    let dir = sessions_root().join(&id);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| bad_request(format!("could not stage upload: {e}")))?;
     let mut map = store().lock().unwrap();
     // Opportunistic expiry: stale sessions (and their staged parts)
     // are dropped whenever a new session starts.
@@ -122,6 +141,19 @@ fn create_session(
             let _ = std::fs::remove_dir_all(&s.dir);
         }
     }
+    let max_sessions = env_u64(
+        "LEGAL_RAG_MAX_UPLOAD_SESSIONS_PER_USER",
+        MAX_SESSIONS_PER_USER_DEFAULT,
+    );
+    if map.values().filter(|s| s.user_id == user_id).count() as u64 >= max_sessions {
+        return Err(ApiError(DomainError::TooManyRequests(format!(
+            "too many unfinished uploads — finish or cancel one first (limit {max_sessions})"
+        ))));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = sessions_root().join(&id);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| bad_request(format!("could not stage upload: {e}")))?;
     map.insert(
         id.clone(),
         Session {
@@ -153,18 +185,32 @@ fn write_part(
             MAX_PART_BYTES / 1_048_576
         )));
     }
+    let max_parts = env_u64("LEGAL_RAG_MAX_UPLOAD_PARTS", MAX_PARTS_DEFAULT);
+    if index as u64 >= max_parts {
+        return Err(bad_request(format!(
+            "upload part index {index} is out of range — at most {max_parts} parts per file"
+        )));
+    }
     let mut map = store().lock().unwrap();
     let session = map.get_mut(id).ok_or_else(not_found)?;
     if session.user_id != user_id || session.target != target {
         return Err(not_found());
     }
-    let path = session.dir.join(format!("{index}.part"));
-    std::fs::write(&path, bytes)
-        .map_err(|e| bad_request(format!("could not stage upload part: {e}")))?;
-    session.parts.insert(index, bytes.len() as u64);
-    if session.received() > session.total_size {
+    // Enforce the declared total BEFORE touching disk: a part that
+    // would push the session past its declared size (itself capped
+    // at init) is refused and nothing is staged.
+    let replaced = session.parts.get(&index).copied().unwrap_or(0);
+    let projected = session.received() - replaced + bytes.len() as u64;
+    if projected > session.total_size {
         return Err(bad_request("uploaded parts exceed the declared file size"));
     }
+    let path = session.dir.join(format!("{index}.part"));
+    if let Err(e) = std::fs::write(&path, bytes) {
+        // Never leave a partial part behind on a failed write.
+        let _ = std::fs::remove_file(&path);
+        return Err(bad_request(format!("could not stage upload part: {e}")));
+    }
+    session.parts.insert(index, bytes.len() as u64);
     Ok(session.received())
 }
 
@@ -235,6 +281,14 @@ pub struct PartRequest {
 }
 
 fn decode_part(body: &PartRequest) -> Result<Vec<u8>, ApiError> {
+    // Reject before allocating the decoded buffer: base64 expands
+    // by 4/3, so anything longer cannot be a legal part.
+    if body.content_base64.len() > MAX_PART_BYTES / 3 * 4 + 1024 {
+        return Err(bad_request(format!(
+            "upload part is too large — parts may be at most {} MB",
+            MAX_PART_BYTES / 1_048_576
+        )));
+    }
     base64::engine::general_purpose::STANDARD
         .decode(body.content_base64.trim())
         .map_err(|e| bad_request(format!("invalid base64 content: {e}")))
@@ -425,6 +479,52 @@ mod tests {
         ok(write_part(&id, "u1", Target::Private, 0, b"12345"));
         let msg = err(assemble(&id, "u1", Target::Private));
         assert!(msg.contains("incomplete"), "{msg}");
+    }
+
+    #[test]
+    fn oversize_part_is_rejected_before_any_file_is_left() {
+        let id = ok(create_session(Target::Vault, "u-oversize", "a.bin", None, 10, None));
+        // Part alone exceeds the declared total: must be refused
+        // without staging bytes on disk.
+        assert!(write_part(&id, "u-oversize", Target::Vault, 0, &[7u8; 11]).is_err());
+        assert!(!sessions_root().join(&id).join("0.part").exists());
+        // Cumulative overflow across parts likewise leaves no new file.
+        ok(write_part(&id, "u-oversize", Target::Vault, 0, &[7u8; 6]));
+        assert!(write_part(&id, "u-oversize", Target::Vault, 1, &[7u8; 5]).is_err());
+        assert!(!sessions_root().join(&id).join("1.part").exists());
+        ok(abort(&id, "u-oversize", Target::Vault));
+    }
+
+    #[test]
+    fn parts_per_session_are_capped() {
+        let id = ok(create_session(
+            Target::Vault,
+            "u-parts",
+            "a.bin",
+            None,
+            MAX_FILE_BYTES,
+            None,
+        ));
+        for i in 0..1024u32 {
+            ok(write_part(&id, "u-parts", Target::Vault, i, b"x"));
+        }
+        assert!(write_part(&id, "u-parts", Target::Vault, 1024, b"x").is_err());
+        ok(abort(&id, "u-parts", Target::Vault));
+    }
+
+    #[test]
+    fn concurrent_sessions_per_user_are_capped() {
+        let mut ids = Vec::new();
+        for _ in 0..8 {
+            ids.push(ok(create_session(Target::Vault, "u-sessions", "a.bin", None, 10, None)));
+        }
+        assert!(create_session(Target::Vault, "u-sessions", "a.bin", None, 10, None).is_err());
+        // Another user is unaffected.
+        let other = ok(create_session(Target::Vault, "u-other", "a.bin", None, 10, None));
+        ok(abort(&other, "u-other", Target::Vault));
+        for id in ids {
+            ok(abort(&id, "u-sessions", Target::Vault));
+        }
     }
 
     #[test]

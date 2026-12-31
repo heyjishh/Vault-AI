@@ -345,28 +345,26 @@ impl DocumentParser for OfficeDocParser {
     }
 
     fn parse(&self, file_name: &str, bytes: &[u8]) -> Result<Vec<ContentBlock>> {
-        use std::io::Read as _;
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).map_err(|e| {
             Error::BadRequest(format!("office extraction failed for {file_name}: {e}"))
         })?;
         let lower = file_name.to_lowercase();
+        let (cap, ratio) = zip_caps();
+        let mut budget = cap;
         let mut xml_parts: Vec<String> = Vec::new();
         if lower.ends_with(".odt") {
             let mut f = zip.by_name("content.xml").map_err(|e| {
                 Error::BadRequest(format!("office extraction failed for {file_name}: {e}"))
             })?;
-            let mut s = String::new();
-            f.read_to_string(&mut s).map_err(|e| {
-                Error::BadRequest(format!("office extraction failed for {file_name}: {e}"))
-            })?;
-            xml_parts.push(s);
+            xml_parts.push(read_zip_entry_capped(&mut f, budget, ratio, file_name)?);
         } else {
             for part in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
                 if let Ok(mut f) = zip.by_name(part) {
-                    let mut s = String::new();
-                    if f.read_to_string(&mut s).is_ok() {
-                        xml_parts.push(s);
-                    }
+                    // Missing parts are fine; a part that exists but
+                    // is corrupt or a decompression bomb is not.
+                    let s = read_zip_entry_capped(&mut f, budget, ratio, file_name)?;
+                    budget -= s.len() as u64;
+                    xml_parts.push(s);
                 }
             }
             if xml_parts.is_empty() {
@@ -382,6 +380,114 @@ impl DocumentParser for OfficeDocParser {
         }
         TextParser.parse(file_name, text.as_bytes())
     }
+}
+
+/// Decompression-bomb caps for zip-based formats (Office XML,
+/// spreadsheets). Defaults are generous — 512 MiB of decompressed
+/// XML across all parts read, 100:1 per-entry compression ratio —
+/// because a max-size (100 MB) legal document's XML is legitimately
+/// large, while real XML deflates at roughly 10–20:1. Env-tunable:
+/// `LEGAL_RAG_MAX_OFFICE_XML_BYTES`, `LEGAL_RAG_MAX_OFFICE_XML_RATIO`.
+fn zip_caps() -> (u64, u64) {
+    let env_u64 = |key: &str, default: u64| {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(default)
+    };
+    (
+        env_u64("LEGAL_RAG_MAX_OFFICE_XML_BYTES", 512 * 1024 * 1024),
+        env_u64("LEGAL_RAG_MAX_OFFICE_XML_RATIO", 100),
+    )
+}
+
+/// Entries at or below this decompressed size are exempt from the
+/// ratio cap (tiny parts can legitimately compress hard; the
+/// absolute size cap still bounds memory).
+const ZIP_RATIO_EXEMPT_BYTES: u64 = 1024 * 1024;
+
+fn zip_bomb_error(file_name: &str, detail: &str) -> Error {
+    Error::BadRequest(format!(
+        "{file_name} refused: decompressed content {detail} (possible zip bomb)"
+    ))
+}
+
+fn check_entry_ratio(
+    file_name: &str,
+    size: u64,
+    compressed_size: u64,
+    max_ratio: u64,
+) -> Result<()> {
+    if size > ZIP_RATIO_EXEMPT_BYTES
+        && compressed_size > 0
+        && size > max_ratio.saturating_mul(compressed_size)
+    {
+        return Err(zip_bomb_error(
+            file_name,
+            &format!("expands more than {max_ratio}:1"),
+        ));
+    }
+    Ok(())
+}
+
+/// Read one zip entry as text, refusing decompression bombs: the
+/// declared size and ratio are checked before reading, and the read
+/// itself is hard-capped at `budget` bytes in case the header lies.
+fn read_zip_entry_capped<R: std::io::Read + std::io::Seek>(
+    f: &mut zip::read::ZipFile<'_, R>,
+    budget: u64,
+    max_ratio: u64,
+    file_name: &str,
+) -> Result<String> {
+    use std::io::Read as _;
+    if f.size() > budget {
+        return Err(zip_bomb_error(
+            file_name,
+            &format!("exceeds the {} MB limit", budget / 1_048_576),
+        ));
+    }
+    check_entry_ratio(file_name, f.size(), f.compressed_size(), max_ratio)?;
+    let mut s = String::new();
+    f.by_ref()
+        .take(budget + 1)
+        .read_to_string(&mut s)
+        .map_err(|e| {
+            Error::BadRequest(format!("office extraction failed for {file_name}: {e}"))
+        })?;
+    if s.len() as u64 > budget {
+        return Err(zip_bomb_error(
+            file_name,
+            &format!("exceeds the {} MB limit", budget / 1_048_576),
+        ));
+    }
+    Ok(s)
+}
+
+/// Pre-scan a zip container's declared entry sizes before handing it
+/// to a parser that decompresses internally (calamine). A container
+/// that does not open as a zip is left for the parser to reject.
+fn check_zip_bomb(file_name: &str, bytes: &[u8]) -> Result<()> {
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())) else {
+        return Ok(());
+    };
+    let (cap, ratio) = zip_caps();
+    if zip.len() > 100_000 {
+        return Err(zip_bomb_error(file_name, "has too many entries"));
+    }
+    let mut total: u64 = 0;
+    for i in 0..zip.len() {
+        let Ok(f) = zip.by_index(i) else { continue };
+        check_entry_ratio(file_name, f.size(), f.compressed_size(), ratio)?;
+        total = total.saturating_add(f.size());
+        if total > cap {
+            return Err(zip_bomb_error(
+                file_name,
+                &format!("exceeds the {} MB limit", cap / 1_048_576),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Strip an OOXML/ODF XML document down to its text: character data is
@@ -987,6 +1093,11 @@ impl DocumentParser for SpreadsheetParser {
         // calamine 0.37 has no format-sniffing reader over a generic
         // stream, so dispatch on the extension to its concrete readers.
         let lower = file_name.to_lowercase();
+        // Zip-based sheets (.xlsx/.xlsm/.ods): calamine decompresses
+        // internally, so refuse bombs on declared sizes first.
+        if !lower.ends_with(".xls") && !lower.ends_with(".xlsb") {
+            check_zip_bomb(file_name, bytes)?;
+        }
         let cursor = || std::io::Cursor::new(bytes.to_vec());
         let fail = |e: &dyn std::fmt::Debug| {
             Error::BadRequest(format!("spreadsheet extraction failed for {file_name}: {e:?}"))
@@ -1346,6 +1457,53 @@ mod tests {
         let parser = PdfParser::without_ocr();
         let err = parser.parse("bad-cmap.pdf", &bytes).unwrap_err();
         assert!(err.to_string().contains("extractor panicked"), "{err}");
+    }
+
+    #[test]
+    fn office_zip_bomb_is_rejected() {
+        use std::io::Write as _;
+        // ~4 MB of one repeated character deflates to a few KB
+        // (ratio >> 100:1): a decompression bomb, not a document.
+        let xml = format!(
+            "<w:document><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:document>",
+            "a".repeat(4_000_000)
+        );
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            zip.start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(buf.len() < 100_000, "fixture should be tiny: {}", buf.len());
+        let err = OfficeDocParser.parse("bomb.docx", &buf).unwrap_err();
+        assert!(err.to_string().contains("decompress"), "{err}");
+    }
+
+    #[test]
+    fn zip_entry_read_is_hard_capped_by_budget() {
+        use std::io::Write as _;
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            zip.start_file("word/document.xml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"<w:document>hello world, this is over ten bytes</w:document>")
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(buf)).unwrap();
+        {
+            let mut f = archive.by_name("word/document.xml").unwrap();
+            assert!(read_zip_entry_capped(&mut f, 10, 100, "a.docx").is_err());
+        }
+        let mut f = archive.by_name("word/document.xml").unwrap();
+        assert!(read_zip_entry_capped(&mut f, 1_000_000, 100, "a.docx").is_ok());
     }
 
     #[test]

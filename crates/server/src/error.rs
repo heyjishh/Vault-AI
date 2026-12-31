@@ -24,6 +24,7 @@ impl IntoResponse for ApiError {
             DomainError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
             DomainError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
             DomainError::Quota(m) => (StatusCode::PAYMENT_REQUIRED, m.clone()),
+            DomainError::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, m.clone()),
             DomainError::Upstream(m) => (StatusCode::BAD_GATEWAY, m.clone()),
             DomainError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m.clone()),
             DomainError::Storage(m) => (StatusCode::INTERNAL_SERVER_ERROR, m.clone()),
