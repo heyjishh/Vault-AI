@@ -58,6 +58,53 @@ pub struct Matter {
     pub updated_at: DateTime<Utc>,
 }
 
+impl Matter {
+    /// Any case field set (blank strings do not count). A matter
+    /// with case data must stay in its Space: unfiling it would
+    /// expose that data under the legacy visible-to-everyone rule.
+    pub fn has_case_fields(&self) -> bool {
+        let set = |v: &Option<String>| v.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+        set(&self.case_number)
+            || set(&self.cnr)
+            || set(&self.court)
+            || set(&self.bench)
+            || set(&self.case_type)
+            || set(&self.stage)
+            || self.filing_date.is_some()
+            || set(&self.client_id)
+            || set(&self.responsible_user_id)
+    }
+}
+
+/// Partial case-field update: outer `None` = unchanged, inner
+/// `None` = clear. Routes gate this behind case write access.
+#[derive(Debug, Default)]
+pub struct CaseFieldUpdate {
+    pub case_number: Option<Option<String>>,
+    pub cnr: Option<Option<String>>,
+    pub court: Option<Option<String>>,
+    pub bench: Option<Option<String>>,
+    pub case_type: Option<Option<String>>,
+    pub stage: Option<Option<String>>,
+    pub filing_date: Option<Option<DateTime<Utc>>>,
+    pub client_id: Option<Option<String>>,
+    pub responsible_user_id: Option<Option<String>>,
+}
+
+impl CaseFieldUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.case_number.is_none()
+            && self.cnr.is_none()
+            && self.court.is_none()
+            && self.bench.is_none()
+            && self.case_type.is_none()
+            && self.stage.is_none()
+            && self.filing_date.is_none()
+            && self.client_id.is_none()
+            && self.responsible_user_id.is_none()
+    }
+}
+
 fn default_status() -> String {
     "Active".to_string()
 }
@@ -232,6 +279,30 @@ impl MatterStore {
         if let Some(v) = notes {
             matter.notes = v;
         }
+        matter.updated_at = Utc::now();
+        let out = matter.clone();
+        drop(matters);
+        self.save();
+        Some(out)
+    }
+
+    /// Apply a case-field update; returns the updated matter.
+    /// Blank strings clear the field rather than storing blanks.
+    pub fn update_case_fields(&self, id: &str, fields: CaseFieldUpdate) -> Option<Matter> {
+        fn clean(v: Option<String>) -> Option<String> {
+            v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        }
+        let mut matters = self.matters.write().unwrap();
+        let matter = matters.iter_mut().find(|m| m.id == id)?;
+        if let Some(v) = fields.case_number { matter.case_number = clean(v); }
+        if let Some(v) = fields.cnr { matter.cnr = clean(v); }
+        if let Some(v) = fields.court { matter.court = clean(v); }
+        if let Some(v) = fields.bench { matter.bench = clean(v); }
+        if let Some(v) = fields.case_type { matter.case_type = clean(v); }
+        if let Some(v) = fields.stage { matter.stage = clean(v); }
+        if let Some(v) = fields.filing_date { matter.filing_date = v; }
+        if let Some(v) = fields.client_id { matter.client_id = clean(v); }
+        if let Some(v) = fields.responsible_user_id { matter.responsible_user_id = clean(v); }
         matter.updated_at = Utc::now();
         let out = matter.clone();
         drop(matters);

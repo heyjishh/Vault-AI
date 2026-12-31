@@ -240,6 +240,10 @@ impl CaseStore {
         Ok(party)
     }
 
+    pub fn get_party(&self, id: &str) -> Option<Party> {
+        self.data.read().unwrap().parties.iter().find(|p| p.id == id).cloned()
+    }
+
     pub fn delete_party(&self, id: &str) -> Result<bool, String> {
         Ok(self.delete_from(|d| &mut d.parties, |p: &Party| &p.id, id))
     }
@@ -285,6 +289,16 @@ impl CaseStore {
         }
         self.save();
         Ok(hearing)
+    }
+
+    pub fn get_hearing(&self, id: &str) -> Option<Hearing> {
+        self.data.read().unwrap().hearings.iter().find(|h| h.id == id).cloned()
+    }
+
+    /// Every hearing across matters (calendar; routes filter by the
+    /// caller's Space membership before showing any of them).
+    pub fn all_hearings(&self) -> Vec<Hearing> {
+        self.data.read().unwrap().hearings.clone()
     }
 
     pub fn delete_hearing(&self, id: &str) -> Result<bool, String> {
@@ -388,6 +402,24 @@ impl CaseStore {
         Ok(task)
     }
 
+    pub fn get_task(&self, id: &str) -> Option<CaseTask> {
+        self.data.read().unwrap().tasks.iter().find(|t| t.id == id).cloned()
+    }
+
+    /// Every task across matters (calendar; see `all_hearings`).
+    pub fn all_tasks(&self) -> Vec<CaseTask> {
+        self.data.read().unwrap().tasks.clone()
+    }
+
+    /// Does this matter hold any case child records? Gates unfiling
+    /// it from its Space (routes).
+    pub fn has_records(&self, matter_id: &str) -> bool {
+        let data = self.data.read().unwrap();
+        data.parties.iter().any(|p| p.matter_id == matter_id)
+            || data.hearings.iter().any(|h| h.matter_id == matter_id)
+            || data.tasks.iter().any(|t| t.matter_id == matter_id)
+    }
+
     pub fn delete_task(&self, id: &str) -> Result<bool, String> {
         // Check and remove under one write lock: a concurrent upsert
         // reclassifying the task to limitation must not slip between
@@ -412,6 +444,22 @@ impl CaseStore {
             self.save();
         }
         Ok(removed)
+    }
+
+    /// Remove every case record of a matter (matter deletion must
+    /// not orphan parties/hearings/tasks in the store).
+    pub fn delete_for_matter(&self, matter_id: &str) {
+        let removed = {
+            let mut data = self.data.write().unwrap();
+            let before = data.parties.len() + data.hearings.len() + data.tasks.len();
+            data.parties.retain(|p| p.matter_id != matter_id);
+            data.hearings.retain(|h| h.matter_id != matter_id);
+            data.tasks.retain(|t| t.matter_id != matter_id);
+            before != data.parties.len() + data.hearings.len() + data.tasks.len()
+        };
+        if removed {
+            self.save();
+        }
     }
 
     fn delete_from<T>(

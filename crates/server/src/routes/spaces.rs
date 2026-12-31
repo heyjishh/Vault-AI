@@ -116,6 +116,19 @@ pub async fn delete_space(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ownable_space(&state, &user, &id)?;
+    // Deleting the Space unfiles its briefs; a brief holding case
+    // data must stay filed, so the Space cannot go while one does.
+    if state
+        .matters
+        .list()
+        .iter()
+        .any(|m| m.space_id.as_deref() == Some(id.as_str())
+            && (m.has_case_fields() || state.cases.has_records(&m.id)))
+    {
+        return Err(forbidden(
+            "this Space holds case data; move or clear those cases before deleting it",
+        ));
+    }
     state.matters.clear_space(&id);
     state.spaces.delete(&id);
     Ok(Json(serde_json::json!({ "deleted": true })))

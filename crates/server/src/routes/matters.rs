@@ -87,7 +87,7 @@ fn case_error(e: crate::spaces::CaseAccessError) -> ApiError {
 /// reason. Returns the caller's role. Every case endpoint calls this
 /// or [`require_case_write`] — never `require_read`, whose legacy
 /// rule would leak case data to every authenticated user.
-pub fn require_case_read(
+pub(crate) fn require_case_read(
     state: &AppState,
     user: &legal_rag_auth::User,
     matter: &Matter,
@@ -96,12 +96,39 @@ pub fn require_case_read(
 }
 
 /// Write gate for case data: editor/owner only, viewer read-only.
-pub fn require_case_write(
+pub(crate) fn require_case_write(
     state: &AppState,
     user: &legal_rag_auth::User,
     matter: &Matter,
 ) -> Result<String, ApiError> {
     crate::spaces::case_write_access(&state.spaces, matter, &user.id).map_err(case_error)
+}
+
+/// Case fields are case data: strip them from any matter response
+/// when the caller fails the case gate (legacy spaceless matter,
+/// non-member, admin without membership). The matter itself may
+/// still be visible under the legacy rule; its case fields are not.
+fn visible_matter(state: &AppState, user: &legal_rag_auth::User, mut matter: Matter) -> Matter {
+    if require_case_read(state, user, &matter).is_err() {
+        matter.case_number = None;
+        matter.cnr = None;
+        matter.court = None;
+        matter.bench = None;
+        matter.case_type = None;
+        matter.stage = None;
+        matter.filing_date = None;
+        matter.client_id = None;
+        matter.responsible_user_id = None;
+    }
+    matter
+}
+
+/// Does this matter hold case data (fields or child records)? Such
+/// a matter must stay in its Space: unfiling (or moving it to
+/// another Space) would expose case data beyond the members who
+/// were trusted with it.
+fn holds_case_data(state: &AppState, matter: &Matter) -> bool {
+    matter.has_case_fields() || state.cases.has_records(&matter.id)
 }
 
 /// Document visibility under Spaces: a document filed only inside
@@ -139,7 +166,8 @@ pub struct MatterSummary {
     pub activity_count: usize,
 }
 
-fn summarize(state: &AppState, matter: Matter) -> MatterSummary {
+fn summarize(state: &AppState, user: &legal_rag_auth::User, matter: Matter) -> MatterSummary {
+    let matter = visible_matter(state, user, matter);
     let activity_count = state.activity.for_matter(&matter.id, 10_000).len();
     MatterSummary {
         document_count: matter.document_ids.len(),
@@ -163,7 +191,7 @@ pub async fn list_matters(
             .filter(|m| {
                 crate::spaces::can_read(m.space_id.as_deref(), &roles, is_admin(&user))
             })
-            .map(|m| summarize(&state, m))
+            .map(|m| summarize(&state, &user, m))
             .collect(),
     )
 }
@@ -206,7 +234,7 @@ pub async fn create_matter(
         &user.email,
         space_id,
     );
-    Ok(Json(matter))
+    Ok(Json(visible_matter(&state, &user, matter)))
 }
 
 #[derive(Serialize)]
@@ -229,7 +257,7 @@ pub async fn get_matter(
         .iter()
         .filter_map(|doc_id| state.rag.doc_info(doc_id))
         .collect();
-    Ok(Json(MatterDetail { matter, documents }))
+    Ok(Json(MatterDetail { matter: visible_matter(&state, &user, matter), documents }))
 }
 
 #[derive(Deserialize)]
@@ -241,7 +269,29 @@ pub struct UpdateMatterRequest {
     pub notes: Option<String>,
     /// Move the brief: a space id files it there (editor+ required),
     /// an empty string moves it out of any space, absent = unchanged.
+    /// Refused while the matter holds case data.
     pub space_id: Option<String>,
+    /// Case fields (Phase 1): absent = unchanged, null = clear.
+    /// Setting any of them requires case write access (Space
+    /// editor/owner; legacy spaceless matters are refused).
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub case_number: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub cnr: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub court: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub bench: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub case_type: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub stage: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub filing_date: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub client_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub responsible_user_id: Option<Option<String>>,
 }
 
 /// Update matter fields (title, client, kind, status, notes, space).
@@ -270,11 +320,54 @@ pub async fn update_matter(
             Some(Some(sid))
         }
     };
-    state
+    // Unfiling — or moving to a different Space — a matter that
+    // holds case data would expose that data beyond the Space
+    // members trusted with it. Refuse before any mutation.
+    if let Some(target) = &space {
+        if target.as_deref() != matter.space_id.as_deref() && holds_case_data(&state, &matter) {
+            return Err(forbidden(
+                "a workspace with case data cannot be moved out of its Space",
+            ));
+        }
+    }
+    let case_fields = crate::matters::CaseFieldUpdate {
+        case_number: body.case_number,
+        cnr: body.cnr,
+        court: body.court,
+        bench: body.bench,
+        case_type: body.case_type,
+        stage: body.stage,
+        filing_date: body.filing_date,
+        client_id: body.client_id,
+        responsible_user_id: body.responsible_user_id,
+    };
+    if !case_fields.is_empty() {
+        require_case_write(&state, &user, &matter)?;
+    }
+    let mut updated = state
         .matters
         .update(&id, body.title, body.client, body.kind, body.status, body.notes, space)
-        .map(Json)
-        .ok_or_else(|| not_found("brief not found"))
+        .ok_or_else(|| not_found("brief not found"))?;
+    if !case_fields.is_empty() {
+        updated = state
+            .matters
+            .update_case_fields(&id, case_fields)
+            .ok_or_else(|| not_found("brief not found"))?;
+        state.activity.record(
+            crate::activity::ActivityEvent::new(
+                &user.id,
+                &user.email,
+                "case",
+                "Case details updated",
+                &updated.title,
+                "",
+                0,
+                0,
+            )
+            .with_matter(Some(id.clone())),
+        );
+    }
+    Ok(Json(visible_matter(&state, &user, updated)))
 }
 
 /// Delete a matter workspace. Its documents stay in the vault: any
@@ -301,6 +394,7 @@ pub async fn delete_matter(
     }
     let filed = matter.document_ids.clone();
     state.matters.delete(&id);
+    state.cases.delete_for_matter(&id);
     let adopted = state.matters.adopt_unfiled(&filed);
     let history_removed = state.activity.remove_for_matter(&id);
     tracing::info!(
@@ -336,7 +430,7 @@ pub async fn attach_document(
     state
         .matters
         .add_document(&id, &body.doc_id)
-        .map(Json)
+        .map(|m| Json(visible_matter(&state, &user, m)))
         .ok_or_else(|| not_found("brief not found"))
 }
 
@@ -363,7 +457,7 @@ pub async fn detach_document(
     state
         .matters
         .get(&id)
-        .map(Json)
+        .map(|m| Json(visible_matter(&state, &user, m)))
         .ok_or_else(|| not_found("brief not found"))
 }
 
@@ -395,10 +489,15 @@ pub async fn matter_timeline(
 ) -> Result<Json<Vec<TimelineItem>>, ApiError> {
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
     require_read(&state, &user, &matter)?;
+    // Case activity (party names, hearing dates) is case data: a
+    // caller who passes the legacy read gate but not the case gate
+    // (e.g. a non-member admin) does not see those entries.
+    let case_visible = require_case_read(&state, &user, &matter).is_ok();
     let mut items: Vec<TimelineItem> = state
         .activity
         .for_matter(&id, 200)
         .into_iter()
+        .filter(|e| case_visible || e.kind != "case")
         .map(|e| TimelineItem {
             at: e.created_at,
             kind: e.kind,

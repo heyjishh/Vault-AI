@@ -10,6 +10,7 @@ pub mod alerts;
 pub mod annotations;
 pub mod auth;
 pub mod billing;
+pub mod cases;
 pub mod create;
 pub mod feedback;
 pub mod golden;
@@ -161,6 +162,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/matters/{id}/documents/{doc_id}", delete(matters::detach_document))
         .route("/api/v1/matters/{id}/timeline", get(matters::matter_timeline))
         .route("/api/v1/matters/{id}/memory", get(matters::matter_memory))
+        // Case management (Phase 1): parties, hearings, tasks under a
+        // Workspace; practice list + calendar across cases. Every
+        // handler runs the Space case gate (legacy matter = 403).
+        .route("/api/v1/matters/{id}/parties", get(cases::list_parties).post(cases::create_party))
+        .route("/api/v1/parties/{id}", patch(cases::update_party).delete(cases::delete_party))
+        .route("/api/v1/matters/{id}/hearings", get(cases::list_hearings).post(cases::create_hearing))
+        .route("/api/v1/hearings/{id}", patch(cases::update_hearing).delete(cases::delete_hearing))
+        .route("/api/v1/matters/{id}/tasks", get(cases::list_tasks).post(cases::create_task))
+        .route("/api/v1/tasks/{id}", patch(cases::update_task).delete(cases::delete_task))
+        .route("/api/v1/cases", get(cases::list_cases))
+        .route("/api/v1/cases/calendar", get(cases::calendar))
         // Spaces: multi-tenant containers above Briefs.
         .route("/api/v1/spaces", get(spaces::list_spaces).post(spaces::create_space))
         .route(
