@@ -189,6 +189,9 @@ pub async fn add_member(
     Path(id): Path<String>,
     Json(body): Json<AddMemberRequest>,
 ) -> Result<Json<Space>, ApiError> {
+    // Same lock as case writes (I6): a role change cannot land
+    // between a case write's membership check and its commit.
+    let guard = state.cases.mutation_guard();
     let space = owner_space(&state, &user, &id)?;
     let role = body.role.trim().to_lowercase();
     if !crate::spaces::valid_role(&role) || role == ROLE_OWNER {
@@ -209,6 +212,7 @@ pub async fn add_member(
         .upsert_member(&id, &target.id, &target.email, &role)
         .map_err(crate::error::storage)?
         .ok_or_else(|| not_found("space not found"))?;
+    drop(guard);
     if target.id != space.owner_id {
         let title = if space.members.iter().any(|m| m.user_id == target.id) {
             "Space member role changed"
@@ -225,6 +229,7 @@ pub async fn remove_member(
     AuthUser(user): AuthUser,
     Path((id, user_id)): Path<(String, String)>,
 ) -> Result<Json<Space>, ApiError> {
+    let guard = state.cases.mutation_guard();
     let space = owner_space(&state, &user, &id)?;
     if space.owner_id == user_id {
         return Err(legal_rag_common::Error::BadRequest(
@@ -240,6 +245,7 @@ pub async fn remove_member(
         .remove_member(&id, &user_id)
         .map_err(crate::error::storage)?
         .ok_or_else(|| not_found("space not found"))?;
+    drop(guard);
     if space.members.iter().any(|m| m.user_id == user_id) {
         log_membership(&state, &user, "Space member removed",
             format!("{removed_email} from Space {}", space.name));

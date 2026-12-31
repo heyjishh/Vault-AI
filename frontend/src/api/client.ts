@@ -846,9 +846,11 @@ export const casesApi = {
       const r = await api.get<CaseSummary[]>('/cases', { params: filters }); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async reminders(): Promise<CaseReminder[]> {
+  async reminders(include_closed?: boolean): Promise<CaseReminder[]> {
     try {
-      const r = await api.get<CaseReminder[]>('/cases/reminders'); return r.data
+      const r = await api.get<CaseReminder[]>('/cases/reminders', {
+        params: include_closed ? { include_closed: true } : undefined,
+      }); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
   /** Hearings and open due tasks in [from, to], inclusive UTC
@@ -875,8 +877,12 @@ export const casesApi = {
       const r = await api.patch<Party>(`/parties/${id}`, body); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async deleteParty(id: string): Promise<void> {
-    try { await api.delete(`/parties/${id}`) }
+  async deleteParty(id: string, expected_updated_at?: string): Promise<void> {
+    try {
+      await api.delete(`/parties/${id}`, {
+        params: expected_updated_at ? { expected_updated_at } : undefined,
+      })
+    }
     catch (e) { throw new Error(err(e)) }
   },
   async hearings(matterId: string): Promise<Hearing[]> {
@@ -894,8 +900,12 @@ export const casesApi = {
       const r = await api.patch<Hearing>(`/hearings/${id}`, body); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async deleteHearing(id: string): Promise<void> {
-    try { await api.delete(`/hearings/${id}`) }
+  async deleteHearing(id: string, expected_updated_at?: string): Promise<void> {
+    try {
+      await api.delete(`/hearings/${id}`, {
+        params: expected_updated_at ? { expected_updated_at } : undefined,
+      })
+    }
     catch (e) { throw new Error(err(e)) }
   },
   async tasks(matterId: string): Promise<CaseTask[]> {
@@ -913,8 +923,12 @@ export const casesApi = {
       const r = await api.patch<CaseTask>(`/tasks/${id}`, body); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async deleteTask(id: string): Promise<void> {
-    try { await api.delete(`/tasks/${id}`) }
+  async deleteTask(id: string, expected_updated_at?: string): Promise<void> {
+    try {
+      await api.delete(`/tasks/${id}`, {
+        params: expected_updated_at ? { expected_updated_at } : undefined,
+      })
+    }
     catch (e) { throw new Error(err(e)) }
   },
 }

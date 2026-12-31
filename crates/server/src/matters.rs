@@ -232,9 +232,9 @@ impl MatterStore {
         let now = Utc::now();
         let matter = Matter {
             id: legal_rag_common::new_id(),
-            title: title.to_string(),
-            client: client.to_string(),
-            kind: kind.to_string(),
+            title: title.trim().to_string(),
+            client: client.trim().to_string(),
+            kind: kind.trim().to_string(),
             status: "Active".to_string(),
             notes: notes.to_string(),
             document_ids: Vec::new(),
@@ -283,13 +283,13 @@ impl MatterStore {
             matter.space_id = v;
         }
         if let Some(v) = title {
-            matter.title = v;
+            matter.title = v.trim().to_string();
         }
         if let Some(v) = client {
-            matter.client = v;
+            matter.client = v.trim().to_string();
         }
         if let Some(v) = kind {
-            matter.kind = v;
+            matter.kind = v.trim().to_string();
         }
         if let Some(v) = status {
             matter.status = v;

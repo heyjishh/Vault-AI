@@ -103,7 +103,7 @@ export default function MatterPage({ matterId, back, go }: { matterId: string; b
             {tab === 'Research' && <ResearchPage matterId={matterId} go={go} />}
             {tab === 'History' && <History matterId={matterId} />}
             {tab === 'Alerts' && <AlertsPanel matterId={matterId} />}
-            {tab === 'Notes' && <Notes matterId={matterId} initial={m.notes} />}
+            {tab === 'Notes' && <Notes matterId={matterId} initial={m.notes} initialUpdatedAt={m.updated_at} />}
           </div>
         </>
       )}
@@ -118,12 +118,18 @@ function StatusSelect({ matter }: { matter: import('../api/types').MatterDetail 
   const qc = useQueryClient()
   const toast = useSession((s) => s.toast)
   const update = useMutation({
-    mutationFn: (s: string) => mattersApi.update(matterId, { status: s }),
+    mutationFn: (s: string) =>
+      mattersApi.update(matterId, { status: s, expected_updated_at: matter.updated_at }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['matter', matterId] })
       qc.invalidateQueries({ queryKey: ['matters'] })
+      qc.invalidateQueries({ queryKey: ['cases'] })
+      qc.invalidateQueries({ queryKey: ['case-reminders'] })
     },
-    onError: (e) => toast('error', (e as Error).message),
+    onError: (e) => {
+      qc.invalidateQueries({ queryKey: ['matter', matterId] })
+      toast('error', (e as Error).message)
+    },
   })
   return (
     <select
@@ -157,7 +163,7 @@ function Overview({ matter }: { matter: import('../api/types').MatterDetail }) {
         />
       </div>
 
-      <CaseOverview key={matter.updated_at} matter={matter} />
+      <CaseOverview matter={matter} />
 
       {notes && (
         <div className="mt-5 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4">
@@ -699,18 +705,27 @@ function Documents({ matterId, go }: { matterId: string; go?: (view: string) => 
   )
 }
 
-function Notes({ matterId, initial }: { matterId: string; initial: string }) {
+function Notes({ matterId, initial, initialUpdatedAt }: {
+  matterId: string; initial: string; initialUpdatedAt: string
+}) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
   const [notes, setNotes] = useState(initial)
+  const [expected, setExpected] = useState(initialUpdatedAt)
   const save = useMutation({
-    mutationFn: () => mattersApi.update(matterId, { notes }),
-    onSuccess: () => {
+    mutationFn: () => mattersApi.update(matterId, { notes, expected_updated_at: expected }),
+    onSuccess: (saved) => {
+      setExpected(saved.updated_at)
       qc.invalidateQueries({ queryKey: ['matter', matterId] })
       qc.invalidateQueries({ queryKey: ['matters'] })
       toast('success', 'Notes saved to the workspace memory')
     },
-    onError: (e) => toast('error', (e as Error).message),
+    // 409: keep the typed notes, refresh the version snapshot.
+    onError: async (e) => {
+      qc.invalidateQueries({ queryKey: ['matter', matterId] })
+      try { setExpected((await mattersApi.get(matterId)).updated_at) } catch { /* keep */ }
+      toast('error', (e as Error).message)
+    },
   })
   return (
     <div>

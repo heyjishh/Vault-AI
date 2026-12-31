@@ -18,6 +18,9 @@ test('utcToIstInput round-trips istToUtc', () => {
     assert.equal(utcToIstInput(istToUtc(local)), local, local)
   }
   assert.equal(utcToIstInput('2027-06-02T18:30:00.000Z', true), '2027-06-03')
+  // Non-zero seconds survive the edit-form round trip.
+  assert.equal(utcToIstInput('2027-06-03T05:00:30.000Z'), '2027-06-03T10:30:30')
+  assert.equal(istToUtc('2027-06-03T10:30:30'), '2027-06-03T05:00:30.000Z')
 })
 
 test('istDayKey flips at IST midnight, not UTC midnight', () => {

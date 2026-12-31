@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { casesApi, mattersApi, spacesApi, type Party } from '../api/client'
@@ -56,7 +56,10 @@ export function useCaseAccess(matter: MatterDetail) {
     spaces: spaces ?? [],
     members: space?.members ?? [],
     role,
-    canWrite: role === 'owner' || role === 'editor',
+    // Closed cases are read-only until reopened (server refuses
+    // writes plainly too); status itself stays changeable.
+    closed: matter.status === 'Closed',
+    canWrite: (role === 'owner' || role === 'editor') && matter.status !== 'Closed',
   }
 }
 
@@ -91,7 +94,7 @@ function AssignSpacePrompt({ matter }: { matter: MatterDetail }) {
         ? await spacesApi.create(newName.trim())
         : writable.find((s) => s.id === spaceId)
       if (!target) throw new Error('Choose a space first')
-      await mattersApi.update(matter.id, { space_id: target.id })
+      await mattersApi.update(matter.id, { space_id: target.id, expected_updated_at: matter.updated_at })
       return target.name
     },
     onSuccess: (name) => {
@@ -137,6 +140,14 @@ function AssignSpacePrompt({ matter }: { matter: MatterDetail }) {
   )
 }
 
+function ClosedNote() {
+  return (
+    <p className="text-[13px] text-stone-500 dark:text-stone-400 mb-4">
+      This case is Closed — reopen it (set its status to Active) before making changes.
+    </p>
+  )
+}
+
 function ViewerNote() {
   return (
     <p className="text-[13px] text-stone-500 dark:text-stone-400 mb-4">
@@ -150,23 +161,37 @@ function ViewerNote() {
 export function CaseOverview({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
-  const { members, role, canWrite } = useCaseAccess(matter)
-  const [form, setForm] = useState({
-    case_number: matter.case_number ?? '',
-    cnr: matter.cnr ?? '',
-    court: matter.court ?? '',
-    bench: matter.bench ?? '',
-    case_type: matter.case_type ?? '',
-    stage: matter.stage ?? '',
-    filing_date: matter.filing_date ? utcToIstInput(matter.filing_date, true) : '',
-    responsible_user_id: matter.responsible_user_id ?? '',
+  const { members, role, canWrite, closed } = useCaseAccess(matter)
+  const serverForm = (m: MatterDetail) => ({
+    case_number: m.case_number ?? '',
+    cnr: m.cnr ?? '',
+    court: m.court ?? '',
+    bench: m.bench ?? '',
+    case_type: m.case_type ?? '',
+    stage: m.stage ?? '',
+    filing_date: m.filing_date ? utcToIstInput(m.filing_date, true) : '',
+    responsible_user_id: m.responsible_user_id ?? '',
   })
-  const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
+  const [form, setForm] = useState(() => serverForm(matter))
+  const [expected, setExpected] = useState(matter.updated_at)
+  const dirty = useRef(false)
+  const set = (k: keyof typeof form) => (e: { target: { value: string } }) => {
+    dirty.current = true
     setForm((f) => ({ ...f, [k]: e.target.value }))
+  }
+  // Refetch/remount must not wipe unsaved edits: only a clean form
+  // follows the server version.
+  useEffect(() => {
+    if (!dirty.current) {
+      setForm(serverForm(matter))
+      setExpected(matter.updated_at)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [matter.updated_at])
 
   const save = useMutation({
     mutationFn: () => mattersApi.update(matter.id, {
-      expected_updated_at: matter.updated_at,
+      expected_updated_at: expected,
       case_number: form.case_number.trim() || null,
       cnr: form.cnr.trim() || null,
       court: form.court.trim() || null,
@@ -176,15 +201,22 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
       filing_date: form.filing_date ? istToUtc(form.filing_date) : null,
       responsible_user_id: form.responsible_user_id || null,
     }),
-    onSuccess: () => {
+    onSuccess: (saved) => {
+      dirty.current = false
+      setExpected(saved.updated_at)
       invalidateCase(qc, matter.id)
       toast('success', form.filing_date
         ? `Case details saved — filed ${new Date(istToUtc(form.filing_date)).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'short', year: 'numeric' })}`
         : 'Case details saved')
     },
-    // A 409 here means someone else saved first: refetch so the
-    // form's next save starts from their version, not over it.
-    onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
+    // A 409 means someone else saved first: keep the typed form,
+    // refresh only the expected-version snapshot so an informed
+    // retry can land.
+    onError: async (e) => {
+      invalidateCase(qc, matter.id)
+      try { setExpected((await mattersApi.get(matter.id)).updated_at) } catch { /* keep */ }
+      toast('error', (e as Error).message)
+    },
   })
 
   if (!matter.space_id) return <div className="mt-5"><AssignSpacePrompt matter={matter} /></div>
@@ -192,6 +224,7 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
   return (
     <div className={`${cardCls} mt-5`}>
       <p className={labelCls}>Case details</p>
+      {closed && <div className="mt-2"><ClosedNote /></div>}
       {role === 'viewer' && <div className="mt-2"><ViewerNote /></div>}
       <div className="grid sm:grid-cols-2 gap-4 mt-3">
         <Field label="Case number">
@@ -219,7 +252,11 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
         <Field label="Responsible">
           <select value={form.responsible_user_id} onChange={set('responsible_user_id')} disabled={!canWrite} className={inputCls}>
             <option value="">No one assigned</option>
-            {members.map((m) => <option key={m.user_id} value={m.user_id}>{m.email}</option>)}
+            {members.map((m) => (
+              <option key={m.user_id} value={m.user_id} disabled={m.role === 'viewer'}>
+                {m.email}{m.role === 'viewer' ? ' (viewer — cannot be responsible)' : ''}
+              </option>
+            ))}
             {form.responsible_user_id && !members.some((m) => m.user_id === form.responsible_user_id) && (
               <option value={form.responsible_user_id}>{form.responsible_user_id}</option>
             )}
@@ -245,7 +282,7 @@ const emptyHearing = { hearing_at: '', purpose: '', court: '', bench: '', outcom
 export function HearingsTab({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
-  const { role, canWrite } = useCaseAccess(matter)
+  const { role, canWrite, closed } = useCaseAccess(matter)
   const list = useQuery({
     queryKey: ['case-hearings', matter.id],
     queryFn: () => casesApi.hearings(matter.id),
@@ -283,12 +320,31 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
         : `Hearing saved — ${fmtIst(saved.hearing_at)} IST`)
       closeForm()
     },
-    onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
+    // 409: keep the typed form, refresh the editing snapshot.
+    onError: async (e) => {
+      invalidateCase(qc, matter.id)
+      if (editing) {
+        try {
+          const fresh = (await casesApi.hearings(matter.id)).find((h) => h.id === editing.id)
+          if (fresh) setEditing(fresh)
+        } catch { /* keep snapshot */ }
+      }
+      toast('error', (e as Error).message)
+    },
   })
   const remove = useMutation({
-    mutationFn: (id: string) => casesApi.deleteHearing(id),
+    mutationFn: (h: Hearing) => casesApi.deleteHearing(h.id, h.updated_at),
     onSuccess: () => { invalidateCase(qc, matter.id); setPendingDelete(null); toast('success', 'Hearing deleted') },
-    onError: (e) => toast('error', (e as Error).message),
+    onError: async (e) => {
+      invalidateCase(qc, matter.id)
+      if (pendingDelete) {
+        try {
+          const fresh = (await casesApi.hearings(matter.id)).find((h) => h.id === pendingDelete.id)
+          if (fresh) setPendingDelete(fresh)
+        } catch { /* keep */ }
+      }
+      toast('error', (e as Error).message)
+    },
   })
 
   if (!matter.space_id) return <AssignSpacePrompt matter={matter} />
@@ -297,6 +353,7 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
 
   return (
     <div>
+      {closed && <ClosedNote />}
       {role === 'viewer' && <ViewerNote />}
       {list.isLoading ? (
         <Spinner label="Loading hearings…" />
@@ -397,7 +454,7 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
           title="Delete this hearing permanently?"
           body={`The hearing on ${fmtIst(pendingDelete.hearing_at)} IST will be removed for good.`}
           busy={remove.isPending}
-          onConfirm={() => remove.mutate(pendingDelete.id)}
+          onConfirm={() => remove.mutate(pendingDelete)}
           onCancel={() => setPendingDelete(null)}
         />
       )}
@@ -412,7 +469,7 @@ const emptyTask = { title: '', kind: 'task', priority: 'normal', due_at: '', ass
 export function TasksTab({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
-  const { members, role, canWrite } = useCaseAccess(matter)
+  const { members, role, canWrite, closed } = useCaseAccess(matter)
   const list = useQuery({
     queryKey: ['case-tasks', matter.id],
     queryFn: () => casesApi.tasks(matter.id),
@@ -424,6 +481,7 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
   const [completing, setCompleting] = useState<CaseTask | null>(null)
   const [completionNote, setCompletionNote] = useState('')
   const [pendingDelete, setPendingDelete] = useState<CaseTask | null>(null)
+  const [confirmLimitation, setConfirmLimitation] = useState(false)
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
     setForm((f) => ({ ...f, [k]: e.target.value }))
   const closeForm = () => { setForm(emptyTask); setEditing(null); setAdding(false) }
@@ -446,7 +504,16 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
       toast('success', t.due_at ? `Task saved — due ${fmtIst(t.due_at)} IST` : 'Task saved')
       closeForm()
     },
-    onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
+    onError: async (e) => {
+      invalidateCase(qc, matter.id)
+      if (editing) {
+        try {
+          const fresh = (await casesApi.tasks(matter.id)).find((t) => t.id === editing.id)
+          if (fresh) setEditing(fresh)
+        } catch { /* keep snapshot */ }
+      }
+      toast('error', (e as Error).message)
+    },
   })
   const complete = useMutation({
     mutationFn: (t: CaseTask) => casesApi.updateTask(t.id, {
@@ -469,9 +536,18 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
     onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
   })
   const remove = useMutation({
-    mutationFn: (id: string) => casesApi.deleteTask(id),
+    mutationFn: (t: CaseTask) => casesApi.deleteTask(t.id, t.updated_at),
     onSuccess: () => { invalidateCase(qc, matter.id); setPendingDelete(null); toast('success', 'Task deleted') },
-    onError: (e) => toast('error', (e as Error).message),
+    onError: async (e) => {
+      invalidateCase(qc, matter.id)
+      if (pendingDelete) {
+        try {
+          const fresh = (await casesApi.tasks(matter.id)).find((t) => t.id === pendingDelete.id)
+          if (fresh) setPendingDelete(fresh)
+        } catch { /* keep */ }
+      }
+      toast('error', (e as Error).message)
+    },
   })
 
   if (!matter.space_id) return <AssignSpacePrompt matter={matter} />
@@ -480,6 +556,7 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
 
   return (
     <div>
+      {closed && <ClosedNote />}
       {role === 'viewer' && <ViewerNote />}
       {list.isLoading ? (
         <Spinner label="Loading tasks…" />
@@ -621,13 +698,24 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
             <Field label="Assignee">
               <select value={form.assignee_user_id} onChange={set('assignee_user_id')} className={inputCls}>
                 <option value="">Unassigned</option>
-                {members.map((m) => <option key={m.user_id} value={m.user_id}>{m.email}</option>)}
+                {members.map((m) => (
+                  <option key={m.user_id} value={m.user_id} disabled={m.role === 'viewer'}>
+                    {m.email}{m.role === 'viewer' ? ' (viewer — cannot be assigned)' : ''}
+                  </option>
+                ))}
               </select>
             </Field>
           </div>
           <div className="flex gap-2 mt-4">
             <button
-              onClick={() => save.mutate()} disabled={save.isPending || !form.title.trim()}
+              onClick={() => {
+                // Becoming a limitation task is one-way (cannot be
+                // deleted or reclassified): confirm first.
+                if (form.kind === 'limitation' && editing?.kind !== 'limitation') {
+                  setConfirmLimitation(true)
+                } else save.mutate()
+              }}
+              disabled={save.isPending || !form.title.trim()}
               className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40 transition-colors"
             >
               {save.isPending ? 'Saving…' : 'Save task'}
@@ -641,8 +729,17 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
           title="Delete this task permanently?"
           body={`"${pendingDelete.title}" will be removed for good.`}
           busy={remove.isPending}
-          onConfirm={() => remove.mutate(pendingDelete.id)}
+          onConfirm={() => remove.mutate(pendingDelete)}
           onCancel={() => setPendingDelete(null)}
+        />
+      )}
+      {confirmLimitation && (
+        <ConfirmDialog
+          title="Make this a limitation task?"
+          body="A limitation task cannot be deleted or reclassified afterwards — it can only be completed with a note saying how limitation was met."
+          busy={save.isPending}
+          onConfirm={() => { setConfirmLimitation(false); save.mutate() }}
+          onCancel={() => setConfirmLimitation(false)}
         />
       )}
     </div>
@@ -657,7 +754,7 @@ const PARTY_ROLES = ['petitioner', 'respondent', 'accused', 'complainant', 'othe
 export function PartiesTab({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
-  const { role, canWrite } = useCaseAccess(matter)
+  const { role, canWrite, closed } = useCaseAccess(matter)
   const list = useQuery({
     queryKey: ['case-parties', matter.id],
     queryFn: () => casesApi.parties(matter.id),
@@ -683,12 +780,30 @@ export function PartiesTab({ matter }: { matter: MatterDetail }) {
         : casesApi.createParty(matter.id, body)
     },
     onSuccess: () => { invalidateCase(qc, matter.id); toast('success', 'Party saved'); closeForm() },
-    onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
+    onError: async (e) => {
+      invalidateCase(qc, matter.id)
+      if (editing) {
+        try {
+          const fresh = (await casesApi.parties(matter.id)).find((x) => x.id === editing.id)
+          if (fresh) setEditing(fresh)
+        } catch { /* keep snapshot */ }
+      }
+      toast('error', (e as Error).message)
+    },
   })
   const remove = useMutation({
-    mutationFn: (id: string) => casesApi.deleteParty(id),
+    mutationFn: (x: Party) => casesApi.deleteParty(x.id, x.updated_at),
     onSuccess: () => { invalidateCase(qc, matter.id); setPendingDelete(null); toast('success', 'Party deleted') },
-    onError: (e) => toast('error', (e as Error).message),
+    onError: async (e) => {
+      invalidateCase(qc, matter.id)
+      if (pendingDelete) {
+        try {
+          const fresh = (await casesApi.parties(matter.id)).find((x) => x.id === pendingDelete.id)
+          if (fresh) setPendingDelete(fresh)
+        } catch { /* keep */ }
+      }
+      toast('error', (e as Error).message)
+    },
   })
 
   if (!matter.space_id) return <AssignSpacePrompt matter={matter} />
@@ -697,6 +812,7 @@ export function PartiesTab({ matter }: { matter: MatterDetail }) {
 
   return (
     <div>
+      {closed && <ClosedNote />}
       {role === 'viewer' && <ViewerNote />}
       {list.isLoading ? (
         <Spinner label="Loading parties…" />
@@ -780,7 +896,7 @@ export function PartiesTab({ matter }: { matter: MatterDetail }) {
           title="Delete this party permanently?"
           body={`${pendingDelete.name} (${pendingDelete.role}) will be removed from this case for good.`}
           busy={remove.isPending}
-          onConfirm={() => remove.mutate(pendingDelete.id)}
+          onConfirm={() => remove.mutate(pendingDelete)}
           onCancel={() => setPendingDelete(null)}
         />
       )}

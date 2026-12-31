@@ -45,9 +45,11 @@ export function utcToIstInput(iso: string, dateOnly = false): string {
   const p = Object.fromEntries(
     new Intl.DateTimeFormat('en-CA', {
       timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
     }).formatToParts(new Date(iso)).map((x) => [x.type, x.value]),
   )
   const date = `${p.year}-${p.month}-${p.day}`
-  return dateOnly ? date : `${date}T${p.hour}:${p.minute}`
+  // Preserve non-zero seconds: dropping them would silently move
+  // a hearing when its edit form is saved untouched.
+  return dateOnly ? date : `${date}T${p.hour}:${p.minute}${p.second === '00' ? '' : `:${p.second}`}`
 }

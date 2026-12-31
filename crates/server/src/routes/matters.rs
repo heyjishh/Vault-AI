@@ -459,7 +459,7 @@ pub async fn create_matter(
     AuthUser(user): AuthUser,
     Json(body): Json<CreateMatterRequest>,
 ) -> Result<Json<Matter>, ApiError> {
-    let _guard = state.cases.mutation_guard();
+    let guard = state.cases.mutation_guard();
     if body.title.trim().is_empty() {
         return Err(
             legal_rag_common::Error::BadRequest("matter title is empty".to_string()).into(),
@@ -483,6 +483,7 @@ pub async fn create_matter(
         space_id,
     )
     .map_err(crate::error::storage)?;
+    drop(guard);
     Ok(Json(visible_matter(&state, &user, matter)))
 }
 
@@ -556,7 +557,7 @@ pub async fn update_matter(
     Path(id): Path<String>,
     Json(body): Json<UpdateMatterRequest>,
 ) -> Result<Json<Matter>, ApiError> {
-    let _guard = state.cases.mutation_guard();
+    let guard = state.cases.mutation_guard();
     if let Some(status) = &body.status {
         if !["Active", "On hold", "Closed"].contains(&status.as_str()) {
             return Err(legal_rag_common::Error::BadRequest(format!(
@@ -611,6 +612,21 @@ pub async fn update_matter(
         responsible_user_id: body.responsible_user_id,
     };
     let has_case_fields = !case_fields.is_empty();
+    // Status of a case matter is case data: changing it requires
+    // case-write, with no admin bypass (I4). Reopening a Closed
+    // case goes through this same gate.
+    if let Some(status) = &body.status {
+        if *status != matter.status && holds_case_data(&state, &matter) {
+            require_case_write(&state, &user, &matter)?;
+        }
+    }
+    // Case-field writes on a Closed case are refused plainly:
+    // reopen first (I8). Status-only PATCHes (the reopen) pass.
+    if has_case_fields && matter.status == "Closed" {
+        return Err(forbidden(
+            "This case is Closed — reopen it (set its status to Active) before making changes.",
+        ));
+    }
     if has_case_fields {
         match &space {
             // Moving into a Space in the same PATCH that first sets
@@ -618,7 +634,20 @@ pub async fn update_matter(
             // require_space_edit) is the case-write gate; the old
             // spaceless/other-Space gate would deadlock the combined
             // request. Existing case data cannot move at all (above).
-            Some(Some(sid)) if Some(sid.as_str()) != matter.space_id.as_deref() => {}
+            Some(Some(sid)) if Some(sid.as_str()) != matter.space_id.as_deref() => {
+                // Actual editor/owner membership in the target is
+                // required: an admin who is not a member must not
+                // gain case access by moving + setting fields (I4).
+                let member_editor = state.spaces.get(sid)
+                    .and_then(|sp| sp.role_of(&user.id).map(|r| r.to_string()))
+                    .map(|r| crate::spaces::role_can_edit(&r))
+                    .unwrap_or(false);
+                if !member_editor {
+                    return Err(forbidden(
+                        "setting case fields requires editor or owner membership in the target Space",
+                    ));
+                }
+            }
             Some(None) if matter.space_id.is_some() => {
                 return Err(forbidden(
                     "assign this workspace to a Space before using case features",
@@ -686,14 +715,21 @@ pub async fn update_matter(
                     Some(None) => None,
                     None => matter.space_id.as_deref(),
                 };
-                let member = effective_space
+                let role = effective_space
                     .and_then(|sid| state.spaces.get(sid))
-                    .map(|sp| sp.role_of(responsible).is_some())
-                    .unwrap_or(false);
-                if !member {
-                    return Err(bad(
-                        "responsible person must be a member of this Space".to_string(),
-                    ));
+                    .and_then(|sp| sp.role_of(responsible).map(|r| r.to_string()));
+                match role.as_deref() {
+                    None => {
+                        return Err(bad(
+                            "responsible person must be a member of this Space".to_string(),
+                        ));
+                    }
+                    Some(crate::spaces::ROLE_VIEWER) => {
+                        return Err(bad(
+                            "responsible person cannot be a viewer — viewers are read-only; assign an editor or the Space owner".to_string(),
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
         }
@@ -711,6 +747,7 @@ pub async fn update_matter(
         .update(&id, body.title, body.client, body.kind, body.status, body.notes, space, case_fields)
         .map_err(crate::error::storage)?
         .ok_or_else(|| not_found("brief not found"))?;
+    drop(guard);
     if has_case_fields {
         if let Err(e) = state.activity.record(
             crate::activity::ActivityEvent::new(
@@ -749,7 +786,7 @@ pub async fn delete_matter(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let _guard = state.cases.mutation_guard();
+    let _guard = state.cases.mutation_guard(); // held across the whole cascade
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
     if holds_case_data(&state, &matter) {
         // Deletion cascades case records (incl. limitation tasks) and
@@ -808,6 +845,9 @@ pub async fn attach_document(
     Path(id): Path<String>,
     Json(body): Json<AttachRequest>,
 ) -> Result<Json<Matter>, ApiError> {
+    // Same lock as matter/Space deletion and membership changes:
+    // the filing gate check and the filing cannot interleave (I6).
+    let _guard = state.cases.mutation_guard();
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
     require_filing_change(&state, &user, &matter, Some(&body.doc_id))?;
     if !doc_visible(&state, &user, &body.doc_id) {
@@ -839,6 +879,7 @@ pub async fn detach_document(
     AuthUser(user): AuthUser,
     Path((id, doc_id)): Path<(String, String)>,
 ) -> Result<Json<Matter>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
     require_filing_change(&state, &user, &matter, Some(&doc_id))?;
     if state.rag.doc_info(&doc_id).is_some() && !doc_visible(&state, &user, &doc_id) {

@@ -87,7 +87,9 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
     enabled: tab === 'Cases' && hasFilters,
   })
   const reminders = useQuery({
-    queryKey: ['case-reminders'], queryFn: casesApi.reminders, enabled: tab === 'Cases',
+    queryKey: ['case-reminders', includeClosed],
+    queryFn: () => casesApi.reminders(includeClosed || undefined),
+    enabled: tab === 'Cases',
   })
   const { data: spaces } = useQuery({
     queryKey: ['spaces'], queryFn: spacesApi.list, enabled: tab === 'Cases',
@@ -135,10 +137,19 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
             {t}
           </button>
         ))}
+        {/* One Show-closed toggle governs Cases, Calendar, Tasks
+            and reminders alike (I8 consistency). */}
+        <label className="ml-auto flex items-center gap-1.5 text-[13px] text-stone-500 dark:text-stone-400 pb-2">
+          <input
+            type="checkbox" checked={includeClosed}
+            onChange={(e) => setIncludeClosed(e.target.checked)}
+          />
+          Show closed
+        </label>
       </div>
 
-      {tab === 'Calendar' && <CalendarTab open={open} />}
-      {tab === 'Tasks' && <TasksTab open={open} />}
+      {tab === 'Calendar' && <CalendarTab open={open} includeClosed={includeClosed} />}
+      {tab === 'Tasks' && <TasksTab open={open} includeClosed={includeClosed} />}
 
       {tab === 'Cases' && (
         <>
@@ -277,7 +288,7 @@ function EventRow({ e, open, tag }: { e: CaseEvent; open: (id: string) => void; 
 /** Month grid (Mon–Sun, IST days) over hearings + open due tasks,
  *  with the month's events as a list below; clicking a day narrows
  *  the list to that day. */
-function CalendarTab({ open }: { open: (id: string) => void }) {
+function CalendarTab({ open, includeClosed }: { open: (id: string) => void; includeClosed: boolean }) {
   const today = istTodayKey()
   const [month, setMonth] = useState(() => today.slice(0, 7)) // YYYY-MM, IST
   const [selectedDay, setSelectedDay] = useState<string | null>(null)
@@ -290,8 +301,8 @@ function CalendarTab({ open }: { open: (id: string) => void }) {
   const from = istDayStartIso(gridStart)
   const to = istDayEndIso(days[41])
   const cal = useQuery({
-    queryKey: ['cases', 'calendar', from, to],
-    queryFn: () => casesApi.calendar(from, to),
+    queryKey: ['cases', 'calendar', from, to, includeClosed],
+    queryFn: () => casesApi.calendar(from, to, { include_closed: includeClosed || undefined }),
   })
   const events = cal.data ? calendarEvents(cal.data) : []
   const byDay = new Map<string, CaseEvent[]>()
@@ -427,15 +438,17 @@ function CalendarTab({ open }: { open: (id: string) => void }) {
 /** Every open due task across cases, overdue first. Overdue tasks
  *  stop reminding after their due day, so this list (and the
  *  dashboard's) is where they stay visible. */
-function TasksTab({ open }: { open: (id: string) => void }) {
+function TasksTab({ open, includeClosed }: { open: (id: string) => void; includeClosed: boolean }) {
   const today = istTodayKey()
   // tasks_only: open due tasks over all time, no hearings shipped.
   // Undated open tasks stay in their case's Tasks tab only.
   const from = istDayStartIso('1970-01-01')
   const to = istDayEndIso('2100-12-31')
   const cal = useQuery({
-    queryKey: ['cases', 'tasks', from, to],
-    queryFn: () => casesApi.calendar(from, to, { tasks_only: true }),
+    queryKey: ['cases', 'tasks', from, to, includeClosed],
+    queryFn: () => casesApi.calendar(from, to, {
+      tasks_only: true, include_closed: includeClosed || undefined,
+    }),
   })
   const tasks = (cal.data ? calendarEvents(cal.data) : []).filter((e) => e.isTask)
   const overdue = tasks.filter((e) => istDayKey(e.at) < today)

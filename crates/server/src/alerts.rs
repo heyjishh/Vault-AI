@@ -326,7 +326,9 @@ fn reminder_rule(at: DateTime<Utc>, now: DateTime<Utc>) -> Option<&'static str> 
 pub fn due_reminders(store: &crate::cases::CaseStore, now: DateTime<Utc>) -> Vec<Reminder> {
     let mut out: Vec<Reminder> = Vec::new();
     for h in store.all_hearings() {
-        if h.hearing_at < now {
+        // A hearing with an outcome is history, even if its date
+        // is still future (I3): it never reminds.
+        if h.hearing_at < now || h.outcome.is_some() {
             continue;
         }
         if let Some(rule) = reminder_rule(h.hearing_at, now) {
@@ -486,10 +488,13 @@ mod tests {
         // The hearing row is duplicated in the store: still one
         // reminder per record per rule.
         let hearing = reminder_hearing("h-1", "2027-01-15T04:30:00Z");
+        // I3: a future hearing with an outcome never reminds.
+        let mut done = reminder_hearing("h-done", "2027-01-15T04:30:00Z");
+        done.outcome = Some("Adjourned".to_string());
         let store = crate::cases::CaseStore::new();
         store.restore(
             vec![],
-            vec![hearing.clone(), hearing],
+            vec![hearing.clone(), hearing, done],
             vec![
                 reminder_task("t-1", Some("2027-01-15T04:30:00Z"), "open"),
                 reminder_task("t-done", Some("2027-01-15T04:30:00Z"), "done"),

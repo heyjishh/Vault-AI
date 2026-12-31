@@ -162,7 +162,9 @@ impl CaseStore {
     /// Hold across a case mutation (or matter/Space deletion) in
     /// routes; see `mutation_lock`.
     pub fn mutation_guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.mutation_lock.lock().unwrap()
+        // Poison recovery: one panicking mutation must not wedge
+        // every later case write behind a poisoned lock.
+        self.mutation_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Every party across matters (practice list grouping; routes
@@ -223,7 +225,10 @@ impl CaseStore {
     }
 
     pub fn upsert_party(&self, mut party: Party) -> Result<Party, String> {
-        if party.name.trim().is_empty() {
+        party.name = party.name.trim().to_string();
+        party.advocate = clean_opt(party.advocate);
+        party.contact = clean_opt(party.contact);
+        if party.name.is_empty() {
             return Err("party name is required".to_string());
         }
         check_len("party name", &party.name, 500)?;
@@ -292,6 +297,10 @@ impl CaseStore {
     }
 
     pub fn upsert_hearing(&self, mut hearing: Hearing) -> Result<Hearing, String> {
+        hearing.purpose = hearing.purpose.trim().to_string();
+        hearing.court = clean_opt(hearing.court);
+        hearing.bench = clean_opt(hearing.bench);
+        hearing.outcome = clean_opt(hearing.outcome);
         check_scope(&hearing.matter_id, &hearing.space_id)?;
         check_date("hearing_at", hearing.hearing_at)?;
         check_len("purpose", &hearing.purpose, 500)?;
@@ -310,7 +319,8 @@ impl CaseStore {
         let now = Utc::now();
         hearing.updated_at = now;
         let mut data = self.data.write().unwrap();
-        if let Some(existing) = data.hearings.iter().find(|h| h.id == hearing.id) {
+        let existing_hearing = data.hearings.iter().find(|h| h.id == hearing.id).cloned();
+        if let Some(existing) = &existing_hearing {
             check_same_scope(
                 &existing.matter_id,
                 &existing.space_id,
@@ -326,6 +336,11 @@ impl CaseStore {
         if hearing.next_hearing_id.as_deref() == Some(hearing.id.as_str()) {
             hearing.next_hearing_id = None;
         }
+        // Only a changed next_date re-syncs the linked hearing: an
+        // unrelated parent edit must not revert a direct edit of
+        // the child's date (C1) or resurrect a removed link.
+        let next_changed = existing_hearing.as_ref().map(|e| e.next_date)
+            != Some(hearing.next_date);
         // Sync the linked next hearing in the same commit: the
         // calendar, reminders and next-hearing read hearing records
         // only, so a next_date with no record is a dead end and a
@@ -334,80 +349,136 @@ impl CaseStore {
         // is history: it stays, and a fresh record takes the link.
         let mut extra_upserts: Vec<Hearing> = Vec::new();
         let mut deletes: Vec<String> = Vec::new();
-        match hearing.next_date {
-            Some(next) => {
-                let linked = hearing.next_hearing_id.as_ref().and_then(|lid| {
-                    data.hearings.iter().find(|h| {
-                        &h.id == lid
-                            && h.matter_id == hearing.matter_id
-                            && h.space_id == hearing.space_id
-                    }).cloned()
-                });
-                match linked {
-                    Some(mut linked) if linked.outcome.is_none() => {
-                        linked.hearing_at = next;
-                        linked.updated_at = now;
-                        hearing.next_hearing_id = Some(linked.id.clone());
-                        extra_upserts.push(linked);
-                    }
-                    _ => {
-                        // Adopt a standalone hearing already at that
-                        // instant (the old browser flow created one)
-                        // unless another hearing already links it.
-                        let adopt = data.hearings.iter().find(|h| {
-                            h.id != hearing.id
+        if next_changed {
+            match hearing.next_date {
+                Some(next) => {
+                    let linked = hearing.next_hearing_id.as_ref().and_then(|lid| {
+                        data.hearings.iter().find(|h| {
+                            &h.id == lid
                                 && h.matter_id == hearing.matter_id
                                 && h.space_id == hearing.space_id
-                                && h.hearing_at == next
-                                && !data.hearings.iter().any(|p| {
-                                    p.id != hearing.id
-                                        && p.next_hearing_id.as_deref() == Some(h.id.as_str())
-                                })
-                        }).map(|h| h.id.clone());
-                        match adopt {
-                            Some(id) => hearing.next_hearing_id = Some(id),
-                            None => {
-                                let child = Hearing {
-                                    id: legal_rag_common::new_id(),
-                                    matter_id: hearing.matter_id.clone(),
-                                    space_id: hearing.space_id.clone(),
-                                    hearing_at: next,
-                                    court: hearing.court.clone(),
-                                    bench: hearing.bench.clone(),
-                                    purpose: if hearing.purpose.trim().is_empty() {
-                                        "Hearing".to_string()
-                                    } else {
-                                        hearing.purpose.clone()
-                                    },
-                                    outcome: None,
-                                    next_date: None,
-                                    next_hearing_id: None,
-                                    order_document_id: None,
-                                    created_by: hearing.created_by.clone(),
-                                    created_at: now,
-                                    updated_at: now,
-                                };
-                                hearing.next_hearing_id = Some(child.id.clone());
-                                extra_upserts.push(child);
+                        }).cloned()
+                    });
+                    match linked {
+                        Some(mut linked) if linked.outcome.is_none() => {
+                            linked.hearing_at = next;
+                            linked.updated_at = now;
+                            hearing.next_hearing_id = Some(linked.id.clone());
+                            extra_upserts.push(linked);
+                        }
+                        _ => {
+                            // Adopt a standalone hearing already at that
+                            // instant (the old browser flow created one)
+                            // unless another hearing already links it.
+                            // Legacy-looking only: the old browser flow
+                            // created a bare copy (parent purpose or
+                            // "Hearing", same court/bench, no outcome,
+                            // next date or order document). A real
+                            // hearing at the same instant is never
+                            // adopted (and so never deleted by a clear).
+                            let adopt = data.hearings.iter().find(|h| {
+                                h.id != hearing.id
+                                    && h.matter_id == hearing.matter_id
+                                    && h.space_id == hearing.space_id
+                                    && h.hearing_at == next
+                                    && h.outcome.is_none()
+                                    && h.next_date.is_none()
+                                    && h.order_document_id.is_none()
+                                    && h.court == hearing.court
+                                    && h.bench == hearing.bench
+                                    && (h.purpose == hearing.purpose
+                                        || h.purpose == "Hearing")
+                                    && !data.hearings.iter().any(|p| {
+                                        p.id != hearing.id
+                                            && p.next_hearing_id.as_deref() == Some(h.id.as_str())
+                                    })
+                            }).map(|h| h.id.clone());
+                            match adopt {
+                                Some(id) => hearing.next_hearing_id = Some(id),
+                                None => {
+                                    let child = Hearing {
+                                        id: legal_rag_common::new_id(),
+                                        matter_id: hearing.matter_id.clone(),
+                                        space_id: hearing.space_id.clone(),
+                                        hearing_at: next,
+                                        court: hearing.court.clone(),
+                                        bench: hearing.bench.clone(),
+                                        purpose: if hearing.purpose.trim().is_empty() {
+                                            "Hearing".to_string()
+                                        } else {
+                                            hearing.purpose.clone()
+                                        },
+                                        outcome: None,
+                                        next_date: None,
+                                        next_hearing_id: None,
+                                        order_document_id: None,
+                                        created_by: hearing.created_by.clone(),
+                                        created_at: now,
+                                        updated_at: now,
+                                    };
+                                    hearing.next_hearing_id = Some(child.id.clone());
+                                    extra_upserts.push(child);
+                                }
                             }
                         }
                     }
                 }
-            }
-            None => {
-                if let Some(lid) = hearing.next_hearing_id.take() {
-                    let removable = data.hearings.iter().any(|h| {
-                        h.id == lid
-                            && h.matter_id == hearing.matter_id
-                            && h.space_id == hearing.space_id
-                            && h.outcome.is_none()
-                    });
-                    if removable {
-                        deletes.push(lid);
+                None => {
+                    if let Some(lid) = hearing.next_hearing_id.take() {
+                        if let Some(child) = data.hearings.iter().find(|h| {
+                            h.id == lid
+                                && h.matter_id == hearing.matter_id
+                                && h.space_id == hearing.space_id
+                        }) {
+                            // Clearing deletes the linked hearing, so it
+                            // refuses when that hearing has acquired its
+                            // own data (next date, order document,
+                            // outcome, or edits diverging from the
+                            // parent copy) instead of destroying it.
+                            let own_data = child.next_date.is_some()
+                                || child.order_document_id.is_some()
+                                || child.outcome.is_some()
+                                || child.court != hearing.court
+                                || child.bench != hearing.bench
+                                || (child.purpose != hearing.purpose
+                                    && child.purpose != "Hearing");
+                            if own_data {
+                                return Err(
+                                    "the linked next hearing has its own details (next date, order document, outcome or edits) and cannot be removed by clearing the next date — edit or delete that hearing itself"
+                                        .to_string(),
+                                );
+                            }
+                            deletes.push(lid);
+                        }
                     }
                 }
             }
         }
+        // Direct edit of a linked child's date: the parent's
+        // next_date follows in the same commit (C1).
+        if let Some(existing) = &existing_hearing {
+            if hearing.hearing_at != existing.hearing_at {
+                for parent in data.hearings.iter().filter(|h| {
+                    h.id != hearing.id
+                        && h.next_hearing_id.as_deref() == Some(hearing.id.as_str())
+                        && h.next_date != Some(hearing.hearing_at)
+                }) {
+                    if hearing.hearing_at <= parent.hearing_at {
+                        return Err(
+                            "next_date must be after the parent hearing".to_string(),
+                        );
+                    }
+                    let mut parent = parent.clone();
+                    parent.next_date = Some(hearing.hearing_at);
+                    parent.updated_at = now;
+                    extra_upserts.push(parent);
+                }
+            }
+        }
+        // One row, one upsert per commit even if a hearing is both
+        // a linked child and a parent in a chain.
+        extra_upserts.sort_by(|a, b| a.id.cmp(&b.id));
+        extra_upserts.dedup_by(|a, b| a.id == b.id);
         let mut writes = vec![crate::db_sql::upsert_hearing(&hearing)];
         writes.extend(extra_upserts.iter().map(crate::db_sql::upsert_hearing));
         writes.extend(deletes.iter().map(|id| crate::db_sql::delete_hearing(id)));
@@ -478,15 +549,17 @@ impl CaseStore {
         Ok(true)
     }
 
-    /// Earliest hearing at or after `now` — the derived
-    /// `next_hearing_at`, never typed by hand.
+    /// Earliest hearing at or after `now` with no outcome yet —
+    /// the derived `next_hearing_at`, never typed by hand. A
+    /// future hearing already carrying an outcome is history
+    /// recorded early, not the next hearing (I3).
     pub fn next_hearing(&self, matter_id: &str, now: DateTime<Utc>) -> Option<Hearing> {
         self.data
             .read()
             .unwrap()
             .hearings
             .iter()
-            .filter(|h| h.matter_id == matter_id && h.hearing_at >= now)
+            .filter(|h| h.matter_id == matter_id && h.hearing_at >= now && h.outcome.is_none())
             .min_by(|a, b| a.hearing_at.cmp(&b.hearing_at))
             .cloned()
     }
@@ -514,7 +587,9 @@ impl CaseStore {
     }
 
     pub fn upsert_task(&self, mut task: CaseTask) -> Result<CaseTask, String> {
-        if task.title.trim().is_empty() {
+        task.title = task.title.trim().to_string();
+        task.completion_note = clean_opt(task.completion_note);
+        if task.title.is_empty() {
             return Err("task title is required".to_string());
         }
         if !matches!(task.kind.as_str(), "task" | "deadline" | "limitation") {
@@ -659,6 +734,10 @@ impl CaseStore {
         })?;
         Ok(true)
     }
+}
+
+fn clean_opt(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn check_len(field: &str, value: &str, max: usize) -> Result<(), String> {
@@ -1053,4 +1132,68 @@ mod tests {
         h.next_date = None;
         assert!(store.upsert_hearing(h).is_err(), "hearing_at sane range");
     }
+    /// Wave C-b C1: editing the linked child's date directly moves
+    /// the parent's next_date in the same commit, and a later parent
+    /// edit that does not change next_date must not revert it.
+    #[test]
+    fn direct_linked_child_date_edit_updates_parent() {
+        let store = CaseStore::new();
+        let mut h = hearing("h-1", "m-1", ts(9));
+        h.next_date = Some(ts(20));
+        let saved = store.upsert_hearing(h).unwrap();
+        let linked_id = saved.next_hearing_id.clone().unwrap();
+        let mut child = store.get_hearing(&linked_id).unwrap();
+        child.hearing_at = ts(22);
+        store.upsert_hearing(child).unwrap();
+        assert_eq!(store.get_hearing("h-1").unwrap().next_date, Some(ts(22)));
+        // Parent purpose-only edit: next_date unchanged, no revert.
+        let mut parent = store.get_hearing("h-1").unwrap();
+        parent.purpose = "Arguments".to_string();
+        store.upsert_hearing(parent).unwrap();
+        assert_eq!(store.get_hearing(&linked_id).unwrap().hearing_at, ts(22));
+        assert_eq!(store.list_hearings("m-1").len(), 2);
+    }
+
+    /// Wave C-b C2: adoption only for legacy-looking records, and
+    /// clearing next_date refuses when the child has its own data.
+    #[test]
+    fn adoption_and_clear_do_not_swallow_real_hearings() {
+        let store = CaseStore::new();
+        // A real standalone hearing at the same instant (own purpose
+        // and outcome) must not be adopted.
+        let mut real = hearing("h-real", "m-1", ts(20));
+        real.purpose = "Evidence".to_string();
+        store.upsert_hearing(real).unwrap();
+        let mut h = hearing("h-1", "m-1", ts(9));
+        h.purpose = "Arguments".to_string();
+        h.next_date = Some(ts(20));
+        let saved = store.upsert_hearing(h).unwrap();
+        assert_ne!(saved.next_hearing_id.as_deref(), Some("h-real"));
+        assert_eq!(store.list_hearings("m-1").len(), 3);
+        // Give the linked child its own next_date, then clearing the
+        // parent's next_date must refuse instead of deleting it.
+        let linked_id = saved.next_hearing_id.clone().unwrap();
+        let mut child = store.get_hearing(&linked_id).unwrap();
+        child.next_date = Some(ts(27));
+        store.upsert_hearing(child).unwrap();
+        let mut parent = store.get_hearing("h-1").unwrap();
+        parent.next_date = None;
+        assert!(store.upsert_hearing(parent).is_err(),
+            "clear must refuse when child has its own next_date");
+        assert!(store.get_hearing(&linked_id).is_some());
+        assert_eq!(store.get_hearing("h-1").unwrap().next_date, Some(ts(20)));
+    }
+
+    /// Wave C-b I3: a future hearing that already has an outcome is
+    /// not the next hearing.
+    #[test]
+    fn outcome_hearing_is_not_next_hearing() {
+        let store = CaseStore::new();
+        let mut done = hearing("h-done", "m-1", ts(10));
+        done.outcome = Some("Adjourned".to_string());
+        store.upsert_hearing(done).unwrap();
+        store.upsert_hearing(hearing("h-next", "m-1", ts(15))).unwrap();
+        assert_eq!(store.next_hearing("m-1", ts(3)).unwrap().id, "h-next");
+    }
+
 }
