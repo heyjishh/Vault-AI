@@ -54,6 +54,7 @@ export const useAuth = create<AuthState>((set) => ({
   },
 
   logout: () => {
+    authApi.logout()
     tokens.clear()
     set({ user: null, authed: false })
   },

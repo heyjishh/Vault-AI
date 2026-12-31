@@ -40,6 +40,8 @@ pub trait UserStore: Send + Sync {
     fn delete_user(&self, id: &str) -> Result<bool>;
     /// Set a user's role (`user` | `admin`).
     fn set_role(&self, id: &str, role: &str) -> Result<Option<User>>;
+    /// Replace a user's password hash (password change).
+    fn set_password_hash(&self, id: &str, password_hash: &str) -> Result<Option<User>>;
 }
 
 /// What the server persists to Postgres when a user changes.
@@ -230,6 +232,19 @@ impl UserStore for InMemoryUserStore {
             None => return Ok(None),
         };
         user.role = role.to_string();
+        let out = user.clone();
+        drop(by_id);
+        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&out)));
+        Ok(Some(out))
+    }
+
+    fn set_password_hash(&self, id: &str, password_hash: &str) -> Result<Option<User>> {
+        let mut by_id = self.by_id.write().expect("lock poisoned");
+        let user = match by_id.get_mut(id) {
+            Some(u) => u,
+            None => return Ok(None),
+        };
+        user.password_hash = password_hash.to_string();
         let out = user.clone();
         drop(by_id);
         self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&out)));

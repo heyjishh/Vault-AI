@@ -99,6 +99,12 @@ export const authApi = {
   async me(): Promise<import('./types').UserView> {
     const r = await api.get<import('./types').UserView>('/auth/me'); return r.data
   },
+  // Revoke the refresh token server-side (fire-and-forget: local
+  // sign-out must not wait on the network).
+  logout(): void {
+    const refresh = tokens.refresh
+    if (refresh && !demoMode) void axios.post('/api/v1/auth/logout', { refresh_token: refresh }).catch(() => {})
+  },
 }
 
 export const ragApi = {

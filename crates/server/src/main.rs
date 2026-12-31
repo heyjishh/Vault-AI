@@ -758,8 +758,11 @@ async fn main() -> anyhow::Result<()> {
     let app = routes::router(state);
     let listener = tokio::net::TcpListener::bind(&config.server_addr).await?;
     info!(addr = %config.server_addr, data_dir = %data_dir.display(), "listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
         .await?;
     info!("shutting down; writing final snapshot");
     if let Err(e) = snapshot_handles.save_all().await {
