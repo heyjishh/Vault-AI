@@ -459,6 +459,7 @@ pub async fn create_matter(
     AuthUser(user): AuthUser,
     Json(body): Json<CreateMatterRequest>,
 ) -> Result<Json<Matter>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     if body.title.trim().is_empty() {
         return Err(
             legal_rag_common::Error::BadRequest("matter title is empty".to_string()).into(),
@@ -513,6 +514,9 @@ pub async fn get_matter(
 
 #[derive(Deserialize)]
 pub struct UpdateMatterRequest {
+    /// Optimistic locking: the `updated_at` the editor opened.
+    /// A mismatch is a plain 409, never a silent overwrite.
+    pub expected_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub title: Option<String>,
     pub client: Option<String>,
     pub kind: Option<String>,
@@ -552,6 +556,7 @@ pub async fn update_matter(
     Path(id): Path<String>,
     Json(body): Json<UpdateMatterRequest>,
 ) -> Result<Json<Matter>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     if let Some(status) = &body.status {
         if !["Active", "On hold", "Closed"].contains(&status.as_str()) {
             return Err(legal_rag_common::Error::BadRequest(format!(
@@ -562,6 +567,15 @@ pub async fn update_matter(
     }
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
     require_edit(&state, &user, &matter)?;
+    if let Some(expected) = body.expected_updated_at {
+        if expected != matter.updated_at {
+            return Err(legal_rag_common::Error::Conflict(
+                "This workspace changed since you opened it — reload and try again."
+                    .to_string(),
+            )
+            .into());
+        }
+    }
     let space: Option<Option<String>> = match &body.space_id {
         None => None,
         Some(s) if s.trim().is_empty() => Some(None),
@@ -611,6 +625,77 @@ pub async fn update_matter(
                 ));
             }
             _ => { require_case_write(&state, &user, &matter)?; }
+        }
+    }
+    // Case-field values are checked, not stored raw: lengths, CNR
+    // shape (16 alphanumeric), a sane filing-date range, and a
+    // responsible person who is actually in the (target) Space.
+    // Court/stage/case_type are free text by design — no fixed
+    // vocabulary covers Indian courts and stages — so they are
+    // length-capped, not enumerated. client_id has no registry
+    // until Phase 2 clients land; its id shape is checked here.
+    {
+        fn bad(msg: String) -> ApiError {
+            legal_rag_common::Error::BadRequest(msg).into()
+        }
+        let fields: [(&str, &Option<Option<String>>); 8] = [
+            ("case_number", &case_fields.case_number),
+            ("cnr", &case_fields.cnr),
+            ("court", &case_fields.court),
+            ("bench", &case_fields.bench),
+            ("case_type", &case_fields.case_type),
+            ("stage", &case_fields.stage),
+            ("client_id", &case_fields.client_id),
+            ("responsible_user_id", &case_fields.responsible_user_id),
+        ];
+        for (name, value) in fields {
+            if let Some(Some(v)) = value {
+                if v.trim().chars().count() > 500 {
+                    return Err(bad(format!("{name} is too long (max 500 characters)")));
+                }
+            }
+        }
+        if let Some(Some(cnr)) = &case_fields.cnr {
+            let cnr = cnr.trim();
+            if !cnr.is_empty()
+                && !(cnr.len() == 16 && cnr.chars().all(|c| c.is_ascii_alphanumeric()))
+            {
+                return Err(bad("cnr must be the 16-character CNR".to_string()));
+            }
+        }
+        if let Some(Some(client_id)) = &case_fields.client_id {
+            let client_id = client_id.trim();
+            if !client_id.is_empty()
+                && !(client_id.len() <= 128
+                    && client_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            {
+                return Err(bad("client_id is not a valid id".to_string()));
+            }
+        }
+        if let Some(Some(filing)) = &case_fields.filing_date {
+            use chrono::Datelike;
+            if !(1900..=2100).contains(&filing.year()) {
+                return Err(bad("filing_date is not a sane date".to_string()));
+            }
+        }
+        if let Some(Some(responsible)) = &case_fields.responsible_user_id {
+            let responsible = responsible.trim();
+            if !responsible.is_empty() {
+                let effective_space = match &space {
+                    Some(Some(sid)) => Some(sid.as_str()),
+                    Some(None) => None,
+                    None => matter.space_id.as_deref(),
+                };
+                let member = effective_space
+                    .and_then(|sid| state.spaces.get(sid))
+                    .map(|sp| sp.role_of(responsible).is_some())
+                    .unwrap_or(false);
+                if !member {
+                    return Err(bad(
+                        "responsible person must be a member of this Space".to_string(),
+                    ));
+                }
+            }
         }
     }
     let edits_fields = body.title.is_some()
@@ -664,6 +749,7 @@ pub async fn delete_matter(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
     if holds_case_data(&state, &matter) {
         // Deletion cascades case records (incl. limitation tasks) and

@@ -25,6 +25,50 @@ fn bad_request(msg: String) -> ApiError {
     legal_rag_common::Error::BadRequest(msg).into()
 }
 
+/// Optimistic locking: a patch carrying the `updated_at` the
+/// editor opened is refused plainly when the record has since
+/// changed, instead of silently overwriting the other edit.
+/// Absent = unchecked (older clients). Callers hold the case
+/// mutation lock, so check-then-write is atomic in-process.
+fn check_expected(
+    expected: Option<DateTime<Utc>>,
+    current: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    if let Some(expected) = expected {
+        if expected != current {
+            return Err(legal_rag_common::Error::Conflict(
+                "This record changed since you opened it — reload and try again."
+                    .to_string(),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// An assignee/responsible id must name a member of the Space, or
+/// the UI ends up showing a raw id where a name belongs.
+fn check_member(
+    state: &AppState,
+    space_id: &str,
+    user_id: &Option<String>,
+    field: &str,
+) -> Result<(), ApiError> {
+    if let Some(id) = user_id {
+        let member = state
+            .spaces
+            .get(space_id)
+            .map(|sp| sp.role_of(id).is_some())
+            .unwrap_or(false);
+        if !member {
+            return Err(bad_request(format!(
+                "{field} must be a member of this Space"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Case-store errors: validation is a 400; a critical-write ack
 /// failure (prefixed `storage: ` by the store) is a 500, never a
 /// silent success or a client-blaming 400.
@@ -119,6 +163,7 @@ fn clean(v: Option<String>) -> Option<String> {
 
 #[derive(Deserialize)]
 pub struct PartyRequest {
+    pub expected_updated_at: Option<DateTime<Utc>>,
     pub name: Option<String>,
     pub role: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
@@ -145,6 +190,7 @@ pub async fn create_party(
     Path(matter_id): Path<String>,
     Json(body): Json<PartyRequest>,
 ) -> Result<Json<Party>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let (matter, space_id) = gate(&state, &user, &matter_id, true)?;
     let now = Utc::now();
     let party = state
@@ -178,11 +224,13 @@ pub async fn update_party(
     Path(id): Path<String>,
     Json(body): Json<PartyRequest>,
 ) -> Result<Json<Party>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let mut party = state
         .cases
         .get_party(&id)
         .ok_or_else(|| not_found("party not found"))?;
     let matter = gate_record(&state, &user, &party.matter_id, &party.space_id, true)?;
+    check_expected(body.expected_updated_at, party.updated_at)?;
     if let Some(v) = body.name {
         party.name = v;
     }
@@ -211,6 +259,7 @@ pub async fn delete_party(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let party = state
         .cases
         .get_party(&id)
@@ -225,6 +274,7 @@ pub async fn delete_party(
 
 #[derive(Deserialize)]
 pub struct HearingRequest {
+    pub expected_updated_at: Option<DateTime<Utc>>,
     pub hearing_at: Option<DateTime<Utc>>,
     #[serde(default, deserialize_with = "double_option")]
     pub court: Option<Option<String>>,
@@ -275,6 +325,7 @@ pub async fn create_hearing(
     Path(matter_id): Path<String>,
     Json(body): Json<HearingRequest>,
 ) -> Result<Json<Hearing>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let (matter, space_id) = gate(&state, &user, &matter_id, true)?;
     let hearing_at = body
         .hearing_at
@@ -318,11 +369,13 @@ pub async fn update_hearing(
     Path(id): Path<String>,
     Json(body): Json<HearingRequest>,
 ) -> Result<Json<Hearing>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let mut hearing = state
         .cases
         .get_hearing(&id)
         .ok_or_else(|| not_found("hearing not found"))?;
     let matter = gate_record(&state, &user, &hearing.matter_id, &hearing.space_id, true)?;
+    check_expected(body.expected_updated_at, hearing.updated_at)?;
     let old_at = hearing.hearing_at;
     let old_next = hearing.next_date;
     if let Some(v) = body.hearing_at {
@@ -375,6 +428,7 @@ pub async fn delete_hearing(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let hearing = state
         .cases
         .get_hearing(&id)
@@ -395,6 +449,7 @@ pub async fn delete_hearing(
 
 #[derive(Deserialize)]
 pub struct TaskRequest {
+    pub expected_updated_at: Option<DateTime<Utc>>,
     pub title: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     pub due_at: Option<Option<DateTime<Utc>>>,
@@ -425,7 +480,9 @@ pub async fn create_task(
     Path(matter_id): Path<String>,
     Json(body): Json<TaskRequest>,
 ) -> Result<Json<CaseTask>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let (matter, space_id) = gate(&state, &user, &matter_id, true)?;
+    check_member(&state, &space_id, &clean(body.assignee_user_id.clone().flatten()), "assignee")?;
     let now = Utc::now();
     let task = state
         .cases
@@ -456,11 +513,13 @@ pub async fn update_task(
     Path(id): Path<String>,
     Json(body): Json<TaskRequest>,
 ) -> Result<Json<CaseTask>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let mut task = state
         .cases
         .get_task(&id)
         .ok_or_else(|| not_found("task not found"))?;
     let matter = gate_record(&state, &user, &task.matter_id, &task.space_id, true)?;
+    check_expected(body.expected_updated_at, task.updated_at)?;
     let old_due = task.due_at;
     if let Some(v) = body.title {
         task.title = v;
@@ -470,6 +529,7 @@ pub async fn update_task(
     }
     if let Some(v) = body.assignee_user_id {
         task.assignee_user_id = clean(v);
+        check_member(&state, &task.space_id.clone(), &task.assignee_user_id, "assignee")?;
     }
     if let Some(v) = body.status {
         task.status = v;
@@ -504,6 +564,7 @@ pub async fn delete_task(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.cases.mutation_guard();
     let task = state
         .cases
         .get_task(&id)
@@ -525,6 +586,8 @@ pub struct CasesQuery {
     /// ISO instant: only cases whose next hearing or an open task
     /// falls before it.
     pub due_before: Option<String>,
+    /// Closed cases are hidden by default; opt in to see them.
+    pub include_closed: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -563,20 +626,43 @@ pub async fn list_cases(
         ),
     };
     let now = Utc::now();
-    let mut out: Vec<CaseSummary> = Vec::new();
-    for matter in state.matters.list() {
-        if require_case_read(&state, &user, &matter).is_err() {
-            continue;
+    let include_closed = q.include_closed.unwrap_or(false);
+    // Visible matters first, then records grouped by matter in one
+    // pass each — not a full scan per matter. Only records whose
+    // Space still matches the matter's count (same rule as
+    // reminders): a stale-space record is invisible.
+    let matters: Vec<Matter> = state.matters.list().into_iter()
+        .filter(|m| include_closed || m.status != "Closed")
+        .filter(|m| require_case_read(&state, &user, m).is_ok())
+        .collect();
+    let space_of: std::collections::HashMap<&str, &str> = matters.iter()
+        .map(|m| (m.id.as_str(), m.space_id.as_deref().unwrap_or_default()))
+        .collect();
+    let mut hearings_by: std::collections::HashMap<String, Vec<Hearing>> = Default::default();
+    for h in state.cases.all_hearings() {
+        if space_of.get(h.matter_id.as_str()) == Some(&h.space_id.as_str()) {
+            hearings_by.entry(h.matter_id.clone()).or_default().push(h);
         }
-        // Only records whose Space still matches the matter's count
-        // (same rule as reminders): a stale-space record is invisible.
-        let space_id = matter.space_id.as_deref().unwrap_or_default();
-        let hearings: Vec<Hearing> = state.cases.list_hearings(&matter.id)
-            .into_iter().filter(|h| h.space_id == space_id).collect();
-        let tasks: Vec<CaseTask> = state.cases.list_tasks(&matter.id)
-            .into_iter().filter(|t| t.space_id == space_id).collect();
+    }
+    let mut tasks_by: std::collections::HashMap<String, Vec<CaseTask>> = Default::default();
+    for t in state.cases.all_tasks() {
+        if space_of.get(t.matter_id.as_str()) == Some(&t.space_id.as_str()) {
+            tasks_by.entry(t.matter_id.clone()).or_default().push(t);
+        }
+    }
+    let mut parties_by: std::collections::HashMap<String, usize> = Default::default();
+    for x in state.cases.all_parties() {
+        if space_of.get(x.matter_id.as_str()) == Some(&x.space_id.as_str()) {
+            *parties_by.entry(x.matter_id.clone()).or_default() += 1;
+        }
+    }
+    let mut out: Vec<CaseSummary> = Vec::new();
+    for matter in matters {
+        let mut hearings = hearings_by.remove(&matter.id).unwrap_or_default();
+        hearings.sort_by(|a, b| a.hearing_at.cmp(&b.hearing_at));
+        let tasks = tasks_by.remove(&matter.id).unwrap_or_default();
         let has_records = !hearings.is_empty() || !tasks.is_empty()
-            || state.cases.list_parties(&matter.id).iter().any(|x| x.space_id == space_id);
+            || parties_by.get(&matter.id).copied().unwrap_or(0) > 0;
         if !matter.has_case_fields() && !has_records {
             continue;
         }
@@ -586,7 +672,6 @@ pub async fn list_cases(
         {
             continue;
         }
-        // list_hearings is hearing_at-sorted: first at/after now.
         let next_hearing = hearings.into_iter().find(|h| h.hearing_at >= now);
         let open: Vec<&CaseTask> = tasks.iter().filter(|t| t.status == "open").collect();
         if let Some(limit) = due_before {
@@ -623,6 +708,12 @@ pub async fn list_cases(
 pub struct CalendarQuery {
     pub from: Option<String>,
     pub to: Option<String>,
+    /// Closed cases are excluded by default; opt in to see them.
+    pub include_closed: Option<bool>,
+    /// Open due tasks only, no hearings: the overdue-tasks route,
+    /// exempt from the range cap below (open tasks are bounded by
+    /// what is still open, hearings accumulate forever).
+    pub tasks_only: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -665,16 +756,28 @@ pub async fn calendar(
     if from > to {
         return Err(bad_request("from must not be after to".to_string()));
     }
+    let tasks_only = q.tasks_only.unwrap_or(false);
+    if !tasks_only && to - from > chrono::Duration::days(400) {
+        return Err(bad_request(
+            "calendar range is capped at 400 days; use tasks_only=true for open tasks over a longer range"
+                .to_string(),
+        ));
+    }
+    let include_closed = q.include_closed.unwrap_or(false);
     // matter id -> title, for exactly the matters the caller may
     // case-read; everything else is invisible, not just unlabelled.
     let visible: std::collections::HashMap<String, (String, String)> = state
         .matters
         .list()
         .into_iter()
+        .filter(|m| include_closed || m.status != "Closed")
         .filter(|m| require_case_read(&state, &user, m).is_ok())
         .map(|m| (m.id, (m.title, m.space_id.unwrap_or_default())))
         .collect();
-    let mut hearings: Vec<CalendarHearing> = state
+    let mut hearings: Vec<CalendarHearing> = if tasks_only {
+        Vec::new()
+    } else {
+        state
         .cases
         .all_hearings()
         .into_iter()
@@ -686,7 +789,8 @@ pub async fn calendar(
                 hearing: h,
             })
         })
-        .collect();
+        .collect()
+    };
     hearings.sort_by(|a, b| a.hearing.hearing_at.cmp(&b.hearing.hearing_at));
     let mut tasks: Vec<CalendarTask> = state
         .cases
@@ -720,14 +824,22 @@ pub struct ReminderView {
 /// In-app reminders due now (7d / 1d / morning-of IST), only for
 /// cases the caller may case-read — no admin bypass, and a record
 /// whose Space no longer matches its matter's is invisible.
+#[derive(Deserialize)]
+pub struct RemindersQuery {
+    pub include_closed: Option<bool>,
+}
+
 pub async fn reminders(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    Query(q): Query<RemindersQuery>,
 ) -> Result<Json<Vec<ReminderView>>, ApiError> {
+    let include_closed = q.include_closed.unwrap_or(false);
     let visible: std::collections::HashMap<String, (String, String)> = state
         .matters
         .list()
         .into_iter()
+        .filter(|m| include_closed || m.status != "Closed")
         .filter(|m| require_case_read(&state, &user, m).is_ok())
         .map(|m| (m.id, (m.title, m.space_id.unwrap_or_default())))
         .collect();
@@ -1739,4 +1851,239 @@ mod tests {
         assert!(body["hearings"].as_array().unwrap().is_empty(), "{body}");
         assert!(body["tasks"].as_array().unwrap().is_empty(), "{body}");
     }
+    /// Wave C #1: one PATCH combining unfiling with case fields must
+    /// not strand case data outside any Space.
+    #[tokio::test]
+    async fn combined_unfile_and_case_fields_patch_is_refused() {
+        let f = fixture().await;
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.plain_id),
+            &f.owner,
+            Some(serde_json::json!({ "space_id": "", "court": "Delhi High Court",
+                "cnr": "DLHC010012342027" }))).await;
+        assert_eq!(status, 403, "{body}");
+        let matter = f.state.matters.get(&f.plain_id).unwrap();
+        assert_eq!(matter.space_id.as_deref(), Some(f.space_id.as_str()));
+        assert_eq!(matter.court, None, "no case fields may land");
+        // Spaceless + empty space_id + case fields likewise.
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.legacy_id),
+            &f.owner,
+            Some(serde_json::json!({ "space_id": "", "court": "Delhi High Court" }))).await;
+        assert_eq!(status, 403);
+    }
+
+    /// Wave C #2: the API alone maintains the linked next hearing;
+    /// correcting next_date moves it, the wrong date does not stay.
+    #[tokio::test]
+    async fn api_next_date_creates_and_corrects_linked_hearing() {
+        let f = fixture().await;
+        let (status, body) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.editor,
+            Some(serde_json::json!({ "hearing_at": "2027-06-03T04:30:00Z",
+                "purpose": "Arguments", "next_date": "2027-06-10T04:30:00Z" }))).await;
+        assert_eq!(status, 200, "{body}");
+        let hearing_id = body["id"].as_str().unwrap().to_string();
+        assert!(body["next_hearing_id"].is_string(), "{body}");
+        let (_, list) = call(&f, "GET",
+            &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner, None).await;
+        assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
+
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/hearings/{hearing_id}"),
+            &f.editor,
+            Some(serde_json::json!({ "next_date": "2027-06-12T04:30:00Z" }))).await;
+        assert_eq!(status, 200);
+        let (_, list) = call(&f, "GET",
+            &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner, None).await;
+        let dates: Vec<&str> = list.as_array().unwrap().iter()
+            .map(|h| h["hearing_at"].as_str().unwrap()).collect();
+        assert_eq!(dates, vec!["2027-06-03T04:30:00Z", "2027-06-12T04:30:00Z"], "{list}");
+    }
+
+    /// Wave C #6: ids and values are checked server-side.
+    #[tokio::test]
+    async fn case_validation_rejects_bad_ids_and_values() {
+        let f = fixture().await;
+        // Priority vocabulary.
+        let (status, body) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/tasks", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "title": "File", "priority": "urgent!!!" }))).await;
+        assert_eq!(status, 400, "{body}");
+        // Assignee must be a Space member.
+        let (status, body) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/tasks", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "title": "File", "assignee_user_id": "nobody" }))).await;
+        assert_eq!(status, 400, "{body}");
+        // Responsible person must be a Space member.
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner,
+            Some(serde_json::json!({ "responsible_user_id": "nobody" }))).await;
+        assert_eq!(status, 400, "{body}");
+        // CNR shape (16 alphanumeric) and filing-date sane range.
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "cnr": "not-a-cnr" }))).await;
+        assert_eq!(status, 400, "{body}");
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "filing_date": "2200-01-01T00:00:00Z" }))).await;
+        assert_eq!(status, 400, "{body}");
+        // next_date must be after hearing_at.
+        let (status, body) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "hearing_at": "2027-06-10T04:30:00Z",
+                "next_date": "2027-06-03T04:30:00Z" }))).await;
+        assert_eq!(status, 400, "{body}");
+        // order_document_id: unknown id and corpus doc both refused.
+        let (status, _) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "hearing_at": "2027-06-10T04:30:00Z",
+                "order_document_id": "no-such-doc" }))).await;
+        assert_eq!(status, 404);
+        let corpus = f.state.rag.process_document_complete_with_password(
+            "corpus-order.txt", b"Corpus judgment text for order check.",
+            None, None, None, Some("s3://corpus-bucket/corpus-order.txt".to_string()),
+        ).await.unwrap().doc_id;
+        let (status, _) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "hearing_at": "2027-06-10T04:30:00Z",
+                "order_document_id": corpus }))).await;
+        assert_eq!(status, 404, "corpus doc must never attach as an order");
+    }
+
+    /// Wave C #8: Closed cases leave the default list, calendar and
+    /// reminders; include_closed opts back in.
+    #[tokio::test]
+    async fn closed_cases_hidden_by_default() {
+        let f = fixture().await;
+        let tomorrow = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        let (status, _) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "hearing_at": tomorrow }))).await;
+        assert_eq!(status, 200);
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "status": "Closed" }))).await;
+        assert_eq!(status, 200);
+
+        let (_, body) = call(&f, "GET", "/api/v1/cases", &f.owner, None).await;
+        assert!(body.as_array().unwrap().iter()
+            .all(|c| c["id"] != f.matter_id.as_str()), "closed in default list: {body}");
+        let (_, body) = call(&f, "GET", "/api/v1/cases?include_closed=true",
+            &f.owner, None).await;
+        assert!(body.as_array().unwrap().iter()
+            .any(|c| c["id"] == f.matter_id.as_str()), "include_closed: {body}");
+
+        let from = (Utc::now() - chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M:%SZ");
+        let to = (Utc::now() + chrono::Duration::days(7)).format("%Y-%m-%dT%H:%M:%SZ");
+        let (_, body) = call(&f, "GET",
+            &format!("/api/v1/cases/calendar?from={from}&to={to}"), &f.owner, None).await;
+        assert!(body["hearings"].as_array().unwrap().is_empty(),
+            "closed hearing in calendar: {body}");
+        let (_, body) = call(&f, "GET", "/api/v1/cases/reminders", &f.owner, None).await;
+        assert!(body.as_array().unwrap().iter()
+            .all(|r| r["matter_id"] != f.matter_id.as_str()),
+            "closed case reminding: {body}");
+    }
+
+    /// Wave C #10: a stale expected_updated_at is a plain 409.
+    #[tokio::test]
+    async fn stale_update_is_409() {
+        let f = fixture().await;
+        let (status, party) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/parties", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "name": "Rao", "role": "petitioner" }))).await;
+        assert_eq!(status, 200, "{party}");
+        let party_id = party["id"].as_str().unwrap().to_string();
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/parties/{party_id}"),
+            &f.editor,
+            Some(serde_json::json!({ "name": "Rao S.",
+                "expected_updated_at": "2000-01-01T00:00:00Z" }))).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body["error"].as_str().unwrap_or("").contains("changed"), "{body}");
+        // The current updated_at succeeds.
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/parties/{party_id}"),
+            &f.editor,
+            Some(serde_json::json!({ "name": "Rao S.",
+                "expected_updated_at": party["updated_at"] }))).await;
+        assert_eq!(status, 200);
+        // Matter case-details patch likewise.
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner,
+            Some(serde_json::json!({ "court": "Bombay High Court",
+                "expected_updated_at": "2000-01-01T00:00:00Z" }))).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(f.state.matters.get(&f.matter_id).unwrap().court.as_deref(),
+            Some("Delhi High Court"), "stale write must not land");
+    }
+
+    /// Wave C #9: epoch-wide calendar is capped; tasks_only is the
+    /// overdue-tasks route and never ships hearings.
+    #[tokio::test]
+    async fn calendar_range_cap_and_tasks_only() {
+        let f = fixture().await;
+        let (status, body) = call(&f, "GET",
+            "/api/v1/cases/calendar?from=1970-01-01T00:00:00Z&to=2100-12-31T00:00:00Z",
+            &f.owner, None).await;
+        assert_eq!(status, 400, "{body}");
+        let (status, _) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/tasks", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "title": "Old task",
+                "due_at": "2020-01-01T04:30:00Z" }))).await;
+        assert_eq!(status, 200);
+        let (status, body) = call(&f, "GET",
+            "/api/v1/cases/calendar?from=1970-01-01T00:00:00Z&to=2100-12-31T00:00:00Z&tasks_only=true",
+            &f.owner, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body["hearings"].as_array().unwrap().is_empty(), "{body}");
+        assert_eq!(body["tasks"].as_array().unwrap().len(), 1, "{body}");
+    }
+
+    /// Wave C #5: delete/create races leave no orphan records.
+    #[tokio::test]
+    async fn delete_create_races_leave_no_orphans() {
+        let f = fixture().await;
+        for i in 0..10 {
+            let matter = f.state.matters.create(
+                &format!("Race {i}"), "", "Litigation", "", "owner@case.test",
+                Some(f.space_id.clone())).unwrap();
+            let del_path = format!("/api/v1/matters/{}", matter.id);
+            let create_path = format!("/api/v1/matters/{}/hearings", matter.id);
+            let (del, create) = tokio::join!(
+                call(&f, "DELETE", &del_path, &f.owner, None),
+                call(&f, "POST", &create_path,
+                    &f.editor,
+                    Some(serde_json::json!({ "hearing_at": "2027-06-03T04:30:00Z" }))),
+            );
+            assert_eq!(del.0, 200, "delete: {}", del.1);
+            assert!(create.0 == 200 || create.0 == 404, "create: {}", create.1);
+            assert!(f.state.matters.get(&matter.id).is_none());
+            assert!(!f.state.cases.has_records(&matter.id),
+                "orphan hearing after matter delete (iter {i})");
+        }
+        for i in 0..10 {
+            let space = f.state.spaces.create(
+                &format!("Race space {i}"), &f.owner_id, "owner@case.test").unwrap();
+            f.state.spaces.upsert_member(
+                &space.id, &f.state.auth.list_users().unwrap().iter()
+                    .find(|u| u.email == "editor@case.test").unwrap().id,
+                "editor@case.test", "editor").unwrap();
+            let matter = f.state.matters.create(
+                &format!("Space race {i}"), "", "Litigation", "", "owner@case.test",
+                Some(space.id.clone())).unwrap();
+            let del_path = format!("/api/v1/spaces/{}", space.id);
+            let create_path = format!("/api/v1/matters/{}/parties", matter.id);
+            let (del, create) = tokio::join!(
+                call(&f, "DELETE", &del_path, &f.owner, None),
+                call(&f, "POST", &create_path,
+                    &f.editor,
+                    Some(serde_json::json!({ "name": "Rao", "role": "petitioner" }))),
+            );
+            let space_gone = f.state.spaces.get(&space.id).is_none();
+            if space_gone {
+                assert_eq!(del.0, 200, "{}", del.1);
+                assert!(!f.state.cases.has_records(&matter.id),
+                    "party orphaned by space delete (iter {i}): create={}", create.1);
+            } else {
+                assert_eq!(create.0, 200, "create: {}", create.1);
+                assert!(f.state.cases.has_records(&matter.id));
+            }
+        }
+    }
+
 }

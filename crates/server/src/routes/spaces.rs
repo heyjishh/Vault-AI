@@ -148,6 +148,9 @@ pub async fn delete_space(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // Same lock as case creation: the case-data check below and a
+    // concurrent first party/hearing/task cannot interleave.
+    let _guard = state.cases.mutation_guard();
     ownable_space(&state, &user, &id)?;
     // Deleting the Space unfiles its briefs; a brief holding case
     // data must stay filed, so the Space cannot go while one does.
