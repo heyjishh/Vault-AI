@@ -294,6 +294,71 @@ export interface WorkloadView {
   rows: WorkloadRow[]
 }
 
+/** Fees/invoices (Phase 3; mirrors routes/cases.rs). Money is
+ *  exact integer paise; access is owner or granted editor only. */
+export interface FeeEntry {
+  id: string
+  matter_id: string
+  space_id: string
+  kind: string // fee | expense | time
+  amount_paise: number
+  description: string
+  entry_date: string
+  billable: boolean
+  invoice_id?: string | null
+  minutes?: number | null
+  rate_paise_per_hour?: number | null
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ClientPayment {
+  id: string
+  space_id: string
+  invoice_id: string
+  amount_paise: number
+  paid_on: string
+  method: string
+  reference?: string | null
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface InvoiceView {
+  id: string
+  space_id: string
+  client_id: string
+  client_name?: string | null
+  matter_id?: string | null
+  matter_title?: string | null
+  number: string
+  fee_entry_ids: string[]
+  subtotal_paise: number
+  amount_paise: number
+  tax_bps: number
+  tax_paise: number
+  total_paise: number
+  paid_paise: number
+  balance_paise: number
+  status: string // draft | sent | overdue (derived) | paid | void
+  issued_on?: string | null
+  due_on?: string | null
+  pdf_document_id?: string | null
+  payments: ClientPayment[]
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface OutstandingView {
+  invoices: InvoiceView[]
+  total_outstanding_paise: number
+  overdue_paise: number
+  overdue_count: number
+}
+
 export interface TimelineItem {
   at: string
   kind: string

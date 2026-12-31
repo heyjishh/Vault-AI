@@ -205,6 +205,9 @@ pub fn router(state: AppState) -> Router {
             get(cases::list_payments).post(cases::create_payment),
         )
         .route("/api/v1/payments/{id}", delete(cases::delete_payment))
+        // Invoice PDF/CSV export (Phase 3 Task 14): fee-gated,
+        // rendered through the existing text_to_pdf exports path.
+        .route("/api/v1/invoices/{id}/export", get(cases::export_invoice))
         .route("/api/v1/cases/outstanding", get(cases::outstanding))
         .route("/api/v1/cases", get(cases::list_cases))
         .route("/api/v1/cases/calendar", get(cases::calendar))

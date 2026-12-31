@@ -17,14 +17,14 @@ import { clientLinkPatch } from '../lib/clients'
  *  authority — hiding a form here is only courtesy. Dates are
  *  entered and shown in Asia/Kolkata with the weekday, stored UTC. */
 
-const cardCls =
+export const cardCls =
   'rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4'
-const inputCls =
+export const inputCls =
   'mt-1.5 w-full rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[14px] outline-none focus:border-stone-400 bg-white dark:bg-[#0a1a12] disabled:opacity-60'
-const labelCls = 'text-[12.5px] text-stone-400 dark:text-stone-500 font-medium'
-const ghostBtn =
+export const labelCls = 'text-[12.5px] text-stone-400 dark:text-stone-500 font-medium'
+export const ghostBtn =
   'rounded-lex border border-stone-200 dark:border-white/10 px-3 py-1.5 text-[13px] font-medium hover:border-stone-300 transition-colors disabled:opacity-40'
-const iconBtn =
+export const iconBtn =
   'p-1 rounded-lex text-stone-400 dark:text-stone-500 hover:text-ink transition-colors'
 
 /** Weekday check under a date input, so a wrong day is caught
@@ -39,7 +39,7 @@ function DateHint({ value, dateOnly = false }: { value: string; dateOnly?: boole
   return <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">{text}</span>
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+export function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="block">
       <span className={labelCls}>{label}</span>
@@ -50,11 +50,12 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 
 export function useCaseAccess(matter: MatterDetail) {
   const myId = useAuth((s) => s.user?.id)
-  const { data: spaces } = useQuery({ queryKey: ['spaces'], queryFn: spacesApi.list })
+  const { data: spaces, isLoading: spacesLoading } = useQuery({ queryKey: ['spaces'], queryFn: spacesApi.list })
   const space = (spaces ?? []).find((s) => s.id === matter.space_id)
   const role = space?.members.find((m) => m.user_id === myId)?.role
   return {
     spaces: spaces ?? [],
+    spacesLoading,
     members: space?.members ?? [],
     role,
     // Closed cases are read-only until reopened (server refuses
@@ -77,7 +78,7 @@ const memberName = (members: SpaceMember[], id?: string | null) =>
 
 /** Legacy matter with no Space: no case forms until it is filed
  *  into one (case data is never visible to every signed-in user). */
-function AssignSpacePrompt({ matter }: { matter: MatterDetail }) {
+export function AssignSpacePrompt({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
   const { spaces } = useCaseAccess(matter)
@@ -141,7 +142,7 @@ function AssignSpacePrompt({ matter }: { matter: MatterDetail }) {
   )
 }
 
-function ClosedNote() {
+export function ClosedNote() {
   return (
     <p className="text-[13px] text-stone-500 dark:text-stone-400 mb-4">
       This case is Closed — reopen it (set its status to Active) before making changes.

@@ -9,6 +9,7 @@ import { ConfirmDialog, DateChips, dateInRange, EmptyState, Pager, Spinner, Stat
 import { StatusPill } from './MattersPage'
 import AlertsPanel from './AlertsPanel'
 import { CaseOverview, HearingsTab, PartiesTab, TasksTab, useCaseAccess } from './CaseTabs'
+import { FeesTab } from './FeesTab'
 import AssistantPage from './AssistantPage'
 import InteractPage from './InteractPage'
 import DraftPage from './DraftPage'
@@ -19,10 +20,10 @@ import {
   UPLOAD_FORMATS_HINT, MAX_BATCH_FILES, MAX_BATCH_FOLDERS, type ProgressItemView,
 } from './UploadProgress'
 
-const ALL_TABS = ['Overview', 'Hearings', 'Tasks', 'Parties', 'Documents', 'Knowledge', 'Intelligence', 'Draft', 'Research', 'History', 'Alerts', 'Notes'] as const
+const ALL_TABS = ['Overview', 'Hearings', 'Tasks', 'Parties', 'Fees', 'Documents', 'Knowledge', 'Intelligence', 'Draft', 'Research', 'History', 'Alerts', 'Notes'] as const
 // Demo has no case adapter: case tabs are hidden plainly.
 const TABS = demoMode
-  ? ALL_TABS.filter((t) => !['Hearings', 'Tasks', 'Parties'].includes(t))
+  ? ALL_TABS.filter((t) => !['Hearings', 'Tasks', 'Parties', 'Fees'].includes(t))
   : ALL_TABS
 type Tab = (typeof ALL_TABS)[number]
 
@@ -100,6 +101,7 @@ export default function MatterPage({ matterId, back, go }: { matterId: string; b
             {tab === 'Hearings' && <HearingsTab matter={m} />}
             {tab === 'Tasks' && <TasksTab matter={m} />}
             {tab === 'Parties' && <PartiesTab matter={m} />}
+            {tab === 'Fees' && <FeesTab matter={m} />}
             {tab === 'Documents' && <Documents matterId={matterId} go={go} />}
             {tab === 'Knowledge' && <AssistantPage matterId={matterId} />}
             {tab === 'Intelligence' && <InteractPage matterId={matterId} go={go} />}

@@ -1458,6 +1458,183 @@ pub async fn delete_payment(
     Ok(Json(invoice_view(&state, &invoice)))
 }
 
+/// Exact paise -> "₹1,23,456.78" (Indian grouping, string math).
+/// The PDF renderer is Helvetica (no ₹ glyph, non-ASCII becomes
+/// '?'), so PDF lines pass "Rs. " as the symbol instead.
+fn fmt_paise(paise: i64, symbol: &str) -> String {
+    let sign = if paise < 0 { "-" } else { "" };
+    let digits = format!("{:03}", paise.unsigned_abs());
+    let (int, frac) = digits.split_at(digits.len() - 2);
+    let grouped = if int.len() <= 3 {
+        int.to_string()
+    } else {
+        let (head, tail) = int.split_at(int.len() - 3);
+        let mut parts: Vec<&str> = Vec::new();
+        let mut rest = head;
+        while rest.len() > 2 {
+            let (a, b) = rest.split_at(rest.len() - 2);
+            parts.push(b);
+            rest = a;
+        }
+        parts.push(rest);
+        parts.reverse();
+        format!("{},{}", parts.join(","), tail)
+    };
+    format!("{sign}{symbol}{grouped}.{frac}")
+}
+
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Dates are entered/shown in Asia/Kolkata; a date-only IST
+/// midnight is the previous UTC evening, so format in IST.
+fn fmt_ist_date(d: Option<DateTime<Utc>>) -> String {
+    let ist = chrono::FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
+    d.map(|d| d.with_timezone(&ist).format("%d %b %Y").to_string())
+        .unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+pub struct InvoiceExportQuery {
+    pub format: Option<String>,
+}
+
+/// GET /api/v1/invoices/{id}/export?format=pdf|csv (default pdf):
+/// the invoice rendered fresh through the existing exports path
+/// (`text_to_pdf`), fee-gated like every invoice read — viewer /
+/// ungranted editor 403, non-member 404, no admin bypass. CSV
+/// carries raw paise columns beside the exact ₹ amounts.
+pub async fn export_invoice(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<InvoiceExportQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let format = q.format.as_deref().unwrap_or("pdf");
+    if !matches!(format, "pdf" | "csv") {
+        return Err(bad_request(format!(
+            "unknown export format “{format}” (invoice exports are pdf or csv)"
+        )));
+    }
+    let invoice = state.cases.get_invoice(&id)
+        .ok_or_else(|| not_found("invoice not found"))?;
+    invoice_gate(&state, &user, &invoice, false)?;
+    let view = invoice_view(&state, &invoice);
+    let fees: Vec<FeeEntry> = view.fee_entry_ids.iter()
+        .filter_map(|fid| state.cases.get_fee_entry(fid)).collect();
+    let tax_label = {
+        let whole = view.tax_bps / 100;
+        let frac = format!("{:02}", (view.tax_bps % 100).abs());
+        let frac = frac.trim_end_matches('0');
+        if frac.is_empty() { format!("{whole}%") } else { format!("{whole}.{frac}%") }
+    };
+    let filename = crate::routes::exports::export_filename(
+        &format!("invoice-{}", view.number), format, None);
+    let (bytes, content_type): (Vec<u8>, &str) = if format == "csv" {
+        let mut out = String::from("\u{feff}");
+        let mut row = |cells: &[String]| {
+            out.push_str(&cells.iter().map(|c| csv_field(c)).collect::<Vec<_>>().join(","));
+            out.push('\n');
+        };
+        row(&["Invoice".into(), view.number.clone()]);
+        row(&["Client".into(), view.client_name.clone().unwrap_or_default()]);
+        row(&["Matter".into(), view.matter_title.clone().unwrap_or_default()]);
+        row(&["Status".into(), view.status.clone()]);
+        row(&["Issued".into(), fmt_ist_date(view.issued_on)]);
+        row(&["Due".into(), fmt_ist_date(view.due_on)]);
+        row(&[]);
+        row(&["description".into(), "kind".into(), "date".into(),
+              "amount_paise".into(), "amount".into()]);
+        for fee in &fees {
+            row(&[fee.description.clone(), fee.kind.clone(),
+                  fmt_ist_date(Some(fee.entry_date)),
+                  fee.amount_paise.to_string(), fmt_paise(fee.amount_paise, "₹")]);
+        }
+        for (label, paise) in [
+            ("Subtotal".to_string(), view.subtotal_paise),
+            (format!("Tax ({tax_label})"), view.tax_paise),
+            ("Total".to_string(), view.total_paise),
+            ("Paid".to_string(), view.paid_paise),
+            ("Balance".to_string(), view.balance_paise),
+        ] {
+            row(&[label, String::new(), String::new(),
+                  paise.to_string(), fmt_paise(paise, "₹")]);
+        }
+        if !view.payments.is_empty() {
+            row(&[]);
+            row(&["paid_on".into(), "method".into(), "reference".into(),
+                  "amount_paise".into(), "amount".into()]);
+            for p in &view.payments {
+                row(&[fmt_ist_date(Some(p.paid_on)), p.method.clone(),
+                      p.reference.clone().unwrap_or_default(),
+                      p.amount_paise.to_string(), fmt_paise(p.amount_paise, "₹")]);
+            }
+        }
+        (out.into_bytes(), "text/csv; charset=utf-8")
+    } else {
+        let mut lines = vec![
+            format!("Invoice {}", view.number),
+            String::new(),
+            format!("Client: {}", view.client_name.clone().unwrap_or_default()),
+            format!("Matter: {}", view.matter_title.clone().unwrap_or_default()),
+            format!("Status: {}", view.status),
+        ];
+        if view.issued_on.is_some() {
+            lines.push(format!("Issued: {}", fmt_ist_date(view.issued_on)));
+        }
+        if view.due_on.is_some() {
+            lines.push(format!("Due: {}", fmt_ist_date(view.due_on)));
+        }
+        lines.push(String::new());
+        for fee in &fees {
+            lines.push(format!(
+                "{} ({}, {}) - {}",
+                if fee.description.is_empty() { fee.kind.clone() } else { fee.description.clone() },
+                fee.kind, fmt_ist_date(Some(fee.entry_date)),
+                fmt_paise(fee.amount_paise, "Rs. "),
+            ));
+        }
+        lines.push(String::new());
+        for (label, paise) in [
+            ("Subtotal".to_string(), view.subtotal_paise),
+            (format!("Tax ({tax_label})"), view.tax_paise),
+            ("Total".to_string(), view.total_paise),
+            ("Paid".to_string(), view.paid_paise),
+            ("Balance".to_string(), view.balance_paise),
+        ] {
+            lines.push(format!("{label}: {}", fmt_paise(paise, "Rs. ")));
+        }
+        if !view.payments.is_empty() {
+            lines.push(String::new());
+            lines.push("Payments:".to_string());
+            for p in &view.payments {
+                lines.push(format!(
+                    "{} - {}{}{}",
+                    fmt_ist_date(Some(p.paid_on)),
+                    fmt_paise(p.amount_paise, "Rs. "),
+                    if p.method.is_empty() { String::new() } else { format!(" via {}", p.method) },
+                    p.reference.as_deref().map(|r| format!(" ({r})")).unwrap_or_default(),
+                ));
+            }
+        }
+        (legal_rag_rag::text_to_pdf(&lines.join("\n")), "application/pdf")
+    };
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, content_type.to_string()),
+            (axum::http::header::CONTENT_DISPOSITION,
+             format!("attachment; filename=\"{}\"", filename.replace(['"', '\\', '\n', '\r'], ""))),
+        ],
+        bytes,
+    ).into_response())
+}
+
 #[derive(Deserialize)]
 pub struct OutstandingQuery {
     pub space_id: Option<String>,
@@ -3882,5 +4059,81 @@ mod tests {
             &format!("/api/v1/matters/{}/timeline", f.matter_id), &f.viewer, None).await;
         assert_eq!(status, 200);
         assert!(!body.to_string().contains("183555"), "invoice amount leaked: {body}");
+    }
+
+    /// Phase 3 Task 14: invoice PDF/CSV export rides the fee gate
+    /// (viewer/ungranted 403, outsider/admin 404), amounts exact
+    /// paise with Indian grouping; unknown format plain 400.
+    #[tokio::test]
+    async fn invoice_export_fee_gate_pdf_and_csv() {
+        let f = fixture().await;
+        let (status, client) = call(&f, "POST", "/api/v1/clients", &f.owner,
+            Some(serde_json::json!({ "space_id": f.space_id, "name": "Rao, Sons" }))).await;
+        assert_eq!(status, 200, "{client}");
+        let client_id = client["id"].as_str().unwrap().to_string();
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "client_id": client_id }))).await;
+        assert_eq!(status, 200);
+        let (status, fee) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/fees", f.matter_id), &f.owner,
+            Some(serde_json::json!({
+                "kind": "fee", "amount_paise": 12_345_678,
+                "description": "Appearance, arguments" }))).await;
+        assert_eq!(status, 200, "{fee}");
+        let (status, body) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/invoices", f.matter_id), &f.owner,
+            Some(serde_json::json!({
+                "number": "INV-9", "fee_entry_ids": [fee["id"]], "tax_bps": 1800 }))).await;
+        assert_eq!(status, 200, "{body}");
+        let invoice_id = body["id"].as_str().unwrap().to_string();
+        let export = format!("/api/v1/invoices/{invoice_id}/export");
+
+        async fn raw(f: &Fixture, path: &str, token: &str) -> (u16, String, Vec<u8>) {
+            let resp = reqwest::Client::new()
+                .get(format!("{}{path}", f.base)).bearer_auth(token)
+                .send().await.unwrap();
+            let status = resp.status().as_u16();
+            let ctype = resp.headers().get("content-type")
+                .and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            (status, ctype, resp.bytes().await.unwrap().to_vec())
+        }
+
+        for token in [&f.viewer, &f.editor] {
+            for fmt in ["pdf", "csv"] {
+                let (status, _, bytes) = raw(&f, &format!("{export}?format={fmt}"), token).await;
+                assert_eq!(status, 403, "export {fmt} denied");
+                assert!(!String::from_utf8_lossy(&bytes).contains("123456"),
+                    "amount leaked in denial");
+            }
+        }
+        for token in [&f.outsider, &f.admin] {
+            let (status, _, _) = raw(&f, &format!("{export}?format=csv"), token).await;
+            assert_eq!(status, 404, "no admin bypass / no leak");
+        }
+        // CSV: exact ₹, Indian grouping, comma fields quoted.
+        let (status, ctype, bytes) = raw(&f, &format!("{export}?format=csv"), &f.owner).await;
+        assert_eq!(status, 200);
+        assert!(ctype.contains("text/csv"), "{ctype}");
+        let csv = String::from_utf8(bytes).unwrap();
+        assert!(csv.contains("INV-9"), "{csv}");
+        assert!(csv.contains("\"Rao, Sons\""), "client quoted: {csv}");
+        assert!(csv.contains("₹1,23,456.78"), "subtotal exact: {csv}");
+        assert!(csv.contains("₹22,222.22"), "tax 18% half-up: {csv}");
+        assert!(csv.contains("₹1,45,679.00"), "total exact: {csv}");
+        assert!(csv.contains("12345678"), "raw paise column: {csv}");
+        // PDF via the existing text_to_pdf exports path.
+        let (status, ctype, bytes) = raw(&f, &format!("{export}?format=pdf"), &f.owner).await;
+        assert_eq!(status, 200);
+        assert!(ctype.contains("application/pdf"), "{ctype}");
+        assert_eq!(&bytes[..4], b"%PDF");
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("INV-9"), "invoice number in pdf");
+        assert!(pdf.contains("Rs. 1,45,679.00"), "total in pdf (Helvetica has no ₹)");
+        // Default format is pdf; unknown format plain 400.
+        let (status, ctype, _) = raw(&f, &export, &f.owner).await;
+        assert_eq!(status, 200);
+        assert!(ctype.contains("application/pdf"), "{ctype}");
+        let (status, _, _) = raw(&f, &format!("{export}?format=docx"), &f.owner).await;
+        assert_eq!(status, 400);
     }
 }

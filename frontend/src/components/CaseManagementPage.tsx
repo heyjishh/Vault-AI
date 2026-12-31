@@ -7,12 +7,13 @@ import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Pager, Spinner, usePagination } from './ui'
 import { canDeleteClients, canWriteClients, linkedCases, spaceRole } from '../lib/clients'
+import { OutstandingTab } from './FeesTab'
 import {
   addDaysKey, dueDayLabel, fmtIst, istDayEndIso, istDayKey, istDayStartIso,
   istToUtc, istTodayKey,
 } from '../lib/caseDates'
 
-const TABS = ['Cases', 'Calendar', 'Tasks', 'Clients', 'Workload'] as const
+const TABS = ['Cases', 'Calendar', 'Tasks', 'Clients', 'Workload', 'Outstanding'] as const
 type Tab = (typeof TABS)[number]
 
 export const TASK_KIND_LABEL: Record<string, string> = {
@@ -100,7 +101,7 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
     queryFn: () => casesApi.reminders(includeClosed || undefined),
     enabled: tab === 'Cases',
   })
-  const { data: spaces } = useQuery({
+  const { data: spaces, isLoading: spacesLoading } = useQuery({
     queryKey: ['spaces'], queryFn: spacesApi.list,
   })
 
@@ -166,9 +167,9 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
         ))}
         {/* One Show-closed toggle governs Cases, Calendar, Tasks
             and reminders alike (I8 consistency); Clients has no
-            closed state and Workload counts open work only, so it
-            is not shown there. */}
-        {tab !== 'Clients' && tab !== 'Workload' && (
+            closed state, Workload counts open work only and
+            Outstanding is balances due, so it is not shown there. */}
+        {tab !== 'Clients' && tab !== 'Workload' && tab !== 'Outstanding' && (
         <label className="ml-auto flex items-center gap-1.5 text-[13px] text-stone-500 dark:text-stone-400 pb-2">
           <input
             type="checkbox" checked={includeClosed}
@@ -183,6 +184,7 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
       {tab === 'Tasks' && <TasksTab open={open} includeClosed={includeClosed} />}
       {tab === 'Clients' && <ClientsTab spaces={spaces ?? []} open={open} />}
       {tab === 'Workload' && <WorkloadTab spaces={spaces ?? []} />}
+      {tab === 'Outstanding' && <OutstandingTab spaces={spaces ?? []} spacesLoading={spacesLoading} open={open} />}
 
       {tab === 'Cases' && (
         <>
