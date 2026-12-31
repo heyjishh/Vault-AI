@@ -57,7 +57,7 @@ use crate::annotations::AnnotationRecord;
 use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
 use crate::edits::EditRecord;
 use crate::golden::{GoldenRule, RunSummary};
-use crate::cases::{CaseTask, Client as CaseClient, Hearing, Party};
+use crate::cases::{CaseTask, Client as CaseClient, FeeEntry, Hearing, Party};
 use crate::matters::Matter;
 use crate::prompts::Prompt;
 use crate::runs::RunRecord;
@@ -76,7 +76,9 @@ pub const SCHEMA_SQL: &str = concat!(
     "\n",
     include_str!("../../../migrations/003_snapshot_meta.sql"),
     "\n",
-    include_str!("../../../migrations/004_clients_money.sql")
+    include_str!("../../../migrations/004_clients_money.sql"),
+    "\n",
+    include_str!("../../../migrations/005_fee_time_entries.sql")
 );
 
 // ---------------------------------------------------------------------------
@@ -1279,6 +1281,7 @@ pub struct LoadedState {
     pub hearings: Vec<Hearing>,
     pub case_tasks: Vec<CaseTask>,
     pub clients: Vec<CaseClient>,
+    pub fee_entries: Vec<FeeEntry>,
     pub documents: HashMap<String, DocumentInfo>,
     pub doc_status: HashMap<String, DocStatusRecord>,
     pub settings: Settings,
@@ -1562,6 +1565,34 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             created_by: row.try_get(8).map_err(|e| e.to_string())?,
             created_at: row_time(&row, 9)?,
             updated_at: row_time(&row, 10)?,
+        });
+    }
+
+    // Fee entries (migrations 004 + 005): integer paise; time
+    // entries carry minutes + hourly rate, amount derived in app.
+    for row in handle
+        .query(
+            "SELECT id, matter_id, space_id, kind, amount_paise, description, entry_date, billable, invoice_id, minutes, rate_paise_per_hour, created_by, created_at, updated_at \
+             FROM fee_entries ORDER BY entry_date, created_at",
+            vec![],
+        )
+        .await?
+    {
+        out.fee_entries.push(FeeEntry {
+            id: row.try_get(0).map_err(|e| e.to_string())?,
+            matter_id: row.try_get(1).map_err(|e| e.to_string())?,
+            space_id: row.try_get(2).map_err(|e| e.to_string())?,
+            kind: row.try_get(3).map_err(|e| e.to_string())?,
+            amount_paise: row.try_get(4).map_err(|e| e.to_string())?,
+            description: row.try_get(5).map_err(|e| e.to_string())?,
+            entry_date: row_time(&row, 6)?,
+            billable: row.try_get(7).map_err(|e| e.to_string())?,
+            invoice_id: row_opt_text(&row, 8)?,
+            minutes: row.try_get(9).map_err(|e| e.to_string())?,
+            rate_paise_per_hour: row.try_get(10).map_err(|e| e.to_string())?,
+            created_by: row.try_get(11).map_err(|e| e.to_string())?,
+            created_at: row_time(&row, 12)?,
+            updated_at: row_time(&row, 13)?,
         });
     }
 

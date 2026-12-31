@@ -253,3 +253,38 @@ pub async fn remove_member(
     }
     Ok(Json(updated))
 }
+
+#[derive(Deserialize)]
+pub struct FeeAccessRequest {
+    pub granted: bool,
+}
+
+/// Grant or revoke an editor's fee access (Phase 3 Task 12).
+/// Space owner only, no admin exception — same rule as membership,
+/// since a grant is what unlocks fee data. Only editors can hold
+/// a grant (the owner has fee access by default).
+pub async fn set_member_fee_access(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path((id, user_id)): Path<(String, String)>,
+    Json(body): Json<FeeAccessRequest>,
+) -> Result<Json<Space>, ApiError> {
+    // Same lock as fee writes: a revoke cannot land between a fee
+    // write's grant check and its commit.
+    let guard = state.cases.mutation_guard();
+    let space = owner_space(&state, &user, &id)?;
+    let member_email = space.members.iter()
+        .find(|m| m.user_id == user_id).map(|m| m.email.clone());
+    let updated = state
+        .spaces
+        .set_fee_access(&id, &user_id, body.granted)
+        .map_err(|e| legal_rag_common::Error::BadRequest(e).into())
+        .and_then(|o| o.ok_or_else(|| not_found("member not found")))?;
+    drop(guard);
+    if let Some(email) = member_email {
+        log_membership(&state, &user,
+            if body.granted { "Fee access granted" } else { "Fee access revoked" },
+            format!("{email} in Space {}", space.name));
+    }
+    Ok(Json(updated))
+}

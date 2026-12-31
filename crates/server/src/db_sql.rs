@@ -20,7 +20,7 @@ use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
 use crate::db::{DbParam, DbWrite};
 use crate::edits::EditRecord;
 use crate::golden::{GoldenRule, RunSummary};
-use crate::cases::{CaseTask, Client, Hearing, Party};
+use crate::cases::{CaseTask, Client, FeeEntry, Hearing, Party};
 use crate::matters::Matter;
 use crate::prompts::Prompt;
 use crate::runs::RunRecord;
@@ -357,6 +357,40 @@ pub fn upsert_client(c: &Client) -> DbWrite {
     )
 }
 
+pub fn upsert_fee_entry(f: &FeeEntry) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO fee_entries (id, matter_id, space_id, kind, amount_paise, description, entry_date, billable, invoice_id, minutes, rate_paise_per_hour, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+         ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
+         kind = EXCLUDED.kind, amount_paise = EXCLUDED.amount_paise, \
+         description = EXCLUDED.description, entry_date = EXCLUDED.entry_date, \
+         billable = EXCLUDED.billable, invoice_id = EXCLUDED.invoice_id, \
+         minutes = EXCLUDED.minutes, rate_paise_per_hour = EXCLUDED.rate_paise_per_hour, \
+         created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&f.id),
+            p_text(&f.matter_id),
+            p_text(&f.space_id),
+            p_text(&f.kind),
+            DbParam::int(f.amount_paise),
+            p_text(&f.description),
+            p_time(f.entry_date),
+            DbParam::bool(f.billable),
+            p_text_opt(&f.invoice_id),
+            DbParam::IntOpt(f.minutes),
+            DbParam::IntOpt(f.rate_paise_per_hour),
+            p_text(&f.created_by),
+            p_time(f.created_at),
+            p_time(f.updated_at),
+        ],
+    )
+}
+
+pub fn delete_fee_entry(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM fee_entries WHERE id = $1", vec![p_text(id)])
+}
+
 pub fn delete_client(id: &str) -> DbWrite {
     DbWrite::sql("DELETE FROM clients WHERE id = $1", vec![p_text(id)])
 }
@@ -373,12 +407,13 @@ pub fn delete_case_task(id: &str) -> DbWrite {
     DbWrite::sql("DELETE FROM case_tasks WHERE id = $1", vec![p_text(id)])
 }
 
-/// Matter deletion cascade: the three child tables, one acked batch.
+/// Matter deletion cascade: the child tables, one acked batch.
 pub fn delete_case_records_for_matter(matter_id: &str) -> DbWrite {
     DbWrite::Batch(vec![
         DbWrite::sql("DELETE FROM case_tasks WHERE matter_id = $1", vec![p_text(matter_id)]),
         DbWrite::sql("DELETE FROM hearings WHERE matter_id = $1", vec![p_text(matter_id)]),
         DbWrite::sql("DELETE FROM case_parties WHERE matter_id = $1", vec![p_text(matter_id)]),
+        DbWrite::sql("DELETE FROM fee_entries WHERE matter_id = $1", vec![p_text(matter_id)]),
     ])
 }
 

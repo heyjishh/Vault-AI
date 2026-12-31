@@ -1,6 +1,7 @@
 //! Case API routes: parties, hearings and tasks/deadlines under a
 //! Workspace, the practice list (`/cases`), the calendar (Phase 1),
-//! Space-scoped clients and per-member workload (Phase 2). Every handler runs the
+//! Space-scoped clients and per-member workload (Phase 2), fee
+//! entries (Phase 3, owner / granted-editor only). Every handler runs the
 //! Task 3 Space gate — legacy spaceless matters get a plain 403,
 //! non-members a 404, viewers cannot write, client deletion is
 //! Space-owner only, and there is no admin bypass. Changes write
@@ -12,7 +13,7 @@ use chrono::{DateTime, Utc};
 use legal_rag_auth::AuthUser;
 use serde::{Deserialize, Serialize};
 
-use crate::cases::{CaseTask, Client, Hearing, Party};
+use crate::cases::{CaseTask, Client, FeeEntry, Hearing, Party};
 use crate::error::ApiError;
 use crate::matters::Matter;
 use crate::routes::matters::{require_case_read, require_case_write};
@@ -138,6 +139,85 @@ fn gate_record(
         return Err(not_found("case record not found"));
     }
     Ok(matter)
+}
+
+/// Fee gate: stricter than the case gate — Space owner or editor
+/// with an explicit fee grant, read and write alike; viewer and
+/// ungranted editor get a plain 403, non-members (admins included)
+/// the same 404 as a missing matter, legacy spaceless a plain 403.
+/// Writes on a Closed case are refused like other case records.
+fn fee_gate(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    matter_id: &str,
+    write: bool,
+) -> Result<(Matter, String), ApiError> {
+    let matter = state
+        .matters
+        .get(matter_id)
+        .ok_or_else(|| not_found("brief not found"))?;
+    crate::spaces::fee_access(&state.spaces, &matter, &user.id)
+        .map_err(crate::routes::matters::case_error)?;
+    if write && matter.status == "Closed" {
+        return Err(legal_rag_common::Error::Forbidden(
+            "This case is Closed — reopen it (set its status to Active) \
+             before making changes."
+                .to_string(),
+        )
+        .into());
+    }
+    let space_id = matter.space_id.clone().unwrap_or_default();
+    Ok((matter, space_id))
+}
+
+fn fee_gate_record(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    matter_id: &str,
+    record_space_id: &str,
+    write: bool,
+) -> Result<Matter, ApiError> {
+    let (matter, space_id) = fee_gate(state, user, matter_id, write)?;
+    if space_id != record_space_id {
+        return Err(not_found("fee entry not found"));
+    }
+    Ok(matter)
+}
+
+/// Fee audit: kind `case_fee`, not `case` — amounts are visible
+/// only through the fee gate (matter timeline filters on it;
+/// admin feeds exclude all `case*` kinds).
+fn record_fee_activity(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    matter: &Matter,
+    title: &str,
+    fee: &FeeEntry,
+) {
+    if let Err(e) = state.activity.record(
+        crate::activity::ActivityEvent::new(
+            &user.id,
+            &user.email,
+            "case_fee",
+            title,
+            &format!(
+                "{} {} paise{}",
+                fee.kind,
+                fee.amount_paise,
+                if fee.description.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", fee.description)
+                }
+            ),
+            "",
+            0,
+            0,
+        )
+        .with_matter(Some(matter.id.clone())),
+    ) {
+        tracing::error!(error = %e, "fee audit record not persisted");
+    }
 }
 
 fn record_activity(
@@ -838,6 +918,151 @@ pub async fn delete_task(
 
 // ---------------------------------------------------------- practice list ---
 
+// ---------------------------------------------------------- fee entries ---
+
+#[derive(Deserialize)]
+pub struct FeeEntryRequest {
+    pub expected_updated_at: Option<DateTime<Utc>>,
+    pub kind: Option<String>,
+    pub amount_paise: Option<i64>,
+    pub description: Option<String>,
+    pub entry_date: Option<DateTime<Utc>>,
+    pub billable: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub minutes: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub rate_paise_per_hour: Option<Option<i64>>,
+}
+
+pub async fn list_fees(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(matter_id): Path<String>,
+) -> Result<Json<Vec<FeeEntry>>, ApiError> {
+    let (_, space_id) = fee_gate(&state, &user, &matter_id, false)?;
+    Ok(Json(
+        state.cases.list_fee_entries(&matter_id).into_iter()
+            .filter(|x| x.space_id == space_id).collect(),
+    ))
+}
+
+pub async fn create_fee(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(matter_id): Path<String>,
+    Json(body): Json<FeeEntryRequest>,
+) -> Result<Json<FeeEntry>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let (matter, space_id) = fee_gate(&state, &user, &matter_id, true)?;
+    let kind = body.kind.unwrap_or_else(|| "fee".to_string());
+    // A time entry's amount is derived in the store; sending one
+    // is a client bug, refused plainly instead of silently ignored.
+    if kind == "time" && body.amount_paise.is_some() {
+        return Err(bad_request(
+            "a time entry's amount_paise is derived from minutes and              rate_paise_per_hour — do not send it"
+                .to_string(),
+        ));
+    }
+    if kind != "time" && body.amount_paise.is_none() {
+        return Err(bad_request("amount_paise is required".to_string()));
+    }
+    let now = Utc::now();
+    let fee = state
+        .cases
+        .upsert_fee_entry(FeeEntry {
+            id: String::new(),
+            matter_id,
+            space_id,
+            kind,
+            amount_paise: body.amount_paise.unwrap_or(0),
+            description: body.description.unwrap_or_default(),
+            entry_date: body.entry_date.unwrap_or(now),
+            billable: body.billable.unwrap_or(true),
+            invoice_id: None,
+            minutes: body.minutes.flatten(),
+            rate_paise_per_hour: body.rate_paise_per_hour.flatten(),
+            created_by: user.id.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+        .map_err(case_store_error)?;
+    drop(guard);
+    record_fee_activity(&state, &user, &matter, "Fee entry added", &fee);
+    Ok(Json(fee))
+}
+
+pub async fn update_fee(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<FeeEntryRequest>,
+) -> Result<Json<FeeEntry>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let mut fee = state
+        .cases
+        .get_fee_entry(&id)
+        .ok_or_else(|| not_found("fee entry not found"))?;
+    let matter = fee_gate_record(&state, &user, &fee.matter_id, &fee.space_id, true)?;
+    check_expected(body.expected_updated_at, fee.updated_at)?;
+    if let Some(v) = body.kind {
+        fee.kind = v;
+    }
+    if body.amount_paise.is_some() && fee.kind == "time" {
+        return Err(bad_request(
+            "a time entry's amount_paise is derived from minutes and              rate_paise_per_hour — do not send it"
+                .to_string(),
+        ));
+    }
+    if let Some(v) = body.amount_paise {
+        fee.amount_paise = v;
+    }
+    if let Some(v) = body.description {
+        fee.description = v;
+    }
+    if let Some(v) = body.entry_date {
+        fee.entry_date = v;
+    }
+    if let Some(v) = body.billable {
+        fee.billable = v;
+    }
+    if let Some(v) = body.minutes {
+        fee.minutes = v;
+    }
+    if let Some(v) = body.rate_paise_per_hour {
+        fee.rate_paise_per_hour = v;
+    }
+    // Switching away from time drops minutes/rate (the store
+    // refuses them on fee/expense); the last derived amount stays
+    // unless the patch carried a new one.
+    if fee.kind != "time" && body.minutes.is_none() && body.rate_paise_per_hour.is_none() {
+        fee.minutes = None;
+        fee.rate_paise_per_hour = None;
+    }
+    let fee = state.cases.upsert_fee_entry(fee).map_err(case_store_error)?;
+    drop(guard);
+    record_fee_activity(&state, &user, &matter, "Fee entry updated", &fee);
+    Ok(Json(fee))
+}
+
+pub async fn delete_fee(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let fee = state
+        .cases
+        .get_fee_entry(&id)
+        .ok_or_else(|| not_found("fee entry not found"))?;
+    let matter = fee_gate_record(&state, &user, &fee.matter_id, &fee.space_id, true)?;
+    check_expected(q.expected_updated_at, fee.updated_at)?;
+    state.cases.delete_fee_entry(&id).map_err(case_store_error)?;
+    drop(guard);
+    record_fee_activity(&state, &user, &matter, "Fee entry removed", &fee);
+    Ok(Json(serde_json::json!({ "deleted": true })))
+}
+
 #[derive(Deserialize)]
 pub struct CasesQuery {
     pub court: Option<String>,
@@ -1299,6 +1524,8 @@ mod tests {
         outsider: String,
         admin: String,
         owner_id: String,
+        viewer_id: String,
+        editor_id: String,
         space_id: String,
         matter_id: String,
         legacy_id: String,
@@ -1512,6 +1739,8 @@ mod tests {
             admin: users[3].1.clone(),
             editor: users[4].1.clone(),
             owner_id,
+            viewer_id: users[1].0.clone(),
+            editor_id: users[4].0.clone(),
             space_id: space.id,
             matter_id: "m-case".to_string(),
             legacy_id: "m-legacy".to_string(),
@@ -2818,7 +3047,7 @@ mod tests {
         assert_eq!(ist_week_bounds(at("2027-01-10T18:30:00Z")).0, at("2027-01-10T18:30:00Z"));
 
         let member = |id: &str, role: &str| crate::spaces::SpaceMember {
-            user_id: id.into(), email: format!("{id}@case.test"), role: role.into(),
+            user_id: id.into(), email: format!("{id}@case.test"), role: role.into(), fee_access: false,
         };
         let space = crate::spaces::Space {
             id: "s1".into(), name: "Chamber".into(), owner_id: "owner".into(),
@@ -2912,5 +3141,152 @@ mod tests {
                 &format!("/api/v1/cases/workload?space_id={}", f.space_id), token, None).await;
             assert_eq!(status, 404);
         }
+    }
+
+    /// Phase 3 Task 12: viewer and ungranted editor cannot read or
+    /// write fees; owner can. Non-member/admin 404, legacy 403.
+    #[tokio::test]
+    async fn viewer_cannot_read_fees() {
+        let f = fixture().await;
+        let fees = format!("/api/v1/matters/{}/fees", f.matter_id);
+        let (status, body) = call(&f, "POST", &fees, &f.owner, Some(serde_json::json!({
+            "kind": "fee", "amount_paise": 150000, "description": "Appearance",
+            "entry_date": "2027-01-05T00:00:00Z" }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["amount_paise"], 150000);
+        let fee_id = body["id"].as_str().unwrap().to_string();
+
+        for token in [&f.viewer, &f.editor] {
+            let (status, body) = call(&f, "GET", &fees, token, None).await;
+            assert_eq!(status, 403, "read denied: {body}");
+            assert!(body["error"].as_str().unwrap_or("").contains("fee access"),
+                "plain reason: {body}");
+            let (status, _) = call(&f, "POST", &fees, token, Some(serde_json::json!({
+                "kind": "fee", "amount_paise": 1 }))).await;
+            assert_eq!(status, 403, "write denied");
+            let (status, _) = call(&f, "PATCH", &format!("/api/v1/fees/{fee_id}"),
+                token, Some(serde_json::json!({ "amount_paise": 1 }))).await;
+            assert_eq!(status, 403, "patch denied");
+            let (status, _) = call(&f, "DELETE", &format!("/api/v1/fees/{fee_id}"),
+                token, None).await;
+            assert_eq!(status, 403, "delete denied");
+        }
+        for token in [&f.outsider, &f.admin] {
+            let (status, _) = call(&f, "GET", &fees, token, None).await;
+            assert_eq!(status, 404, "no admin bypass / no leak");
+        }
+        let (status, _) = call(&f, "GET",
+            &format!("/api/v1/matters/{}/fees", f.legacy_id), &f.owner, None).await;
+        assert_eq!(status, 403, "legacy spaceless");
+        let (status, body) = call(&f, "GET", &fees, &f.owner, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body.as_array().unwrap().len(), 1);
+
+        // Fee audit detail (amounts) must not reach the viewer's
+        // matter timeline, though ordinary case activity does.
+        let (status, body) = call(&f, "GET",
+            &format!("/api/v1/matters/{}/timeline", f.matter_id), &f.viewer, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.to_string().contains("150000"),
+            "fee amount leaked to viewer timeline: {body}");
+        let (status, body) = call(&f, "GET",
+            &format!("/api/v1/matters/{}/timeline", f.matter_id), &f.owner, None).await;
+        assert_eq!(status, 200);
+        assert!(body.to_string().contains("Fee entry added"),
+            "owner sees fee audit: {body}");
+    }
+
+    /// Phase 3 Task 12 grant flow: only the Space owner grants /
+    /// revokes (no admin), only to editors; granted editor gets
+    /// full fee CRUD incl. derived time entries; negative amounts
+    /// 400; stale patch/delete 409; closed case refuses writes.
+    #[tokio::test]
+    async fn fee_grant_flow_and_money_rules() {
+        let f = fixture().await;
+        let fees = format!("/api/v1/matters/{}/fees", f.matter_id);
+        let grant = format!("/api/v1/spaces/{}/members/{}/fee-access",
+            f.space_id, f.editor_id);
+
+        // Editor cannot self-grant; admin cannot grant; viewer
+        // cannot be granted.
+        let (status, _) = call(&f, "PATCH", &grant, &f.editor,
+            Some(serde_json::json!({ "granted": true }))).await;
+        assert_eq!(status, 403, "self-grant");
+        let (status, _) = call(&f, "PATCH", &grant, &f.admin,
+            Some(serde_json::json!({ "granted": true }))).await;
+        assert!(status == 403 || status == 404, "admin grant: {status}");
+        let (status, body) = call(&f, "PATCH",
+            &format!("/api/v1/spaces/{}/members/{}/fee-access", f.space_id, f.viewer_id),
+            &f.owner, Some(serde_json::json!({ "granted": true }))).await;
+        assert_eq!(status, 400, "viewer grant refused: {body}");
+
+        // Owner grants; the Space payload shows the flag.
+        let (status, body) = call(&f, "PATCH", &grant, &f.owner,
+            Some(serde_json::json!({ "granted": true }))).await;
+        assert_eq!(status, 200, "{body}");
+        let member = body["members"].as_array().unwrap().iter()
+            .find(|m| m["user_id"] == f.editor_id.as_str()).unwrap();
+        assert_eq!(member["fee_access"], true, "{body}");
+
+        // Granted editor: negative rejected, time derived exactly.
+        let (status, body) = call(&f, "POST", &fees, &f.editor, Some(serde_json::json!({
+            "kind": "fee", "amount_paise": -100 }))).await;
+        assert_eq!(status, 400, "negative: {body}");
+        let (status, body) = call(&f, "POST", &fees, &f.editor, Some(serde_json::json!({
+            "kind": "time", "minutes": 90, "rate_paise_per_hour": 200000,
+            "description": "Drafting" }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["amount_paise"], 300000, "derived paise: {body}");
+        let fee_id = body["id"].as_str().unwrap().to_string();
+        let updated_at = body["updated_at"].as_str().unwrap().to_string();
+
+        // Stale optimistic-lock version: 409, record kept.
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/fees/{fee_id}"),
+            &f.editor, Some(serde_json::json!({
+                "expected_updated_at": "2000-01-01T00:00:00Z", "minutes": 60 }))).await;
+        assert_eq!(status, 409);
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/fees/{fee_id}"),
+            &f.editor, Some(serde_json::json!({
+                "expected_updated_at": updated_at, "minutes": 60 }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["amount_paise"], 200000, "re-derived on patch: {body}");
+
+        // Closed case: fee writes refused, reads still allowed.
+        let (status, _) = call(&f, "PATCH",
+            &format!("/api/v1/matters/{}", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "status": "Closed" }))).await;
+        assert_eq!(status, 200);
+        for (method, path, body) in [
+            ("POST", fees.clone(), Some(serde_json::json!({
+                "kind": "fee", "amount_paise": 1 }))),
+            ("PATCH", format!("/api/v1/fees/{fee_id}"),
+                Some(serde_json::json!({ "description": "x" }))),
+            ("DELETE", format!("/api/v1/fees/{fee_id}"), None),
+        ] {
+            let (status, body) = call(&f, method, &path, &f.editor, body).await;
+            assert_eq!(status, 403, "closed {method}: {body}");
+            assert!(body["error"].as_str().unwrap_or("").contains("Closed"), "{body}");
+        }
+        let (status, _) = call(&f, "GET", &fees, &f.editor, None).await;
+        assert_eq!(status, 200, "closed read allowed");
+        let (status, _) = call(&f, "PATCH",
+            &format!("/api/v1/matters/{}", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "status": "Active" }))).await;
+        assert_eq!(status, 200);
+
+        // Revoke: editor loses read+write immediately.
+        let (status, _) = call(&f, "PATCH", &grant, &f.owner,
+            Some(serde_json::json!({ "granted": false }))).await;
+        assert_eq!(status, 200);
+        let (status, _) = call(&f, "GET", &fees, &f.editor, None).await;
+        assert_eq!(status, 403, "revoked read");
+        let (status, _) = call(&f, "DELETE", &format!("/api/v1/fees/{fee_id}"),
+            &f.editor, None).await;
+        assert_eq!(status, 403, "revoked delete");
+        // Owner deletes.
+        let (status, _) = call(&f, "DELETE", &format!("/api/v1/fees/{fee_id}"),
+            &f.owner, None).await;
+        assert_eq!(status, 200);
+        assert!(f.state.cases.list_fee_entries(&f.matter_id).is_empty());
     }
 }

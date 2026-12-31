@@ -168,6 +168,7 @@ export interface SpaceMember {
   user_id: string
   email: string
   role: string // owner | editor | viewer
+  fee_access?: boolean // editor explicitly granted fee access (owner by default)
 }
 
 export interface Space {

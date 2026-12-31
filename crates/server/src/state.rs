@@ -221,7 +221,7 @@ pub async fn reload_state(
         state.agent_chats.restore(loaded.threads);
         state.annotations.restore(loaded.annotations);
         state.matters.restore(loaded.matters);
-        state.cases.restore(loaded.parties, loaded.hearings, loaded.case_tasks, loaded.clients);
+        state.cases.restore(loaded.parties, loaded.hearings, loaded.case_tasks, loaded.clients, loaded.fee_entries);
         state.spaces.restore(loaded.spaces);
         tracing::info!("promotion reload: Postgres state reloaded");
     }

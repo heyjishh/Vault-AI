@@ -1,4 +1,5 @@
-//! Case records (case management Phase 1) and clients (Phase 2):
+//! Case records (case management Phase 1), clients (Phase 2) and
+//! fee entries (Phase 3):
 //! parties, hearings and tasks/deadlines as child records of a
 //! Workspace (matter); clients as Space-scoped records linked from
 //! matters (`matters.client_id`, one client, many matters). Space
@@ -63,6 +64,47 @@ pub struct Client {
 
 fn default_client_kind() -> String {
     "individual".to_string()
+}
+
+/// A fee / expense / time entry on a case (Phase 3). Money is
+/// integer paise, never a float; negative amounts are refused at
+/// the store write path (and by the DB CHECK). A time entry's
+/// `amount_paise` is derived server-side from minutes x hourly
+/// rate — the caller's amount is never trusted. Access is owner /
+/// granted-editor only (routes, `spaces::fee_access`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeeEntry {
+    pub id: String,
+    pub matter_id: String,
+    pub space_id: String,
+    /// fee | expense | time
+    #[serde(default = "default_fee_kind")]
+    pub kind: String,
+    pub amount_paise: i64,
+    #[serde(default)]
+    pub description: String,
+    pub entry_date: DateTime<Utc>,
+    #[serde(default = "default_true")]
+    pub billable: bool,
+    /// Set when invoiced (Task 13); an invoiced entry's money
+    /// fields are immutable and it cannot be deleted.
+    #[serde(default)]
+    pub invoice_id: Option<String>,
+    /// Time entries only: minutes worked and hourly rate in paise.
+    #[serde(default)]
+    pub minutes: Option<i64>,
+    #[serde(default)]
+    pub rate_paise_per_hour: Option<i64>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_fee_kind() -> String {
+    "fee".to_string()
+}
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +187,8 @@ struct CaseData {
     tasks: Vec<CaseTask>,
     #[serde(default)]
     clients: Vec<Client>,
+    #[serde(default)]
+    fee_entries: Vec<FeeEntry>,
 }
 
 pub struct CaseStore {
@@ -190,12 +234,14 @@ impl CaseStore {
         hearings: Vec<Hearing>,
         tasks: Vec<CaseTask>,
         clients: Vec<Client>,
+        fee_entries: Vec<FeeEntry>,
     ) {
         *self.data.write().unwrap() = CaseData {
             parties,
             hearings,
             tasks,
             clients,
+            fee_entries,
         };
     }
 
@@ -698,6 +744,7 @@ impl CaseStore {
         data.parties.iter().any(|p| p.matter_id == matter_id)
             || data.hearings.iter().any(|h| h.matter_id == matter_id)
             || data.tasks.iter().any(|t| t.matter_id == matter_id)
+            || data.fee_entries.iter().any(|f| f.matter_id == matter_id)
     }
 
     pub fn delete_task(&self, id: &str) -> Result<bool, String> {
@@ -729,7 +776,8 @@ impl CaseStore {
         let mut data = self.data.write().unwrap();
         let any = data.parties.iter().any(|p| p.matter_id == matter_id)
             || data.hearings.iter().any(|h| h.matter_id == matter_id)
-            || data.tasks.iter().any(|t| t.matter_id == matter_id);
+            || data.tasks.iter().any(|t| t.matter_id == matter_id)
+            || data.fee_entries.iter().any(|f| f.matter_id == matter_id);
         if !any {
             return Ok(());
         }
@@ -739,6 +787,7 @@ impl CaseStore {
             d.parties.retain(|p| p.matter_id != matter_id);
             d.hearings.retain(|h| h.matter_id != matter_id);
             d.tasks.retain(|t| t.matter_id != matter_id);
+            d.fee_entries.retain(|f| f.matter_id != matter_id);
         })
     }
 
@@ -843,6 +892,132 @@ impl CaseStore {
             |c: &Client| &c.id,
             id,
         )
+    }
+
+    // -------------------------------------------------------- fee entries ---
+
+    pub fn list_fee_entries(&self, matter_id: &str) -> Vec<FeeEntry> {
+        let mut out: Vec<FeeEntry> = self
+            .data
+            .read()
+            .unwrap()
+            .fee_entries
+            .iter()
+            .filter(|f| f.matter_id == matter_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.entry_date.cmp(&b.entry_date).then(a.created_at.cmp(&b.created_at))
+        });
+        out
+    }
+
+    pub fn get_fee_entry(&self, id: &str) -> Option<FeeEntry> {
+        self.data.read().unwrap().fee_entries.iter().find(|f| f.id == id).cloned()
+    }
+
+    pub fn upsert_fee_entry(&self, mut fee: FeeEntry) -> Result<FeeEntry, String> {
+        fee.description = fee.description.trim().to_string();
+        if !matches!(fee.kind.as_str(), "fee" | "expense" | "time") {
+            return Err(format!("unknown fee entry kind: {}", fee.kind));
+        }
+        check_scope(&fee.matter_id, &fee.space_id)?;
+        check_date("entry_date", fee.entry_date)?;
+        check_len("description", &fee.description, 2000)?;
+        if fee.kind == "time" {
+            // Derived, never caller-supplied: minutes x rate / 60
+            // in exact integer arithmetic (i128 headroom), half-up
+            // to the paise when it does not divide evenly.
+            let minutes = fee.minutes.filter(|m| *m > 0).ok_or(
+                "a time entry needs minutes greater than zero".to_string(),
+            )?;
+            let rate = fee.rate_paise_per_hour.filter(|r| *r > 0).ok_or(
+                "a time entry needs a rate_paise_per_hour greater than zero"
+                    .to_string(),
+            )?;
+            if minutes > 60 * 24 * 366 {
+                return Err("minutes is implausibly large for one time entry".to_string());
+            }
+            let amount = (minutes as i128 * rate as i128 + 30) / 60;
+            fee.amount_paise = i64::try_from(amount)
+                .map_err(|_| "time entry amount is too large".to_string())?;
+        } else {
+            if fee.minutes.is_some() || fee.rate_paise_per_hour.is_some() {
+                return Err(
+                    "minutes and rate_paise_per_hour apply only to time entries"
+                        .to_string(),
+                );
+            }
+            if fee.amount_paise < 0 {
+                return Err("amount_paise cannot be negative".to_string());
+            }
+        }
+        if fee.id.is_empty() {
+            fee.id = legal_rag_common::new_id();
+        }
+        fee.updated_at = Utc::now();
+        let mut data = self.data.write().unwrap();
+        match data.fee_entries.iter().find(|f| f.id == fee.id) {
+            Some(existing) => {
+                check_same_scope(
+                    &existing.matter_id,
+                    &existing.space_id,
+                    &fee.matter_id,
+                    &fee.space_id,
+                )?;
+                // An invoiced entry's money is locked: changing it
+                // would silently rewrite the invoice total. The
+                // description may still be corrected.
+                if existing.invoice_id.is_some()
+                    && (fee.kind != existing.kind
+                        || fee.amount_paise != existing.amount_paise
+                        || fee.minutes != existing.minutes
+                        || fee.rate_paise_per_hour != existing.rate_paise_per_hour
+                        || fee.billable != existing.billable
+                        || fee.entry_date != existing.entry_date)
+                {
+                    return Err(
+                        "this fee entry is on an invoice and its amount cannot be                          changed — void or adjust the invoice instead"
+                            .to_string(),
+                    );
+                }
+                fee.invoice_id = existing.invoice_id.clone();
+                fee.created_by = existing.created_by.clone();
+                fee.created_at = existing.created_at;
+            }
+            // New entries are never born invoiced; Task 13 links
+            // them explicitly.
+            None => fee.invoice_id = None,
+        }
+        let write = crate::db_sql::upsert_fee_entry(&fee);
+        let out = fee.clone();
+        self.commit(write, &mut data, move |d| {
+            match d.fee_entries.iter_mut().find(|f| f.id == fee.id) {
+                Some(slot) => *slot = fee,
+                None => d.fee_entries.push(fee),
+            }
+        })?;
+        Ok(out)
+    }
+
+    pub fn delete_fee_entry(&self, id: &str) -> Result<bool, String> {
+        let mut data = self.data.write().unwrap();
+        match data.fee_entries.iter().find(|f| f.id == id) {
+            Some(f) if f.invoice_id.is_some() => {
+                return Err(
+                    "this fee entry is on an invoice and cannot be deleted"
+                        .to_string(),
+                );
+            }
+            Some(_) => {}
+            None => return Ok(false),
+        }
+        let write = crate::db_sql::delete_fee_entry(id);
+        let id = id.to_string();
+        self.commit(write, &mut data, move |d| {
+            d.fee_entries.retain(|f| f.id != id)
+        })?;
+        Ok(true)
     }
 
     fn delete_from<T>(
@@ -1348,5 +1523,116 @@ mod tests {
         let reloaded = CaseStore::load(path.clone());
         assert_eq!(reloaded.list_clients()[0].name, "Rao S.");
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn fee(id: &str, kind: &str, amount_paise: i64) -> FeeEntry {
+        FeeEntry {
+            id: id.to_string(),
+            matter_id: "m-1".to_string(),
+            space_id: "space-1".to_string(),
+            kind: kind.to_string(),
+            amount_paise,
+            description: "Appearance".to_string(),
+            entry_date: ts(5),
+            billable: true,
+            invoice_id: None,
+            minutes: None,
+            rate_paise_per_hour: None,
+            created_by: "user-1".to_string(),
+            created_at: ts(1),
+            updated_at: ts(1),
+        }
+    }
+
+    #[test]
+    fn negative_amount_rejected() {
+        let store = CaseStore::new();
+        let err = store.upsert_fee_entry(fee("f-1", "fee", -1)).unwrap_err();
+        assert!(err.contains("negative"), "{err}");
+        assert!(store.list_fee_entries("m-1").is_empty());
+        // Zero is allowed (schema CHECK amount_paise >= 0); kind
+        // vocabulary is enforced at the same write path.
+        store.upsert_fee_entry(fee("f-0", "expense", 0)).unwrap();
+        assert!(store.upsert_fee_entry(fee("f-2", "retainer", 100)).is_err());
+    }
+
+    #[test]
+    fn time_entry_amount_derived_exact_paise() {
+        let store = CaseStore::new();
+        // 90 min at Rs 2,000/hr (200_000 paise) = Rs 3,000 exactly,
+        // whatever amount the caller sent.
+        let mut t = fee("f-t", "time", 999);
+        t.minutes = Some(90);
+        t.rate_paise_per_hour = Some(200_000);
+        assert_eq!(store.upsert_fee_entry(t).unwrap().amount_paise, 300_000);
+        // Non-divisible: integer arithmetic, half-up to the paise.
+        // 10 min at Rs 1,000/hr = 16666.66.. paise -> 16667.
+        let mut t = fee("f-t2", "time", 0);
+        t.minutes = Some(10);
+        t.rate_paise_per_hour = Some(100_000);
+        assert_eq!(store.upsert_fee_entry(t).unwrap().amount_paise, 16_667);
+        // Missing / non-positive minutes or rate refused.
+        let mut t = fee("f-t3", "time", 0);
+        assert!(store.upsert_fee_entry(t.clone()).is_err());
+        t.minutes = Some(0);
+        t.rate_paise_per_hour = Some(100_000);
+        assert!(store.upsert_fee_entry(t.clone()).is_err());
+        t.minutes = Some(30);
+        t.rate_paise_per_hour = Some(-5);
+        assert!(store.upsert_fee_entry(t).is_err());
+        // minutes/rate on a non-time entry refused, not stored.
+        let mut f = fee("f-f", "fee", 100);
+        f.minutes = Some(30);
+        assert!(store.upsert_fee_entry(f).is_err());
+    }
+
+    #[test]
+    fn fee_entries_json_round_trip_and_invoiced_immutable() {
+        let (store, path) = temp_store();
+        store.upsert_fee_entry(fee("f-1", "fee", 150_000)).unwrap();
+        let reloaded = CaseStore::load(path.clone());
+        assert_eq!(reloaded.list_fee_entries("m-1")[0].amount_paise, 150_000);
+        assert!(reloaded.has_records("m-1"), "fees are case records");
+
+        // Simulate Task 13 linking an invoice (restore is the only
+        // way in until then): amount edits and delete then refuse,
+        // description fix still lands, link cannot be stripped.
+        let mut linked = fee("f-1", "fee", 150_000);
+        linked.invoice_id = Some("inv-1".to_string());
+        reloaded.restore(vec![], vec![], vec![], vec![], vec![linked]);
+        let mut edit = fee("f-1", "fee", 1);
+        assert!(reloaded.upsert_fee_entry(edit.clone()).is_err(), "amount edit");
+        assert!(reloaded.delete_fee_entry("f-1").is_err(), "delete invoiced");
+        edit.amount_paise = 150_000;
+        edit.description = "Appearance (corrected)".to_string();
+        let saved = reloaded.upsert_fee_entry(edit).unwrap();
+        assert_eq!(saved.invoice_id.as_deref(), Some("inv-1"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// One fee edit = one targeted row write on the critical lane;
+    /// a failed ack leaves memory untouched (money never half-lands).
+    #[test]
+    fn fee_edit_writes_one_row_and_ack_failure_keeps_memory() {
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        let store = std::sync::Arc::new(CaseStore::new());
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let t = std::thread::spawn(move || s2.upsert_fee_entry(fee("f-1", "fee", 100)));
+        let job = rx.critical.blocking_recv().expect("critical job");
+        let crate::db::CriticalJob::Write { write, ack } = job else {
+            panic!("expected write job");
+        };
+        match &write {
+            crate::db::DbWrite::Sql { sql, .. } => {
+                assert!(sql.contains("INSERT INTO fee_entries"), "{sql}");
+                assert!(!sql.contains("DELETE FROM fee_entries WHERE matter_id"), "{sql}");
+            }
+            other => panic!("expected single-row sql, got {other:?}"),
+        }
+        assert!(rx.critical.try_recv().is_err(), "exactly one write");
+        let _ = ack.send(Err("db exploded".to_string()));
+        assert!(t.join().unwrap().unwrap_err().starts_with("storage: "));
+        assert!(store.list_fee_entries("m-1").is_empty());
     }
 }

@@ -186,6 +186,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/hearings/{id}", patch(cases::update_hearing).delete(cases::delete_hearing))
         .route("/api/v1/matters/{id}/tasks", get(cases::list_tasks).post(cases::create_task))
         .route("/api/v1/tasks/{id}", patch(cases::update_task).delete(cases::delete_task))
+        // Fee entries (Phase 3): owner or editor with explicit fee
+        // grant only — viewer/ungranted editor denied read+write.
+        .route("/api/v1/matters/{id}/fees", get(cases::list_fees).post(cases::create_fee))
+        .route("/api/v1/fees/{id}", patch(cases::update_fee).delete(cases::delete_fee))
         .route("/api/v1/cases", get(cases::list_cases))
         .route("/api/v1/cases/calendar", get(cases::calendar))
         .route("/api/v1/cases/reminders", get(cases::reminders))
@@ -205,6 +209,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/spaces/{id}/members", post(spaces::add_member))
         .route("/api/v1/spaces/{id}/members/{user_id}", delete(spaces::remove_member))
+        .route(
+            "/api/v1/spaces/{id}/members/{user_id}/fee-access",
+            patch(spaces::set_member_fee_access),
+        )
         .route("/api/v1/settings/public", get(settings::public_settings))
         .route(
             "/api/v1/admin/settings",

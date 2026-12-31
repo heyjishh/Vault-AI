@@ -79,13 +79,16 @@ fn require_space_edit(state: &AppState, user: &legal_rag_auth::User, space_id: &
     }
 }
 
-fn case_error(e: crate::spaces::CaseAccessError) -> ApiError {
+pub(crate) fn case_error(e: crate::spaces::CaseAccessError) -> ApiError {
     use crate::spaces::CaseAccessError::*;
     match e {
         NoSpace => forbidden(
             "assign this workspace to a Space before using case features",
         ),
         ReadOnly => forbidden("your role in this space is read-only"),
+        FeeAccessDenied => forbidden(
+            "fee access requires the Space owner or an editor granted fee access",
+        ),
         // Same 404 as require_read: a private case's existence is
         // itself confidential.
         NotMember => not_found("brief not found"),
@@ -257,11 +260,19 @@ fn visible_activity(
     // caller who passes the legacy/admin activity rule but not the
     // case gate does not see those entries.
     let case_visible = require_case_read(state, user, matter).is_ok();
+    // Fee audit (amounts) is stricter still: owner / granted
+    // editor only, even though other case activity is member-wide.
+    let fee_visible =
+        crate::spaces::fee_access(&state.spaces, matter, &user.id).is_ok();
     state
         .activity
         .for_matter(&matter.id, 10_000)
         .into_iter()
-        .filter(|e| activity_visible(state, user, matter, e) && (case_visible || e.kind != "case"))
+        .filter(|e| {
+            activity_visible(state, user, matter, e)
+                && (case_visible || !e.kind.starts_with("case"))
+                && (fee_visible || e.kind != "case_fee")
+        })
         .collect()
 }
 

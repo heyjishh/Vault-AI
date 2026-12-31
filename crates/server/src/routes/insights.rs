@@ -202,7 +202,7 @@ pub async fn admin_user_activity(
             .activity
             .for_user(&user_id, usize::MAX)
             .into_iter()
-            .filter(|e| e.kind != "case")
+            .filter(|e| !e.kind.starts_with("case"))
             .take(50)
             .collect(),
     )
@@ -300,7 +300,7 @@ pub async fn admin_insights(
         // Case Activity excluded: see admin_user_activity.
         recent_activity: events
             .iter()
-            .filter(|e| e.kind != "case")
+            .filter(|e| !e.kind.starts_with("case"))
             .take(30)
             .cloned()
             .collect(),
