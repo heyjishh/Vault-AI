@@ -82,7 +82,9 @@ pub const SCHEMA_SQL: &str = concat!(
     "\n",
     include_str!("../../../migrations/005_fee_time_entries.sql"),
     "\n",
-    include_str!("../../../migrations/006_invoice_tax_bps.sql")
+    include_str!("../../../migrations/006_invoice_tax_bps.sql"),
+    "\n",
+    include_str!("../../../migrations/007_cnr_status.sql")
 );
 
 // ---------------------------------------------------------------------------
@@ -1444,7 +1446,8 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
     for row in handle
         .query(
             "SELECT id, title, client, kind, status, notes, document_ids::text, is_default, space_id, created_by, created_at, updated_at, \
-             case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id, client_id \
+             case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id, client_id, \
+             cnr_court_level, status_source, status_checked_at, status_checked_by, last_order_date \
              FROM matters ORDER BY created_at",
             vec![],
         )
@@ -1472,6 +1475,11 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             filing_date: row_opt_time(&row, 18)?,
             responsible_user_id: row_opt_text(&row, 19)?,
             client_id: row_opt_text(&row, 20)?,
+            cnr_court_level: row_opt_text(&row, 21)?,
+            status_source: row_opt_text(&row, 22)?,
+            status_checked_at: row_opt_time(&row, 23)?,
+            status_checked_by: row_opt_text(&row, 24)?,
+            last_order_date: row_opt_time(&row, 25)?,
         });
     }
 

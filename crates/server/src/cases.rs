@@ -1151,6 +1151,12 @@ impl CaseStore {
         out
     }
 
+    /// Every payment across invoices (reports; routes filter by
+    /// the caller's fee access per Space before showing any).
+    pub fn all_payments(&self) -> Vec<ClientPayment> {
+        self.data.read().unwrap().payments.clone()
+    }
+
     pub fn get_payment(&self, id: &str) -> Option<ClientPayment> {
         self.data.read().unwrap().payments.iter().find(|p| p.id == id).cloned()
     }

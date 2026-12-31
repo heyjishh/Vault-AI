@@ -211,15 +211,19 @@ pub fn delete_events(ids: &[String]) -> DbWrite {
 pub fn upsert_matter(m: &Matter) -> DbWrite {
     DbWrite::sql(
         "INSERT INTO matters (id, title, client, kind, status, notes, document_ids, is_default, space_id, created_by, created_at, updated_at, \
-         case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id, client_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
+         case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id, client_id, \
+         cnr_court_level, status_source, status_checked_at, status_checked_by, last_order_date) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) \
          ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, client = EXCLUDED.client, kind = EXCLUDED.kind, \
          status = EXCLUDED.status, notes = EXCLUDED.notes, document_ids = EXCLUDED.document_ids, \
          is_default = EXCLUDED.is_default, space_id = EXCLUDED.space_id, created_by = EXCLUDED.created_by, \
          created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, \
          case_number = EXCLUDED.case_number, cnr = EXCLUDED.cnr, court = EXCLUDED.court, bench = EXCLUDED.bench, \
          case_type = EXCLUDED.case_type, stage = EXCLUDED.stage, filing_date = EXCLUDED.filing_date, \
-         responsible_user_id = EXCLUDED.responsible_user_id, client_id = EXCLUDED.client_id",
+         responsible_user_id = EXCLUDED.responsible_user_id, client_id = EXCLUDED.client_id, \
+         cnr_court_level = EXCLUDED.cnr_court_level, status_source = EXCLUDED.status_source, \
+         status_checked_at = EXCLUDED.status_checked_at, status_checked_by = EXCLUDED.status_checked_by, \
+         last_order_date = EXCLUDED.last_order_date",
         vec![
             p_text(&m.id),
             p_text(&m.title),
@@ -242,6 +246,11 @@ pub fn upsert_matter(m: &Matter) -> DbWrite {
             p_time_opt(m.filing_date),
             p_text_opt(&m.responsible_user_id),
             p_text_opt(&m.client_id),
+            p_text_opt(&m.cnr_court_level),
+            p_text_opt(&m.status_source),
+            p_time_opt(m.status_checked_at),
+            p_text_opt(&m.status_checked_by),
+            p_time_opt(m.last_order_date),
         ],
     )
 }

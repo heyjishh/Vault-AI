@@ -8,12 +8,13 @@ import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Pager, Spinner, usePagination } from './ui'
 import { canDeleteClients, canWriteClients, linkedCases, spaceRole } from '../lib/clients'
 import { OutstandingTab } from './FeesTab'
+import { formatPaise } from '../lib/fees'
 import {
   addDaysKey, dueDayLabel, fmtIst, istDayEndIso, istDayKey, istDayStartIso,
   istToUtc, istTodayKey,
 } from '../lib/caseDates'
 
-const TABS = ['Cases', 'Calendar', 'Tasks', 'Clients', 'Workload', 'Outstanding'] as const
+const TABS = ['Cases', 'Calendar', 'Tasks', 'Clients', 'Workload', 'Outstanding', 'Reports'] as const
 type Tab = (typeof TABS)[number]
 
 export const TASK_KIND_LABEL: Record<string, string> = {
@@ -169,7 +170,7 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
             and reminders alike (I8 consistency); Clients has no
             closed state, Workload counts open work only and
             Outstanding is balances due, so it is not shown there. */}
-        {tab !== 'Clients' && tab !== 'Workload' && tab !== 'Outstanding' && (
+        {tab !== 'Clients' && tab !== 'Workload' && tab !== 'Outstanding' && tab !== 'Reports' && (
         <label className="ml-auto flex items-center gap-1.5 text-[13px] text-stone-500 dark:text-stone-400 pb-2">
           <input
             type="checkbox" checked={includeClosed}
@@ -185,6 +186,7 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
       {tab === 'Clients' && <ClientsTab spaces={spaces ?? []} open={open} />}
       {tab === 'Workload' && <WorkloadTab spaces={spaces ?? []} />}
       {tab === 'Outstanding' && <OutstandingTab spaces={spaces ?? []} spacesLoading={spacesLoading} open={open} />}
+      {tab === 'Reports' && <ReportsTab spaces={spaces ?? []} />}
 
       {tab === 'Cases' && (
         <>
@@ -1095,6 +1097,93 @@ function WorkloadTab({ spaces }: { spaces: Space[] }) {
               </tbody>
             </table>
           </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** Reports (Phase 4 Task 17): cases by stage/court, hearings
+ *  by IST month, fees billed vs collected — own Spaces only;
+ *  money is null (hidden) without fee access. */
+function ReportsTab({ spaces }: { spaces: Space[] }) {
+  const [spaceId, setSpaceId] = useState('')
+  const reports = useQuery({
+    queryKey: ['case-reports', spaceId],
+    queryFn: () => casesApi.reports(spaceId || undefined),
+  })
+  const data = reports.data
+  const table = (title: string, rows: { label: string; count: number }[]) => (
+    <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-hidden">
+      <p className="px-5 py-3 text-[13px] font-medium border-b border-stone-200 dark:border-white/10">{title}</p>
+      {rows.length === 0 ? (
+        <p className="px-5 py-3 text-[13px] text-stone-500 dark:text-stone-400">Nothing yet.</p>
+      ) : (
+        <table className="w-full text-[13.5px]">
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.label} className="border-b border-stone-100 dark:border-white/10 last:border-0">
+                <td className="px-5 py-2.5">{r.label}</td>
+                <td className="px-5 py-2.5 text-right tabular-nums">{r.count}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  )
+  const monthLabel = (month: string) =>
+    new Date(`${month}-01T00:00:00+05:30`).toLocaleDateString('en-IN', {
+      timeZone: 'Asia/Kolkata', month: 'short', year: 'numeric',
+    })
+  return (
+    <div className="mt-6">
+      <div className="flex items-center gap-2 flex-wrap">
+        <h2 className="font-display text-xl tracking-tight mr-2">Reports</h2>
+        {spaces.length > 1 && (
+          <select value={spaceId} onChange={(e) => setSpaceId(e.target.value)}
+            className={selectCls} aria-label="Filter reports by Space">
+            <option value="">All my Spaces</option>
+            {spaces.map((sp) => <option key={sp.id} value={sp.id}>{sp.name}</option>)}
+          </select>
+        )}
+      </div>
+      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1">
+        Your practice in your Spaces only — closed cases included.
+        {data ? ` ${data.total_cases} case${data.total_cases === 1 ? '' : 's'} in all.` : ''}
+      </p>
+      <div className="mt-4">
+        {reports.isLoading ? (
+          <Spinner label="Loading reports…" />
+        ) : reports.error ? (
+          <EmptyState title="Reports unavailable" hint={(reports.error as Error).message} />
+        ) : !data || data.total_cases === 0 ? (
+          <EmptyState title="No cases to report on" hint="Reports cover cases in Spaces you belong to." />
+        ) : (
+          <>
+            <div className="grid sm:grid-cols-3 gap-4">
+              {table('Cases by stage',
+                data.by_stage.map((r) => ({ label: r.label ?? 'Stage not set', count: r.count })))}
+              {table('Cases by court',
+                data.by_court.map((r) => ({ label: r.label ?? 'Court not set', count: r.count })))}
+              {table('Hearings by month (IST)',
+                data.hearings_by_month.map((r) => ({ label: monthLabel(r.month), count: r.count })))}
+            </div>
+            <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] mt-4 px-5 py-4">
+              <p className="text-[13px] font-medium">Fees billed vs collected</p>
+              {data.fees ? (
+                <div className="flex flex-wrap gap-x-8 gap-y-2 mt-2 text-[14px]">
+                  <span>Billed <strong className="tabular-nums">{formatPaise(data.fees.billed_paise)}</strong></span>
+                  <span>Collected <strong className="tabular-nums">{formatPaise(data.fees.collected_paise)}</strong></span>
+                  <span>Outstanding <strong className="tabular-nums">{formatPaise(data.fees.outstanding_paise)}</strong></span>
+                </div>
+              ) : (
+                <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1">
+                  Fee figures need fee access (Space owner, or an editor granted it) — counts above are yours to see.
+                </p>
+              )}
+            </div>
+          </>
         )}
       </div>
     </div>

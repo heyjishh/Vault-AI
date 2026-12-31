@@ -132,6 +132,11 @@ fn visible_matter(state: &AppState, user: &legal_rag_auth::User, mut matter: Mat
         matter.filing_date = None;
         matter.responsible_user_id = None;
         matter.client_id = None;
+        matter.cnr_court_level = None;
+        matter.status_source = None;
+        matter.status_checked_at = None;
+        matter.status_checked_by = None;
+        matter.last_order_date = None;
     }
     matter
 }
@@ -561,6 +566,10 @@ pub struct UpdateMatterRequest {
     /// (target) Space; null unlinks. Case-write gated like the rest.
     #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
     pub client_id: Option<Option<String>>,
+    /// Which official eCourts portal this CNR belongs to:
+    /// district | high_court (Phase 4 Task 16).
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub cnr_court_level: Option<Option<String>>,
 }
 
 /// Update matter fields (title, client, kind, status, notes, space).
@@ -613,7 +622,7 @@ pub async fn update_matter(
             }
         }
     }
-    let case_fields = crate::matters::CaseFieldUpdate {
+    let mut case_fields = crate::matters::CaseFieldUpdate {
         case_number: body.case_number,
         cnr: body.cnr,
         court: body.court,
@@ -623,6 +632,9 @@ pub async fn update_matter(
         filing_date: body.filing_date,
         responsible_user_id: body.responsible_user_id,
         client_id: body.client_id,
+        cnr_court_level: body.cnr_court_level,
+        // The status stamp is set only by manual import.
+        ..Default::default()
     };
     let has_case_fields = !case_fields.is_empty();
     // Status of a case matter is case data: changing it requires
@@ -679,7 +691,7 @@ pub async fn update_matter(
         fn bad(msg: String) -> ApiError {
             legal_rag_common::Error::BadRequest(msg).into()
         }
-        let fields: [(&str, &Option<Option<String>>); 8] = [
+        let fields: [(&str, &Option<Option<String>>); 9] = [
             ("case_number", &case_fields.case_number),
             ("cnr", &case_fields.cnr),
             ("court", &case_fields.court),
@@ -688,6 +700,7 @@ pub async fn update_matter(
             ("stage", &case_fields.stage),
             ("responsible_user_id", &case_fields.responsible_user_id),
             ("client_id", &case_fields.client_id),
+            ("cnr_court_level", &case_fields.cnr_court_level),
         ];
         for (name, value) in fields {
             if let Some(Some(v)) = value {
@@ -696,12 +709,30 @@ pub async fn update_matter(
                 }
             }
         }
+        // CNR: normalise (spaces/hyphens stripped, uppercased)
+        // and shape-validate; blank clears. Shape only — never a
+        // claim the case exists on eCourts.
         if let Some(Some(cnr)) = &case_fields.cnr {
-            let cnr = cnr.trim();
-            if !cnr.is_empty()
-                && !(cnr.len() == 16 && cnr.chars().all(|c| c.is_ascii_alphanumeric()))
-            {
-                return Err(bad("cnr must be the 16-character CNR".to_string()));
+            if cnr.trim().is_empty() {
+                case_fields.cnr = Some(None);
+            } else {
+                match crate::matters::normalise_cnr(cnr) {
+                    Some(normalised) => case_fields.cnr = Some(Some(normalised)),
+                    None => return Err(bad(
+                        "cnr must be a 16-character CNR like DLHC010012342027 \
+                         (4 letters, then 12 digits)".to_string())),
+                }
+            }
+        }
+        if let Some(Some(level)) = &case_fields.cnr_court_level {
+            let level = level.trim();
+            if level.is_empty() {
+                case_fields.cnr_court_level = Some(None);
+            } else if !["district", "high_court"].contains(&level) {
+                return Err(bad(
+                    "cnr_court_level must be district or high_court".to_string()));
+            } else {
+                case_fields.cnr_court_level = Some(Some(level.to_string()));
             }
         }
         if let Some(Some(filing)) = &case_fields.filing_date {

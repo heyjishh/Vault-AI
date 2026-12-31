@@ -219,6 +219,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/cases/calendar", get(cases::calendar))
         .route("/api/v1/cases/reminders", get(cases::reminders))
         .route("/api/v1/cases/workload", get(cases::workload))
+        // Phase 4: CNR manual status import (no external call)
+        // and practice reports (own Spaces, fee-gated money).
+        .route("/api/v1/matters/{id}/cnr-status", post(cases::import_cnr_status))
+        .route("/api/v1/cases/reports", get(cases::reports))
         // Clients (Phase 2): Space-scoped; viewer reads, editor
         // writes, owner deletes. Matter linking via matter PATCH.
         .route("/api/v1/clients", get(cases::list_clients).post(cases::create_client))

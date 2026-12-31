@@ -6,7 +6,7 @@ import type {
   WorkflowDef, WorkflowRun, AutonomousRun, PlanBranch, PlannedStep, RunRecord, RunSummary, ToolRun,
   EditRecord, VersionView,
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
-  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, WorkloadView,
+  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
   FeeEntry, InvoiceView, OutstandingView,
 } from './types'
 import {
@@ -761,6 +761,8 @@ export const mattersApi = {
     responsible_user_id?: string | null
     /** Linked client in the matter's Space; null unlinks. */
     client_id?: string | null
+    /** district | high_court — which eCourts portal the CNR is on. */
+    cnr_court_level?: string | null
   }): Promise<Matter> {
     try {
       const r = await api.patch<Matter>(`/matters/${id}`, patch); return r.data
@@ -858,6 +860,30 @@ export const casesApi = {
       const r = await api.get<WorkloadView>('/cases/workload', {
         params: spaceId ? { space_id: spaceId } : undefined,
       }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Practice reports across the caller's Spaces (or one):
+   *  cases by stage/court, hearings by IST month, fees billed
+   *  vs collected (null without fee access). No admin bypass. */
+  async reports(spaceId?: string): Promise<ReportsView> {
+    try {
+      const r = await api.get<ReportsView>('/cases/reports', {
+        params: spaceId ? { space_id: spaceId } : undefined,
+      }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Manual eCourts status import: the user checked the
+   *  official portal themselves; this only records what they
+   *  typed, stamped source/checked-at/by server-side. */
+  async importCnrStatus(matterId: string, body: {
+    stage?: string
+    next_hearing_at?: string
+    last_order_date?: string
+    court_level?: string
+  }): Promise<Matter> {
+    try {
+      const r = await api.post<Matter>(`/matters/${matterId}/cnr-status`, body)
+      return r.data
     } catch (e) { throw new Error(err(e)) }
   },
   async reminders(include_closed?: boolean): Promise<CaseReminder[]> {

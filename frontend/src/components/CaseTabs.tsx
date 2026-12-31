@@ -9,6 +9,8 @@ import { ConfirmDialog, EmptyState, Spinner } from './ui'
 import { PRIORITY_LABEL, TASK_KIND_LABEL, taskKindDot } from './CaseManagementPage'
 import { fmtIst, istDayKey, istTodayKey, istToUtc, utcToIstInput } from '../lib/caseDates'
 import { clientLinkPatch } from '../lib/clients'
+import { ECOURTS_SMS_NUMBER, ecourtsUrl, normaliseCnr, smsText } from '../lib/cnr'
+import { clientUpdateDraft } from '../lib/clientUpdate'
 
 /** Case tabs inside the Workspace (Phase 1): Overview case fields,
  *  Hearings, Tasks, Parties. Space roles govern: viewer reads,
@@ -175,6 +177,7 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
     client_id: m.client_id ?? '',
     case_number: m.case_number ?? '',
     cnr: m.cnr ?? '',
+    cnr_court_level: m.cnr_court_level ?? '',
     court: m.court ?? '',
     bench: m.bench ?? '',
     case_type: m.case_type ?? '',
@@ -204,6 +207,7 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
       expected_updated_at: expected,
       case_number: form.case_number.trim() || null,
       cnr: form.cnr.trim() || null,
+      cnr_court_level: form.cnr_court_level || null,
       court: form.court.trim() || null,
       bench: form.bench.trim() || null,
       case_type: form.case_type.trim() || null,
@@ -287,8 +291,20 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
         <Field label="Case number">
           <input value={form.case_number} onChange={set('case_number')} disabled={!canWrite} className={inputCls} placeholder="e.g. CS/123/2026" />
         </Field>
-        <Field label="CNR">
-          <input value={form.cnr} onChange={set('cnr')} disabled={!canWrite} className={inputCls} placeholder="16-character CNR" />
+        <Field label="CNR (district / High Court only)">
+          <input value={form.cnr} onChange={set('cnr')} disabled={!canWrite} className={inputCls} placeholder="e.g. DLHC010012342027" />
+          {form.cnr.trim() && !normaliseCnr(form.cnr) && (
+            <span className="block mt-1 text-[12px] text-[#a02c2c]">
+              CNR shape is 4 letters then 12 digits — check it before saving.
+            </span>
+          )}
+        </Field>
+        <Field label="CNR court level">
+          <select value={form.cnr_court_level} onChange={set('cnr_court_level')} disabled={!canWrite} className={inputCls}>
+            <option value="">Not set (district portal)</option>
+            <option value="district">District / Taluka court</option>
+            <option value="high_court">High Court</option>
+          </select>
         </Field>
         <Field label="Court">
           <input value={form.court} onChange={set('court')} disabled={!canWrite} className={inputCls} placeholder="e.g. Delhi High Court" />
@@ -327,6 +343,110 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
         >
           {save.isPending ? 'Saving…' : 'Save case details'}
         </button>
+      )}
+      <CnrPanel matter={matter} canWrite={canWrite} />
+    </div>
+  )
+}
+
+/** CNR v1: deep-link to the official eCourts portal (the human
+ *  solves the captcha there — we make no external call), copy
+ *  helpers, SMS reference text, and manual status import
+ *  stamped source/checked-at/by. Reference only, never proof. */
+function CnrPanel({ matter, canWrite }: { matter: MatterDetail; canWrite: boolean }) {
+  const toast = useSession((s) => s.toast)
+  const qc = useQueryClient()
+  const [form, setForm] = useState({ stage: '', next_hearing_at: '', last_order_date: '' })
+  const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }))
+  const copy = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      toast('success', `${label} copied`)
+    } catch {
+      toast('error', `Could not copy — ${label}: ${text}`)
+    }
+  }
+  const importStatus = useMutation({
+    mutationFn: () => casesApi.importCnrStatus(matter.id, {
+      ...(form.stage.trim() ? { stage: form.stage.trim() } : {}),
+      ...(form.next_hearing_at ? { next_hearing_at: istToUtc(form.next_hearing_at) } : {}),
+      ...(form.last_order_date ? { last_order_date: istToUtc(form.last_order_date) } : {}),
+      ...(matter.cnr_court_level ? { court_level: matter.cnr_court_level } : {}),
+    }),
+    onSuccess: () => {
+      invalidateCase(qc, matter.id)
+      setForm({ stage: '', next_hearing_at: '', last_order_date: '' })
+      toast('success', 'Status saved — stamped as a manual eCourts check')
+    },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const cnr = matter.cnr ? normaliseCnr(matter.cnr) : null
+  return (
+    <div className="mt-5 border-t border-stone-200 dark:border-white/10 pt-4">
+      <p className={labelCls}>Check on eCourts (CNR)</p>
+      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1 leading-relaxed">
+        Official eCourts portal — district/High Court cases only. Status there is
+        for reference; verify with the court record. We never fetch it for you:
+        open the portal, paste the CNR, solve the captcha there.
+      </p>
+      {cnr ? (
+        <>
+          <div className="flex flex-wrap items-center gap-2 mt-3">
+            <span className="font-mono text-[14px]">{cnr}</span>
+            <button onClick={() => copy(cnr, 'CNR')} className={ghostBtn}>Copy CNR</button>
+            <a
+              href={ecourtsUrl(matter.cnr_court_level)} target="_blank" rel="noreferrer"
+              className={`${ghostBtn} inline-block`}
+            >
+              Check on eCourts ({matter.cnr_court_level === 'high_court' ? 'High Court' : 'District'})
+            </a>
+            <button onClick={() => copy(smsText(cnr), 'SMS text')} className={ghostBtn}>
+              Copy SMS text
+            </button>
+          </div>
+          <p className="text-[12.5px] text-stone-500 dark:text-stone-400 mt-2">
+            Or SMS <span className="font-mono">{smsText(cnr)}</span> to {ECOURTS_SMS_NUMBER} (reference only).
+          </p>
+        </>
+      ) : (
+        <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-2">
+          Save a CNR above to get the portal link and copy helpers.
+        </p>
+      )}
+      {matter.status_checked_at && (
+        <p className="text-[12.5px] text-stone-500 dark:text-stone-400 mt-2">
+          Last manual check {fmtIst(matter.status_checked_at)} IST
+          {matter.status_checked_by ? ` by ${matter.status_checked_by}` : ''}
+          {matter.status_source ? ` · source: ${matter.status_source}` : ''}
+          {matter.last_order_date ? ` · last order ${fmtIst(matter.last_order_date)} IST` : ''}
+        </p>
+      )}
+      {canWrite && (
+        <div className="mt-4">
+          <p className={labelCls}>Record status from eCourts (manual import)</p>
+          <div className="grid sm:grid-cols-3 gap-4 mt-2">
+            <Field label="Stage">
+              <input value={form.stage} onChange={set('stage')} className={inputCls} placeholder="As shown on eCourts" />
+            </Field>
+            <Field label="Next hearing">
+              <input type="datetime-local" value={form.next_hearing_at} onChange={set('next_hearing_at')} className={inputCls} />
+              <DateHint value={form.next_hearing_at} />
+            </Field>
+            <Field label="Last order date">
+              <input type="date" value={form.last_order_date} onChange={set('last_order_date')} className={inputCls} />
+              <DateHint value={form.last_order_date} dateOnly />
+            </Field>
+          </div>
+          <button
+            onClick={() => importStatus.mutate()}
+            disabled={importStatus.isPending ||
+              (!form.stage.trim() && !form.next_hearing_at && !form.last_order_date)}
+            className={`${ghostBtn} mt-3 disabled:opacity-40`}
+          >
+            {importStatus.isPending ? 'Saving…' : 'Save status'}
+          </button>
+        </div>
       )}
     </div>
   )
@@ -468,6 +588,21 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
                   {[h.purpose, h.court, h.bench].filter(Boolean).join(' · ') || '—'}
                 </p>
                 {h.outcome && <p className="text-[13px] mt-1">Outcome: {h.outcome}</p>}
+                {h.outcome && (
+                  <button
+                    className={`${ghostBtn} mt-2`}
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(clientUpdateDraft(matter, h))
+                        toast('success', 'Client update copied — paste it into WhatsApp or email and send it yourself')
+                      } catch {
+                        toast('error', 'Could not copy the client update')
+                      }
+                    }}
+                  >
+                    Copy client update
+                  </button>
+                )}
                 {h.next_date && (
                   <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-0.5">
                     Next date: {fmtIst(h.next_date)} IST

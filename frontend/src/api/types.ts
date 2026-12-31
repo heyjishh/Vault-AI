@@ -159,6 +159,13 @@ export interface Matter {
   /** ISO timestamp (UTC); display Asia/Kolkata. */
   filing_date?: string | null
   responsible_user_id?: string | null
+  /** CNR v1 (Phase 4): district | high_court portal, and the
+   *  manual status import stamp (source/checked-at/by). */
+  cnr_court_level?: string | null
+  status_source?: string | null
+  status_checked_at?: string | null
+  status_checked_by?: string | null
+  last_order_date?: string | null
   created_by: string
   created_at: string
   updated_at: string
@@ -296,6 +303,20 @@ export interface WorkloadRow {
   open_cases: number
   hearings_this_week: number
   overdue_tasks: number
+}
+
+/** Practice reports (GET /cases/reports): own Spaces only;
+ *  fees null without fee access in any in-scope Space. */
+export interface ReportsView {
+  total_cases: number
+  by_stage: { label: string | null; count: number }[]
+  by_court: { label: string | null; count: number }[]
+  hearings_by_month: { month: string; count: number }[]
+  fees: {
+    billed_paise: number
+    collected_paise: number
+    outstanding_paise: number
+  } | null
 }
 
 export interface WorkloadView {

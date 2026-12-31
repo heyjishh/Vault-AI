@@ -2172,6 +2172,242 @@ pub async fn calendar(
     Ok(Json(CalendarView { hearings, tasks }))
 }
 
+// ------------------------------------------------------ CNR manual import ---
+
+#[derive(Deserialize)]
+pub struct CnrStatusRequest {
+    pub stage: Option<String>,
+    pub next_hearing_at: Option<DateTime<Utc>>,
+    pub last_order_date: Option<DateTime<Utc>>,
+    /// district | high_court, when the import also fixes which
+    /// official portal this CNR belongs to.
+    pub court_level: Option<String>,
+}
+
+/// Manual status import (Phase 4 Task 16, CNR spike v1): the
+/// user checks the official eCourts portal themselves (human
+/// solves the captcha there) and types stage / next hearing /
+/// last order date back. The server makes NO external call —
+/// no scraping, no polling. Writes land in the existing stage
+/// and hearing fields, stamped source/checked-at/checked-by.
+/// Case-write gate; Closed refused like other case writes.
+pub async fn import_cnr_status(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(matter_id): Path<String>,
+    Json(body): Json<CnrStatusRequest>,
+) -> Result<Json<Matter>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let (matter, space_id) = gate(&state, &user, &matter_id, true)?;
+    let stage = clean(body.stage);
+    if stage.as_deref().is_some_and(|s| s.chars().count() > 500) {
+        return Err(bad_request("stage is too long (max 500 characters)".to_string()));
+    }
+    if let Some(level) = &body.court_level {
+        if !["district", "high_court"].contains(&level.trim()) {
+            return Err(bad_request(
+                "court_level must be district or high_court".to_string()));
+        }
+    }
+    use chrono::Datelike;
+    for (name, date) in [("next_hearing_at", body.next_hearing_at),
+                         ("last_order_date", body.last_order_date)] {
+        if date.is_some_and(|d| !(1900..=2100).contains(&d.year())) {
+            return Err(bad_request(format!("{name} is not a sane date")));
+        }
+    }
+    if stage.is_none() && body.next_hearing_at.is_none() && body.last_order_date.is_none() {
+        return Err(bad_request(
+            "enter at least one of stage, next hearing date or last order date".to_string()));
+    }
+    let now = Utc::now();
+    let updated = state.matters.update(
+        &matter_id, None, None, None, None, None, None,
+        crate::matters::CaseFieldUpdate {
+            stage: stage.clone().map(Some),
+            cnr_court_level: body.court_level.as_ref()
+                .map(|l| Some(l.trim().to_string())),
+            status_source: Some(Some("manual-ecourts".to_string())),
+            status_checked_at: Some(Some(now)),
+            status_checked_by: Some(Some(user.email.clone())),
+            last_order_date: body.last_order_date.map(Some),
+            ..Default::default()
+        },
+    ).map_err(crate::error::storage)?
+        .ok_or_else(|| not_found("brief not found"))?;
+    // Next hearing lands as a hearing record; the same instant
+    // already on the case is not duplicated on re-import.
+    if let Some(next) = body.next_hearing_at {
+        let exists = state.cases.list_hearings(&matter_id).iter()
+            .any(|h| h.space_id == space_id && h.hearing_at == next);
+        if !exists {
+            state.cases.upsert_hearing(Hearing {
+                id: String::new(),
+                matter_id: matter_id.clone(),
+                space_id: space_id.clone(),
+                hearing_at: next,
+                court: None,
+                bench: None,
+                purpose: stage.clone().unwrap_or_default(),
+                outcome: None,
+                next_date: None,
+                next_hearing_id: None,
+                order_document_id: None,
+                created_by: user.id.clone(),
+                created_at: now,
+                updated_at: now,
+            }).map_err(case_store_error)?;
+        }
+    }
+    drop(guard);
+    record_activity(&state, &user, &matter, "Case status imported (manual eCourts check)",
+        format!("source manual-ecourts, checked by {}{}",
+            user.email,
+            stage.as_deref().map(|s| format!(", stage {s}")).unwrap_or_default()));
+    Ok(Json(updated))
+}
+
+// ---------------------------------------------------------------- reports ---
+
+#[derive(Deserialize)]
+pub struct ReportsQuery {
+    pub space_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportBucket {
+    /// Stage/court label; null = not set on the case.
+    pub label: Option<String>,
+    pub count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportMonth {
+    /// IST calendar month, YYYY-MM.
+    pub month: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportFees {
+    /// Sent/overdue/paid invoice totals (draft/void excluded).
+    pub billed_paise: i64,
+    pub collected_paise: i64,
+    pub outstanding_paise: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportsView {
+    pub total_cases: usize,
+    pub by_stage: Vec<ReportBucket>,
+    pub by_court: Vec<ReportBucket>,
+    pub hearings_by_month: Vec<ReportMonth>,
+    /// Null when the caller has fee access in none of the
+    /// in-scope Spaces — money stays behind the fee gate.
+    pub fees: Option<ReportFees>,
+}
+
+fn buckets<'a>(values: impl Iterator<Item = Option<&'a str>>) -> Vec<ReportBucket> {
+    let mut counts: std::collections::HashMap<Option<String>, usize> = Default::default();
+    for v in values {
+        *counts.entry(v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .or_default() += 1;
+    }
+    let mut out: Vec<ReportBucket> = counts.into_iter()
+        .map(|(label, count)| ReportBucket { label, count }).collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count)
+        .then_with(|| a.label.is_none().cmp(&b.label.is_none()))
+        .then_with(|| a.label.cmp(&b.label)));
+    out
+}
+
+/// Reports (Phase 4 Task 17): cases by stage/court, hearings by
+/// IST month, fees billed vs collected — over exactly the
+/// caller's own Spaces (no admin bypass; a named Space the
+/// caller is not in is a 404). Closed cases count (a practice
+/// report, unlike the open-case list). Money aggregates only
+/// Spaces where the caller passes the fee gate; with none,
+/// `fees` is null rather than zero.
+pub async fn reports(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Query(q): Query<ReportsQuery>,
+) -> Result<Json<ReportsView>, ApiError> {
+    let mut spaces: Vec<crate::spaces::Space> = state.spaces.for_user(&user.id).into_iter()
+        .filter(|sp| sp.role_of(&user.id).is_some_and(crate::spaces::valid_role))
+        .collect();
+    if let Some(space_id) = q.space_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        spaces.retain(|sp| sp.id == space_id);
+        if spaces.is_empty() {
+            return Err(not_found("space not found"));
+        }
+    }
+    let space_ids: std::collections::HashSet<&str> =
+        spaces.iter().map(|s| s.id.as_str()).collect();
+    let hearings = state.cases.all_hearings();
+    let tasks = state.cases.all_tasks();
+    let parties = state.cases.all_parties();
+    // Same case definition as the practice list: case fields or
+    // child records whose Space still matches the matter's.
+    let has_records = |m: &Matter| {
+        let sid = m.space_id.as_deref().unwrap_or_default();
+        hearings.iter().any(|h| h.matter_id == m.id && h.space_id == sid)
+            || tasks.iter().any(|t| t.matter_id == m.id && t.space_id == sid)
+            || parties.iter().any(|x| x.matter_id == m.id && x.space_id == sid)
+    };
+    let cases: Vec<Matter> = state.matters.list().into_iter()
+        .filter(|m| m.space_id.as_deref().is_some_and(|sid| space_ids.contains(sid)))
+        .filter(|m| m.has_case_fields() || has_records(m))
+        .collect();
+    let case_space: std::collections::HashMap<&str, &str> = cases.iter()
+        .map(|m| (m.id.as_str(), m.space_id.as_deref().unwrap_or_default()))
+        .collect();
+    let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+    let mut months: std::collections::BTreeMap<String, usize> = Default::default();
+    for h in &hearings {
+        if case_space.get(h.matter_id.as_str()) == Some(&h.space_id.as_str()) {
+            *months.entry(h.hearing_at.with_timezone(&ist).format("%Y-%m").to_string())
+                .or_default() += 1;
+        }
+    }
+    let fee_spaces: std::collections::HashSet<&str> = spaces.iter()
+        .filter(|sp| crate::spaces::fee_access_space(&state.spaces, &sp.id, &user.id).is_ok())
+        .map(|sp| sp.id.as_str()).collect();
+    let fees = if fee_spaces.is_empty() {
+        None
+    } else {
+        let invoices: Vec<ClientInvoice> = state.cases.all_invoices().into_iter()
+            .filter(|i| fee_spaces.contains(i.space_id.as_str()))
+            .filter(|i| i.matter_id.as_deref()
+                .and_then(|id| case_space.get(id))
+                .is_some_and(|sid| *sid == i.space_id))
+            .collect();
+        let billed: i64 = invoices.iter()
+            .filter(|i| ["sent", "overdue", "paid"].contains(&i.status.as_str()))
+            .map(|i| i.total_paise()).sum();
+        let billed_ids: std::collections::HashSet<&str> = invoices.iter()
+            .filter(|i| ["sent", "overdue", "paid"].contains(&i.status.as_str()))
+            .map(|i| i.id.as_str()).collect();
+        let collected: i64 = state.cases.all_payments().iter()
+            .filter(|p| fee_spaces.contains(p.space_id.as_str())
+                && billed_ids.contains(p.invoice_id.as_str()))
+            .map(|p| p.amount_paise).sum();
+        Some(ReportFees {
+            billed_paise: billed,
+            collected_paise: collected,
+            outstanding_paise: billed - collected,
+        })
+    };
+    Ok(Json(ReportsView {
+        total_cases: cases.len(),
+        by_stage: buckets(cases.iter().map(|m| m.stage.as_deref())),
+        by_court: buckets(cases.iter().map(|m| m.court.as_deref())),
+        hearings_by_month: months.into_iter()
+            .map(|(month, count)| ReportMonth { month, count }).collect(),
+        fees,
+    }))
+}
+
 // --------------------------------------------------------------- workload ---
 
 #[derive(Deserialize)]
@@ -2567,6 +2803,11 @@ mod tests {
             filing_date: None,
             responsible_user_id: None,
             client_id: None,
+            cnr_court_level: None,
+            status_source: None,
+            status_checked_at: None,
+            status_checked_by: None,
+            last_order_date: None,
             created_by: "owner@case.test".to_string(),
             created_at: now,
             updated_at: now,
@@ -4436,5 +4677,148 @@ mod tests {
         let (status, _) = call(&f, "POST", &path, &f.owner,
             Some(serde_json::json!({ "document_id": order }))).await;
         assert_eq!(status, 403);
+    }
+
+    /// Phase 4 Task 16: CNR normalise + shape only
+    /// (4 letters + 12 digits); never a claim the case exists.
+    #[test]
+    fn cnr_normalise_shape() {
+        use crate::matters::normalise_cnr;
+        assert_eq!(normalise_cnr("DLHC010012342027").as_deref(), Some("DLHC010012342027"));
+        assert_eq!(normalise_cnr(" dlhc-0100 1234-2027 ").as_deref(), Some("DLHC010012342027"));
+        assert_eq!(normalise_cnr("MHAU019999992015").as_deref(), Some("MHAU019999992015"));
+        for bad in ["", "DLHC01001234202", "DLHC0100123420277", "DL1C010012342027",
+                    "DLHC01001234202A", "1234010012342027", "not-a-cnr", "DLHC/010012342027"] {
+            assert_eq!(normalise_cnr(bad), None, "{bad}");
+        }
+    }
+
+    /// Phase 4 Task 16: PATCH normalises the CNR; manual status
+    /// import stamps source/checked-at/by, writes stage + next
+    /// hearing + last order date, dedupes the hearing, and runs
+    /// the case-write gate (viewer 403, outsider/admin 404).
+    #[tokio::test]
+    async fn cnr_patch_normalises_and_manual_import_stamps() {
+        let f = fixture().await;
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "cnr": "dlhc-0100 1234-2027",
+                "cnr_court_level": "high_court" }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["cnr"], "DLHC010012342027", "normalised: {body}");
+        assert_eq!(body["cnr_court_level"], "high_court");
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "cnr": "DL1C010012342027" }))).await;
+        assert_eq!(status, 400, "shape, not just 16 alphanumerics");
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "cnr_court_level": "supreme" }))).await;
+        assert_eq!(status, 400);
+
+        let path = format!("/api/v1/matters/{}/cnr-status", f.matter_id);
+        let import = serde_json::json!({ "stage": "Evidence",
+            "next_hearing_at": "2027-07-01T04:30:00Z",
+            "last_order_date": "2027-06-01T00:00:00Z" });
+        for (token, want) in [(&f.viewer, 403), (&f.outsider, 404), (&f.admin, 404)] {
+            let (status, _) = call(&f, "POST", &path, token, Some(import.clone())).await;
+            assert_eq!(status, want, "manual import gate");
+        }
+        let (status, body) = call(&f, "POST", &path, &f.editor, Some(import.clone())).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["stage"], "Evidence");
+        assert_eq!(body["status_source"], "manual-ecourts");
+        assert_eq!(body["status_checked_by"], "editor@case.test");
+        assert!(body["status_checked_at"].is_string(), "{body}");
+        assert_eq!(body["last_order_date"], "2027-06-01T00:00:00Z");
+        // Re-import of the same next date does not duplicate it.
+        let (status, _) = call(&f, "POST", &path, &f.editor, Some(import)).await;
+        assert_eq!(status, 200);
+        let (_, hearings) = call(&f, "GET",
+            &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner, None).await;
+        assert_eq!(hearings.as_array().unwrap().len(), 1, "{hearings}");
+        assert_eq!(hearings[0]["hearing_at"], "2027-07-01T04:30:00Z");
+        // Empty import refused plainly.
+        let (status, _) = call(&f, "POST", &path, &f.owner,
+            Some(serde_json::json!({}))).await;
+        assert_eq!(status, 400);
+    }
+
+    /// Phase 4 Task 17: reports counts + exact paise, own Spaces
+    /// only, no admin bypass, money behind the fee gate.
+    #[tokio::test]
+    async fn reports_counts_paise_and_permissions() {
+        let f = fixture().await;
+        // Second case in the Space (different stage/court), one
+        // hearing in Jan IST, one in Feb IST (31 Jan 19:00Z =
+        // 1 Feb IST), billed 183_555 paise, collected 83_555.
+        let mut m2 = seeded_matter("m-case-2", "Mehta v Rao", Some(f.space_id.clone()), true);
+        m2.stage = Some("Evidence".into());
+        m2.court = Some("Saket District Court".into());
+        let mut matters = f.state.matters.list();
+        matters.push(m2);
+        f.state.matters.restore(matters);
+        for when in ["2027-01-10T04:30:00Z", "2027-01-31T19:00:00Z"] {
+            let (status, body) = call(&f, "POST",
+                &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner,
+                Some(serde_json::json!({ "hearing_at": when }))).await;
+            assert_eq!(status, 200, "{body}");
+        }
+        let (status, client) = call(&f, "POST", "/api/v1/clients", &f.owner,
+            Some(serde_json::json!({ "space_id": f.space_id, "name": "Rao" }))).await;
+        assert_eq!(status, 200, "{client}");
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "client_id": client["id"] }))).await;
+        assert_eq!(status, 200);
+        let (status, fee) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/fees", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "kind": "fee", "amount_paise": 155_555 }))).await;
+        assert_eq!(status, 200, "{fee}");
+        let (status, inv) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/invoices", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "number": "INV-R1", "fee_entry_ids": [fee["id"]],
+                "tax_bps": 1800, "issued_on": "2027-01-05T00:00:00Z" }))).await;
+        assert_eq!(status, 200, "{inv}");
+        let inv_id = inv["id"].as_str().unwrap().to_string();
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/invoices/{inv_id}"),
+            &f.owner, Some(serde_json::json!({ "status": "sent" }))).await;
+        assert_eq!(status, 200);
+        let (status, _) = call(&f, "POST",
+            &format!("/api/v1/invoices/{inv_id}/payments"), &f.owner,
+            Some(serde_json::json!({ "amount_paise": 83_555,
+                "paid_on": "2027-01-20T00:00:00Z" }))).await;
+        assert_eq!(status, 200);
+
+        let (status, body) = call(&f, "GET", "/api/v1/cases/reports", &f.owner, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["total_cases"], 2, "{body}");
+        let bucket = |key: &str, name: &str| body[key].as_array().unwrap().iter()
+            .find(|r| r["label"] == name).map(|r| r["count"].as_u64().unwrap());
+        assert_eq!(bucket("by_stage", "Arguments"), Some(1));
+        assert_eq!(bucket("by_stage", "Evidence"), Some(1));
+        assert_eq!(bucket("by_court", "Delhi High Court"), Some(1));
+        assert_eq!(bucket("by_court", "Saket District Court"), Some(1));
+        let months: Vec<(&str, u64)> = body["hearings_by_month"].as_array().unwrap()
+            .iter().map(|r| (r["month"].as_str().unwrap(), r["count"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(months, vec![("2027-01", 1), ("2027-02", 1)], "IST months: {body}");
+        assert_eq!(body["fees"]["billed_paise"], 183_555, "{body}");
+        assert_eq!(body["fees"]["collected_paise"], 83_555);
+        assert_eq!(body["fees"]["outstanding_paise"], 100_000);
+        // Viewer + ungranted editor: counts yes, money null.
+        for token in [&f.viewer, &f.editor] {
+            let (status, body) = call(&f, "GET",
+                &format!("/api/v1/cases/reports?space_id={}", f.space_id), token, None).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["total_cases"], 2);
+            assert!(body["fees"].is_null(), "fee gate: {body}");
+        }
+        // Outsider + admin: empty, named Space 404, no bypass.
+        for token in [&f.outsider, &f.admin] {
+            let (status, body) = call(&f, "GET", "/api/v1/cases/reports", token, None).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["total_cases"], 0, "leaked: {body}");
+            assert!(body["fees"].is_null());
+            let (status, _) = call(&f, "GET",
+                &format!("/api/v1/cases/reports?space_id={}", f.space_id), token, None).await;
+            assert_eq!(status, 404);
+        }
     }
 }
