@@ -57,7 +57,9 @@ use crate::annotations::AnnotationRecord;
 use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
 use crate::edits::EditRecord;
 use crate::golden::{GoldenRule, RunSummary};
-use crate::cases::{CaseTask, Client as CaseClient, FeeEntry, Hearing, Party};
+use crate::cases::{
+    CaseTask, Client as CaseClient, ClientInvoice, ClientPayment, FeeEntry, Hearing, Party,
+};
 use crate::matters::Matter;
 use crate::prompts::Prompt;
 use crate::runs::RunRecord;
@@ -78,7 +80,9 @@ pub const SCHEMA_SQL: &str = concat!(
     "\n",
     include_str!("../../../migrations/004_clients_money.sql"),
     "\n",
-    include_str!("../../../migrations/005_fee_time_entries.sql")
+    include_str!("../../../migrations/005_fee_time_entries.sql"),
+    "\n",
+    include_str!("../../../migrations/006_invoice_tax_bps.sql")
 );
 
 // ---------------------------------------------------------------------------
@@ -1282,6 +1286,8 @@ pub struct LoadedState {
     pub case_tasks: Vec<CaseTask>,
     pub clients: Vec<CaseClient>,
     pub fee_entries: Vec<FeeEntry>,
+    pub client_invoices: Vec<ClientInvoice>,
+    pub client_payments: Vec<ClientPayment>,
     pub documents: HashMap<String, DocumentInfo>,
     pub doc_status: HashMap<String, DocStatusRecord>,
     pub settings: Settings,
@@ -1593,6 +1599,57 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             created_by: row.try_get(11).map_err(|e| e.to_string())?,
             created_at: row_time(&row, 12)?,
             updated_at: row_time(&row, 13)?,
+        });
+    }
+
+    // Invoices + payments (migrations 004 + 006): integer paise,
+    // tax_bps integer basis points, totals derived in the app.
+    for row in handle
+        .query(
+            "SELECT id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, pdf_document_id, created_by, created_at, updated_at \
+             FROM client_invoices ORDER BY created_at",
+            vec![],
+        )
+        .await?
+    {
+        out.client_invoices.push(ClientInvoice {
+            id: row.try_get(0).map_err(|e| e.to_string())?,
+            space_id: row.try_get(1).map_err(|e| e.to_string())?,
+            client_id: row.try_get(2).map_err(|e| e.to_string())?,
+            matter_id: row_opt_text(&row, 3)?,
+            number: row.try_get(4).map_err(|e| e.to_string())?,
+            amount_paise: row.try_get(5).map_err(|e| e.to_string())?,
+            tax_bps: row.try_get(6).map_err(|e| e.to_string())?,
+            tax_paise: row.try_get(7).map_err(|e| e.to_string())?,
+            status: row.try_get(8).map_err(|e| e.to_string())?,
+            issued_on: row_opt_time(&row, 9)?,
+            due_on: row_opt_time(&row, 10)?,
+            pdf_document_id: row_opt_text(&row, 11)?,
+            created_by: row.try_get(12).map_err(|e| e.to_string())?,
+            created_at: row_time(&row, 13)?,
+            updated_at: row_time(&row, 14)?,
+        });
+    }
+
+    for row in handle
+        .query(
+            "SELECT id, space_id, invoice_id, amount_paise, paid_on, method, reference, created_by, created_at, updated_at \
+             FROM client_payments ORDER BY paid_on, created_at",
+            vec![],
+        )
+        .await?
+    {
+        out.client_payments.push(ClientPayment {
+            id: row.try_get(0).map_err(|e| e.to_string())?,
+            space_id: row.try_get(1).map_err(|e| e.to_string())?,
+            invoice_id: row.try_get(2).map_err(|e| e.to_string())?,
+            amount_paise: row.try_get(3).map_err(|e| e.to_string())?,
+            paid_on: row_time(&row, 4)?,
+            method: row.try_get(5).map_err(|e| e.to_string())?,
+            reference: row_opt_text(&row, 6)?,
+            created_by: row.try_get(7).map_err(|e| e.to_string())?,
+            created_at: row_time(&row, 8)?,
+            updated_at: row_time(&row, 9)?,
         });
     }
 

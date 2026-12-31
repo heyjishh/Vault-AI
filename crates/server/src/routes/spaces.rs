@@ -155,6 +155,7 @@ pub async fn delete_space(
     // Deleting the Space unfiles its briefs; a brief holding case
     // data must stay filed, so the Space cannot go while one does.
     if state.cases.has_clients_in_space(&id)
+        || state.cases.has_invoices_in_space(&id)
         || state
             .matters
             .list()

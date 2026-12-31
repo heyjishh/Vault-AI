@@ -190,6 +190,22 @@ pub fn router(state: AppState) -> Router {
         // grant only — viewer/ungranted editor denied read+write.
         .route("/api/v1/matters/{id}/fees", get(cases::list_fees).post(cases::create_fee))
         .route("/api/v1/fees/{id}", patch(cases::update_fee).delete(cases::delete_fee))
+        // Invoices + payments (Phase 3 Task 13): same fee gate;
+        // totals derived from linked fee entries + tax_bps.
+        .route(
+            "/api/v1/matters/{id}/invoices",
+            get(cases::list_invoices).post(cases::create_invoice),
+        )
+        .route(
+            "/api/v1/invoices/{id}",
+            get(cases::get_invoice).patch(cases::update_invoice).delete(cases::delete_invoice),
+        )
+        .route(
+            "/api/v1/invoices/{id}/payments",
+            get(cases::list_payments).post(cases::create_payment),
+        )
+        .route("/api/v1/payments/{id}", delete(cases::delete_payment))
+        .route("/api/v1/cases/outstanding", get(cases::outstanding))
         .route("/api/v1/cases", get(cases::list_cases))
         .route("/api/v1/cases/calendar", get(cases::calendar))
         .route("/api/v1/cases/reminders", get(cases::reminders))

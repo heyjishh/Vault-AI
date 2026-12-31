@@ -404,7 +404,17 @@ pub fn fee_access(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or(CaseAccessError::NoSpace)?;
-    let space = spaces.get(sid).ok_or(CaseAccessError::NotMember)?;
+    fee_access_space(spaces, sid, user_id)
+}
+
+/// The same fee gate by Space alone (Task 13 outstanding view:
+/// invoices are filtered to Spaces the caller has fee access in).
+pub fn fee_access_space(
+    spaces: &SpaceStore,
+    space_id: &str,
+    user_id: &str,
+) -> Result<String, CaseAccessError> {
+    let space = spaces.get(space_id).ok_or(CaseAccessError::NotMember)?;
     let member = space
         .members
         .iter()

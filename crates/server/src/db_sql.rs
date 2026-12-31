@@ -20,7 +20,7 @@ use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
 use crate::db::{DbParam, DbWrite};
 use crate::edits::EditRecord;
 use crate::golden::{GoldenRule, RunSummary};
-use crate::cases::{CaseTask, Client, FeeEntry, Hearing, Party};
+use crate::cases::{CaseTask, Client, ClientInvoice, ClientPayment, FeeEntry, Hearing, Party};
 use crate::matters::Matter;
 use crate::prompts::Prompt;
 use crate::runs::RunRecord;
@@ -385,6 +385,70 @@ pub fn upsert_fee_entry(f: &FeeEntry) -> DbWrite {
             p_time(f.updated_at),
         ],
     )
+}
+
+pub fn upsert_client_invoice(i: &ClientInvoice) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO client_invoices (id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, pdf_document_id, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+         ON CONFLICT (id) DO UPDATE SET space_id = EXCLUDED.space_id, \
+         client_id = EXCLUDED.client_id, matter_id = EXCLUDED.matter_id, \
+         number = EXCLUDED.number, amount_paise = EXCLUDED.amount_paise, \
+         tax_bps = EXCLUDED.tax_bps, tax_paise = EXCLUDED.tax_paise, \
+         status = EXCLUDED.status, issued_on = EXCLUDED.issued_on, \
+         due_on = EXCLUDED.due_on, pdf_document_id = EXCLUDED.pdf_document_id, \
+         created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&i.id),
+            p_text(&i.space_id),
+            p_text(&i.client_id),
+            p_text_opt(&i.matter_id),
+            p_text(&i.number),
+            DbParam::int(i.amount_paise),
+            DbParam::int(i.tax_bps),
+            DbParam::int(i.tax_paise),
+            p_text(&i.status),
+            p_time_opt(i.issued_on),
+            p_time_opt(i.due_on),
+            p_text_opt(&i.pdf_document_id),
+            p_text(&i.created_by),
+            p_time(i.created_at),
+            p_time(i.updated_at),
+        ],
+    )
+}
+
+pub fn delete_client_invoice(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM client_invoices WHERE id = $1", vec![p_text(id)])
+}
+
+pub fn upsert_client_payment(p: &ClientPayment) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO client_payments (id, space_id, invoice_id, amount_paise, paid_on, method, reference, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         ON CONFLICT (id) DO UPDATE SET space_id = EXCLUDED.space_id, \
+         invoice_id = EXCLUDED.invoice_id, amount_paise = EXCLUDED.amount_paise, \
+         paid_on = EXCLUDED.paid_on, method = EXCLUDED.method, \
+         reference = EXCLUDED.reference, created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&p.id),
+            p_text(&p.space_id),
+            p_text(&p.invoice_id),
+            DbParam::int(p.amount_paise),
+            p_time(p.paid_on),
+            p_text(&p.method),
+            p_text_opt(&p.reference),
+            p_text(&p.created_by),
+            p_time(p.created_at),
+            p_time(p.updated_at),
+        ],
+    )
+}
+
+pub fn delete_client_payment(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM client_payments WHERE id = $1", vec![p_text(id)])
 }
 
 pub fn delete_fee_entry(id: &str) -> DbWrite {

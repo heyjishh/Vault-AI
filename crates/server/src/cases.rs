@@ -103,6 +103,72 @@ pub struct FeeEntry {
 fn default_fee_kind() -> String {
     "fee".to_string()
 }
+
+/// A client invoice (Phase 3). `amount_paise` is the subtotal
+/// derived from the linked fee entries and `tax_paise` from
+/// `tax_bps` (integer basis points, half-up) — both recomputed by
+/// the store on every draft write, never caller-supplied; the
+/// stored pair is the snapshot a sent/void invoice keeps even
+/// after void releases its fee entries. Status draft -> sent ->
+/// paid (payments drive it) / overdue (derived from `due_on`, see
+/// `effective_status`); void only before any payment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientInvoice {
+    pub id: String,
+    pub space_id: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub matter_id: Option<String>,
+    /// Unique per Space (case-insensitive), enforced in the store
+    /// and by a unique index (migration 006).
+    pub number: String,
+    pub amount_paise: i64,
+    #[serde(default)]
+    pub tax_bps: i64,
+    #[serde(default)]
+    pub tax_paise: i64,
+    /// draft | sent | paid | overdue | void (overdue is derived on
+    /// read; a stored "overdue" from older data reads as sent).
+    #[serde(default = "default_invoice_status")]
+    pub status: String,
+    #[serde(default)]
+    pub issued_on: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub due_on: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub pdf_document_id: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_invoice_status() -> String {
+    "draft".to_string()
+}
+
+impl ClientInvoice {
+    pub fn total_paise(&self) -> i64 {
+        self.amount_paise + self.tax_paise
+    }
+}
+
+/// A payment against an invoice. Partial payments are normal;
+/// overpayment is refused in the store, never absorbed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientPayment {
+    pub id: String,
+    pub space_id: String,
+    pub invoice_id: String,
+    pub amount_paise: i64,
+    pub paid_on: DateTime<Utc>,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub reference: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
 fn default_true() -> bool {
     true
 }
@@ -189,6 +255,10 @@ struct CaseData {
     clients: Vec<Client>,
     #[serde(default)]
     fee_entries: Vec<FeeEntry>,
+    #[serde(default)]
+    invoices: Vec<ClientInvoice>,
+    #[serde(default)]
+    payments: Vec<ClientPayment>,
 }
 
 pub struct CaseStore {
@@ -235,6 +305,8 @@ impl CaseStore {
         tasks: Vec<CaseTask>,
         clients: Vec<Client>,
         fee_entries: Vec<FeeEntry>,
+        invoices: Vec<ClientInvoice>,
+        payments: Vec<ClientPayment>,
     ) {
         *self.data.write().unwrap() = CaseData {
             parties,
@@ -242,6 +314,8 @@ impl CaseStore {
             tasks,
             clients,
             fee_entries,
+            invoices,
+            payments,
         };
     }
 
@@ -745,6 +819,7 @@ impl CaseStore {
             || data.hearings.iter().any(|h| h.matter_id == matter_id)
             || data.tasks.iter().any(|t| t.matter_id == matter_id)
             || data.fee_entries.iter().any(|f| f.matter_id == matter_id)
+            || data.invoices.iter().any(|i| i.matter_id.as_deref() == Some(matter_id))
     }
 
     pub fn delete_task(&self, id: &str) -> Result<bool, String> {
@@ -774,6 +849,14 @@ impl CaseStore {
     /// not orphan parties/hearings/tasks in the store).
     pub fn delete_for_matter(&self, matter_id: &str) -> Result<(), String> {
         let mut data = self.data.write().unwrap();
+        // Invoices/payments are money history: never cascade-delete
+        // them with the matter (routes refuse earlier with a 409).
+        if data.invoices.iter().any(|i| i.matter_id.as_deref() == Some(matter_id)) {
+            return Err(
+                "this workspace has client invoices — it cannot be deleted while they exist"
+                    .to_string(),
+            );
+        }
         let any = data.parties.iter().any(|p| p.matter_id == matter_id)
             || data.hearings.iter().any(|h| h.matter_id == matter_id)
             || data.tasks.iter().any(|t| t.matter_id == matter_id)
@@ -884,6 +967,14 @@ impl CaseStore {
         if linked_matters > 0 {
             return Err(format!(
                 "this client is linked to {linked_matters} workspace(s) — unlink them before deleting the client"
+            ));
+        }
+        // Invoices are money history naming this client (Task 9
+        // note): any invoice, void included, refuses the delete.
+        let invoices = self.count_invoices_for_client(id);
+        if invoices > 0 {
+            return Err(format!(
+                "this client has {invoices} invoice(s) — a client with invoices cannot be deleted"
             ));
         }
         self.delete_from(
@@ -1016,6 +1107,589 @@ impl CaseStore {
         let id = id.to_string();
         self.commit(write, &mut data, move |d| {
             d.fee_entries.retain(|f| f.id != id)
+        })?;
+        Ok(true)
+    }
+
+    // ------------------------------------------------- invoices/payments ---
+
+    pub fn list_invoices(&self, matter_id: &str) -> Vec<ClientInvoice> {
+        let mut out: Vec<ClientInvoice> = self
+            .data
+            .read()
+            .unwrap()
+            .invoices
+            .iter()
+            .filter(|i| i.matter_id.as_deref() == Some(matter_id))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        out
+    }
+
+    /// Every invoice across matters (outstanding; routes filter by
+    /// the caller's fee access per Space before showing any).
+    pub fn all_invoices(&self) -> Vec<ClientInvoice> {
+        self.data.read().unwrap().invoices.clone()
+    }
+
+    pub fn get_invoice(&self, id: &str) -> Option<ClientInvoice> {
+        self.data.read().unwrap().invoices.iter().find(|i| i.id == id).cloned()
+    }
+
+    pub fn list_payments(&self, invoice_id: &str) -> Vec<ClientPayment> {
+        let mut out: Vec<ClientPayment> = self
+            .data
+            .read()
+            .unwrap()
+            .payments
+            .iter()
+            .filter(|p| p.invoice_id == invoice_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.paid_on.cmp(&b.paid_on).then(a.created_at.cmp(&b.created_at)));
+        out
+    }
+
+    pub fn get_payment(&self, id: &str) -> Option<ClientPayment> {
+        self.data.read().unwrap().payments.iter().find(|p| p.id == id).cloned()
+    }
+
+    pub fn invoice_fee_entry_ids(&self, invoice_id: &str) -> Vec<String> {
+        self.data
+            .read()
+            .unwrap()
+            .fee_entries
+            .iter()
+            .filter(|f| f.invoice_id.as_deref() == Some(invoice_id))
+            .map(|f| f.id.clone())
+            .collect()
+    }
+
+    pub fn invoice_paid_paise(&self, invoice_id: &str) -> i64 {
+        self.data
+            .read()
+            .unwrap()
+            .payments
+            .iter()
+            .filter(|p| p.invoice_id == invoice_id)
+            .map(|p| p.amount_paise)
+            .sum()
+    }
+
+    pub fn invoice_balance_paise(&self, invoice: &ClientInvoice) -> i64 {
+        invoice.total_paise() - self.invoice_paid_paise(&invoice.id)
+    }
+
+    /// Overdue is derived, never stored stale: a sent invoice past
+    /// its due date with a balance is overdue; paid/void/draft are
+    /// themselves. A stored "overdue" (older data) reads as sent.
+    pub fn effective_status(&self, invoice: &ClientInvoice, now: DateTime<Utc>) -> String {
+        match invoice.status.as_str() {
+            "sent" | "overdue" => {
+                if invoice.due_on.is_some_and(|d| d < now)
+                    && self.invoice_balance_paise(invoice) > 0
+                {
+                    "overdue".to_string()
+                } else {
+                    "sent".to_string()
+                }
+            }
+            other => other.to_string(),
+        }
+    }
+
+    pub fn has_invoices_for_matter(&self, matter_id: &str) -> bool {
+        self.data
+            .read()
+            .unwrap()
+            .invoices
+            .iter()
+            .any(|i| i.matter_id.as_deref() == Some(matter_id))
+    }
+
+    pub fn count_invoices_for_client(&self, client_id: &str) -> usize {
+        self.data
+            .read()
+            .unwrap()
+            .invoices
+            .iter()
+            .filter(|i| i.client_id == client_id)
+            .count()
+    }
+
+    pub fn has_invoices_in_space(&self, space_id: &str) -> bool {
+        self.data.read().unwrap().invoices.iter().any(|i| i.space_id == space_id)
+    }
+
+    /// Validate the fee entries an invoice links and derive its
+    /// subtotal + tax in exact integer paise. Every entry must be
+    /// billable, on the invoice's matter/Space, and not already on
+    /// another invoice (entries already on THIS invoice are fine —
+    /// draft relink).
+    fn derive_invoice_total(
+        data: &CaseData,
+        invoice: &ClientInvoice,
+        fee_entry_ids: &[String],
+    ) -> Result<(i64, i64), String> {
+        if fee_entry_ids.is_empty() {
+            return Err("an invoice needs at least one fee entry".to_string());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut subtotal: i128 = 0;
+        for id in fee_entry_ids {
+            if !seen.insert(id.as_str()) {
+                return Err("a fee entry is listed twice on this invoice".to_string());
+            }
+            let fee = data
+                .fee_entries
+                .iter()
+                .find(|f| &f.id == id)
+                .ok_or_else(|| "fee entry not found".to_string())?;
+            if fee.space_id != invoice.space_id
+                || invoice.matter_id.as_deref() != Some(fee.matter_id.as_str())
+            {
+                return Err(
+                    "a fee entry on this invoice belongs to another workspace".to_string(),
+                );
+            }
+            if !fee.billable {
+                return Err("a non-billable fee entry cannot be invoiced".to_string());
+            }
+            if let Some(other) = &fee.invoice_id {
+                if other != &invoice.id {
+                    return Err("a fee entry is already on an invoice".to_string());
+                }
+            }
+            subtotal += fee.amount_paise as i128;
+        }
+        let subtotal = i64::try_from(subtotal)
+            .map_err(|_| "invoice subtotal is too large".to_string())?;
+        // tax_bps is integer basis points; half-up to the paise.
+        let tax = (subtotal as i128 * invoice.tax_bps as i128 + 5_000) / 10_000;
+        let tax = i64::try_from(tax).map_err(|_| "invoice tax is too large".to_string())?;
+        subtotal
+            .checked_add(tax)
+            .ok_or_else(|| "invoice total is too large".to_string())?;
+        Ok((subtotal, tax))
+    }
+
+    fn check_invoice_fields(invoice: &ClientInvoice) -> Result<(), String> {
+        if invoice.space_id.trim().is_empty() {
+            return Err("invoices require a Space".to_string());
+        }
+        if invoice.client_id.trim().is_empty() {
+            return Err("client_id is required".to_string());
+        }
+        if invoice.matter_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            return Err("matter_id is required".to_string());
+        }
+        if invoice.number.is_empty() {
+            return Err("invoice number is required".to_string());
+        }
+        check_len("invoice number", &invoice.number, 100)?;
+        if !(0..=10_000).contains(&invoice.tax_bps) {
+            return Err("tax_bps must be between 0 and 10000 (0-100%)".to_string());
+        }
+        if let Some(d) = invoice.issued_on {
+            check_date("issued_on", d)?;
+        }
+        if let Some(d) = invoice.due_on {
+            check_date("due_on", d)?;
+        }
+        if let (Some(issued), Some(due)) = (invoice.issued_on, invoice.due_on) {
+            if due < issued {
+                return Err("due_on cannot be before issued_on".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_invoice_number_unique(
+        data: &CaseData,
+        invoice: &ClientInvoice,
+    ) -> Result<(), String> {
+        if data.invoices.iter().any(|i| {
+            i.id != invoice.id
+                && i.space_id == invoice.space_id
+                && i.number.eq_ignore_ascii_case(&invoice.number)
+        }) {
+            return Err(format!(
+                "invoice number {} is already used in this Space",
+                invoice.number
+            ));
+        }
+        Ok(())
+    }
+
+    /// Create a draft invoice linking fee entries; the link, the
+    /// derived totals and the invoice land in one acked batch.
+    pub fn create_invoice(
+        &self,
+        mut invoice: ClientInvoice,
+        fee_entry_ids: &[String],
+    ) -> Result<ClientInvoice, String> {
+        invoice.number = invoice.number.trim().to_string();
+        Self::check_invoice_fields(&invoice)?;
+        if invoice.status != "draft" {
+            return Err("a new invoice starts as a draft".to_string());
+        }
+        if invoice.id.is_empty() {
+            invoice.id = legal_rag_common::new_id();
+        }
+        let now = Utc::now();
+        invoice.updated_at = now;
+        let mut data = self.data.write().unwrap();
+        if data.invoices.iter().any(|i| i.id == invoice.id) {
+            return Err("an invoice with this id already exists".to_string());
+        }
+        Self::check_invoice_number_unique(&data, &invoice)?;
+        let (subtotal, tax) = Self::derive_invoice_total(&data, &invoice, fee_entry_ids)?;
+        invoice.amount_paise = subtotal;
+        invoice.tax_paise = tax;
+        let linked: Vec<FeeEntry> = fee_entry_ids
+            .iter()
+            .map(|id| {
+                let mut fee = data.fee_entries.iter().find(|f| &f.id == id).unwrap().clone();
+                fee.invoice_id = Some(invoice.id.clone());
+                fee.updated_at = now;
+                fee
+            })
+            .collect();
+        let mut writes = vec![crate::db_sql::upsert_client_invoice(&invoice)];
+        writes.extend(linked.iter().map(crate::db_sql::upsert_fee_entry));
+        let out = invoice.clone();
+        self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+            d.invoices.push(invoice);
+            for fee in linked {
+                if let Some(slot) = d.fee_entries.iter_mut().find(|f| f.id == fee.id) {
+                    *slot = fee;
+                }
+            }
+        })?;
+        Ok(out)
+    }
+
+    /// Update an invoice: draft edits (number/tax/dates/relink)
+    /// re-derive the total; status moves draft -> sent -> paid
+    /// (balance zero only; payments normally drive it) and void
+    /// only before any payment, releasing the fee entries. Money
+    /// fields freeze once sent; due_on may still move.
+    pub fn update_invoice(
+        &self,
+        mut invoice: ClientInvoice,
+        fee_entry_ids: Option<Vec<String>>,
+    ) -> Result<ClientInvoice, String> {
+        invoice.number = invoice.number.trim().to_string();
+        Self::check_invoice_fields(&invoice)?;
+        if !matches!(invoice.status.as_str(), "draft" | "sent" | "paid" | "void") {
+            return Err(format!(
+                "unknown invoice status: {} (overdue is derived from due_on)",
+                invoice.status
+            ));
+        }
+        let now = Utc::now();
+        invoice.updated_at = now;
+        let mut data = self.data.write().unwrap();
+        let existing = data
+            .invoices
+            .iter()
+            .find(|i| i.id == invoice.id)
+            .cloned()
+            .ok_or_else(|| "invoice not found".to_string())?;
+        if existing.space_id != invoice.space_id
+            || existing.client_id != invoice.client_id
+            || existing.matter_id != invoice.matter_id
+        {
+            return Err("an invoice cannot be moved to another client, workspace or Space".to_string());
+        }
+        invoice.created_by = existing.created_by.clone();
+        invoice.created_at = existing.created_at;
+        invoice.pdf_document_id = existing.pdf_document_id.clone();
+        Self::check_invoice_number_unique(&data, &invoice)?;
+        let paid: i64 = data
+            .payments
+            .iter()
+            .filter(|p| p.invoice_id == invoice.id)
+            .map(|p| p.amount_paise)
+            .sum();
+        let from = if existing.status == "overdue" { "sent" } else { existing.status.as_str() };
+        let to = invoice.status.clone();
+        let transition_ok = matches!(
+            (from, to.as_str()),
+            ("draft", "draft")
+                | ("draft", "sent")
+                | ("draft", "void")
+                | ("sent", "sent")
+                | ("sent", "paid")
+                | ("sent", "void")
+                | ("paid", "paid")
+                | ("void", "void")
+        );
+        if !transition_ok {
+            return Err(format!("an invoice cannot move from {from} to {to}"));
+        }
+        if to == "void" && from != "void" && paid > 0 {
+            return Err(
+                "this invoice has a payment recorded and cannot be voided".to_string(),
+            );
+        }
+        if to == "paid" && from != "paid" && paid < existing.total_paise() {
+            return Err(
+                "this invoice is not fully paid — record the payment instead of marking it paid"
+                    .to_string(),
+            );
+        }
+        if from == "draft" {
+            let ids = fee_entry_ids.unwrap_or_else(|| {
+                data.fee_entries
+                    .iter()
+                    .filter(|f| f.invoice_id.as_deref() == Some(invoice.id.as_str()))
+                    .map(|f| f.id.clone())
+                    .collect()
+            });
+            let (subtotal, tax) = Self::derive_invoice_total(&data, &invoice, &ids)?;
+            invoice.amount_paise = subtotal;
+            invoice.tax_paise = tax;
+            if to == "sent" && invoice.issued_on.is_none() {
+                invoice.issued_on = Some(now);
+            }
+            // A zero-total invoice has nothing to collect: sending
+            // it settles it (no payment could ever land on it).
+            if to == "sent" && invoice.total_paise() == 0 {
+                invoice.status = "paid".to_string();
+            }
+            // Relink (or release on void) in the same commit.
+            let keep: std::collections::HashSet<&str> =
+                if to == "void" { Default::default() } else { ids.iter().map(|s| s.as_str()).collect() };
+            let mut changed_fees: Vec<FeeEntry> = Vec::new();
+            for fee in data.fee_entries.iter().filter(|f| {
+                f.invoice_id.as_deref() == Some(invoice.id.as_str()) || keep.contains(f.id.as_str())
+            }) {
+                let want = keep.contains(fee.id.as_str()).then(|| invoice.id.clone());
+                if fee.invoice_id != want {
+                    let mut fee = fee.clone();
+                    fee.invoice_id = want;
+                    fee.updated_at = now;
+                    changed_fees.push(fee);
+                }
+            }
+            let mut writes = vec![crate::db_sql::upsert_client_invoice(&invoice)];
+            writes.extend(changed_fees.iter().map(crate::db_sql::upsert_fee_entry));
+            let out = invoice.clone();
+            self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+                if let Some(slot) = d.invoices.iter_mut().find(|i| i.id == invoice.id) {
+                    *slot = invoice;
+                }
+                for fee in changed_fees {
+                    if let Some(slot) = d.fee_entries.iter_mut().find(|f| f.id == fee.id) {
+                        *slot = fee;
+                    }
+                }
+            })?;
+            return Ok(out);
+        }
+        // Sent/paid/void: only due_on (and the transitions above)
+        // may change; everything money-shaped is the snapshot.
+        // Re-sending the unchanged fee set is not a change.
+        let fees_changed = fee_entry_ids.as_ref().is_some_and(|ids| {
+            let mut want: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+            let mut have: Vec<&str> = data
+                .fee_entries
+                .iter()
+                .filter(|f| f.invoice_id.as_deref() == Some(invoice.id.as_str()))
+                .map(|f| f.id.as_str())
+                .collect();
+            want.sort_unstable();
+            have.sort_unstable();
+            want != have
+        });
+        if invoice.number != existing.number
+            || invoice.tax_bps != existing.tax_bps
+            || invoice.issued_on != existing.issued_on
+            || fees_changed
+        {
+            return Err(
+                "this invoice has been sent — its number, tax, issued date and fee entries cannot be changed"
+                    .to_string(),
+            );
+        }
+        invoice.amount_paise = existing.amount_paise;
+        invoice.tax_paise = existing.tax_paise;
+        if from == "sent" && to == "void" {
+            // Release the fee entries so they can be re-invoiced.
+            let released: Vec<FeeEntry> = data
+                .fee_entries
+                .iter()
+                .filter(|f| f.invoice_id.as_deref() == Some(invoice.id.as_str()))
+                .map(|f| {
+                    let mut fee = f.clone();
+                    fee.invoice_id = None;
+                    fee.updated_at = now;
+                    fee
+                })
+                .collect();
+            let mut writes = vec![crate::db_sql::upsert_client_invoice(&invoice)];
+            writes.extend(released.iter().map(crate::db_sql::upsert_fee_entry));
+            let out = invoice.clone();
+            self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+                if let Some(slot) = d.invoices.iter_mut().find(|i| i.id == invoice.id) {
+                    *slot = invoice;
+                }
+                for fee in released {
+                    if let Some(slot) = d.fee_entries.iter_mut().find(|f| f.id == fee.id) {
+                        *slot = fee;
+                    }
+                }
+            })?;
+            return Ok(out);
+        }
+        let write = crate::db_sql::upsert_client_invoice(&invoice);
+        let out = invoice.clone();
+        self.commit(write, &mut data, move |d| {
+            if let Some(slot) = d.invoices.iter_mut().find(|i| i.id == invoice.id) {
+                *slot = invoice;
+            }
+        })?;
+        Ok(out)
+    }
+
+    /// Delete a draft invoice, releasing its fee entries. Sent
+    /// invoices are voided, never deleted (money history).
+    pub fn delete_invoice(&self, id: &str) -> Result<bool, String> {
+        let mut data = self.data.write().unwrap();
+        let Some(invoice) = data.invoices.iter().find(|i| i.id == id).cloned() else {
+            return Ok(false);
+        };
+        if invoice.status != "draft" {
+            return Err("only a draft invoice can be deleted — void it instead".to_string());
+        }
+        if data.payments.iter().any(|p| p.invoice_id == id) {
+            return Err("this invoice has a payment recorded and cannot be deleted".to_string());
+        }
+        let now = Utc::now();
+        let released: Vec<FeeEntry> = data
+            .fee_entries
+            .iter()
+            .filter(|f| f.invoice_id.as_deref() == Some(id))
+            .map(|f| {
+                let mut fee = f.clone();
+                fee.invoice_id = None;
+                fee.updated_at = now;
+                fee
+            })
+            .collect();
+        let mut writes: Vec<crate::db::DbWrite> =
+            released.iter().map(crate::db_sql::upsert_fee_entry).collect();
+        writes.push(crate::db_sql::delete_client_invoice(id));
+        let id = id.to_string();
+        self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+            for fee in released {
+                if let Some(slot) = d.fee_entries.iter_mut().find(|f| f.id == fee.id) {
+                    *slot = fee;
+                }
+            }
+            d.invoices.retain(|i| i.id != id);
+        })?;
+        Ok(true)
+    }
+
+    /// Record a payment: partial is fine, overpayment is refused,
+    /// and paying the exact balance moves the invoice to paid —
+    /// payment + invoice status in one acked batch.
+    pub fn add_payment(&self, mut payment: ClientPayment) -> Result<ClientPayment, String> {
+        payment.method = payment.method.trim().to_string();
+        payment.reference = clean_opt(payment.reference);
+        if payment.amount_paise <= 0 {
+            return Err("amount_paise must be greater than zero".to_string());
+        }
+        check_date("paid_on", payment.paid_on)?;
+        check_len("method", &payment.method, 100)?;
+        check_len_opt("reference", &payment.reference, 500)?;
+        if payment.id.is_empty() {
+            payment.id = legal_rag_common::new_id();
+        }
+        let now = Utc::now();
+        payment.updated_at = now;
+        let mut data = self.data.write().unwrap();
+        let mut invoice = data
+            .invoices
+            .iter()
+            .find(|i| i.id == payment.invoice_id)
+            .cloned()
+            .ok_or_else(|| "invoice not found".to_string())?;
+        if payment.space_id != invoice.space_id {
+            return Err("a payment cannot be recorded against an invoice in another Space".to_string());
+        }
+        match invoice.status.as_str() {
+            "sent" | "overdue" => {}
+            "draft" => return Err("send the invoice before recording a payment".to_string()),
+            "paid" => return Err("this invoice is already paid in full".to_string()),
+            _ => return Err("a void invoice cannot take payments".to_string()),
+        }
+        if data.payments.iter().any(|p| p.id == payment.id) {
+            return Err("a payment with this id already exists".to_string());
+        }
+        let paid: i64 = data
+            .payments
+            .iter()
+            .filter(|p| p.invoice_id == invoice.id)
+            .map(|p| p.amount_paise)
+            .sum();
+        let balance = invoice.total_paise() - paid;
+        if payment.amount_paise > balance {
+            return Err(format!(
+                "payment of {} paise exceeds the outstanding balance of {balance} paise",
+                payment.amount_paise
+            ));
+        }
+        invoice.status = if payment.amount_paise == balance {
+            "paid".to_string()
+        } else {
+            "sent".to_string()
+        };
+        invoice.updated_at = now;
+        let writes = vec![
+            crate::db_sql::upsert_client_payment(&payment),
+            crate::db_sql::upsert_client_invoice(&invoice),
+        ];
+        let out = payment.clone();
+        self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+            d.payments.push(payment);
+            if let Some(slot) = d.invoices.iter_mut().find(|i| i.id == invoice.id) {
+                *slot = invoice;
+            }
+        })?;
+        Ok(out)
+    }
+
+    /// Remove a mistaken payment; a paid invoice reopens to sent
+    /// (overdue re-derives from due_on) in the same commit.
+    pub fn delete_payment(&self, id: &str) -> Result<bool, String> {
+        let mut data = self.data.write().unwrap();
+        let Some(payment) = data.payments.iter().find(|p| p.id == id).cloned() else {
+            return Ok(false);
+        };
+        let now = Utc::now();
+        let mut writes = vec![crate::db_sql::delete_client_payment(id)];
+        let mut reopened: Option<ClientInvoice> = None;
+        if let Some(invoice) = data.invoices.iter().find(|i| i.id == payment.invoice_id) {
+            if invoice.status == "paid" {
+                let mut invoice = invoice.clone();
+                invoice.status = "sent".to_string();
+                invoice.updated_at = now;
+                writes.push(crate::db_sql::upsert_client_invoice(&invoice));
+                reopened = Some(invoice);
+            }
+        }
+        let id = id.to_string();
+        self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+            d.payments.retain(|p| p.id != id);
+            if let Some(invoice) = reopened {
+                if let Some(slot) = d.invoices.iter_mut().find(|i| i.id == invoice.id) {
+                    *slot = invoice;
+                }
+            }
         })?;
         Ok(true)
     }
@@ -1599,7 +2273,7 @@ mod tests {
         // description fix still lands, link cannot be stripped.
         let mut linked = fee("f-1", "fee", 150_000);
         linked.invoice_id = Some("inv-1".to_string());
-        reloaded.restore(vec![], vec![], vec![], vec![], vec![linked]);
+        reloaded.restore(vec![], vec![], vec![], vec![], vec![linked], vec![], vec![]);
         let mut edit = fee("f-1", "fee", 1);
         assert!(reloaded.upsert_fee_entry(edit.clone()).is_err(), "amount edit");
         assert!(reloaded.delete_fee_entry("f-1").is_err(), "delete invoiced");
@@ -1634,5 +2308,222 @@ mod tests {
         let _ = ack.send(Err("db exploded".to_string()));
         assert!(t.join().unwrap().unwrap_err().starts_with("storage: "));
         assert!(store.list_fee_entries("m-1").is_empty());
+    }
+
+    fn invoice(id: &str, number: &str, tax_bps: i64) -> ClientInvoice {
+        ClientInvoice {
+            id: id.to_string(),
+            space_id: "space-1".to_string(),
+            client_id: "c-1".to_string(),
+            matter_id: Some("m-1".to_string()),
+            number: number.to_string(),
+            amount_paise: 0,
+            tax_bps,
+            tax_paise: 0,
+            status: "draft".to_string(),
+            issued_on: None,
+            due_on: Some(ts(20)),
+            pdf_document_id: None,
+            created_by: "user-1".to_string(),
+            created_at: ts(1),
+            updated_at: ts(1),
+        }
+    }
+
+    fn payment(id: &str, invoice_id: &str, amount_paise: i64) -> ClientPayment {
+        ClientPayment {
+            id: id.to_string(),
+            space_id: "space-1".to_string(),
+            invoice_id: invoice_id.to_string(),
+            amount_paise,
+            paid_on: ts(10),
+            method: "upi".to_string(),
+            reference: None,
+            created_by: "user-1".to_string(),
+            created_at: ts(1),
+            updated_at: ts(1),
+        }
+    }
+
+    /// Store with fees f-1 (Rs 1,000) + f-2 (Rs 555.55) invoiced at
+    /// 18% GST (1800 bps): subtotal 155_555, tax half-up
+    /// 155_555*1800/10000 = 27_999.9 -> 28_000, total 183_555.
+    fn invoiced_store() -> CaseStore {
+        let store = CaseStore::new();
+        store.upsert_fee_entry(fee("f-1", "fee", 100_000)).unwrap();
+        store.upsert_fee_entry(fee("f-2", "expense", 55_555)).unwrap();
+        store
+            .create_invoice(invoice("inv-1", "INV-1", 1800), &["f-1".into(), "f-2".into()])
+            .unwrap();
+        store
+    }
+
+    fn send(store: &CaseStore, id: &str) -> ClientInvoice {
+        let mut inv = store.get_invoice(id).unwrap();
+        inv.status = "sent".to_string();
+        store.update_invoice(inv, None).unwrap()
+    }
+
+    #[test]
+    fn invoice_total_in_paise() {
+        let store = invoiced_store();
+        let inv = store.get_invoice("inv-1").unwrap();
+        assert_eq!(inv.amount_paise, 155_555, "subtotal = linked fees");
+        assert_eq!(inv.tax_paise, 28_000, "18% half-up to the paise");
+        assert_eq!(inv.total_paise(), 183_555);
+        assert_eq!(store.invoice_paid_paise("inv-1"), 0);
+        assert_eq!(store.invoice_balance_paise(&inv), 183_555);
+        // Fees are linked and locked; re-invoicing one is refused.
+        assert_eq!(store.get_fee_entry("f-1").unwrap().invoice_id.as_deref(), Some("inv-1"));
+        let err = store
+            .create_invoice(invoice("inv-2", "INV-2", 0), &["f-1".into()])
+            .unwrap_err();
+        assert!(err.contains("already on an invoice"), "{err}");
+        // Number unique per Space (case-insensitive), free elsewhere.
+        store.upsert_fee_entry(fee("f-3", "fee", 100)).unwrap();
+        let err = store
+            .create_invoice(invoice("inv-3", " inv-1 ", 0), &["f-3".into()])
+            .unwrap_err();
+        assert!(err.contains("already used"), "{err}");
+        // Draft relink + tax change re-derives the total exactly.
+        let mut inv = store.get_invoice("inv-1").unwrap();
+        inv.tax_bps = 0;
+        let inv = store.update_invoice(inv, Some(vec!["f-1".into()])).unwrap();
+        assert_eq!((inv.amount_paise, inv.tax_paise, inv.total_paise()), (100_000, 0, 100_000));
+        assert_eq!(store.get_fee_entry("f-2").unwrap().invoice_id, None, "unlinked");
+    }
+
+    #[test]
+    fn overpayment_rejected() {
+        let store = invoiced_store();
+        // Draft takes no payments.
+        assert!(store.add_payment(payment("p-0", "inv-1", 1)).is_err());
+        send(&store, "inv-1");
+        // Partial payment lands; balance drops exactly.
+        store.add_payment(payment("p-1", "inv-1", 83_555)).unwrap();
+        let inv = store.get_invoice("inv-1").unwrap();
+        assert_eq!(inv.status, "sent");
+        assert_eq!(store.invoice_balance_paise(&inv), 100_000);
+        // One paise over the balance is refused, nothing stored.
+        let err = store.add_payment(payment("p-2", "inv-1", 100_001)).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert_eq!(store.list_payments("inv-1").len(), 1);
+        assert!(store.add_payment(payment("p-3", "inv-1", 0)).is_err(), "non-positive");
+        assert!(store.add_payment(payment("p-3", "inv-1", -5)).is_err(), "negative");
+        // Exact remainder pays it off; further payments refuse.
+        store.add_payment(payment("p-2", "inv-1", 100_000)).unwrap();
+        assert_eq!(store.get_invoice("inv-1").unwrap().status, "paid");
+        assert!(store.add_payment(payment("p-4", "inv-1", 1)).is_err());
+        // Removing a payment reopens the balance (sent again).
+        assert_eq!(store.delete_payment("p-2"), Ok(true));
+        let inv = store.get_invoice("inv-1").unwrap();
+        assert_eq!(inv.status, "sent");
+        assert_eq!(store.invoice_balance_paise(&inv), 100_000);
+    }
+
+    #[test]
+    fn void_after_payment_rejected() {
+        let store = invoiced_store();
+        send(&store, "inv-1");
+        store.add_payment(payment("p-1", "inv-1", 1)).unwrap();
+        let mut inv = store.get_invoice("inv-1").unwrap();
+        inv.status = "void".to_string();
+        let err = store.update_invoice(inv, None).unwrap_err();
+        assert!(err.contains("payment"), "{err}");
+        assert_eq!(store.get_invoice("inv-1").unwrap().status, "sent");
+        // Void before any payment works and releases the fees.
+        let store = invoiced_store();
+        let mut inv = store.get_invoice("inv-1").unwrap();
+        inv.status = "void".to_string();
+        let inv = store.update_invoice(inv, None).unwrap();
+        assert_eq!(inv.status, "void");
+        assert_eq!(inv.total_paise(), 183_555, "void keeps its snapshot total");
+        assert_eq!(store.get_fee_entry("f-1").unwrap().invoice_id, None, "fees released");
+        // Terminal: void cannot be sent or paid.
+        let mut inv = store.get_invoice("inv-1").unwrap();
+        inv.status = "sent".to_string();
+        assert!(store.update_invoice(inv, None).is_err());
+        assert!(store.add_payment(payment("p-1", "inv-1", 1)).is_err());
+    }
+
+    #[test]
+    fn invoice_status_transitions_and_overdue_derived() {
+        let store = invoiced_store();
+        // draft -> paid directly is refused (balance outstanding).
+        let mut inv = store.get_invoice("inv-1").unwrap();
+        inv.status = "paid".to_string();
+        assert!(store.update_invoice(inv, None).is_err());
+        let inv = send(&store, "inv-1");
+        assert!(inv.issued_on.is_some(), "send stamps issued_on");
+        // Sent invoice money fields are frozen.
+        let mut edit = inv.clone();
+        edit.tax_bps = 500;
+        assert!(store.update_invoice(edit, None).is_err(), "tax frozen after send");
+        let mut edit = inv.clone();
+        edit.number = "INV-9".to_string();
+        assert!(store.update_invoice(edit, None).is_err(), "number frozen after send");
+        // Overdue is derived from due_on, never stored stale.
+        assert_eq!(store.effective_status(&inv, ts(19)), "sent");
+        assert_eq!(store.effective_status(&inv, ts(21)), "overdue");
+        // Draft delete unlinks fees; sent delete refuses.
+        assert!(store.delete_invoice("inv-1").is_err());
+        // Zero-total invoice settles on send.
+        let store = CaseStore::new();
+        store.upsert_fee_entry(fee("f-0", "fee", 0)).unwrap();
+        store.create_invoice(invoice("inv-0", "INV-0", 1800), &["f-0".into()]).unwrap();
+        assert_eq!(send(&store, "inv-0").status, "paid");
+        let store = invoiced_store();
+        assert_eq!(store.delete_invoice("inv-1"), Ok(true));
+        assert_eq!(store.get_fee_entry("f-1").unwrap().invoice_id, None);
+    }
+
+    #[test]
+    fn invoices_payments_json_round_trip_and_client_delete_blocked() {
+        let (store, path) = temp_store();
+        store.upsert_client(client("c-1")).unwrap();
+        store.upsert_fee_entry(fee("f-1", "fee", 100_000)).unwrap();
+        store.create_invoice(invoice("inv-1", "INV-1", 1800), &["f-1".into()]).unwrap();
+        send(&store, "inv-1");
+        store.add_payment(payment("p-1", "inv-1", 50_000)).unwrap();
+        // Client with an invoice cannot be deleted (Task 9 note).
+        let err = store.delete_client("c-1", 0).unwrap_err();
+        assert!(err.contains("invoice"), "{err}");
+        assert!(store.has_invoices_for_matter("m-1"));
+        assert!(store.has_records("m-1"));
+        let reloaded = CaseStore::load(path.clone());
+        let inv = reloaded.get_invoice("inv-1").unwrap();
+        assert_eq!((inv.amount_paise, inv.tax_bps, inv.tax_paise), (100_000, 1800, 18_000));
+        assert_eq!(reloaded.list_payments("inv-1")[0].amount_paise, 50_000);
+        assert_eq!(reloaded.invoice_balance_paise(&inv), 68_000);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Invoice create = one acked batch (invoice + fee links); a
+    /// failed ack leaves memory untouched — no half-linked fees.
+    #[test]
+    fn invoice_create_ack_failure_keeps_memory() {
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        let store = std::sync::Arc::new(CaseStore::new());
+        store.restore(vec![], vec![], vec![], vec![], vec![fee("f-1", "fee", 100)], vec![], vec![]);
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let t = std::thread::spawn(move || {
+            s2.create_invoice(invoice("inv-1", "INV-1", 0), &["f-1".to_string()])
+        });
+        let job = rx.critical.blocking_recv().expect("critical job");
+        let crate::db::CriticalJob::Write { write, ack } = job else {
+            panic!("expected write job");
+        };
+        match &write {
+            crate::db::DbWrite::Batch(writes) => {
+                assert_eq!(writes.len(), 2, "invoice + one fee link: {writes:?}");
+            }
+            other => panic!("expected batch, got {other:?}"),
+        }
+        assert!(rx.critical.try_recv().is_err(), "exactly one batch");
+        let _ = ack.send(Err("db exploded".to_string()));
+        assert!(t.join().unwrap().unwrap_err().starts_with("storage: "));
+        assert!(store.get_invoice("inv-1").is_none());
+        assert_eq!(store.get_fee_entry("f-1").unwrap().invoice_id, None);
     }
 }

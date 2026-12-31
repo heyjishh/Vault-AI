@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use legal_rag_auth::AuthUser;
 use serde::{Deserialize, Serialize};
 
-use crate::cases::{CaseTask, Client, FeeEntry, Hearing, Party};
+use crate::cases::{CaseTask, Client, ClientInvoice, ClientPayment, FeeEntry, Hearing, Party};
 use crate::error::ApiError;
 use crate::matters::Matter;
 use crate::routes::matters::{require_case_read, require_case_write};
@@ -594,6 +594,14 @@ pub async fn delete_client(
         ))
         .into());
     }
+    // Invoices naming this client are money history (Task 9 note).
+    let invoices = state.cases.count_invoices_for_client(&id);
+    if invoices > 0 {
+        return Err(legal_rag_common::Error::Conflict(format!(
+            "this client has {invoices} invoice(s) — a client with invoices cannot be deleted"
+        ))
+        .into());
+    }
     state.cases.delete_client(&id, linked).map_err(case_store_error)?;
     drop(guard);
     record_client_activity(&state, &user, "Client removed", &client);
@@ -916,8 +924,6 @@ pub async fn delete_task(
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
-// ---------------------------------------------------------- practice list ---
-
 // ---------------------------------------------------------- fee entries ---
 
 #[derive(Deserialize)]
@@ -1061,6 +1067,457 @@ pub async fn delete_fee(
     drop(guard);
     record_fee_activity(&state, &user, &matter, "Fee entry removed", &fee);
     Ok(Json(serde_json::json!({ "deleted": true })))
+}
+
+// ---------------------------------------------------- invoices/payments ---
+
+/// Invoice as the API shows it: stored snapshot plus derived
+/// totals in exact paise and the effective status (overdue is
+/// derived from due_on, never stored stale).
+#[derive(Serialize)]
+pub struct InvoiceView {
+    pub id: String,
+    pub space_id: String,
+    pub client_id: String,
+    pub client_name: Option<String>,
+    pub matter_id: Option<String>,
+    pub matter_title: Option<String>,
+    pub number: String,
+    pub fee_entry_ids: Vec<String>,
+    /// Subtotal derived from the linked fee entries.
+    pub subtotal_paise: i64,
+    pub amount_paise: i64,
+    pub tax_bps: i64,
+    pub tax_paise: i64,
+    pub total_paise: i64,
+    pub paid_paise: i64,
+    pub balance_paise: i64,
+    pub status: String,
+    pub issued_on: Option<DateTime<Utc>>,
+    pub due_on: Option<DateTime<Utc>>,
+    pub pdf_document_id: Option<String>,
+    pub payments: Vec<ClientPayment>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn invoice_view(state: &AppState, invoice: &ClientInvoice) -> InvoiceView {
+    let paid = state.cases.invoice_paid_paise(&invoice.id);
+    InvoiceView {
+        id: invoice.id.clone(),
+        space_id: invoice.space_id.clone(),
+        client_id: invoice.client_id.clone(),
+        client_name: state.cases.get_client(&invoice.client_id).map(|c| c.name),
+        matter_id: invoice.matter_id.clone(),
+        matter_title: invoice
+            .matter_id
+            .as_deref()
+            .and_then(|id| state.matters.get(id))
+            .map(|m| m.title),
+        number: invoice.number.clone(),
+        fee_entry_ids: state.cases.invoice_fee_entry_ids(&invoice.id),
+        subtotal_paise: invoice.amount_paise,
+        amount_paise: invoice.amount_paise,
+        tax_bps: invoice.tax_bps,
+        tax_paise: invoice.tax_paise,
+        total_paise: invoice.total_paise(),
+        paid_paise: paid,
+        balance_paise: invoice.total_paise() - paid,
+        status: state.cases.effective_status(invoice, Utc::now()),
+        issued_on: invoice.issued_on,
+        due_on: invoice.due_on,
+        pdf_document_id: invoice.pdf_document_id.clone(),
+        payments: state.cases.list_payments(&invoice.id),
+        created_by: invoice.created_by.clone(),
+        created_at: invoice.created_at,
+        updated_at: invoice.updated_at,
+    }
+}
+
+/// Invoice/payment audit rides the fee kind: amounts are visible
+/// only through the fee gate (same rule as fee entries).
+fn record_invoice_activity(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    matter: &Matter,
+    title: &str,
+    detail: String,
+) {
+    if let Err(e) = state.activity.record(
+        crate::activity::ActivityEvent::new(
+            &user.id, &user.email, "case_fee", title, &detail, "", 0, 0,
+        )
+        .with_matter(Some(matter.id.clone())),
+    ) {
+        tracing::error!(error = %e, "invoice audit record not persisted");
+    }
+}
+
+fn invoice_detail(state: &AppState, invoice: &ClientInvoice) -> String {
+    format!(
+        "{} total {} paise (subtotal {} + tax {}), paid {} paise, status {}",
+        invoice.number,
+        invoice.total_paise(),
+        invoice.amount_paise,
+        invoice.tax_paise,
+        state.cases.invoice_paid_paise(&invoice.id),
+        state.cases.effective_status(invoice, Utc::now()),
+    )
+}
+
+/// Gate an invoice addressed by id through its matter (fee gate,
+/// same as Task 12). An invoice whose matter is gone or whose
+/// Space no longer matches the matter's is a 404.
+fn invoice_gate(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    invoice: &ClientInvoice,
+    write: bool,
+) -> Result<Matter, ApiError> {
+    let matter_id = invoice
+        .matter_id
+        .as_deref()
+        .ok_or_else(|| not_found("invoice not found"))?;
+    let (matter, space_id) = fee_gate(state, user, matter_id, write)?;
+    if space_id != invoice.space_id {
+        return Err(not_found("invoice not found"));
+    }
+    Ok(matter)
+}
+
+#[derive(Deserialize)]
+pub struct InvoiceRequest {
+    pub expected_updated_at: Option<DateTime<Utc>>,
+    pub client_id: Option<String>,
+    pub number: Option<String>,
+    pub fee_entry_ids: Option<Vec<String>>,
+    pub tax_bps: Option<i64>,
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub issued_on: Option<Option<DateTime<Utc>>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub due_on: Option<Option<DateTime<Utc>>>,
+}
+
+pub async fn list_invoices(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(matter_id): Path<String>,
+) -> Result<Json<Vec<InvoiceView>>, ApiError> {
+    let (_, space_id) = fee_gate(&state, &user, &matter_id, false)?;
+    Ok(Json(
+        state.cases.list_invoices(&matter_id).iter()
+            .filter(|i| i.space_id == space_id)
+            .map(|i| invoice_view(&state, i))
+            .collect(),
+    ))
+}
+
+pub async fn create_invoice(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(matter_id): Path<String>,
+    Json(body): Json<InvoiceRequest>,
+) -> Result<Json<InvoiceView>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let (matter, space_id) = fee_gate(&state, &user, &matter_id, true)?;
+    // Client defaults to the matter's linked client; an explicit
+    // one must be a client of this Space and must not contradict
+    // the matter's link (billing the wrong client is the failure
+    // this prevents).
+    let client_id = clean(body.client_id.clone())
+        .or_else(|| matter.client_id.clone())
+        .ok_or_else(|| bad_request(
+            "client_id is required — link a client to this workspace or pass client_id"
+                .to_string(),
+        ))?;
+    if let Some(linked) = &matter.client_id {
+        if linked != &client_id {
+            return Err(bad_request(
+                "client_id does not match the client linked to this workspace".to_string(),
+            ));
+        }
+    }
+    match state.cases.get_client(&client_id) {
+        Some(c) if c.space_id == space_id => {}
+        _ => return Err(bad_request("client not found in this Space".to_string())),
+    }
+    let fee_entry_ids = body.fee_entry_ids.clone().ok_or_else(|| {
+        bad_request("fee_entry_ids is required — an invoice totals its linked fee entries".to_string())
+    })?;
+    let now = Utc::now();
+    let invoice = state
+        .cases
+        .create_invoice(
+            ClientInvoice {
+                id: String::new(),
+                space_id,
+                client_id,
+                matter_id: Some(matter_id),
+                number: body.number.clone().unwrap_or_default(),
+                amount_paise: 0,
+                tax_bps: body.tax_bps.unwrap_or(0),
+                tax_paise: 0,
+                status: "draft".to_string(),
+                issued_on: body.issued_on.clone().flatten(),
+                due_on: body.due_on.clone().flatten(),
+                pdf_document_id: None,
+                created_by: user.id.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+            &fee_entry_ids,
+        )
+        .map_err(case_store_error)?;
+    drop(guard);
+    let detail = invoice_detail(&state, &invoice);
+    record_invoice_activity(&state, &user, &matter, "Invoice created", detail);
+    Ok(Json(invoice_view(&state, &invoice)))
+}
+
+pub async fn get_invoice(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<InvoiceView>, ApiError> {
+    let invoice = state.cases.get_invoice(&id)
+        .ok_or_else(|| not_found("invoice not found"))?;
+    invoice_gate(&state, &user, &invoice, false)?;
+    Ok(Json(invoice_view(&state, &invoice)))
+}
+
+pub async fn update_invoice(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<InvoiceRequest>,
+) -> Result<Json<InvoiceView>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let mut invoice = state.cases.get_invoice(&id)
+        .ok_or_else(|| not_found("invoice not found"))?;
+    let matter = invoice_gate(&state, &user, &invoice, true)?;
+    check_expected(body.expected_updated_at, invoice.updated_at)?;
+    if let Some(client_id) = clean(body.client_id.clone()) {
+        if client_id != invoice.client_id {
+            return Err(bad_request("an invoice's client cannot be changed".to_string()));
+        }
+    }
+    if let Some(v) = body.number.clone() {
+        invoice.number = v;
+    }
+    if let Some(v) = body.tax_bps {
+        invoice.tax_bps = v;
+    }
+    if let Some(v) = body.status.clone() {
+        invoice.status = v;
+    }
+    if let Some(v) = body.issued_on.clone() {
+        invoice.issued_on = v;
+    }
+    if let Some(v) = body.due_on.clone() {
+        invoice.due_on = v;
+    }
+    let invoice = state
+        .cases
+        .update_invoice(invoice, body.fee_entry_ids.clone())
+        .map_err(case_store_error)?;
+    drop(guard);
+    let title = match invoice.status.as_str() {
+        "sent" => "Invoice sent",
+        "void" => "Invoice voided",
+        "paid" => "Invoice paid",
+        _ => "Invoice updated",
+    };
+    let detail = invoice_detail(&state, &invoice);
+    record_invoice_activity(&state, &user, &matter, title, detail);
+    Ok(Json(invoice_view(&state, &invoice)))
+}
+
+pub async fn delete_invoice(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let invoice = state.cases.get_invoice(&id)
+        .ok_or_else(|| not_found("invoice not found"))?;
+    let matter = invoice_gate(&state, &user, &invoice, true)?;
+    check_expected(q.expected_updated_at, invoice.updated_at)?;
+    state.cases.delete_invoice(&id).map_err(case_store_error)?;
+    drop(guard);
+    let detail = invoice_detail(&state, &invoice);
+    record_invoice_activity(&state, &user, &matter, "Invoice deleted", detail);
+    Ok(Json(serde_json::json!({ "deleted": true })))
+}
+
+#[derive(Deserialize)]
+pub struct PaymentRequest {
+    /// Optimistic lock on the invoice version the payer saw.
+    pub expected_updated_at: Option<DateTime<Utc>>,
+    pub amount_paise: Option<i64>,
+    pub paid_on: Option<DateTime<Utc>>,
+    pub method: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub reference: Option<Option<String>>,
+}
+
+pub async fn list_payments(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ClientPayment>>, ApiError> {
+    let invoice = state.cases.get_invoice(&id)
+        .ok_or_else(|| not_found("invoice not found"))?;
+    invoice_gate(&state, &user, &invoice, false)?;
+    Ok(Json(state.cases.list_payments(&id)))
+}
+
+pub async fn create_payment(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<PaymentRequest>,
+) -> Result<Json<InvoiceView>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let invoice = state.cases.get_invoice(&id)
+        .ok_or_else(|| not_found("invoice not found"))?;
+    // Fee gate like Task 12, but a payment may land on a Closed
+    // case: collecting money owed is not editing the case.
+    let matter = invoice_gate(&state, &user, &invoice, false)?;
+    check_expected(body.expected_updated_at, invoice.updated_at)?;
+    let amount_paise = body.amount_paise
+        .ok_or_else(|| bad_request("amount_paise is required".to_string()))?;
+    let now = Utc::now();
+    let payment = state
+        .cases
+        .add_payment(ClientPayment {
+            id: String::new(),
+            space_id: invoice.space_id.clone(),
+            invoice_id: id.clone(),
+            amount_paise,
+            paid_on: body.paid_on.unwrap_or(now),
+            method: body.method.clone().unwrap_or_default(),
+            reference: clean(body.reference.clone().flatten()),
+            created_by: user.id.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+        .map_err(case_store_error)?;
+    let invoice = state.cases.get_invoice(&id).unwrap_or(invoice);
+    drop(guard);
+    record_invoice_activity(
+        &state,
+        &user,
+        &matter,
+        "Payment recorded",
+        format!(
+            "{} payment {} paise{}; {}",
+            invoice.number,
+            payment.amount_paise,
+            if payment.method.is_empty() {
+                String::new()
+            } else {
+                format!(" via {}", payment.method)
+            },
+            invoice_detail(&state, &invoice),
+        ),
+    );
+    Ok(Json(invoice_view(&state, &invoice)))
+}
+
+pub async fn delete_payment(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<InvoiceView>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let payment = state.cases.get_payment(&id)
+        .ok_or_else(|| not_found("payment not found"))?;
+    let invoice = state.cases.get_invoice(&payment.invoice_id)
+        .ok_or_else(|| not_found("payment not found"))?;
+    let matter = invoice_gate(&state, &user, &invoice, false)?;
+    check_expected(q.expected_updated_at, payment.updated_at)?;
+    state.cases.delete_payment(&id).map_err(case_store_error)?;
+    let invoice = state.cases.get_invoice(&invoice.id).unwrap_or(invoice);
+    drop(guard);
+    record_invoice_activity(
+        &state,
+        &user,
+        &matter,
+        "Payment removed",
+        format!(
+            "{} payment {} paise removed; {}",
+            invoice.number,
+            payment.amount_paise,
+            invoice_detail(&state, &invoice),
+        ),
+    );
+    Ok(Json(invoice_view(&state, &invoice)))
+}
+
+#[derive(Deserialize)]
+pub struct OutstandingQuery {
+    pub space_id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct OutstandingView {
+    pub invoices: Vec<InvoiceView>,
+    pub total_outstanding_paise: i64,
+    pub overdue_paise: i64,
+    pub overdue_count: usize,
+}
+
+/// Practice-wide outstanding: sent/overdue invoices with a balance,
+/// only in Spaces where the caller has fee access (owner / granted
+/// editor — viewer and ungranted editor see none of it, no admin
+/// bypass). `?space_id=` narrows to one Space: non-member 404,
+/// member without fee access 403.
+pub async fn outstanding(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Query(q): Query<OutstandingQuery>,
+) -> Result<Json<OutstandingView>, ApiError> {
+    let only_space = q.space_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(space_id) = only_space {
+        crate::spaces::fee_access_space(&state.spaces, space_id, &user.id)
+            .map_err(crate::routes::matters::case_error)?;
+    }
+    let mut invoices: Vec<InvoiceView> = state
+        .cases
+        .all_invoices()
+        .into_iter()
+        .filter(|i| only_space.is_none_or(|s| s == i.space_id))
+        .filter(|i| {
+            crate::spaces::fee_access_space(&state.spaces, &i.space_id, &user.id).is_ok()
+        })
+        // The matter must still exist in the same Space (same
+        // stale-record rule as the other practice views).
+        .filter(|i| {
+            i.matter_id.as_deref().and_then(|id| state.matters.get(id))
+                .is_some_and(|m| m.space_id.as_deref() == Some(i.space_id.as_str()))
+        })
+        .map(|i| invoice_view(&state, &i))
+        .filter(|v| (v.status == "sent" || v.status == "overdue") && v.balance_paise > 0)
+        .collect();
+    invoices.sort_by(|a, b| match (a.due_on, b.due_on) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.created_at.cmp(&b.created_at),
+    });
+    Ok(Json(OutstandingView {
+        total_outstanding_paise: invoices.iter().map(|v| v.balance_paise).sum(),
+        overdue_paise: invoices.iter()
+            .filter(|v| v.status == "overdue")
+            .map(|v| v.balance_paise)
+            .sum(),
+        overdue_count: invoices.iter().filter(|v| v.status == "overdue").count(),
+        invoices,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -3288,5 +3745,142 @@ mod tests {
             &f.owner, None).await;
         assert_eq!(status, 200);
         assert!(f.state.cases.list_fee_entries(&f.matter_id).is_empty());
+    }
+
+    /// Phase 3 Task 13: invoice lifecycle under the fee gate —
+    /// derived paise total, unique number, stale 409, overdue
+    /// derived, partial + overpayment, void-after-payment refused,
+    /// outstanding practice view, client/matter delete blocked by
+    /// invoices, case_fee audit hidden from the viewer timeline.
+    #[tokio::test]
+    async fn invoice_payment_flow_fee_gate_and_outstanding() {
+        let f = fixture().await;
+        let (status, client) = call(&f, "POST", "/api/v1/clients", &f.editor,
+            Some(serde_json::json!({ "space_id": f.space_id, "name": "Rao" }))).await;
+        assert_eq!(status, 200, "{client}");
+        let client_id = client["id"].as_str().unwrap().to_string();
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "client_id": client_id }))).await;
+        assert_eq!(status, 200);
+        let fees = format!("/api/v1/matters/{}/fees", f.matter_id);
+        let mut fee_ids = Vec::new();
+        for amount in [100_000, 55_555] {
+            let (status, body) = call(&f, "POST", &fees, &f.owner, Some(serde_json::json!({
+                "kind": "fee", "amount_paise": amount }))).await;
+            assert_eq!(status, 200, "{body}");
+            fee_ids.push(body["id"].as_str().unwrap().to_string());
+        }
+        let invoices = format!("/api/v1/matters/{}/invoices", f.matter_id);
+        let create = serde_json::json!({
+            "number": "INV-1", "fee_entry_ids": fee_ids, "tax_bps": 1800,
+            "issued_on": "2026-12-01T00:00:00Z", "due_on": "2026-12-15T00:00:00Z" });
+        // Fee gate: viewer + ungranted editor 403, outsider/admin 404.
+        for token in [&f.viewer, &f.editor] {
+            let (status, _) = call(&f, "POST", &invoices, token, Some(create.clone())).await;
+            assert_eq!(status, 403, "invoice write denied");
+            let (status, _) = call(&f, "GET", &invoices, token, None).await;
+            assert_eq!(status, 403, "invoice read denied");
+        }
+        for token in [&f.outsider, &f.admin] {
+            let (status, _) = call(&f, "GET", &invoices, token, None).await;
+            assert_eq!(status, 404, "no admin bypass / no leak");
+        }
+        let (status, body) = call(&f, "POST", &invoices, &f.owner, Some(create)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "draft");
+        assert_eq!(body["subtotal_paise"], 155_555);
+        assert_eq!(body["tax_paise"], 28_000);
+        assert_eq!(body["total_paise"], 183_555);
+        assert_eq!(body["balance_paise"], 183_555);
+        assert_eq!(body["client_name"], "Rao");
+        let invoice_id = body["id"].as_str().unwrap().to_string();
+        let updated_at = body["updated_at"].as_str().unwrap().to_string();
+        // Linked fee amount is locked.
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/fees/{}", fee_ids[0]),
+            &f.owner, Some(serde_json::json!({ "amount_paise": 1 }))).await;
+        assert_eq!(status, 400, "invoiced fee locked");
+        // Duplicate number in the Space refused.
+        let (status, fee3) = call(&f, "POST", &fees, &f.owner, Some(serde_json::json!({
+            "kind": "fee", "amount_paise": 100 }))).await;
+        assert_eq!(status, 200);
+        let (status, body) = call(&f, "POST", &invoices, &f.owner, Some(serde_json::json!({
+            "number": "inv-1", "fee_entry_ids": [fee3["id"]] }))).await;
+        assert_eq!(status, 400, "duplicate number: {body}");
+        // Stale version 409; send with the seen version. Due date
+        // is past, so the effective status reads overdue.
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/invoices/{invoice_id}"),
+            &f.owner, Some(serde_json::json!({
+                "expected_updated_at": "2000-01-01T00:00:00Z", "status": "sent" }))).await;
+        assert_eq!(status, 409);
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/invoices/{invoice_id}"),
+            &f.owner, Some(serde_json::json!({
+                "expected_updated_at": updated_at, "status": "sent" }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "overdue", "derived from due_on: {body}");
+        // Outstanding: owner sees it; viewer/ungranted see none,
+        // named Space without fee access 403, outsider 404.
+        let (status, body) = call(&f, "GET", "/api/v1/cases/outstanding", &f.owner, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["total_outstanding_paise"], 183_555);
+        assert_eq!(body["overdue_paise"], 183_555);
+        assert_eq!(body["overdue_count"], 1);
+        assert_eq!(body["invoices"][0]["number"], "INV-1");
+        for token in [&f.viewer, &f.editor, &f.outsider, &f.admin] {
+            let (status, body) = call(&f, "GET", "/api/v1/cases/outstanding", token, None).await;
+            assert_eq!(status, 200);
+            assert_eq!(body["total_outstanding_paise"], 0, "outstanding leaked: {body}");
+        }
+        let (status, _) = call(&f, "GET",
+            &format!("/api/v1/cases/outstanding?space_id={}", f.space_id), &f.viewer, None).await;
+        assert_eq!(status, 403);
+        let (status, _) = call(&f, "GET",
+            &format!("/api/v1/cases/outstanding?space_id={}", f.space_id), &f.outsider, None).await;
+        assert_eq!(status, 404);
+        // Partial payment, overpayment refused, void refused.
+        let payments = format!("/api/v1/invoices/{invoice_id}/payments");
+        let (status, body) = call(&f, "POST", &payments, &f.owner, Some(serde_json::json!({
+            "amount_paise": 83_555, "method": "upi", "reference": "UTR1" }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["paid_paise"], 83_555);
+        assert_eq!(body["balance_paise"], 100_000);
+        let (status, body) = call(&f, "POST", &payments, &f.owner, Some(serde_json::json!({
+            "amount_paise": 100_001 }))).await;
+        assert_eq!(status, 400, "overpayment: {body}");
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/invoices/{invoice_id}"),
+            &f.owner, Some(serde_json::json!({ "status": "void" }))).await;
+        assert_eq!(status, 400, "void after payment: {body}");
+        // Exact remainder pays in full; outstanding empties.
+        let (status, body) = call(&f, "POST", &payments, &f.owner, Some(serde_json::json!({
+            "amount_paise": 100_000, "method": "bank" }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "paid");
+        assert_eq!(body["balance_paise"], 0);
+        assert_eq!(body["payments"].as_array().unwrap().len(), 2);
+        let (status, body) = call(&f, "GET", "/api/v1/cases/outstanding", &f.owner, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["total_outstanding_paise"], 0);
+        // Client delete blocked by the invoice even after unlinking
+        // the matter; matter delete blocked by the invoice.
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "client_id": null }))).await;
+        assert_eq!(status, 200);
+        let (status, body) = call(&f, "DELETE", &format!("/api/v1/clients/{client_id}"),
+            &f.owner, None).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body["error"].as_str().unwrap_or("").contains("invoice"), "{body}");
+        let (status, body) = call(&f, "DELETE", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, None).await;
+        assert_eq!(status, 409, "matter with invoices: {body}");
+        assert!(f.state.matters.get(&f.matter_id).is_some());
+        // Audit: case_fee entries; amounts hidden from viewer.
+        let titles: Vec<String> = f.state.activity.all().into_iter()
+            .filter(|e| e.kind == "case_fee").map(|e| e.title).collect();
+        for want in ["Invoice created", "Invoice sent", "Payment recorded"] {
+            assert!(titles.iter().any(|t| t == want), "missing audit {want}: {titles:?}");
+        }
+        let (status, body) = call(&f, "GET",
+            &format!("/api/v1/matters/{}/timeline", f.matter_id), &f.viewer, None).await;
+        assert_eq!(status, 200);
+        assert!(!body.to_string().contains("183555"), "invoice amount leaked: {body}");
     }
 }

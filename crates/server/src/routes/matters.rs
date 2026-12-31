@@ -833,6 +833,16 @@ pub async fn delete_matter(
     if matter.space_id.is_none() {
         require_spaceless_own(&state, &user, &matter)?;
     }
+    // Invoices/payments are money history: deleting the workspace
+    // must not orphan or cascade-delete them (checked before any
+    // delete lands, under the same mutation lock).
+    if state.cases.has_invoices_for_matter(&id) {
+        return Err(legal_rag_common::Error::Conflict(
+            "this workspace has client invoices — it cannot be deleted while they exist"
+                .to_string(),
+        )
+        .into());
+    }
     let filed = matter.document_ids.clone();
     state.matters.delete(&id).map_err(crate::error::storage)?;
     state.cases.delete_for_matter(&id).map_err(crate::error::storage)?;
