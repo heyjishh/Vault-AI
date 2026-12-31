@@ -37,7 +37,8 @@
 # Blue-green is used only once the live prod holds the lock.
 #
 # Pre-restart checklist (after build, before any restart):
-# prod env sanity (JWT secret present/>=32/not dev default,
+# prod env sanity (JWT secret present/>=32/not dev default —
+# auto-rotated and persisted to .env when missing/short/dev,
 # mock flags off, LEGAL_RAG_DB_TLS unset, connectors.json
 # 0600), then migrate-json-to-pg --schema-only with the NEW
 # binary (001+002+003, idempotent) and case-table verify.
@@ -229,17 +230,63 @@ echo "→ Pre-restart checklist"
 
 # 1a. JWT secret: present, >=32 chars, not the public dev
 # default (read from source so the copy cannot drift), and the
-# dev opt-in off. The new binary refuses to boot without this;
-# fail here instead of after killing the old prod.
+# dev opt-in off. Missing/short/dev-default auto-rotates
+# instead of failing the deploy: a fresh 64-char secret is
+# persisted to .env (0600, timestamped 0600 backup) and into
+# the launch overrides when an entry exists there, so this
+# deploy uses it and later deploys carry it from the new PID
+# (or from .env when no override entry exists). Rotation
+# invalidates existing sessions — intended, the old secret
+# was unusable or unsafe anyway. The ALLOW_DEV opt-in still
+# fails outright, checked before any rotation so a doomed
+# deploy never churns the secret. Values are never logged.
 JWT_SECRET="$(prod_env LEGAL_RAG_JWT_SECRET)"
 JWT_SECRET="$(printf '%s' "$JWT_SECRET" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-[ -n "$JWT_SECRET" ] || checklist_fail "LEGAL_RAG_JWT_SECRET is not set in prod env (.env / launch overrides)"
-[ "${#JWT_SECRET}" -ge 32 ] || checklist_fail "LEGAL_RAG_JWT_SECRET is only ${#JWT_SECRET} characters; at least 32 required"
 DEV_JWT_SECRET="$(sed -n 's/.*DEV_JWT_SECRET[^=]*= *"\([^"]*\)".*/\1/p' crates/common/src/lib.rs | head -1)"
-[ -n "$DEV_JWT_SECRET" ] && [ "$JWT_SECRET" = "$DEV_JWT_SECRET" ] \
-  && checklist_fail "LEGAL_RAG_JWT_SECRET is the public dev default"
 flag_on "$(prod_env LEGAL_RAG_ALLOW_DEV_JWT_SECRET)" \
   && checklist_fail "LEGAL_RAG_ALLOW_DEV_JWT_SECRET is on in prod env"
+if [ -z "$JWT_SECRET" ] || [ "${#JWT_SECRET}" -lt 32 ] \
+   || { [ -n "$DEV_JWT_SECRET" ] && [ "$JWT_SECRET" = "$DEV_JWT_SECRET" ]; }; then
+  NEW_JWT_SECRET="$(openssl rand -hex 32 2>/dev/null \
+    || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  [ "${#NEW_JWT_SECRET}" -eq 64 ] \
+    || checklist_fail "could not generate a 64-char JWT secret for rotation"
+  ENV_BACKUP=""
+  if [ -f .env ]; then
+    ENV_BACKUP=".env.bak-$(date +%Y%m%d%H%M%S)"
+    [ -e "$ENV_BACKUP" ] && ENV_BACKUP="$ENV_BACKUP-$$"
+    cp .env "$ENV_BACKUP" && chmod 600 "$ENV_BACKUP" \
+      || checklist_fail "could not back up .env to $ENV_BACKUP before JWT rotation"
+  fi
+  ENV_TMP="$(mktemp ./.env.tmp.XXXXXX)" \
+    || checklist_fail "could not create temp file for .env JWT rotation"
+  if [ -f .env ]; then
+    awk '!/^LEGAL_RAG_JWT_SECRET=/' .env > "$ENV_TMP" \
+      || { rm -f "$ENV_TMP"; checklist_fail "could not rewrite .env for JWT rotation"; }
+  fi
+  printf 'LEGAL_RAG_JWT_SECRET=%s\n' "$NEW_JWT_SECRET" >> "$ENV_TMP"
+  chmod 600 "$ENV_TMP" && mv "$ENV_TMP" .env && chmod 600 .env \
+    || checklist_fail "could not persist rotated JWT secret to .env"
+  OVERRIDES_UPDATED="no JWT entry in launch overrides (.env carries it)"
+  if [ -s "$OVERRIDES_FILE" ] && grep -q '^LEGAL_RAG_JWT_SECRET=' "$OVERRIDES_FILE"; then
+    OVR_TMP="$(mktemp "$(dirname "$OVERRIDES_FILE")/.jv-overrides.XXXXXX")" \
+      || checklist_fail "could not create temp file for launch-overrides JWT rotation"
+    awk '!/^LEGAL_RAG_JWT_SECRET=/' "$OVERRIDES_FILE" > "$OVR_TMP" \
+      || { rm -f "$OVR_TMP"; checklist_fail "could not rewrite launch overrides for JWT rotation"; }
+    printf 'LEGAL_RAG_JWT_SECRET=%s\n' "$NEW_JWT_SECRET" >> "$OVR_TMP"
+    chmod 600 "$OVR_TMP" && mv "$OVR_TMP" "$OVERRIDES_FILE" \
+      || checklist_fail "could not persist rotated JWT secret to launch overrides"
+    OVERRIDES_UPDATED="launch overrides updated for this deploy"
+  fi
+  echo "  ⚠ LEGAL_RAG_JWT_SECRET was missing/short/dev-default (${#JWT_SECRET} chars); rotated to a new ${#NEW_JWT_SECRET}-char secret in .env${ENV_BACKUP:+ (backup $ENV_BACKUP)}, $OVERRIDES_UPDATED; existing sessions will need re-login"
+  JWT_SECRET="$NEW_JWT_SECRET"
+  unset NEW_JWT_SECRET ENV_BACKUP ENV_TMP OVERRIDES_UPDATED
+  unset OVR_TMP 2>/dev/null || true
+fi
+[ "${#JWT_SECRET}" -ge 32 ] \
+  || checklist_fail "LEGAL_RAG_JWT_SECRET is only ${#JWT_SECRET} characters; at least 32 required"
+[ -n "$DEV_JWT_SECRET" ] && [ "$JWT_SECRET" = "$DEV_JWT_SECRET" ] \
+  && checklist_fail "LEGAL_RAG_JWT_SECRET is the public dev default"
 unset JWT_SECRET DEV_JWT_SECRET
 echo "  ✓ LEGAL_RAG_JWT_SECRET present, >=32 chars, not the dev default"
 
