@@ -8,7 +8,7 @@ import { useAuth } from '../stores/auth'
 import { ConfirmDialog, DateChips, dateInRange, EmptyState, Pager, Spinner, StatCard, usePagination, type DateRange } from './ui'
 import { StatusPill } from './MattersPage'
 import AlertsPanel from './AlertsPanel'
-import { CaseOverview, HearingsTab, PartiesTab, TasksTab } from './CaseTabs'
+import { CaseOverview, HearingsTab, PartiesTab, TasksTab, useCaseAccess } from './CaseTabs'
 import AssistantPage from './AssistantPage'
 import InteractPage from './InteractPage'
 import DraftPage from './DraftPage'
@@ -49,7 +49,7 @@ export default function MatterPage({ matterId, back, go }: { matterId: string; b
                 {new Date(m.created_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
               </p>
             </div>
-            <StatusSelect matterId={matterId} status={m.status} />
+            <StatusSelect matter={m} />
             <StatusPill status={m.status} />
           </div>
 
@@ -86,7 +86,10 @@ export default function MatterPage({ matterId, back, go }: { matterId: string; b
   )
 }
 
-function StatusSelect({ matterId, status }: { matterId: string; status: string }) {
+function StatusSelect({ matter }: { matter: import('../api/types').MatterDetail }) {
+  const matterId = matter.id
+  const status = matter.status
+  const { role } = useCaseAccess(matter)
   const qc = useQueryClient()
   const toast = useSession((s) => s.toast)
   const update = useMutation({
@@ -100,9 +103,10 @@ function StatusSelect({ matterId, status }: { matterId: string; status: string }
   return (
     <select
       value={status}
+      disabled={role === 'viewer' || update.isPending}
       onChange={(e) => update.mutate(e.target.value)}
-      className="rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-2.5 py-1.5 text-[13px] outline-none focus:border-stone-400"
-      title="Workspace status"
+      className="rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-2.5 py-1.5 text-[13px] outline-none focus:border-stone-400 disabled:opacity-60"
+      title={role === 'viewer' ? 'View-only access — an editor or the Space owner can change status' : 'Workspace status'}
     >
       {['Active', 'On hold', 'Closed'].map((s) => <option key={s}>{s}</option>)}
     </select>

@@ -64,7 +64,7 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-function useCaseAccess(matter: MatterDetail) {
+export function useCaseAccess(matter: MatterDetail) {
   const myId = useAuth((s) => s.user?.id)
   const { data: spaces } = useQuery({ queryKey: ['spaces'], queryFn: spacesApi.list })
   const space = (spaces ?? []).find((s) => s.id === matter.space_id)
@@ -274,7 +274,7 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
   const closeForm = () => { setForm(emptyHearing); setEditing(null); setAdding(false) }
 
   const save = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const body = {
         hearing_at: istToUtc(form.hearing_at),
         purpose: form.purpose.trim(),
@@ -283,14 +283,37 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
         outcome: form.outcome.trim() || null,
         next_date: form.next_date ? istToUtc(form.next_date) : null,
       }
-      return editing ? casesApi.updateHearing(editing, body) : casesApi.createHearing(matter.id, body)
+      const saved = editing
+        ? await casesApi.updateHearing(editing, body)
+        : await casesApi.createHearing(matter.id, body)
+      // Calendar/reminders/next-hearing read hearing records only, so a
+      // future next_date must become a hearing of its own or it is a
+      // dead end. Fresh list check keeps re-edits from duplicating it;
+      // a failure here throws, so no success is claimed.
+      let nextAdded = false
+      if (body.next_date && new Date(body.next_date) > new Date()) {
+        const existing = await casesApi.hearings(matter.id)
+        const at = new Date(body.next_date).getTime()
+        if (!existing.some((h) => new Date(h.hearing_at).getTime() === at)) {
+          await casesApi.createHearing(matter.id, {
+            hearing_at: body.next_date,
+            purpose: body.purpose || 'Hearing',
+            court: body.court,
+            bench: body.bench,
+          })
+          nextAdded = true
+        }
+      }
+      return { saved, nextAdded }
     },
-    onSuccess: (h) => {
+    onSuccess: ({ saved, nextAdded }) => {
       invalidateCase(qc, matter.id)
-      toast('success', `Hearing saved — ${fmtIst(h.hearing_at)} IST`)
+      toast('success', nextAdded && saved.next_date
+        ? `Hearing saved — next hearing added ${fmtIst(saved.next_date)} IST`
+        : `Hearing saved — ${fmtIst(saved.hearing_at)} IST`)
       closeForm()
     },
-    onError: (e) => toast('error', (e as Error).message),
+    onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
   })
   const remove = useMutation({
     mutationFn: (id: string) => casesApi.deleteHearing(id),
@@ -468,7 +491,9 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
     onError: (e) => toast('error', (e as Error).message),
   })
   const reopen = useMutation({
-    mutationFn: (t: CaseTask) => casesApi.updateTask(t.id, { status: 'open', completion_note: null }),
+    // Omit completion_note: the patch leaves it untouched, so the
+    // limitation evidence survives a reopen.
+    mutationFn: (t: CaseTask) => casesApi.updateTask(t.id, { status: 'open' }),
     onSuccess: () => { invalidateCase(qc, matter.id); toast('success', 'Task reopened') },
     onError: (e) => toast('error', (e as Error).message),
   })
@@ -510,9 +535,10 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
                       {t.due_at ? `${overdue ? 'Overdue — due ' : 'Due '}${fmtIst(t.due_at)} IST` : 'No due date'}
                       {memberName(members, t.assignee_user_id) ? ` · ${memberName(members, t.assignee_user_id)}` : ''}
                     </p>
-                    {t.status === 'done' && (
+                    {(t.status === 'done' || t.completion_note) && (
                       <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-0.5">
-                        Completed{t.completed_at ? ` ${fmtIst(t.completed_at)} IST` : ''}
+                        {t.status === 'done' ? 'Completed' : 'Previously completed'}
+                        {t.completed_at ? ` ${fmtIst(t.completed_at)} IST` : ''}
                         {t.completion_note ? ` — ${t.completion_note}` : ''}
                       </p>
                     )}
