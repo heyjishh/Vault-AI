@@ -6,7 +6,7 @@ import type {
   WorkflowDef, WorkflowRun, AutonomousRun, PlanBranch, PlannedStep, RunRecord, RunSummary, ToolRun,
   EditRecord, VersionView,
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
-  AlertCheckResult, WatchView,
+  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -767,6 +767,21 @@ export const mattersApi = {
   },
   async memory(id: string): Promise<MatterMemory> {
     const r = await api.get<MatterMemory>(`/matters/${id}/memory`); return r.data
+  },
+}
+
+/** Case management Phase 1: the practice list, due reminders and the
+ *  calendar over the same matters (Space-gated server-side). */
+export const casesApi = {
+  async list(filters?: { court?: string; stage?: string; responsible?: string; due_before?: string }): Promise<CaseSummary[]> {
+    const r = await api.get<CaseSummary[]>('/cases', { params: filters }); return r.data
+  },
+  async reminders(): Promise<CaseReminder[]> {
+    const r = await api.get<CaseReminder[]>('/cases/reminders'); return r.data
+  },
+  /** Hearings and open due tasks in [from, to], inclusive UTC instants. */
+  async calendar(from: string, to: string): Promise<CaseCalendar> {
+    const r = await api.get<CaseCalendar>('/cases/calendar', { params: { from, to } }); return r.data
   },
 }
 

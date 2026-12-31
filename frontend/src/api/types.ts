@@ -186,6 +186,70 @@ export interface MatterDetail extends Matter {
   documents: DocumentInfo[]
 }
 
+/** Case records (case management Phase 1; mirrors crates/server/src/cases.rs).
+ *  Dates are UTC instants — display Asia/Kolkata with weekday. */
+export interface Hearing {
+  id: string
+  matter_id: string
+  space_id: string
+  hearing_at: string
+  court?: string | null
+  bench?: string | null
+  purpose: string
+  outcome?: string | null
+  next_date?: string | null
+  order_document_id?: string | null
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface CaseTask {
+  id: string
+  matter_id: string
+  space_id: string
+  title: string
+  due_at?: string | null
+  assignee_user_id?: string | null
+  status: string // open | done
+  priority: string
+  kind: string // task | deadline | limitation
+  completed_at?: string | null
+  completion_note?: string | null
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+/** One row of GET /cases: the matter's case fields flattened, plus the
+ *  derived next hearing and open task count. */
+export interface CaseSummary extends Matter {
+  next_hearing_at: string | null
+  next_hearing: Hearing | null
+  open_task_count: number
+}
+
+/** One due in-app reminder (GET /cases/reminders). `at` is the hearing
+ *  or task-due instant; `rule` says when the reminder fires. */
+export interface CaseReminder {
+  id: string
+  kind: string // hearing | task
+  /** task | deadline | limitation; null for hearings. */
+  task_kind?: string | null
+  record_id: string
+  matter_id: string
+  space_id: string
+  title: string
+  at: string
+  rule: string // 7d | 1d | morning_of
+  matter_title: string
+}
+
+export interface CaseCalendar {
+  hearings: (Hearing & { matter_title: string })[]
+  tasks: (CaseTask & { matter_title: string })[]
+}
+
 export interface TimelineItem {
   at: string
   kind: string

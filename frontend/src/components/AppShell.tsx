@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   MessageSquare, FlaskConical, Bot, FolderOpen, Network, LogOut, LayoutDashboard,
-  PenSquare, Trash2, CreditCard, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu,
+  PenSquare, Trash2, CreditCard, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu, Scale,
 } from 'lucide-react'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
@@ -21,6 +21,7 @@ import DashboardPage from './DashboardPage'
 import InteractPage from './InteractPage'
 import DraftPage from './DraftPage'
 import MattersPage from './MattersPage'
+import CaseManagementPage from './CaseManagementPage'
 import PrivateVaultPage from './PrivateVaultPage'
 import CustomTabPage from './CustomTabPage'
 import SearchPage from './SearchPage'
@@ -32,11 +33,12 @@ import ErrorBoundary from './ErrorBoundary'
 import Toaster from './Toaster'
 import ClausePet, { ClausePetToggle } from './ClausePet'
 
-export type View = 'dashboard' | 'matters' | 'matter' | 'assistant' | 'interact' | 'draft' | 'research' | 'agents' | 'agentchat' | 'vault' | 'search' | 'private' | 'graph' | 'plans' | 'tab' | 'prompts' | 'templates' | 'connectors'
+export type View = 'dashboard' | 'matters' | 'cases' | 'matter' | 'assistant' | 'interact' | 'draft' | 'research' | 'agents' | 'agentchat' | 'vault' | 'search' | 'private' | 'graph' | 'plans' | 'tab' | 'prompts' | 'templates' | 'connectors'
 
 const NAV: { id: View; label: string; icon: React.ElementType }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'matters', label: 'Workspaces', icon: Briefcase },
+  { id: 'cases', label: 'Case Management', icon: Scale },
   { id: 'assistant', label: 'Knowledge', icon: MessageSquare },
   { id: 'interact', label: 'Intelligence', icon: FileSearch },
   { id: 'draft', label: 'Draft', icon: PenLine },
@@ -397,6 +399,7 @@ export default function AppShell() {
             >
               {view === 'dashboard' && <DashboardPage go={(v) => navigate(v)} openMatter={openMatter} />}
               {view === 'matters' && <MattersPage open={openMatter} />}
+              {view === 'cases' && <CaseManagementPage open={openMatter} />}
               {view === 'matter' && openMatterId && (
                 <MatterPage matterId={openMatterId} back={() => setView('matters')} go={navigate} />
               )}
