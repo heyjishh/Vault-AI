@@ -39,6 +39,9 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::from_env().expect("invalid configuration");
     info!("starting legal-rag-server");
+    // Chunked-upload sessions are in-memory: staged parts from a
+    // previous process are orphans, sweep them before serving.
+    routes::uploads::sweep_orphans();
 
     // System DB (RDS PostgreSQL): required. Fail fast when
     // DATABASE_URL is unset or the database is unreachable — the

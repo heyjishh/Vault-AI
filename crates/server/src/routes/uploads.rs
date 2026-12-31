@@ -113,6 +113,22 @@ fn sessions_root() -> PathBuf {
     std::env::temp_dir().join("legal-rag-chunked-uploads")
 }
 
+/// Boot sweep: sessions live in memory, so every staged part dir
+/// found at startup is an orphan from a previous process — remove
+/// them all instead of leaking up to sessions×cap per user forever.
+/// shortcut: assumes one server process per host temp dir.
+pub fn sweep_orphans() {
+    sweep_orphans_in(&sessions_root());
+}
+
+fn sweep_orphans_in(root: &std::path::Path) {
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn create_session(
     target: Target,
     user_id: &str,
@@ -204,10 +220,15 @@ fn write_part(
     if projected > session.total_size {
         return Err(bad_request("uploaded parts exceed the declared file size"));
     }
+    // Temp + rename: a failed overwrite must not destroy the good
+    // part already staged (the session map still counts it).
     let path = session.dir.join(format!("{index}.part"));
-    if let Err(e) = std::fs::write(&path, bytes) {
-        // Never leave a partial part behind on a failed write.
-        let _ = std::fs::remove_file(&path);
+    let tmp = session
+        .dir
+        .join(format!("{index}.part.tmp-{}", uuid::Uuid::new_v4()));
+    let staged = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(&tmp);
         return Err(bad_request(format!("could not stage upload part: {e}")));
     }
     session.parts.insert(index, bytes.len() as u64);
@@ -531,5 +552,46 @@ mod tests {
     fn oversize_sessions_are_refused_at_init() {
         assert!(create_session(Target::Vault, "u1", "big.pdf", None, MAX_FILE_BYTES + 1, None).is_err());
         assert!(create_session(Target::Vault, "u1", "empty.pdf", None, 0, None).is_err());
+    }
+
+    #[test]
+    fn failed_part_overwrite_keeps_the_good_part() {
+        let id = ok(create_session(Target::Vault, "u-overwrite", "a.bin", None, 5, None));
+        ok(write_part(&id, "u-overwrite", Target::Vault, 0, b"hello"));
+        // Sabotage the part path so the overwrite cannot land:
+        // replace the file with a non-empty directory.
+        let part = sessions_root().join(&id).join("0.part");
+        std::fs::remove_file(&part).unwrap();
+        std::fs::create_dir(&part).unwrap();
+        std::fs::write(part.join("blocker"), b"x").unwrap();
+        assert!(write_part(&id, "u-overwrite", Target::Vault, 0, b"world").is_err());
+        // Session accounting still reflects the good part, and no
+        // temp file is left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(sessions_root().join(&id))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        std::fs::remove_dir_all(&part).unwrap();
+        std::fs::write(&part, b"hello").unwrap();
+        let (_session, bytes) = ok(assemble(&id, "u-overwrite", Target::Vault));
+        assert_eq!(bytes, b"hello");
+    }
+
+    #[test]
+    fn boot_sweep_removes_orphaned_session_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "legal-rag-sweep-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("orphan-a")).unwrap();
+        std::fs::write(root.join("orphan-a").join("0.part"), b"12345").unwrap();
+        std::fs::create_dir_all(root.join("orphan-b")).unwrap();
+        sweep_orphans_in(&root);
+        assert!(!root.join("orphan-a").exists());
+        assert!(!root.join("orphan-b").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

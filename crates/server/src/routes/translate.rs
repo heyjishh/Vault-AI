@@ -22,6 +22,54 @@ use crate::translate::{
 
 const MAX_UPLOAD_BYTES: u64 = 500 * 1024 * 1024;
 
+/// Retained jobs per user (each can hold a 500 MB source plus
+/// outputs): bounds aggregate translate disk per user.
+/// `LEGAL_RAG_TRANSLATE_MAX_JOBS_PER_USER`, default 20.
+fn max_jobs_per_user() -> usize {
+    std::env::var("LEGAL_RAG_TRANSLATE_MAX_JOBS_PER_USER")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(20)
+}
+
+fn check_job_cap(state: &AppState, email: &str) -> Result<(), ApiError> {
+    if state.translate.count_for(email) >= max_jobs_per_user() {
+        return Err(legal_rag_common::Error::TooManyRequests(format!(
+            "too many translation jobs — delete an old job first (limit {})",
+            max_jobs_per_user()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Insert under the per-user cap; on refusal the job dir (source
+/// already staged) is removed by the caller's error cleanup.
+fn insert_capped(state: &AppState, job: TranslateJob) -> Result<(), ApiError> {
+    if state.translate.insert_capped(job, max_jobs_per_user()) {
+        Ok(())
+    } else {
+        Err(legal_rag_common::Error::TooManyRequests(format!(
+            "too many translation jobs — delete an old job first (limit {})",
+            max_jobs_per_user()
+        ))
+        .into())
+    }
+}
+
+/// Read a small text field with a hard cap (never buffer a whole
+/// multipart field of attacker-chosen size).
+async fn read_text_capped(field: &mut axum::extract::multipart::Field<'_>) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    while let Ok(Some(chunk)) = field.chunk().await {
+        if out.len() < 1024 {
+            out.extend_from_slice(&chunk[..chunk.len().min(1024 - out.len())]);
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 fn bad(msg: &str) -> ApiError {
     legal_rag_common::Error::BadRequest(msg.to_string()).into()
 }
@@ -48,7 +96,7 @@ pub async fn status(
 pub async fn create_job(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let rt = runtime_status(&state.translate).await;
     if !rt.ready {
@@ -58,9 +106,27 @@ pub async fn create_job(
         ))
         .into());
     }
+    check_job_cap(&state, &user.email)?;
     let id = uuid::Uuid::new_v4().to_string();
     let job_dir = state.translate.job_dir(&id);
-    tokio::fs::create_dir_all(&job_dir)
+    // Any failure after the dir exists removes the partial job.
+    match create_job_inner(&state, &user, multipart, &id, &job_dir).await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&job_dir).await;
+            Err(e)
+        }
+    }
+}
+
+async fn create_job_inner(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    mut multipart: Multipart,
+    id: &str,
+    job_dir: &std::path::Path,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    tokio::fs::create_dir_all(job_dir)
         .await
         .map_err(|e| bad(&e.to_string()))?;
     let mut source = "auto".to_string();
@@ -69,19 +135,25 @@ pub async fn create_job(
     let mut filename = "document.pdf".to_string();
     let mut saved = false;
     let mut input_format = "pdf".to_string();
+    // Cumulative across fields: a repeated file field must not
+    // reset the size accounting (and is refused outright).
+    let mut total: u64 = 0;
     while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| bad(&e.to_string()))?
     {
         match field.name().unwrap_or_default() {
-            "source" => source = clean_lang(&field.text().await.unwrap_or_default(), "auto"),
-            "target" => target = clean_lang(&field.text().await.unwrap_or_default(), "hi"),
+            "source" => source = clean_lang(&read_text_capped(&mut field).await, "auto"),
+            "target" => target = clean_lang(&read_text_capped(&mut field).await, "hi"),
             "format" => {
-                let v = field.text().await.unwrap_or_default();
+                let v = read_text_capped(&mut field).await;
                 output_choice = if v.trim().eq_ignore_ascii_case("txt") { "txt".into() } else { "exact".into() };
             }
             "file" => {
+                if saved {
+                    return Err(bad("one file per translation job"));
+                }
                 if let Some(name) = field.file_name() {
                     if !name.trim().is_empty() {
                         filename = name.to_string();
@@ -91,7 +163,6 @@ pub async fn create_job(
                 let mut file = tokio::fs::File::create(&path)
                     .await
                     .map_err(|e| bad(&e.to_string()))?;
-                let mut total: u64 = 0;
                 let mut head: Vec<u8> = Vec::new();
                 while let Some(chunk) = field
                     .chunk()
@@ -100,7 +171,6 @@ pub async fn create_job(
                 {
                     total += chunk.len() as u64;
                     if total > MAX_UPLOAD_BYTES {
-                        let _ = tokio::fs::remove_dir_all(&job_dir).await;
                         return Err(bad("file over 500 MB"));
                     }
                     if head.len() < 65536 {
@@ -111,32 +181,38 @@ pub async fn create_job(
                         .map_err(|e| bad(&e.to_string()))?;
                 }
                 drop(file);
-                match detect_format(&head, &filename) {
-                    Ok((fmt, ext)) => {
-                        input_format = fmt.to_string();
-                        let dest = job_dir.join(format!("original.{ext}"));
-                        if dest != path {
-                            tokio::fs::rename(&path, &dest)
-                                .await
-                                .map_err(|e| bad(&e.to_string()))?;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tokio::fs::remove_dir_all(&job_dir).await;
-                        return Err(bad(&e));
-                    }
+                let (fmt, ext) = detect_format(&head, &filename).map_err(|e| bad(&e))?;
+                input_format = fmt.to_string();
+                let dest = job_dir.join(format!("original.{ext}"));
+                if dest != path {
+                    tokio::fs::rename(&path, &dest)
+                        .await
+                        .map_err(|e| bad(&e.to_string()))?;
                 }
                 saved = total > 0;
             }
-            _ => {}
+            _ => {
+                // Drain unknown fields chunked, capped: never stage
+                // or buffer them.
+                let mut drained: u64 = 0;
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|e| bad(&e.to_string()))?
+                {
+                    drained += chunk.len() as u64;
+                    if drained > 1024 * 1024 {
+                        return Err(bad("unexpected multipart field too large"));
+                    }
+                }
+            }
         }
     }
     if !saved {
-        let _ = tokio::fs::remove_dir_all(&job_dir).await;
         return Err(bad("no file uploaded (PDF, image, .docx or .txt)"));
     }
     let job = TranslateJob {
-        id: id.clone(),
+        id: id.to_string(),
         owner: user.email.clone(),
         filename,
         status: "queued".into(),
@@ -159,10 +235,10 @@ pub async fn create_job(
         output_choice: output_choice.clone(),
         pages_state: Vec::new(), workers: 0, queue_position: 0, pages_per_min: 0.0,
     };
-    state.translate.insert(job);
+    insert_capped(state, job)?;
     let store = state.translate.clone();
     let llm = state.llm_uncached.clone();
-    let job_id = id.clone();
+    let job_id = id.to_string();
     tokio::spawn(async move { process_job(store, llm, job_id).await });
     Ok(Json(serde_json::json!({ "id": id })))
 }
@@ -336,6 +412,7 @@ pub async fn create_job_from_vault(
         ))
         .into());
     }
+    check_job_cap(&state, &user.email)?;
     let source = clean_lang(body.source.as_deref().unwrap_or("auto"), "auto");
     let target = clean_lang(body.target.as_deref().unwrap_or("hi"), "hi");
     let output_choice = if body.format.as_deref().unwrap_or("exact").eq_ignore_ascii_case("txt") {
@@ -371,16 +448,26 @@ pub async fn create_job_from_vault(
     if bytes.is_empty() {
         return Err(bad("document is empty"));
     }
+    if bytes.len() as u64 > MAX_UPLOAD_BYTES {
+        return Err(bad("file over 500 MB"));
+    }
     let (fmt, ext) = detect_format(&bytes[..bytes.len().min(65536)], &filename)
         .map_err(|e| bad(&e))?;
     let id = uuid::Uuid::new_v4().to_string();
     let job_dir = state.translate.job_dir(&id);
-    tokio::fs::create_dir_all(&job_dir)
-        .await
-        .map_err(|e| bad(&e.to_string()))?;
-    tokio::fs::write(job_dir.join(format!("original.{ext}")), &bytes)
-        .await
-        .map_err(|e| bad(&e.to_string()))?;
+    let staged = async {
+        tokio::fs::create_dir_all(&job_dir)
+            .await
+            .map_err(|e| bad(&e.to_string()))?;
+        tokio::fs::write(job_dir.join(format!("original.{ext}")), &bytes)
+            .await
+            .map_err(|e| bad(&e.to_string()))
+    }
+    .await;
+    if let Err(e) = staged {
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        return Err(e);
+    }
     let job = TranslateJob {
         id: id.clone(),
         owner: user.email.clone(),
@@ -405,7 +492,10 @@ pub async fn create_job_from_vault(
         output_choice: output_choice.clone(),
         pages_state: Vec::new(), workers: 0, queue_position: 0, pages_per_min: 0.0,
     };
-    state.translate.insert(job);
+    if let Err(e) = insert_capped(&state, job) {
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        return Err(e);
+    }
     let store = state.translate.clone();
     let llm = state.llm_uncached.clone();
     let job_id = id.clone();
@@ -444,6 +534,7 @@ pub async fn rerun_job(
     Path(id): Path<String>,
     Json(body): Json<Rerun>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    check_job_cap(&state, &user.email)?;
     let old = state.translate.get(&user.email, &id).ok_or_else(not_found)?;
     let old_dir = state.translate.job_dir(&id);
     let mut retained: Option<(std::path::PathBuf, String)> = None;
@@ -466,9 +557,23 @@ pub async fn rerun_job(
     };
     let new_id = uuid::Uuid::new_v4().to_string();
     let job_dir = state.translate.job_dir(&new_id);
-    tokio::fs::create_dir_all(&job_dir).await.map_err(|e| bad(&e.to_string()))?;
-    tokio::fs::copy(&src_path, job_dir.join(format!("original.{ext}")))
-        .await.map_err(|e| bad(&e.to_string()))?;
+    let staged = async {
+        tokio::fs::create_dir_all(&job_dir)
+            .await
+            .map_err(|e| bad(&e.to_string()))?;
+        let copied = tokio::fs::copy(&src_path, job_dir.join(format!("original.{ext}")))
+            .await
+            .map_err(|e| bad(&e.to_string()))?;
+        if copied > MAX_UPLOAD_BYTES {
+            return Err(bad("file over 500 MB"));
+        }
+        Ok::<(), ApiError>(())
+    }
+    .await;
+    if let Err(e) = staged {
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        return Err(e);
+    }
     let job = TranslateJob {
         id: new_id.clone(),
         owner: user.email.clone(),
@@ -489,7 +594,10 @@ pub async fn rerun_job(
         output_choice,
         pages_state: Vec::new(), workers: 0, queue_position: 0, pages_per_min: 0.0,
     };
-    state.translate.insert(job);
+    if let Err(e) = insert_capped(&state, job) {
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        return Err(e);
+    }
     let store = state.translate.clone();
     let llm = state.llm_uncached.clone();
     let job_id = new_id.clone();

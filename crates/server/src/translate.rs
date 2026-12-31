@@ -208,6 +208,27 @@ impl TranslateStore {
         self.jobs.lock().unwrap().insert(job.id.clone(), job);
     }
 
+    pub fn count_for(&self, owner: &str) -> usize {
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|j| j.owner == owner)
+            .count()
+    }
+
+    /// Insert only if the owner is under `cap` retained jobs
+    /// (each can hold a 500 MB source + outputs on disk). Atomic
+    /// under the jobs lock; false = refused, caller cleans the dir.
+    pub fn insert_capped(&self, job: TranslateJob, cap: usize) -> bool {
+        let mut map = self.jobs.lock().unwrap();
+        if map.values().filter(|j| j.owner == job.owner).count() >= cap {
+            return false;
+        }
+        map.insert(job.id.clone(), job);
+        true
+    }
+
     pub fn get(&self, owner: &str, id: &str) -> Option<TranslateJob> {
         self.jobs
             .lock()
@@ -1461,6 +1482,44 @@ mod detect_tests {
         assert!(detect_format(b"\x00\x01\x02", "a.bin").is_err());
         assert_eq!(output_format_for("docx"), "docx");
     }
+    #[test]
+    fn jobs_per_user_are_capped() {
+        let store = TranslateStore::new();
+        let job = |id: &str, owner: &str| TranslateJob {
+            id: id.into(),
+            owner: owner.into(),
+            filename: "a.pdf".into(),
+            status: "queued".into(),
+            message: String::new(),
+            source: "auto".into(),
+            target: "hi".into(),
+            total_pages: 0,
+            pages_done: 0,
+            progress_pct: 0,
+            progress_unit: "pages".into(),
+            chunks_total: 0,
+            chunks_done: 0,
+            current_chunk: String::new(),
+            error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            input_format: "pdf".into(),
+            output_format: "pdf".into(),
+            source_kind: "upload".into(),
+            output_choice: "exact".into(),
+            pages_state: Vec::new(),
+            workers: 0,
+            queue_position: 0,
+            pages_per_min: 0.0,
+        };
+        assert!(store.insert_capped(job("1", "a@x.io"), 2));
+        assert!(store.insert_capped(job("2", "a@x.io"), 2));
+        // Third job for the same user is refused; another user is fine.
+        assert!(!store.insert_capped(job("3", "a@x.io"), 2));
+        assert!(store.insert_capped(job("4", "b@x.io"), 2));
+        assert_eq!(store.count_for("a@x.io"), 2);
+    }
+
     #[test]
     fn guard_hi_to_en_unchanged_fails() {
         let orig = vec!["न्यायालय ने अपील खारिज कर दी।".to_string()];
