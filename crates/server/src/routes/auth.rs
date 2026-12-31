@@ -1,8 +1,9 @@
 //! `/api/v1/auth/*` — registration, login, refresh, OIDC.
 //!
-//! Credential endpoints (register/login/refresh/logout/password)
-//! are rate-limited in memory per client IP and per account/token:
-//! defaults 60 attempts per IP and 10 per account per 5 minutes,
+//! Credential endpoints (register/login/refresh/password) are
+//! failure-rate-limited in memory per client IP and per
+//! account/token bucket: defaults 60 failures per IP and 10 per
+//! account per 5 minutes (successes clear the account bucket),
 //! env-tunable (`LEGAL_RAG_AUTH_RATE_LIMIT_IP`,
 //! `LEGAL_RAG_AUTH_RATE_LIMIT_ACCOUNT`,
 //! `LEGAL_RAG_AUTH_RATE_LIMIT_WINDOW_SECS`). Over the limit is a
@@ -25,42 +26,75 @@ use serde::{Deserialize, Serialize};
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// Sliding-window attempt limiter keyed by IP / account / token.
+/// Sliding-window failure limiter keyed by IP / account / token.
+/// Only failures are recorded; a success clears the account
+/// bucket, so knowing a victim's email cannot lock them out of a
+/// correct login for long and buckets are separate per endpoint
+/// (login failures never lock password change).
+///
+/// Keys are bounded: at most MAX_LIMITER_KEYS, oldest-inserted
+/// evicted first, and expired keys are swept amortized (one full
+/// scan per 1024 operations) instead of on every request.
+const MAX_LIMITER_KEYS: usize = 10_000;
+
 #[derive(Default)]
 struct RateLimiter {
     hits: HashMap<String, VecDeque<Instant>>,
+    order: VecDeque<String>,
+    ops: u64,
 }
 
 impl RateLimiter {
-    /// Record an attempt against every key if all are under their
-    /// limit; refuse (recording nothing) if any is over.
-    fn check_all(&mut self, keys: &[(&str, usize)], window: Duration, now: Instant) -> bool {
-        for (key, limit) in keys {
-            if let Some(q) = self.hits.get(*key) {
-                let recent = q.iter().filter(|t| now.duration_since(**t) < window).count();
-                if recent >= *limit {
-                    return false;
-                }
-            }
+    fn prune(q: &mut VecDeque<Instant>, window: Duration, now: Instant) {
+        while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            q.pop_front();
         }
-        // Bound memory: drop keys whose window has fully passed.
-        if self.hits.len() > 10_000 {
-            self.hits
-                .retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
-        }
-        for (key, _) in keys {
-            let q = self.hits.entry(key.to_string()).or_default();
-            while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
-                q.pop_front();
-            }
-            q.push_back(now);
-        }
-        true
     }
 
-    #[cfg(test)]
-    fn check(&mut self, key: &str, limit: usize, window: Duration, now: Instant) -> bool {
-        self.check_all(&[(key, limit)], window, now)
+    fn sweep(&mut self, window: Duration, now: Instant) {
+        self.ops += 1;
+        if self.ops % 1024 == 0 {
+            self.hits
+                .retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
+            self.order.retain(|k| self.hits.contains_key(k));
+        }
+    }
+
+    /// True when any key already has `limit` failures in window.
+    /// Records nothing.
+    fn over_limit(&mut self, keys: &[(&str, usize)], window: Duration, now: Instant) -> bool {
+        self.sweep(window, now);
+        keys.iter().any(|(key, limit)| {
+            self.hits.get_mut(*key).is_some_and(|q| {
+                Self::prune(q, window, now);
+                q.len() >= *limit
+            })
+        })
+    }
+
+    /// Record one failure against every key.
+    fn record(&mut self, keys: &[(&str, usize)], window: Duration, now: Instant) {
+        self.sweep(window, now);
+        for (key, _) in keys {
+            if !self.hits.contains_key(*key) {
+                while self.hits.len() >= MAX_LIMITER_KEYS {
+                    match self.order.pop_front() {
+                        Some(old) => {
+                            self.hits.remove(&old);
+                        }
+                        None => break,
+                    }
+                }
+                self.order.push_back(key.to_string());
+            }
+            let q = self.hits.entry(key.to_string()).or_default();
+            Self::prune(q, window, now);
+            q.push_back(now);
+        }
+    }
+
+    fn clear(&mut self, key: &str) {
+        self.hits.remove(key);
     }
 }
 
@@ -77,11 +111,64 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// Client IP for rate limiting: first `X-Forwarded-For` hop (set by
-/// the Cloudflare tunnel/edge in production), else the socket peer.
-/// shortcut: XFF is spoofable if the server is ever exposed
-/// directly — the per-account limit still binds in that case.
+fn limit_window() -> Duration {
+    Duration::from_secs(env_usize("LEGAL_RAG_AUTH_RATE_LIMIT_WINDOW_SECS", 300) as u64)
+}
+
+fn limit_keys<'a>(ip_key: &'a str, bucket_key: &'a str) -> [(&'a str, usize); 2] {
+    [
+        (ip_key, env_usize("LEGAL_RAG_AUTH_RATE_LIMIT_IP", 60)),
+        (bucket_key, env_usize("LEGAL_RAG_AUTH_RATE_LIMIT_ACCOUNT", 10)),
+    ]
+}
+
+/// 429 when this IP or account/token bucket is over its failure
+/// budget. Checked before the attempt; records nothing.
+fn check_rate_limit(ip: &ClientIp, bucket_key: &str) -> Result<(), ApiError> {
+    let ip_key = format!("ip:{}", ip.0);
+    let over = limiter().lock().unwrap().over_limit(
+        &limit_keys(&ip_key, bucket_key),
+        limit_window(),
+        Instant::now(),
+    );
+    if over {
+        Err(legal_rag_common::Error::TooManyRequests(
+            "too many attempts — wait a few minutes and try again".into(),
+        )
+        .into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Record a failed attempt against the IP and bucket keys.
+fn record_failure(ip: &ClientIp, bucket_key: &str) {
+    let ip_key = format!("ip:{}", ip.0);
+    limiter()
+        .lock()
+        .unwrap()
+        .record(&limit_keys(&ip_key, bucket_key), limit_window(), Instant::now());
+}
+
+/// A success clears the account/token bucket (not the IP bucket,
+/// so credential stuffing across accounts stays throttled).
+fn clear_bucket(bucket_key: &str) {
+    limiter().lock().unwrap().clear(bucket_key);
+}
+
+/// Client IP for rate limiting: `CF-Connecting-IP` (set by the
+/// Cloudflare edge, not client-spoofable through it), else the
+/// LAST `X-Forwarded-For` hop (the one the nearest proxy appended;
+/// earlier hops are client-supplied), else the socket peer.
 pub struct ClientIp(String);
+
+fn pick_client_ip(cf: Option<&str>, xff: Option<&str>) -> Option<String> {
+    let parse = |v: &str| v.trim().parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string());
+    if let Some(ip) = cf.and_then(parse) {
+        return Some(ip);
+    }
+    xff.and_then(|v| v.rsplit(',').next()).and_then(parse)
+}
 
 impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
     type Rejection = std::convert::Infallible;
@@ -90,14 +177,9 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
         parts: &mut axum::http::request::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
-        if let Some(xff) = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-                return Ok(ClientIp(first.to_string()));
-            }
+        let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+        if let Some(ip) = pick_client_ip(header("cf-connecting-ip"), header("x-forwarded-for")) {
+            return Ok(ClientIp(ip));
         }
         let ip = parts
             .extensions
@@ -108,34 +190,12 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
     }
 }
 
-/// 429 when this IP or account/token is over its attempt budget.
-fn rate_limit(ip: &ClientIp, account_key: &str) -> Result<(), ApiError> {
-    let ip_key = format!("ip:{}", ip.0);
-    let ip_limit = env_usize("LEGAL_RAG_AUTH_RATE_LIMIT_IP", 60);
-    let account_limit = env_usize("LEGAL_RAG_AUTH_RATE_LIMIT_ACCOUNT", 10);
-    let window_secs = env_usize("LEGAL_RAG_AUTH_RATE_LIMIT_WINDOW_SECS", 300) as u64;
-    let window = Duration::from_secs(window_secs);
-    let allowed = limiter().lock().unwrap().check_all(
-        &[(&ip_key, ip_limit), (account_key, account_limit)],
-        window,
-        Instant::now(),
-    );
-    if allowed {
-        Ok(())
-    } else {
-        Err(legal_rag_common::Error::TooManyRequests(
-            "too many attempts — wait a few minutes and try again".into(),
-        )
-        .into())
-    }
-}
-
-/// Rate-limit key for a presented refresh token (never the token
-/// itself in a loggable form).
-fn token_key(token: &str) -> String {
+/// Bounded, non-identifying bucket key for an account/token value
+/// (never the raw email/token, never attacker-sized).
+fn bucket_key(bucket: &str, value: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    token.hash(&mut hasher);
-    format!("tok:{:016x}", hasher.finish())
+    value.hash(&mut hasher);
+    format!("{bucket}:{:016x}", hasher.finish())
 }
 
 #[derive(Deserialize)]
@@ -173,9 +233,18 @@ pub async fn register(
     ip: ClientIp,
     Json(body): Json<Credentials>,
 ) -> Result<Json<AuthResponse>, ApiError> {
-    rate_limit(&ip, &format!("acct:{}", body.email.trim().to_lowercase()))?;
-    let (user, tokens) = state.auth.register(&body.email, &body.password)?;
-    Ok(Json(AuthResponse { user: user.into(), tokens }))
+    let bucket = bucket_key("register", &body.email.trim().to_lowercase());
+    check_rate_limit(&ip, &bucket)?;
+    match state.auth.register(&body.email, &body.password) {
+        Ok((user, tokens)) => {
+            clear_bucket(&bucket);
+            Ok(Json(AuthResponse { user: user.into(), tokens }))
+        }
+        Err(e) => {
+            record_failure(&ip, &bucket);
+            Err(e.into())
+        }
+    }
 }
 
 pub async fn login(
@@ -183,9 +252,18 @@ pub async fn login(
     ip: ClientIp,
     Json(body): Json<Credentials>,
 ) -> Result<Json<AuthResponse>, ApiError> {
-    rate_limit(&ip, &format!("acct:{}", body.email.trim().to_lowercase()))?;
-    let (user, tokens) = state.auth.login(&body.email, &body.password)?;
-    Ok(Json(AuthResponse { user: user.into(), tokens }))
+    let bucket = bucket_key("login", &body.email.trim().to_lowercase());
+    check_rate_limit(&ip, &bucket)?;
+    match state.auth.login(&body.email, &body.password) {
+        Ok((user, tokens)) => {
+            clear_bucket(&bucket);
+            Ok(Json(AuthResponse { user: user.into(), tokens }))
+        }
+        Err(e) => {
+            record_failure(&ip, &bucket);
+            Err(e.into())
+        }
+    }
 }
 
 pub async fn refresh(
@@ -193,18 +271,28 @@ pub async fn refresh(
     ip: ClientIp,
     Json(body): Json<RefreshRequest>,
 ) -> Result<Json<TokenPair>, ApiError> {
-    rate_limit(&ip, &token_key(&body.refresh_token))?;
-    Ok(Json(state.auth.refresh(&body.refresh_token)?))
+    let bucket = bucket_key("refresh", &body.refresh_token);
+    check_rate_limit(&ip, &bucket)?;
+    match state.auth.refresh(&body.refresh_token) {
+        Ok(pair) => {
+            clear_bucket(&bucket);
+            Ok(Json(pair))
+        }
+        Err(e) => {
+            record_failure(&ip, &bucket);
+            Err(e.into())
+        }
+    }
 }
 
 /// Revoke the presented refresh token server-side. The access
-/// token still expires on its own short TTL.
+/// token still expires on its own short TTL. Not rate-limited:
+/// revocation must never be throttled into not happening, and the
+/// endpoint is no credential oracle.
 pub async fn logout(
     State(state): State<AppState>,
-    ip: ClientIp,
     Json(body): Json<RefreshRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    rate_limit(&ip, &token_key(&body.refresh_token))?;
     state.auth.logout(&body.refresh_token);
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -223,12 +311,21 @@ pub async fn change_password(
     AuthUser(user): AuthUser,
     Json(body): Json<PasswordChange>,
 ) -> Result<Json<TokenPair>, ApiError> {
-    rate_limit(&ip, &format!("acct:{}", user.email))?;
-    Ok(Json(state.auth.change_password(
-        &user.id,
-        &body.current_password,
-        &body.new_password,
-    )?))
+    let bucket = bucket_key("password", &user.id);
+    check_rate_limit(&ip, &bucket)?;
+    match state
+        .auth
+        .change_password(&user.id, &body.current_password, &body.new_password)
+    {
+        Ok(pair) => {
+            clear_bucket(&bucket);
+            Ok(Json(pair))
+        }
+        Err(e) => {
+            record_failure(&ip, &bucket);
+            Err(e.into())
+        }
+    }
 }
 
 pub async fn me(AuthUser(user): AuthUser) -> Json<UserView> {
@@ -270,24 +367,62 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn rate_limiter_blocks_after_limit_and_recovers() {
+    fn rate_limiter_counts_failures_only_and_success_clears() {
         let mut limiter = RateLimiter::default();
         let window = Duration::from_secs(300);
         let t0 = std::time::Instant::now();
-        for _ in 0..10 {
-            assert!(limiter.check("acct:a@b.c", 10, window, t0));
+        // Peeking (pre-attempt check) records nothing: successes
+        // never consume the budget.
+        for _ in 0..50 {
+            assert!(!limiter.over_limit(&[("login:acct:a", 10)], window, t0));
         }
-        // 11th attempt inside the window is refused…
-        assert!(!limiter.check("acct:a@b.c", 10, window, t0));
-        // …other accounts are unaffected…
-        assert!(limiter.check("acct:other@b.c", 10, window, t0));
-        // …and the first account recovers once the window passes.
-        assert!(limiter.check(
-            "acct:a@b.c",
-            10,
+        for _ in 0..10 {
+            limiter.record(&[("login:acct:a", 10)], window, t0);
+        }
+        assert!(limiter.over_limit(&[("login:acct:a", 10)], window, t0));
+        // Separate buckets: password change is not locked by login
+        // failures, other accounts are unaffected.
+        assert!(!limiter.over_limit(&[("password:acct:a", 10)], window, t0));
+        assert!(!limiter.over_limit(&[("login:acct:other", 10)], window, t0));
+        // A success clears the account bucket.
+        limiter.clear("login:acct:a");
+        assert!(!limiter.over_limit(&[("login:acct:a", 10)], window, t0));
+        // And the window passing recovers a saturated bucket.
+        for _ in 0..10 {
+            limiter.record(&[("login:acct:a", 10)], window, t0);
+        }
+        assert!(!limiter.over_limit(
+            &[("login:acct:a", 10)],
             window,
             t0 + Duration::from_secs(301)
         ));
+    }
+
+    #[test]
+    fn rate_limiter_keys_are_bounded() {
+        let mut limiter = RateLimiter::default();
+        let window = Duration::from_secs(300);
+        let t0 = std::time::Instant::now();
+        for i in 0..50_000 {
+            let key = format!("login:acct:{i}");
+            limiter.record(&[(&key, 10)], window, t0);
+        }
+        assert!(limiter.hits.len() <= MAX_LIMITER_KEYS, "{}", limiter.hits.len());
+    }
+
+    #[test]
+    fn client_ip_prefers_cf_header_then_last_xff_hop() {
+        // Client-supplied XFF first hop is attacker-controlled even
+        // behind Cloudflare; CF-Connecting-IP wins, else last hop.
+        assert_eq!(
+            pick_client_ip(Some("198.51.100.9"), Some("1.2.3.4, 203.0.113.7")),
+            Some("198.51.100.9".to_string())
+        );
+        assert_eq!(
+            pick_client_ip(None, Some("1.2.3.4, 203.0.113.7")),
+            Some("203.0.113.7".to_string())
+        );
+        assert_eq!(pick_client_ip(Some("not-an-ip"), Some("garbage")), None);
     }
 
     #[tokio::test]
