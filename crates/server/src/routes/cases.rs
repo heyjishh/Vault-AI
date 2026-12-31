@@ -85,6 +85,10 @@ fn record_activity(
     );
 }
 
+fn fmt_opt_date(d: Option<DateTime<Utc>>) -> String {
+    d.map(|d| d.to_rfc3339()).unwrap_or_else(|| "none".to_string())
+}
+
 /// `Option<Option<T>>` PATCH field: absent = unchanged, explicit
 /// null = clear, value = set.
 pub(crate) fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
@@ -282,6 +286,7 @@ pub async fn update_hearing(
         .ok_or_else(|| not_found("hearing not found"))?;
     let matter = gate_record(&state, &user, &hearing.matter_id, &hearing.space_id, true)?;
     let old_at = hearing.hearing_at;
+    let old_next = hearing.next_date;
     if let Some(v) = body.hearing_at {
         hearing.hearing_at = v;
     }
@@ -306,7 +311,7 @@ pub async fn update_hearing(
     let hearing = state.cases.upsert_hearing(hearing).map_err(bad_request)?;
     // A moved hearing date is logged with old and new value: a wrong
     // date is the worst failure, so the change must be auditable.
-    let detail = if hearing.hearing_at != old_at {
+    let mut detail = if hearing.hearing_at != old_at {
         format!(
             "date {} -> {}",
             old_at.to_rfc3339(),
@@ -315,6 +320,13 @@ pub async fn update_hearing(
     } else {
         hearing.hearing_at.to_rfc3339()
     };
+    if hearing.next_date != old_next {
+        detail = format!(
+            "{detail}; next date {} -> {}",
+            fmt_opt_date(old_next),
+            fmt_opt_date(hearing.next_date)
+        );
+    }
     record_activity(&state, &user, &matter, "Hearing updated", detail);
     Ok(Json(hearing))
 }
@@ -407,6 +419,7 @@ pub async fn update_task(
         .get_task(&id)
         .ok_or_else(|| not_found("task not found"))?;
     let matter = gate_record(&state, &user, &task.matter_id, &task.space_id, true)?;
+    let old_due = task.due_at;
     if let Some(v) = body.title {
         task.title = v;
     }
@@ -432,13 +445,15 @@ pub async fn update_task(
         task.completion_note = clean(v);
     }
     let task = state.cases.upsert_task(task).map_err(bad_request)?;
-    record_activity(
-        &state,
-        &user,
-        &matter,
-        "Task updated",
-        format!("{} ({})", task.title, task.status),
-    );
+    let mut detail = format!("{} ({})", task.title, task.status);
+    if task.due_at != old_due {
+        detail = format!(
+            "{detail}; due date {} -> {}",
+            fmt_opt_date(old_due),
+            fmt_opt_date(task.due_at)
+        );
+    }
+    record_activity(&state, &user, &matter, "Task updated", detail);
     Ok(Json(task))
 }
 
@@ -650,6 +665,7 @@ mod tests {
         base: String,
         owner: String,
         viewer: String,
+        editor: String,
         outsider: String,
         admin: String,
         owner_id: String,
@@ -710,6 +726,7 @@ mod tests {
             "viewer@case.test",
             "outsider@case.test",
             "admin@case.test",
+            "editor@case.test",
         ] {
             let (user, tokens) = auth.register(email, "case-test-password").unwrap();
             users.push((user.id, tokens.access_token));
@@ -828,6 +845,12 @@ mod tests {
         state
             .spaces
             .upsert_member(&space.id, &viewer_id, "viewer@case.test", "viewer");
+        state.spaces.upsert_member(
+            &space.id,
+            &users[4].0,
+            "editor@case.test",
+            "editor",
+        );
         let mut case_matter = seeded_matter("m-case", "Rao v State", Some(space.id.clone()), true);
         case_matter.responsible_user_id = Some(owner_id.clone());
         state.matters.restore(vec![
@@ -850,6 +873,7 @@ mod tests {
             viewer,
             outsider: users[2].1.clone(),
             admin: users[3].1.clone(),
+            editor: users[4].1.clone(),
             owner_id,
             space_id: space.id,
             matter_id: "m-case".to_string(),
@@ -1420,5 +1444,84 @@ mod tests {
             }),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn case_matter_delete_requires_space_owner_no_admin_bypass() {
+        let f = fixture().await;
+        // Non-case matter: editor+ delete unchanged.
+        let (status, _) = call(&f, "DELETE", &format!("/api/v1/matters/{}", f.plain_id), &f.editor, None).await;
+        assert_eq!(status, 200);
+        // Case matter: editor and non-member admin are both denied.
+        for token in [&f.editor, &f.admin] {
+            let (status, _) = call(&f, "DELETE", &format!("/api/v1/matters/{}", f.matter_id), token, None).await;
+            assert_eq!(status, 403);
+        }
+        let (status, _) = call(&f, "GET", &format!("/api/v1/matters/{}", f.matter_id), &f.owner, None).await;
+        assert_eq!(status, 200, "denied deletes must not remove the matter");
+        // Space owner may delete.
+        let (status, _) = call(&f, "DELETE", &format!("/api/v1/matters/{}", f.matter_id), &f.owner, None).await;
+        assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn admin_insights_feeds_exclude_case_activity() {
+        let f = fixture().await;
+        let (status, _) = call(
+            &f, "POST", &format!("/api/v1/matters/{}/parties", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "name": "Secret Party Name", "role": "petitioner" })),
+        ).await;
+        assert_eq!(status, 200);
+        // A non-case entry still shows in the admin feeds.
+        f.state.activity.record(crate::activity::ActivityEvent::new(
+            &f.owner_id, "owner@case.test", "query", "ordinary question", "", "", 0, 0,
+        ));
+        let (status, body) = call(&f, "GET", "/api/v1/admin/insights", &f.admin, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.to_string().contains("Secret Party Name"), "{body}");
+        assert!(body["recent_activity"].as_array().unwrap().iter().all(|i| i["kind"] != "case"), "{body}");
+        assert!(body["recent_activity"].as_array().unwrap().iter().any(|i| i["kind"] == "query"), "{body}");
+        let (status, body) = call(
+            &f, "GET", &format!("/api/v1/admin/insights/users/{}/activity", f.owner_id), &f.admin, None,
+        ).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.to_string().contains("Secret Party Name"), "{body}");
+        assert!(body.as_array().unwrap().iter().all(|i| i["kind"] != "case"), "{body}");
+        assert!(body.as_array().unwrap().iter().any(|i| i["kind"] == "query"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn task_due_and_hearing_next_date_changes_log_old_and_new() {
+        let f = fixture().await;
+        let (status, hearing) = call(
+            &f, "POST", &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "hearing_at": "2027-06-03T04:30:00Z", "next_date": "2027-06-20T04:30:00Z" })),
+        ).await;
+        assert_eq!(status, 200, "{hearing}");
+        let hearing_id = hearing["id"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            &f, "PATCH", &format!("/api/v1/hearings/{hearing_id}"), &f.owner,
+            Some(serde_json::json!({ "next_date": "2027-07-04T04:30:00Z" })),
+        ).await;
+        assert_eq!(status, 200);
+        let (status, task) = call(
+            &f, "POST", &format!("/api/v1/matters/{}/tasks", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "title": "File reply", "due_at": "2027-06-05T04:30:00Z" })),
+        ).await;
+        assert_eq!(status, 200, "{task}");
+        let task_id = task["id"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            &f, "PATCH", &format!("/api/v1/tasks/{task_id}"), &f.owner,
+            Some(serde_json::json!({ "due_at": "2027-06-19T04:30:00Z" })),
+        ).await;
+        assert_eq!(status, 200);
+        let (_, body) = call(&f, "GET", &format!("/api/v1/matters/{}/timeline", f.matter_id), &f.owner, None).await;
+        let has = |title: &str, old: &str, new: &str| body.as_array().unwrap().iter().any(|i| {
+            i["title"] == title
+                && i["detail"].as_str().unwrap_or("").contains(old)
+                && i["detail"].as_str().unwrap_or("").contains(new)
+        });
+        assert!(has("Hearing updated", "2027-06-20", "2027-07-04"), "{body}");
+        assert!(has("Task updated", "2027-06-05", "2027-06-19"), "{body}");
     }
 }

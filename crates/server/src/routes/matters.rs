@@ -385,7 +385,18 @@ pub async fn delete_matter(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
-    require_edit(&state, &user, &matter)?;
+    if holds_case_data(&state, &matter) {
+        // Deletion cascades case records (incl. limitation tasks) and
+        // wipes Activity: Space owner only, no admin bypass.
+        require_read(&state, &user, &matter)?;
+        if matter_role(&state, &user, &matter).as_deref() != Some(crate::spaces::ROLE_OWNER) {
+            return Err(forbidden(
+                "only the Space owner can delete a workspace holding case data",
+            ));
+        }
+    } else {
+        require_edit(&state, &user, &matter)?;
+    }
     if matter.is_default {
         return Err(legal_rag_common::Error::BadRequest(
             "the default brief cannot be deleted".to_string(),

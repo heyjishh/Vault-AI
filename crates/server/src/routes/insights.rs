@@ -180,7 +180,17 @@ pub async fn admin_user_activity(
     AdminUser(_admin): AdminUser,
     axum::extract::Path(user_id): axum::extract::Path<String>,
 ) -> Json<Vec<ActivityEvent>> {
-    Json(state.activity.for_user(&user_id, 50))
+    // Case Activity is Space-member-only (no admin bypass): party
+    // names, hearing dates and task titles never reach admin feeds.
+    Json(
+        state
+            .activity
+            .for_user(&user_id, usize::MAX)
+            .into_iter()
+            .filter(|e| e.kind != "case")
+            .take(50)
+            .collect(),
+    )
 }
 
 pub async fn admin_insights(
@@ -272,6 +282,12 @@ pub async fn admin_insights(
         plan_distribution,
         per_user,
         top_queries,
-        recent_activity: state.activity.recent(30),
+        // Case Activity excluded: see admin_user_activity.
+        recent_activity: events
+            .iter()
+            .filter(|e| e.kind != "case")
+            .take(30)
+            .cloned()
+            .collect(),
     }))
 }
