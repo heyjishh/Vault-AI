@@ -655,6 +655,45 @@ pub async fn calendar(
     Ok(Json(CalendarView { hearings, tasks }))
 }
 
+// -------------------------------------------------------------- reminders ---
+
+#[derive(Serialize)]
+pub struct ReminderView {
+    #[serde(flatten)]
+    pub reminder: crate::alerts::Reminder,
+    pub matter_title: String,
+}
+
+/// In-app reminders due now (7d / 1d / morning-of IST), only for
+/// cases the caller may case-read — no admin bypass, and a record
+/// whose Space no longer matches its matter's is invisible.
+pub async fn reminders(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<Json<Vec<ReminderView>>, ApiError> {
+    let visible: std::collections::HashMap<String, (String, String)> = state
+        .matters
+        .list()
+        .into_iter()
+        .filter(|m| require_case_read(&state, &user, m).is_ok())
+        .map(|m| (m.id, (m.title, m.space_id.unwrap_or_default())))
+        .collect();
+    let out = crate::alerts::due_reminders(&state.cases, Utc::now())
+        .into_iter()
+        .filter_map(|reminder| {
+            let (title, space_id) = visible.get(&reminder.matter_id)?;
+            if *space_id != reminder.space_id {
+                return None;
+            }
+            Some(ReminderView {
+                matter_title: title.clone(),
+                reminder,
+            })
+        })
+        .collect();
+    Ok(Json(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1523,5 +1562,43 @@ mod tests {
         });
         assert!(has("Hearing updated", "2027-06-20", "2027-07-04"), "{body}");
         assert!(has("Task updated", "2027-06-05", "2027-06-19"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn reminders_only_for_cases_caller_can_read() {
+        let f = fixture().await;
+        // Tomorrow noon IST: always the next IST calendar day (1d),
+        // whatever time the test runs.
+        use chrono::TimeZone as _;
+        let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+        let tomorrow = Utc::now().with_timezone(&ist).date_naive() + chrono::Duration::days(1);
+        let at = ist
+            .from_local_datetime(&tomorrow.and_hms_opt(12, 0, 0).unwrap())
+            .unwrap()
+            .with_timezone(&Utc)
+            .to_rfc3339();
+        let (status, hearing) = call(
+            &f, "POST", &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "hearing_at": at, "purpose": "Arguments" })),
+        ).await;
+        assert_eq!(status, 200, "{hearing}");
+
+        for token in [&f.owner, &f.viewer] {
+            let (status, body) = call(&f, "GET", "/api/v1/cases/reminders", token, None).await;
+            assert_eq!(status, 200, "{body}");
+            let rows = body.as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{body}");
+            assert_eq!(rows[0]["rule"], "1d");
+            assert_eq!(rows[0]["kind"], "hearing");
+            assert_eq!(rows[0]["matter_id"], f.matter_id.as_str());
+            assert_eq!(rows[0]["matter_title"], "Rao v State");
+        }
+        // Outsider and non-member admin: empty, no bypass, no leak.
+        for token in [&f.outsider, &f.admin] {
+            let (status, body) = call(&f, "GET", "/api/v1/cases/reminders", token, None).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body.as_array().unwrap().len(), 0, "{body}");
+            assert!(!body.to_string().contains("Rao v State"), "{body}");
+        }
     }
 }

@@ -173,6 +173,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks/{id}", patch(cases::update_task).delete(cases::delete_task))
         .route("/api/v1/cases", get(cases::list_cases))
         .route("/api/v1/cases/calendar", get(cases::calendar))
+        .route("/api/v1/cases/reminders", get(cases::reminders))
         // Spaces: multi-tenant containers above Briefs.
         .route("/api/v1/spaces", get(spaces::list_spaces).post(spaces::create_space))
         .route(

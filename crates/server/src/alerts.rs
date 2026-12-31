@@ -271,6 +271,103 @@ impl AlertStore {
     }
 }
 
+// ---------------------------------------------------------- reminders ---
+
+/// One due in-app reminder for a hearing or an open task. Derived
+/// on read, never stored: the list is idempotent, so one member
+/// polling it cannot consume another member's reminders.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reminder {
+    /// Deterministic per record per rule: `hearing:{id}:{rule}`.
+    pub id: String,
+    /// `hearing` | `task`
+    pub kind: String,
+    pub record_id: String,
+    pub matter_id: String,
+    pub space_id: String,
+    /// Hearing purpose (or "Hearing"), or the task title.
+    pub title: String,
+    /// The hearing / due instant (UTC; displayed Asia/Kolkata).
+    pub at: DateTime<Utc>,
+    /// `7d` | `1d` | `morning_of`
+    pub rule: String,
+}
+
+/// Asia/Kolkata is UTC+05:30 year-round (no DST), so a fixed offset
+/// is exact and no timezone database dependency is needed.
+fn ist() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap()
+}
+
+/// The rule due for an event at `at`, by IST calendar day: exactly
+/// 7 days before, the day before, or the morning of (the event's
+/// IST day). Each rule is due on one IST day only, so a record
+/// fires once per rule; days in between remind nobody.
+fn reminder_rule(at: DateTime<Utc>, now: DateTime<Utc>) -> Option<&'static str> {
+    let days = (at.with_timezone(&ist()).date_naive()
+        - now.with_timezone(&ist()).date_naive())
+    .num_days();
+    match days {
+        7 => Some("7d"),
+        1 => Some("1d"),
+        0 => Some("morning_of"),
+        _ => None,
+    }
+}
+
+/// Reminders due at `now` across every hearing and open dated task
+/// in the store, soonest first, deduplicated per record per rule.
+/// Callers must filter to cases the user may read (routes do).
+/// A hearing already past never reminds; an open task still
+/// reminds on its due IST day after the due instant (it is not
+/// done), but not on later days — overdue is the Tasks view's job.
+pub fn due_reminders(store: &crate::cases::CaseStore, now: DateTime<Utc>) -> Vec<Reminder> {
+    let mut out: Vec<Reminder> = Vec::new();
+    for h in store.all_hearings() {
+        if h.hearing_at < now {
+            continue;
+        }
+        if let Some(rule) = reminder_rule(h.hearing_at, now) {
+            out.push(Reminder {
+                id: format!("hearing:{}:{rule}", h.id),
+                kind: "hearing".to_string(),
+                record_id: h.id,
+                matter_id: h.matter_id,
+                space_id: h.space_id,
+                title: if h.purpose.trim().is_empty() {
+                    "Hearing".to_string()
+                } else {
+                    h.purpose
+                },
+                at: h.hearing_at,
+                rule: rule.to_string(),
+            });
+        }
+    }
+    for t in store.all_tasks() {
+        if t.status != "open" {
+            continue;
+        }
+        let Some(due_at) = t.due_at else { continue };
+        if let Some(rule) = reminder_rule(due_at, now) {
+            out.push(Reminder {
+                id: format!("task:{}:{rule}", t.id),
+                kind: "task".to_string(),
+                record_id: t.id,
+                matter_id: t.matter_id,
+                space_id: t.space_id,
+                title: t.title,
+                at: due_at,
+                rule: rule.to_string(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|r| seen.insert(r.id.clone()));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +429,110 @@ mod tests {
         assert_eq!(s.unread_count("a@test.io", "m1"), 1);
         assert!(s.mark_watch_read("a@test.io", &w.id));
         assert_eq!(s.unread_count("a@test.io", "m1"), 0);
+    }
+
+    // ------------------------------------------------------ reminders ---
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    fn reminder_hearing(id: &str, at: &str) -> crate::cases::Hearing {
+        crate::cases::Hearing {
+            id: id.to_string(),
+            matter_id: "m-1".to_string(),
+            space_id: "space-1".to_string(),
+            hearing_at: utc(at),
+            court: None,
+            bench: None,
+            purpose: "Arguments".to_string(),
+            outcome: None,
+            next_date: None,
+            order_document_id: None,
+            created_by: "user-1".to_string(),
+            created_at: utc("2027-01-01T00:00:00Z"),
+            updated_at: utc("2027-01-01T00:00:00Z"),
+        }
+    }
+
+    fn reminder_task(id: &str, due_at: Option<&str>, status: &str) -> crate::cases::CaseTask {
+        crate::cases::CaseTask {
+            id: id.to_string(),
+            matter_id: "m-1".to_string(),
+            space_id: "space-1".to_string(),
+            title: "File reply".to_string(),
+            due_at: due_at.map(utc),
+            assignee_user_id: None,
+            status: status.to_string(),
+            priority: "normal".to_string(),
+            kind: "deadline".to_string(),
+            completed_at: None,
+            completion_note: None,
+            created_by: "user-1".to_string(),
+            created_at: utc("2027-01-01T00:00:00Z"),
+            updated_at: utc("2027-01-01T00:00:00Z"),
+        }
+    }
+
+    #[test]
+    fn reminder_fires_once_per_rule() {
+        // Hearing and open task both at 2027-01-15 10:00 IST
+        // (04:30 UTC); a done task and an undated task never remind.
+        // The hearing row is duplicated in the store: still one
+        // reminder per record per rule.
+        let hearing = reminder_hearing("h-1", "2027-01-15T04:30:00Z");
+        let store = crate::cases::CaseStore::new();
+        store.restore(
+            vec![],
+            vec![hearing.clone(), hearing],
+            vec![
+                reminder_task("t-1", Some("2027-01-15T04:30:00Z"), "open"),
+                reminder_task("t-done", Some("2027-01-15T04:30:00Z"), "done"),
+                reminder_task("t-undated", None, "open"),
+            ],
+        );
+        // Walk 09:00 IST (03:30 UTC) on each day around the event:
+        // each rule is due on exactly one IST day, never twice.
+        let mut fired: Vec<(u32, String, String)> = Vec::new();
+        for day in 7..=16 {
+            let now = utc(&format!("2027-01-{day:02}T03:30:00Z"));
+            for r in due_reminders(&store, now) {
+                fired.push((day, r.record_id, r.rule));
+            }
+        }
+        assert_eq!(
+            fired,
+            vec![
+                (8, "h-1".to_string(), "7d".to_string()),
+                (8, "t-1".to_string(), "7d".to_string()),
+                (14, "h-1".to_string(), "1d".to_string()),
+                (14, "t-1".to_string(), "1d".to_string()),
+                (15, "h-1".to_string(), "morning_of".to_string()),
+                (15, "t-1".to_string(), "morning_of".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn morning_of_uses_ist() {
+        // Hearing 2027-01-15 10:00 IST (04:30 UTC).
+        let store = crate::cases::CaseStore::new();
+        store.restore(
+            vec![],
+            vec![reminder_hearing("h-1", "2027-01-15T04:30:00Z")],
+            vec![],
+        );
+        // 2027-01-14 23:59 IST: still the day before.
+        let before = due_reminders(&store, utc("2027-01-14T18:29:00Z"));
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].rule, "1d");
+        // 2027-01-15 00:30 IST (still 2027-01-14 in UTC): morning-of.
+        let morning = due_reminders(&store, utc("2027-01-14T19:00:00Z"));
+        assert_eq!(morning.len(), 1);
+        assert_eq!(morning[0].rule, "morning_of");
+        assert_eq!(morning[0].kind, "hearing");
+        // After the hearing instant it no longer reminds.
+        assert!(due_reminders(&store, utc("2027-01-15T05:00:00Z")).is_empty());
     }
 
     #[test]
