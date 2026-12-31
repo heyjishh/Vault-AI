@@ -19,6 +19,7 @@ document vault, with every answer grounded in cited, verifiable sources.
 | **Knowledge** | Grounded Q&A over the vault (plus optional live web blending), streamed token-by-token, with sentence-level citation pinpoints, a citation-integrity audit, an in-app source viewer that highlights the exact cited sentence, and an "As of" control — ask as of a date and jurisdiction, applied as a hard legal-validity boundary. Every cited authority also carries a Citator treatment status with its passage as provenance (Overruled / Followed / Distinguished / Applied / Good law / Unknown — never asserted without a cited passage, never a silent drop), detected deterministically from judgments in the vault at ingest. Retrieval runs a Spice-grade fusion suite rewritten natively in Rust (RRF / weighted RRF / DBSF, an in-fusion statute term, rank-interleave leg merging, and a stale-while-revalidate retrieval cache) — no sidecar search runtime. |
 | **Vault** | Document ingestion: PDF (text layer + Surya OCR for scans, incl. Hindi/Devanagari), pasted text, S3 import. Parent-child chunking, knowledge-graph extraction, per-document status, and legal-validity metadata (jurisdiction, in-force dates, superseded-by) per document. Password-protected PDFs accepted via an optional `file_password` (decrypted in memory; wrong password is a distinct error; encrypted S3 objects are skipped per-file, never batch-halting). |
 | **Workspaces** ("Living Workspace") | Matter workspaces. Retrieval is hard-scoped to the workspace's documents — a confidentiality boundary, not a filter hint. Workspaces can be grouped into multi-tenant **Spaces** with owner/editor/viewer roles; non-members cannot even see that a space's workspaces exist. |
+| **Case Management** (Phase 1, merged 31 Dec 2026) | Case core inside Workspace: case fields, parties, hearings, tasks, Cases / Calendar / Tasks views, dashboard practice widget, New case flow, server-linked next hearing, closed-case handling, optimistic locking. Case data requires Space membership (viewer read-only, no admin bypass). In-app IST reminders at 7 days / 1 day / morning-of with a 7-day catch-up window and overdue up to 7 days past — in-app only, no email reminders (no mail sender). |
 | **Intelligence** | Per-document summary, chronology, key clauses, risks, and grounded chat. |
 | **Draft** | Legal notice, agreement, IRAC memo, petition outline, advocate's letter — grounded in vault sources with citations. |
 | **Research** | Hypothesis-driven research: framing → evidence gathering → adjudication → verdict-first report. |
@@ -129,7 +130,12 @@ annotated template). The load-bearing variables:
 |---|---|
 | `LEGAL_RAG_ADDR` | Bind address (default `127.0.0.1:3000`) |
 | `LEGAL_RAG_DATA_DIR` | JSON stores + snapshots directory |
-| `LEGAL_RAG_JWT_SECRET` | JWT signing secret (required; boot fails without it - dev/test opt-in: `LEGAL_RAG_ALLOW_DEV_JWT_SECRET=1`) |
+| `LEGAL_RAG_JWT_SECRET` | JWT signing secret — **required, at least 32 random characters in production**. Boot refuses an unset/blank secret or the public dev default; a secret under 32 characters boots with a loud warning. Dev/test only: `LEGAL_RAG_ALLOW_DEV_JWT_SECRET=<redacted>
+| `LEGAL_RAG_USE_MOCK_PROVIDERS` / `LEGAL_RAG_ALLOW_MOCK_CHECKOUT` | Mock providers / mock checkout. **Both must be off (unset or `0`) in production**; mock checkout needs both `=1` and is dev-only |
+| `LEGAL_RAG_DB_TLS` | DB TLS opt-in. **Leave unset in prod** (NoTls; RDS parameter group `jv-pg16-nossl`). `=1` forces `sslmode=require` + certificate verification — only once the parameter group allows SSL |
+| `LEGAL_RAG_CONNECTOR_TOKEN_KEY` | Seals connector OAuth tokens at rest in `connectors.json` (≥32 characters). Set it in production and keep `connectors.json` mode 600 |
+| `LEGAL_RAG_YOUPI_WEBHOOK_SECRET` | YouPI webhook secret; webhooks are rejected (fail-closed) while unset |
+| `LEGAL_RAG_MAX_UPLOAD_BYTES` | Per-file upload cap (default 100 MB; see `.env.example` for session/zip-bomb/translate caps) |
 | `LEGAL_RAG_ADMIN_EMAILS` | Comma-separated emails promoted to admin |
 | `LEGAL_RAG_LLM_URL` / `_API_KEY` / `_MODEL` | LLM endpoint (OpenAI-compatible) |
 | `LEGAL_RAG_EMBEDDING_URL` / `_API_KEY` / `_MODEL` / `_DIMS` | Embeddings endpoint |
@@ -154,10 +160,29 @@ Routes under `/api/v1`: `auth` (register/login/refresh/me/OIDC),
 (query, query/stream SSE, research, workflows, autonomous agent, interact,
 draft, source-document, graph, stats, cache-stats), `matters` (workspaces,
 documents, timeline, memory), `spaces` (multi-tenant spaces and members),
-`billing` (plans, checkout, payments, webhook), `private-vault` (status,
+`cases` (case list/detail, parties, hearings, tasks, reminders, calendar — Space-gated), `billing` (plans, checkout, payments, webhook), `private-vault` (status,
 password, unlock/lock, documents), `settings/public`, `dashboard/me`, and
 `admin/*` (users, settings, prompts, billing, insights, golden ruleset,
 annotations, hit-test). Full inventory: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#appendix-b--api-inventory).
+
+## Deploy checklist (Case Management Phase 1 release, first deploy)
+
+Summary — full detail in [DEPLOY.md](DEPLOY.md) and PR #15:
+
+1. RDS snapshot + data backup first.
+2. Prod env: real `LEGAL_RAG_JWT_SECRET` (≥32 chars), mock flags off
+   (`LEGAL_RAG_USE_MOCK_PROVIDERS`, `LEGAL_RAG_ALLOW_MOCK_CHECKOUT`),
+   `LEGAL_RAG_YOUPI_WEBHOOK_SECRET` set, `LEGAL_RAG_DB_TLS` unset (nossl
+   prod), `LEGAL_RAG_CONNECTOR_TOKEN_KEY` set, `connectors.json` mode 600.
+3. Apply schema before restart: `migrate-json-to-pg --schema-only`
+   (migrations 002+003). Never a full re-migrate.
+4. Legacy kill-first first deploy (`JV_DEPLOY_BLUEGREEN=0`): prod holds no
+   writer lock yet. Refresh tokens are in-memory — restart logs them out.
+5. Verify `/health` (`standby:false`, not degraded); smoke case create,
+   hearing correction, viewer read-only, admin-denied, cross-user denial,
+   mock checkout refused.
+6. Rollback is clean only before case data exists; afterwards restore the
+   snapshot.
 
 ## Testing & verification status
 

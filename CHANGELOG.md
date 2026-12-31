@@ -14,6 +14,61 @@ live**, what is **built but unverified**, and what is **roadmap**.
 
 ## [Unreleased]
 
+### Added — 2026-12-31: Case Management Phase 1 + audit fix-all (PR #15, merged to `main` at `578a51d`; not yet claimed live on prod)
+- **Case Management Phase 1 — case core inside Workspace.** Case fields on
+  Workspace/matter, parties, hearings and tasks, Cases / Calendar / Tasks UI,
+  dashboard practice widget, New case flow, server-linked next hearing,
+  closed-case handling, and optimistic locking (opt-in for raw API callers).
+  Case data requires Space membership (viewer read-only, no admin bypass,
+  owner-only membership changes); 14 gated API routes under `/api/v1/cases`.
+- **In-app case reminders (IST).** Hearing/limitation reminders at 7 days,
+  1 day and morning-of, with a 7-day catch-up window and overdue items shown
+  up to 7 days past; tomorrow's hearings surfaced. In-app only — there is no
+  mail sender in this codebase, so no email reminders are sent.
+
+### Security — 2026-12-31
+- Cross-user document access closed across Ask / Vault / MCP / agent /
+  exports, dedup re-share and tombstone recovery; S3 ingest is admin-only.
+- Fail-closed defaults: mock checkout off unless both
+  `LEGAL_RAG_ALLOW_MOCK_CHECKOUT=1` and `LEGAL_RAG_USE_MOCK_PROVIDERS=1`
+  (dev only — both must be off in production); YouPI webhook rejected while
+  its secret is unset; boot refuses an unset/blank `LEGAL_RAG_JWT_SECRET`
+  or the public dev default (dev/test opt-in:
+  `LEGAL_RAG_ALLOW_DEV_JWT_SECRET=<redacted> a secret shorter than 32
+  characters boots with a loud warning — use at least 32 random characters
+  in production. Free quota is now a real IST-month period.
+- Upload caps: per-file size (default 100 MB), chunked-session parts and
+  concurrent sessions per user, Office/spreadsheet zip-bomb decompression
+  caps enforced on actual bytes, connector/translate bounds, and auth rate
+  limiting. Refresh tokens rotate single-use with revocation (in-memory:
+  a restart logs refresh sessions out).
+- Connector OAuth tokens are sealed at rest when
+  `LEGAL_RAG_CONNECTOR_TOKEN_KEY` (≥32 characters) is set; `connectors.json`
+  must be mode 600 either way.
+
+### Changed — 2026-12-31
+- **Persistence:** acked critical write lane + coalesced bulk lane with
+  health counters, targeted single-row writes, snapshot generation guard,
+  manifest batching, audit-cap exemption, JSON quarantine + atomic fsync
+  writes, graph paging, health cache. JSON stores remain (hardened, not yet
+  fully PostgreSQL); rag snapshots are still whole-table (guarded/bulk).
+- **Blue-green deploy:** single-writer lock, standby is read-only, promotion
+  reloads state before serving writes, degraded chunk-store gates on
+  retrieval surfaces. First deploy of this release is legacy kill-first
+  (`JV_DEPLOY_BLUEGREEN=0`) because prod holds no writer lock yet — see the
+  deploy checklist in README.md.
+- **Mumbai-only fleet default:** corpus fleet tooling defaults to
+  `ap-south-1` only; other regions require an explicit opt-out flag.
+- **DB TLS opt-in:** `LEGAL_RAG_DB_TLS` unset = NoTls (prod RDS uses the
+  `jv-pg16-nossl` parameter group — do not enable until that group allows
+  SSL); `LEGAL_RAG_DB_TLS=1` forces `sslmode=require` with certificate
+  verification against the OS trust store (`SSL_CERT_FILE` for the RDS CA).
+- Dead Phase 2/3 schema and unused dependencies removed.
+- Verification at merge: server 246 pass + 1 pre-existing environment fail
+  (worktree data stub), auth+common 16, frontend 6/6 date tests + production
+  build. No live-PostgreSQL case round-trip yet; deploy + prod smoke still
+  owed before this is claimed live.
+
 ### Fixed
 - **Blue-green backend deploy removes the state-load 502 window (2 Dec 2026, built but unverified until the next deploy).** `scripts/ci/deploy-backend.sh` previously killed prod before starting the new binary, so every deploy carried the new process's full state-load (~12 min measured 2026-12-02) as a public 502. The new binary now warms up on the idle port (3000 ↔ 3002 ping-pong, live port in `/tmp/jv-prod-live-port`) while the old prod keeps serving; `scripts/ci/deploy.sh` flips the micro's nginx upstream only after the new process is healthy, verifies `https://jurisvault.ai/api/v1/health`, then stops the old process and proves a single listener remains. Guardrails: a memory preflight (MemAvailable ≥ old RSS × 1.3 + 1 GiB) falls back to the legacy kill-first restart rather than dual-loading into an OOM (the 2026-12-02 overlapping-restart failure mode); a failed warmup leaves the old prod untouched; a failed flip restores the backed-up nginx conf; both ports occupied aborts instead of guessing. Verified so far: `bash -n` clean on both scripts, listener-discovery and memory-guard logic exercised locally. First live deploy is the proof — check for `BLUEGREEN_READY`, the flip line, and a single listener on the new port.
 - **citator-v2 vendored into the repo (30 Nov 2026).** `crates/rag` depended on `citator-v2` via a path outside the repo (`../../../citator-v2`), so a fresh GitHub clone could not build (`failed to load manifest for workspace member .../crates/rag`) — this blocked the AWS backend deploy. The crate is now vendored at `crates/citator-v2/` (from `~/workspace/citator-v2`, commit f1019a9) and wired as an in-repo path dependency and workspace member. Verified: `cargo metadata --no-deps` resolves and `cargo check -p citator-v2` passes on a tree with no sibling present.
