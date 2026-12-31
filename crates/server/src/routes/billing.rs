@@ -9,11 +9,20 @@ use legal_rag_auth::{AdminUser, AuthUser};
 use serde::{Deserialize, Serialize};
 
 use crate::billing::{
-    plan_by_id, plan_catalog, youpi_create_session, youpi_get_status, verify_youpi_webhook,
-    Payment, PaymentSettings, Plan, Subscription,
+    mock_checkout_allowed, plan_by_id, plan_catalog, verify_youpi_webhook, youpi_create_session,
+    youpi_get_status, Payment, PaymentSettings, Plan, Subscription,
 };
+
 use crate::error::ApiError;
 use crate::state::AppState;
+
+fn mock_disabled() -> ApiError {
+    legal_rag_common::Error::Unavailable(
+        "mock checkout is disabled — configure a payment provider (admin: Billing settings)"
+            .into(),
+    )
+    .into()
+}
 
 // ------------------------------------------------------------ metering
 
@@ -178,6 +187,9 @@ pub async fn checkout(
         .into());
     }
     let settings = state.billing.settings();
+    if settings.provider != "youpi" && !mock_checkout_allowed() {
+        return Err(mock_disabled());
+    }
     let payment = state.billing.create_payment(&user.id, &user.email, &plan, &settings.provider);
     if settings.provider == "youpi" {
         let name = user.email.split('@').next().unwrap_or("Customer").to_string();
@@ -222,6 +234,9 @@ pub async fn complete_mock(
             "this payment uses the live gateway; complete it at checkout".into(),
         )
         .into());
+    }
+    if !mock_checkout_allowed() {
+        return Err(mock_disabled());
     }
     let paid = state
         .billing
@@ -277,6 +292,13 @@ pub async fn youpi_webhook(
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let settings = state.billing.settings();
+    if settings.youpi_webhook_secret.is_empty() {
+        tracing::warn!("YouPI webhook rejected: LEGAL_RAG_YOUPI_WEBHOOK_SECRET / webhook secret is not configured");
+        return Err(legal_rag_common::Error::Unavailable(
+            "webhook secret is not configured".into(),
+        )
+        .into());
+    }
     let signature = headers
         .get("x-gateway-signature")
         .and_then(|v| v.to_str().ok())
@@ -371,6 +393,9 @@ pub async fn admin_update_settings(
     AdminUser(_admin): AdminUser,
     Json(body): Json<SettingsUpdate>,
 ) -> Result<Json<SettingsView>, ApiError> {
+    if body.provider == "mock" && !mock_checkout_allowed() {
+        return Err(mock_disabled());
+    }
     if body.provider != "mock" && body.provider != "youpi" {
         return Err(legal_rag_common::Error::BadRequest("provider must be mock or youpi".into()).into());
     }

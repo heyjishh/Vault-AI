@@ -11,11 +11,44 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::RwLock;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use legal_rag_rag::usage::UsageTotals;
 use serde::{Deserialize, Serialize};
 
 pub const PERIOD_DAYS: i64 = 30;
+
+/// Mock checkout grants paid plans for ₹0, so it is OFF by default:
+/// it needs BOTH the explicit opt-in `LEGAL_RAG_ALLOW_MOCK_CHECKOUT=1`
+/// AND the existing non-prod signal `LEGAL_RAG_USE_MOCK_PROVIDERS=1`
+/// (mock embeddings/LLM). Either alone does nothing.
+pub fn mock_checkout_allowed() -> bool {
+    mock_checkout_allowed_from(
+        std::env::var("LEGAL_RAG_ALLOW_MOCK_CHECKOUT").ok().as_deref(),
+        std::env::var("LEGAL_RAG_USE_MOCK_PROVIDERS").ok().as_deref(),
+    )
+}
+
+fn mock_checkout_allowed_from(allow_mock: Option<&str>, mock_providers: Option<&str>) -> bool {
+    let on = |v: Option<&str>| matches!(v, Some("1") | Some("true") | Some("yes"));
+    on(allow_mock) && on(mock_providers)
+}
+
+/// Free-plan period: the current calendar month in IST (UTC+5:30, no
+/// DST), as UTC instants `[start, end)`. Stable within the month —
+/// the old `now - 1 day` start slid every call, so usage older than
+/// ~1s read as zero and the free quota never actually bound.
+pub fn free_period_bounds(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let ist = Duration::minutes(5 * 60 + 30);
+    let local = now + ist;
+    let first = NaiveDate::from_ymd_opt(local.year(), local.month(), 1).unwrap();
+    let next = if local.month() == 12 {
+        NaiveDate::from_ymd_opt(local.year() + 1, 1, 1).unwrap()
+    } else {
+        NaiveDate::from_ymd_opt(local.year(), local.month() + 1, 1).unwrap()
+    };
+    let to_utc = |d: NaiveDate| Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap()) - ist;
+    (to_utc(first), to_utc(next))
+}
 
 // ---------------------------------------------------------------- plans
 
@@ -282,12 +315,13 @@ impl BillingStore {
                 return sub.clone();
             }
         }
+        let (period_start, period_end) = free_period_bounds(now);
         Subscription {
             user_id: user_id.to_string(),
             plan_id: "free".into(),
             status: "active".into(),
-            period_start: now - Duration::days(1),
-            period_end: now + Duration::days(PERIOD_DAYS),
+            period_start,
+            period_end,
             updated_at: now,
         }
     }
@@ -677,7 +711,7 @@ pub async fn youpi_get_status(settings: &PaymentSettings, provider_payment_id: &
 /// time-ish fashion (length check + XOR fold).
 pub fn verify_youpi_webhook(secret: &str, raw_body: &[u8], signature_header: &str) -> bool {
     if secret.is_empty() {
-        return true; // no secret configured in YouPI: nothing to verify against
+        return false; // fail closed: no secret configured, nothing is trusted
     }
     let Some(hex_part) = signature_header.strip_prefix("sha256=") else {
         return false;
@@ -771,5 +805,60 @@ mod tests {
             "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         ));
         assert!(!verify_youpi_webhook("Jefe", b"tampered", "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+    }
+
+    #[test]
+    fn mock_checkout_requires_both_opt_ins() {
+        assert!(!mock_checkout_allowed_from(None, None));
+        assert!(!mock_checkout_allowed_from(Some("1"), None));
+        assert!(!mock_checkout_allowed_from(None, Some("1")));
+        assert!(!mock_checkout_allowed_from(Some("0"), Some("1")));
+        assert!(mock_checkout_allowed_from(Some("1"), Some("true")));
+    }
+
+    #[test]
+    fn webhook_rejects_empty_secret_and_bad_signature() {
+        assert!(!verify_youpi_webhook("", b"{}", "sha256=abc"));
+        assert!(!verify_youpi_webhook("s3cret", b"{}", ""));
+        assert!(!verify_youpi_webhook("s3cret", b"{}", "sha256=deadbeef"));
+    }
+
+    #[test]
+    fn free_period_is_calendar_month_ist() {
+        // 2026-01-31 18:29 UTC = 23:59 IST, still January.
+        let (start, end) = free_period_bounds("2026-01-31T18:29:00Z".parse().unwrap());
+        assert_eq!(start.to_rfc3339(), "2025-12-31T18:30:00+00:00");
+        assert_eq!(end.to_rfc3339(), "2026-01-31T18:30:00+00:00");
+        // 18:30 UTC = 2026-02-01 00:00 IST: new period.
+        let (start2, end2) = free_period_bounds("2026-01-31T18:30:00Z".parse().unwrap());
+        assert_eq!(start2, end);
+        assert_eq!(end2.to_rfc3339(), "2026-02-28T18:30:00+00:00");
+        // December rolls into January.
+        let (_, end3) = free_period_bounds("2026-12-15T00:00:00Z".parse().unwrap());
+        assert_eq!(end3.to_rfc3339(), "2026-12-31T18:30:00+00:00");
+    }
+
+    #[test]
+    fn free_usage_stays_in_stable_month_period() {
+        let s = store();
+        let (_, sub) = s.current_plan("u1");
+        let (start, end) = free_period_bounds(Utc::now());
+        assert_eq!(sub.period_start, start);
+        assert_eq!(sub.period_end, end);
+        s.add_usage("u1", &UsageTotals { llm_prompt_tokens: 60_000, ..Default::default() });
+        assert_eq!(s.usage_of("u1").total(), 60_000);
+        assert!(s.quota_exceeded("u1"));
+        // Period does not slide between calls.
+        assert_eq!(s.current_plan("u1").1.period_start, start);
+    }
+
+    #[test]
+    fn plan_not_granted_without_verified_payment() {
+        let s = store();
+        let premium = plan_by_id("premium").unwrap();
+        let p = s.create_payment("u1", "a@b.c", &premium, "youpi");
+        assert_eq!(s.current_plan("u1").0.id, "free", "initiated payment grants nothing");
+        s.set_payment_status(&p.id, "failed");
+        assert_eq!(s.current_plan("u1").0.id, "free", "failed payment grants nothing");
     }
 }

@@ -129,7 +129,7 @@ annotated template). The load-bearing variables:
 |---|---|
 | `LEGAL_RAG_ADDR` | Bind address (default `127.0.0.1:3000`) |
 | `LEGAL_RAG_DATA_DIR` | JSON stores + snapshots directory |
-| `LEGAL_RAG_JWT_SECRET` | JWT signing secret (required in production) |
+| `LEGAL_RAG_JWT_SECRET` | JWT signing secret (required; boot fails without it - dev/test opt-in: `LEGAL_RAG_ALLOW_DEV_JWT_SECRET=1`) |
 | `LEGAL_RAG_ADMIN_EMAILS` | Comma-separated emails promoted to admin |
 | `LEGAL_RAG_LLM_URL` / `_API_KEY` / `_MODEL` | LLM endpoint (OpenAI-compatible) |
 | `LEGAL_RAG_EMBEDDING_URL` / `_API_KEY` / `_MODEL` / `_DIMS` | Embeddings endpoint |
@@ -139,7 +139,7 @@ annotated template). The load-bearing variables:
 | `LEGAL_RAG_OIDC_*` | Optional OIDC (Auth0-compatible) sign-in |
 | `LEGAL_RAG_S3_BUCKET` / `_REGION` / `_PREFIX` | S3 vault import source |
 | `LEGAL_RAG_S3_ENDPOINT_URL` | S3-compatible endpoint override (e.g. Cloudflare R2 `https://<account-id>.r2.cloudflarestorage.com`); enables path-style addressing; unset = stock AWS endpoints |
-| `LEGAL_RAG_PAYMENT_PROVIDER` | `mock` (test) or `youpi` (UPI; see ADR-0013 caveat) |
+| `LEGAL_RAG_PAYMENT_PROVIDER` | `youpi` (UPI; see ADR-0013 caveat). `mock` checkout is off unless `LEGAL_RAG_ALLOW_MOCK_CHECKOUT=1` AND `LEGAL_RAG_USE_MOCK_PROVIDERS=1` (dev only) |
 | `LEGAL_RAG_SEMANTIC_THRESHOLD` / `LEGAL_RAG_ANNOTATION_THRESHOLD` | Cache / verified-answer match thresholds |
 | `LEGAL_RAG_CHILD_CHARS` / `LEGAL_RAG_PARENT_CHILD` | Parent-child chunking controls |
 | `LEGAL_RAG_RERANK_POOL` / `LEGAL_RAG_RERANK_TIMEOUT_MS` | Retrieval tuning |
