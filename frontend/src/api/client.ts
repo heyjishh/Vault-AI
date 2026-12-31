@@ -7,7 +7,7 @@ import type {
   EditRecord, VersionView,
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
   AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
-  FeeEntry, InvoiceView, OutstandingView,
+  FeeEntry, InvoiceView, OutstandingView, SpaceActivity,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -1028,6 +1028,16 @@ export const clientsApi = {
   },
 }
 
+/** Space audit (client/membership): members only. */
+export const spaceActivityApi = {
+  async list(spaceId: string): Promise<SpaceActivity[]> {
+    try {
+      const r = await api.get<SpaceActivity[]>(`/spaces/${spaceId}/activity`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+}
+
 export interface FeeEntryPatch {
   expected_updated_at?: string
   kind?: string // fee | expense | time
@@ -1065,16 +1075,14 @@ export const feesApi = {
       const r = await api.post<FeeEntry>(`/matters/${matterId}/fees`, body); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async update(id: string, body: FeeEntryPatch): Promise<FeeEntry> {
+  async update(id: string, body: FeeEntryPatch & { expected_updated_at: string }): Promise<FeeEntry> {
     try {
       const r = await api.patch<FeeEntry>(`/fees/${id}`, body); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async remove(id: string, expected_updated_at?: string): Promise<void> {
+  async remove(id: string, expected_updated_at: string): Promise<void> {
     try {
-      await api.delete(`/fees/${id}`, {
-        params: expected_updated_at ? { expected_updated_at } : undefined,
-      })
+      await api.delete(`/fees/${id}`, { params: { expected_updated_at } })
     } catch (e) { throw new Error(err(e)) }
   },
   async invoices(matterId: string): Promise<InvoiceView[]> {
@@ -1087,20 +1095,18 @@ export const feesApi = {
       const r = await api.post<InvoiceView>(`/matters/${matterId}/invoices`, body); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async updateInvoice(id: string, body: InvoicePatch): Promise<InvoiceView> {
+  async updateInvoice(id: string, body: InvoicePatch & { expected_updated_at: string }): Promise<InvoiceView> {
     try {
       const r = await api.patch<InvoiceView>(`/invoices/${id}`, body); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async removeInvoice(id: string, expected_updated_at?: string): Promise<void> {
+  async removeInvoice(id: string, expected_updated_at: string): Promise<void> {
     try {
-      await api.delete(`/invoices/${id}`, {
-        params: expected_updated_at ? { expected_updated_at } : undefined,
-      })
+      await api.delete(`/invoices/${id}`, { params: { expected_updated_at } })
     } catch (e) { throw new Error(err(e)) }
   },
   async recordPayment(invoiceId: string, body: {
-    expected_updated_at?: string
+    expected_updated_at: string
     amount_paise: number
     paid_on?: string
     method?: string
@@ -1110,10 +1116,10 @@ export const feesApi = {
       const r = await api.post<InvoiceView>(`/invoices/${invoiceId}/payments`, body); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async removePayment(id: string, expected_updated_at?: string): Promise<InvoiceView> {
+  async removePayment(id: string, expected_updated_at: string): Promise<InvoiceView> {
     try {
       const r = await api.delete<InvoiceView>(`/payments/${id}`, {
-        params: expected_updated_at ? { expected_updated_at } : undefined,
+        params: { expected_updated_at },
       }); return r.data
     } catch (e) { throw new Error(err(e)) }
   },

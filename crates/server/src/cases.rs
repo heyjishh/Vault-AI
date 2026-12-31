@@ -140,7 +140,8 @@ pub struct ClientInvoice {
     pub client_id: String,
     #[serde(default)]
     pub matter_id: Option<String>,
-    /// Unique per Space (case-insensitive), enforced in the store
+    /// Unique per Space (Unicode case-insensitive, matching the
+    /// Postgres lower() index), enforced in the store
     /// and by a unique index (migration 006).
     pub number: String,
     pub amount_paise: i64,
@@ -156,8 +157,6 @@ pub struct ClientInvoice {
     pub issued_on: Option<DateTime<Utc>>,
     #[serde(default)]
     pub due_on: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub pdf_document_id: Option<String>,
     /// Frozen at send (or void from draft): what the client was
     /// billed. Export/view render these once present, so renaming
     /// the client/matter or editing/releasing fee entries after
@@ -310,6 +309,92 @@ struct CaseData {
     payments: Vec<ClientPayment>,
 }
 
+/// Who is making a money write, for its audit event. The store
+/// builds the event from the final record and lands it in the
+/// same acked batch as the money write (Postgres), so the audit
+/// trail cannot silently miss a payment. `title: None` = store
+/// derives it from the resulting invoice status.
+pub struct MoneyAudit {
+    pub user_id: String,
+    pub user_email: String,
+    pub matter_id: String,
+    pub space_id: String,
+    pub title: Option<String>,
+}
+
+impl MoneyAudit {
+    fn event(&self, title: &str, detail: String) -> crate::activity::ActivityEvent {
+        crate::activity::ActivityEvent::new(
+            &self.user_id, &self.user_email, "case_fee", title, &detail, "", 0, 0,
+        )
+        .with_matter(Some(self.matter_id.clone()))
+        .with_space(Some(self.space_id.clone()))
+    }
+    fn fee_event(&self, fee: &FeeEntry) -> crate::activity::ActivityEvent {
+        self.event(
+            self.title.as_deref().unwrap_or("Fee entry updated"),
+            format!(
+                "{} {} paise{}",
+                fee.kind,
+                fee.amount_paise,
+                if fee.description.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", fee.description)
+                }
+            ),
+        )
+    }
+    fn invoice_event(
+        &self,
+        invoice: &ClientInvoice,
+        paid: i64,
+        title: Option<&str>,
+    ) -> crate::activity::ActivityEvent {
+        let status = effective_status_with_paid(invoice, paid, Utc::now());
+        self.event(
+            title.or(self.title.as_deref()).unwrap_or("Invoice updated"),
+            format!(
+                "{} total {} paise (subtotal {} + tax {}), paid {} paise, status {}",
+                invoice.number,
+                invoice.total_paise(),
+                invoice.amount_paise,
+                invoice.tax_paise,
+                paid,
+                status
+            ),
+        )
+    }
+}
+
+/// Overdue derivation from a known paid sum (no store scan):
+/// grouped invoice views and audit details share this.
+pub fn effective_status_with_paid(
+    invoice: &ClientInvoice,
+    paid: i64,
+    now: DateTime<Utc>,
+) -> String {
+    match invoice.status.as_str() {
+        "sent" | "overdue" => {
+            if invoice.due_on.is_some_and(|d| ist_date(d) < ist_date(now))
+                && invoice.total_paise() - paid > 0
+            {
+                "overdue".to_string()
+            } else {
+                "sent".to_string()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+#[derive(Default)]
+pub struct InvoiceExtras {
+    pub fee_entry_ids: Vec<String>,
+    pub payments: Vec<ClientPayment>,
+    pub paid_paise: i64,
+}
+
 pub struct CaseStore {
     data: RwLock<CaseData>,
     /// One lock around case mutations plus matter/Space deletion
@@ -322,6 +407,9 @@ pub struct CaseStore {
     /// mutations are targeted single-row critical writes (acked),
     /// mirroring MatterStore — never whole-table replaces.
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
+    /// Where bundled money-audit events land in memory after
+    /// their batch acks (attached at boot / in test fixtures).
+    audit_sink: std::sync::OnceLock<std::sync::Arc<crate::activity::ActivityStore>>,
 }
 
 /// A prepared CNR-import hearing change (upserts + duplicate
@@ -348,6 +436,7 @@ impl CaseStore {
             mutation_lock: std::sync::Mutex::new(()),
             path,
             db: std::sync::OnceLock::new(),
+            audit_sink: std::sync::OnceLock::new(),
         }
     }
 
@@ -359,6 +448,7 @@ impl CaseStore {
             mutation_lock: std::sync::Mutex::new(()),
             path: PathBuf::new(),
             db: std::sync::OnceLock::new(),
+            audit_sink: std::sync::OnceLock::new(),
         }
     }
 
@@ -402,6 +492,41 @@ impl CaseStore {
     /// through to Postgres and stops touching the JSON file.
     pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
         let _ = self.db.set(handle);
+    }
+
+    pub fn attach_audit_sink(&self, sink: std::sync::Arc<crate::activity::ActivityStore>) {
+        let _ = self.audit_sink.set(sink);
+    }
+
+    /// Money commit: the audit event rides the same acked batch
+    /// in Postgres (atomic); JSON fallback records it after the
+    /// case file lands (no cross-file transaction exists there).
+    fn commit_money(
+        &self,
+        write: crate::db::DbWrite,
+        data: &mut CaseData,
+        apply: impl FnOnce(&mut CaseData),
+        audit: Option<crate::activity::ActivityEvent>,
+    ) -> Result<(), String> {
+        let write = match (&audit, self.db.get()) {
+            (Some(event), Some(_)) => crate::db::DbWrite::Batch(vec![
+                write,
+                crate::db_sql::insert_event(event),
+            ]),
+            _ => write,
+        };
+        self.commit(write, data, apply)?;
+        if let Some(event) = audit {
+            match self.audit_sink.get() {
+                Some(sink) => {
+                    if let Err(e) = sink.record_bundled(event) {
+                        tracing::error!(error = %e, "money audit record not persisted");
+                    }
+                }
+                None => tracing::error!("money audit sink not attached; audit event dropped"),
+            }
+        }
+        Ok(())
     }
 
     /// Critical commit: with Postgres, persist the targeted write
@@ -1071,10 +1196,18 @@ impl CaseStore {
                     .to_string(),
             );
         }
+        // Uninvoiced fees are billing history too: never cascade.
+        let fees = data.fee_entries.iter()
+            .filter(|f| f.matter_id == matter_id).count();
+        if fees > 0 {
+            return Err(format!(
+                "this workspace has {fees} fee entr{} — delete or invoice them before deleting the workspace",
+                if fees == 1 { "y" } else { "ies" }
+            ));
+        }
         let any = data.parties.iter().any(|p| p.matter_id == matter_id)
             || data.hearings.iter().any(|h| h.matter_id == matter_id)
-            || data.tasks.iter().any(|t| t.matter_id == matter_id)
-            || data.fee_entries.iter().any(|f| f.matter_id == matter_id);
+            || data.tasks.iter().any(|t| t.matter_id == matter_id);
         if !any {
             return Ok(());
         }
@@ -1084,7 +1217,6 @@ impl CaseStore {
             d.parties.retain(|p| p.matter_id != matter_id);
             d.hearings.retain(|h| h.matter_id != matter_id);
             d.tasks.retain(|t| t.matter_id != matter_id);
-            d.fee_entries.retain(|f| f.matter_id != matter_id);
         })
     }
 
@@ -1188,7 +1320,7 @@ impl CaseStore {
         let invoices = self.count_invoices_for_client(id);
         if invoices > 0 {
             return Err(format!(
-                "this client has {invoices} invoice(s) — a client with invoices cannot be deleted"
+                "this client has {invoices} invoice(s) — a client with invoices cannot be deleted (void invoices can be deleted from the Fees tab)"
             ));
         }
         self.delete_from(
@@ -1221,7 +1353,15 @@ impl CaseStore {
         self.data.read().unwrap().fee_entries.iter().find(|f| f.id == id).cloned()
     }
 
-    pub fn upsert_fee_entry(&self, mut fee: FeeEntry) -> Result<FeeEntry, String> {
+    pub fn upsert_fee_entry(&self, fee: FeeEntry) -> Result<FeeEntry, String> {
+        self.upsert_fee_entry_audited(fee, None)
+    }
+
+    pub fn upsert_fee_entry_audited(
+        &self,
+        mut fee: FeeEntry,
+        audit: Option<MoneyAudit>,
+    ) -> Result<FeeEntry, String> {
         fee.description = fee.description.trim().to_string();
         if !matches!(fee.kind.as_str(), "fee" | "expense" | "time") {
             return Err(format!("unknown fee entry kind: {}", fee.kind));
@@ -1298,32 +1438,42 @@ impl CaseStore {
         }
         let write = crate::db_sql::upsert_fee_entry(&fee);
         let out = fee.clone();
-        self.commit(write, &mut data, move |d| {
+        let event = audit.as_ref().map(|a| a.fee_event(&fee));
+        self.commit_money(write, &mut data, move |d| {
             match d.fee_entries.iter_mut().find(|f| f.id == fee.id) {
                 Some(slot) => *slot = fee,
                 None => d.fee_entries.push(fee),
             }
-        })?;
+        }, event)?;
         Ok(out)
     }
 
     pub fn delete_fee_entry(&self, id: &str) -> Result<bool, String> {
+        self.delete_fee_entry_audited(id, None)
+    }
+
+    pub fn delete_fee_entry_audited(
+        &self,
+        id: &str,
+        audit: Option<MoneyAudit>,
+    ) -> Result<bool, String> {
         let mut data = self.data.write().unwrap();
-        match data.fee_entries.iter().find(|f| f.id == id) {
+        let fee = match data.fee_entries.iter().find(|f| f.id == id) {
             Some(f) if f.invoice_id.is_some() => {
                 return Err(
                     "this fee entry is on an invoice and cannot be deleted"
                         .to_string(),
                 );
             }
-            Some(_) => {}
+            Some(f) => f.clone(),
             None => return Ok(false),
-        }
+        };
         let write = crate::db_sql::delete_fee_entry(id);
+        let event = audit.as_ref().map(|a| a.fee_event(&fee));
         let id = id.to_string();
-        self.commit(write, &mut data, move |d| {
+        self.commit_money(write, &mut data, move |d| {
             d.fee_entries.retain(|f| f.id != id)
-        })?;
+        }, event)?;
         Ok(true)
     }
 
@@ -1408,20 +1558,7 @@ impl CaseStore {
     /// its due date with a balance is overdue; paid/void/draft are
     /// themselves. A stored "overdue" (older data) reads as sent.
     pub fn effective_status(&self, invoice: &ClientInvoice, now: DateTime<Utc>) -> String {
-        match invoice.status.as_str() {
-            "sent" | "overdue" => {
-                // Due date is an IST calendar day: overdue only
-                // once that whole day has ended in IST.
-                if invoice.due_on.is_some_and(|d| ist_date(d) < ist_date(now))
-                    && self.invoice_balance_paise(invoice) > 0
-                {
-                    "overdue".to_string()
-                } else {
-                    "sent".to_string()
-                }
-            }
-            other => other.to_string(),
-        }
+        effective_status_with_paid(invoice, self.invoice_paid_paise(&invoice.id), now)
     }
 
     pub fn has_invoices_for_matter(&self, matter_id: &str) -> bool {
@@ -1445,6 +1582,101 @@ impl CaseStore {
 
     pub fn has_invoices_in_space(&self, space_id: &str) -> bool {
         self.data.read().unwrap().invoices.iter().any(|i| i.space_id == space_id)
+    }
+
+    /// Invoices naming a client other than `client_id` (None =
+    /// unlink): relinking a matter under those is refused.
+    pub fn count_invoices_for_matter_other_client(
+        &self,
+        matter_id: &str,
+        client_id: Option<&str>,
+    ) -> usize {
+        self.data.read().unwrap().invoices.iter()
+            .filter(|i| i.matter_id.as_deref() == Some(matter_id)
+                && Some(i.client_id.as_str()) != client_id)
+            .count()
+    }
+
+    /// Uninvoiced fee entries on a matter (matter-delete guard).
+    pub fn count_uninvoiced_fees(&self, matter_id: &str) -> usize {
+        self.data.read().unwrap().fee_entries.iter()
+            .filter(|f| f.matter_id == matter_id && f.invoice_id.is_none())
+            .count()
+    }
+
+    /// Records in the given Spaces only (reports/workload/
+    /// outstanding clone their scope, not every tenant's).
+    pub fn invoices_in_spaces(
+        &self,
+        spaces: &std::collections::HashSet<&str>,
+    ) -> Vec<ClientInvoice> {
+        self.data.read().unwrap().invoices.iter()
+            .filter(|i| spaces.contains(i.space_id.as_str())).cloned().collect()
+    }
+
+    pub fn payments_in_spaces(
+        &self,
+        spaces: &std::collections::HashSet<&str>,
+    ) -> Vec<ClientPayment> {
+        self.data.read().unwrap().payments.iter()
+            .filter(|p| spaces.contains(p.space_id.as_str())).cloned().collect()
+    }
+
+    pub fn hearings_in_spaces(
+        &self,
+        spaces: &std::collections::HashSet<&str>,
+    ) -> Vec<Hearing> {
+        self.data.read().unwrap().hearings.iter()
+            .filter(|h| spaces.contains(h.space_id.as_str())).cloned().collect()
+    }
+
+    pub fn tasks_in_spaces(
+        &self,
+        spaces: &std::collections::HashSet<&str>,
+    ) -> Vec<CaseTask> {
+        self.data.read().unwrap().tasks.iter()
+            .filter(|t| spaces.contains(t.space_id.as_str())).cloned().collect()
+    }
+
+    pub fn clients_in_spaces(
+        &self,
+        spaces: &std::collections::HashSet<&str>,
+    ) -> Vec<Client> {
+        let mut out: Vec<Client> = self.data.read().unwrap().clients.iter()
+            .filter(|c| spaces.contains(c.space_id.as_str())).cloned().collect();
+        out.sort_by(|a, b| {
+            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+                .then(a.created_at.cmp(&b.created_at))
+        });
+        out
+    }
+
+    /// Per-invoice view extras grouped in one pass each over fee
+    /// entries and payments (not one scan per invoice).
+    pub fn invoice_extras(
+        &self,
+        invoices: &[ClientInvoice],
+    ) -> std::collections::HashMap<String, InvoiceExtras> {
+        let data = self.data.read().unwrap();
+        let wanted: std::collections::HashSet<&str> =
+            invoices.iter().map(|i| i.id.as_str()).collect();
+        let mut out: std::collections::HashMap<String, InvoiceExtras> = Default::default();
+        for f in &data.fee_entries {
+            if let Some(inv) = f.invoice_id.as_deref().filter(|id| wanted.contains(id)) {
+                out.entry(inv.to_string()).or_default().fee_entry_ids.push(f.id.clone());
+            }
+        }
+        for p in &data.payments {
+            if wanted.contains(p.invoice_id.as_str()) {
+                let e = out.entry(p.invoice_id.clone()).or_default();
+                e.paid_paise = e.paid_paise.saturating_add(p.amount_paise);
+                e.payments.push(p.clone());
+            }
+        }
+        for e in out.values_mut() {
+            e.payments.sort_by(|a, b| a.paid_on.cmp(&b.paid_on).then(a.created_at.cmp(&b.created_at)));
+        }
+        out
     }
 
     /// Validate the fee entries an invoice links and derive its
@@ -1541,7 +1773,7 @@ impl CaseStore {
         if data.invoices.iter().any(|i| {
             i.id != invoice.id
                 && i.space_id == invoice.space_id
-                && i.number.eq_ignore_ascii_case(&invoice.number)
+                && i.number.to_lowercase() == invoice.number.to_lowercase()
         }) {
             return Err(format!(
                 "invoice number {} is already used in this Space",
@@ -1555,8 +1787,17 @@ impl CaseStore {
     /// derived totals and the invoice land in one acked batch.
     pub fn create_invoice(
         &self,
+        invoice: ClientInvoice,
+        fee_entry_ids: &[String],
+    ) -> Result<ClientInvoice, String> {
+        self.create_invoice_audited(invoice, fee_entry_ids, None)
+    }
+
+    pub fn create_invoice_audited(
+        &self,
         mut invoice: ClientInvoice,
         fee_entry_ids: &[String],
+        audit: Option<MoneyAudit>,
     ) -> Result<ClientInvoice, String> {
         invoice.number = invoice.number.trim().to_string();
         invoice.snapshot_client_name = None;
@@ -1591,14 +1832,15 @@ impl CaseStore {
         let mut writes = vec![crate::db_sql::upsert_client_invoice(&invoice)];
         writes.extend(linked.iter().map(crate::db_sql::upsert_fee_entry));
         let out = invoice.clone();
-        self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+        let event = audit.as_ref().map(|a| a.invoice_event(&invoice, 0, None));
+        self.commit_money(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
             d.invoices.push(invoice);
             for fee in linked {
                 if let Some(slot) = d.fee_entries.iter_mut().find(|f| f.id == fee.id) {
                     *slot = fee;
                 }
             }
-        })?;
+        }, event)?;
         Ok(out)
     }
 
@@ -1609,8 +1851,17 @@ impl CaseStore {
     /// fields freeze once sent; due_on may still move.
     pub fn update_invoice(
         &self,
+        invoice: ClientInvoice,
+        fee_entry_ids: Option<Vec<String>>,
+    ) -> Result<ClientInvoice, String> {
+        self.update_invoice_audited(invoice, fee_entry_ids, None)
+    }
+
+    pub fn update_invoice_audited(
+        &self,
         mut invoice: ClientInvoice,
         fee_entry_ids: Option<Vec<String>>,
+        audit: Option<MoneyAudit>,
     ) -> Result<ClientInvoice, String> {
         invoice.number = invoice.number.trim().to_string();
         Self::check_invoice_fields(&invoice)?;
@@ -1637,7 +1888,6 @@ impl CaseStore {
         }
         invoice.created_by = existing.created_by.clone();
         invoice.created_at = existing.created_at;
-        invoice.pdf_document_id = existing.pdf_document_id.clone();
         // Snapshot is server-captured at send; a caller-supplied
         // matter title is only a capture hint for that transition
         // (the store does not know matter titles), never an edit.
@@ -1749,7 +1999,16 @@ impl CaseStore {
             let mut writes = vec![crate::db_sql::upsert_client_invoice(&invoice)];
             writes.extend(changed_fees.iter().map(crate::db_sql::upsert_fee_entry));
             let out = invoice.clone();
-            self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+            let event = audit.as_ref().map(|a| {
+                let title = match invoice.status.as_str() {
+                    "sent" => "Invoice sent",
+                    "void" => "Invoice voided",
+                    "paid" => "Invoice paid",
+                    _ => "Invoice updated",
+                };
+                a.invoice_event(&invoice, paid, Some(title))
+            });
+            self.commit_money(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
                 if let Some(slot) = d.invoices.iter_mut().find(|i| i.id == invoice.id) {
                     *slot = invoice;
                 }
@@ -1758,7 +2017,7 @@ impl CaseStore {
                         *slot = fee;
                     }
                 }
-            })?;
+            }, event)?;
             return Ok(out);
         }
         // Sent/paid/void: only due_on (and the transitions above)
@@ -1823,7 +2082,9 @@ impl CaseStore {
             let mut writes = vec![crate::db_sql::upsert_client_invoice(&invoice)];
             writes.extend(released.iter().map(crate::db_sql::upsert_fee_entry));
             let out = invoice.clone();
-            self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+            let event = audit.as_ref()
+                .map(|a| a.invoice_event(&invoice, paid, Some("Invoice voided")));
+            self.commit_money(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
                 if let Some(slot) = d.invoices.iter_mut().find(|i| i.id == invoice.id) {
                     *slot = invoice;
                 }
@@ -1832,28 +2093,49 @@ impl CaseStore {
                         *slot = fee;
                     }
                 }
-            })?;
+            }, event)?;
             return Ok(out);
         }
         let write = crate::db_sql::upsert_client_invoice(&invoice);
         let out = invoice.clone();
-        self.commit(write, &mut data, move |d| {
+        let event = audit.as_ref().map(|a| {
+            let title = match invoice.status.as_str() {
+                "sent" => "Invoice sent",
+                "void" => "Invoice voided",
+                "paid" => "Invoice paid",
+                _ => "Invoice updated",
+            };
+            a.invoice_event(&invoice, paid, Some(title))
+        });
+        self.commit_money(write, &mut data, move |d| {
             if let Some(slot) = d.invoices.iter_mut().find(|i| i.id == invoice.id) {
                 *slot = invoice;
             }
-        })?;
+        }, event)?;
         Ok(out)
     }
 
-    /// Delete a draft invoice, releasing its fee entries. Sent
-    /// invoices are voided, never deleted (money history).
+    /// Delete a draft or void invoice, releasing any fee entries
+    /// still linked (draft). Sent/paid invoices are never deleted
+    /// (money history); deleting a void invoice is the archive
+    /// exit that unlocks its client/matter/Space — the audit
+    /// event (number, totals, snapshot detail) is preserved.
     pub fn delete_invoice(&self, id: &str) -> Result<bool, String> {
+        self.delete_invoice_audited(id, None)
+    }
+
+    pub fn delete_invoice_audited(
+        &self,
+        id: &str,
+        audit: Option<MoneyAudit>,
+    ) -> Result<bool, String> {
         let mut data = self.data.write().unwrap();
         let Some(invoice) = data.invoices.iter().find(|i| i.id == id).cloned() else {
             return Ok(false);
         };
-        if invoice.status != "draft" {
-            return Err("only a draft invoice can be deleted — void it instead".to_string());
+        if invoice.status != "draft" && invoice.status != "void" {
+            return Err(
+                "only a draft or void invoice can be deleted — void it first".to_string());
         }
         if data.payments.iter().any(|p| p.invoice_id == id) {
             return Err("this invoice has a payment recorded and cannot be deleted".to_string());
@@ -1873,22 +2155,32 @@ impl CaseStore {
         let mut writes: Vec<crate::db::DbWrite> =
             released.iter().map(crate::db_sql::upsert_fee_entry).collect();
         writes.push(crate::db_sql::delete_client_invoice(id));
+        let event = audit.as_ref()
+            .map(|a| a.invoice_event(&invoice, 0, Some("Invoice deleted")));
         let id = id.to_string();
-        self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+        self.commit_money(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
             for fee in released {
                 if let Some(slot) = d.fee_entries.iter_mut().find(|f| f.id == fee.id) {
                     *slot = fee;
                 }
             }
             d.invoices.retain(|i| i.id != id);
-        })?;
+        }, event)?;
         Ok(true)
     }
 
     /// Record a payment: partial is fine, overpayment is refused,
     /// and paying the exact balance moves the invoice to paid —
     /// payment + invoice status in one acked batch.
-    pub fn add_payment(&self, mut payment: ClientPayment) -> Result<ClientPayment, String> {
+    pub fn add_payment(&self, payment: ClientPayment) -> Result<ClientPayment, String> {
+        self.add_payment_audited(payment, None)
+    }
+
+    pub fn add_payment_audited(
+        &self,
+        mut payment: ClientPayment,
+        audit: Option<MoneyAudit>,
+    ) -> Result<ClientPayment, String> {
         payment.method = payment.method.trim().to_string();
         payment.reference = clean_opt(payment.reference);
         if payment.amount_paise <= 0 {
@@ -1946,18 +2238,45 @@ impl CaseStore {
             crate::db_sql::upsert_client_invoice(&invoice),
         ];
         let out = payment.clone();
-        self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+        let event = audit.as_ref().map(|a| {
+            let detail = format!(
+                "{} payment {} paise{}; {} total {} paise (subtotal {} + tax {}), paid {} paise, status {}",
+                invoice.number,
+                payment.amount_paise,
+                if payment.method.is_empty() {
+                    String::new()
+                } else {
+                    format!(" via {}", payment.method)
+                },
+                invoice.number,
+                invoice.total_paise(),
+                invoice.amount_paise,
+                invoice.tax_paise,
+                paid + payment.amount_paise,
+                effective_status_with_paid(&invoice, paid + payment.amount_paise, Utc::now()),
+            );
+            a.event(a.title.as_deref().unwrap_or("Payment recorded"), detail)
+        });
+        self.commit_money(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
             d.payments.push(payment);
             if let Some(slot) = d.invoices.iter_mut().find(|i| i.id == invoice.id) {
                 *slot = invoice;
             }
-        })?;
+        }, event)?;
         Ok(out)
     }
 
     /// Remove a mistaken payment; a paid invoice reopens to sent
     /// (overdue re-derives from due_on) in the same commit.
     pub fn delete_payment(&self, id: &str) -> Result<bool, String> {
+        self.delete_payment_audited(id, None)
+    }
+
+    pub fn delete_payment_audited(
+        &self,
+        id: &str,
+        audit: Option<MoneyAudit>,
+    ) -> Result<bool, String> {
         let mut data = self.data.write().unwrap();
         let Some(payment) = data.payments.iter().find(|p| p.id == id).cloned() else {
             return Ok(false);
@@ -1965,24 +2284,45 @@ impl CaseStore {
         let now = Utc::now();
         let mut writes = vec![crate::db_sql::delete_client_payment(id)];
         let mut reopened: Option<ClientInvoice> = None;
+        let mut invoice_after: Option<ClientInvoice> = None;
         if let Some(invoice) = data.invoices.iter().find(|i| i.id == payment.invoice_id) {
+            let mut invoice = invoice.clone();
             if invoice.status == "paid" {
-                let mut invoice = invoice.clone();
                 invoice.status = "sent".to_string();
                 invoice.updated_at = now;
                 writes.push(crate::db_sql::upsert_client_invoice(&invoice));
-                reopened = Some(invoice);
+                reopened = Some(invoice.clone());
             }
+            invoice_after = Some(invoice);
         }
+        let paid_after: i64 = data.payments.iter()
+            .filter(|p| p.invoice_id == payment.invoice_id && p.id != id)
+            .map(|p| p.amount_paise).sum();
+        let event = audit.as_ref().and_then(|a| {
+            invoice_after.as_ref().map(|invoice| {
+                let detail = format!(
+                    "{} payment {} paise removed; {} total {} paise (subtotal {} + tax {}), paid {} paise, status {}",
+                    invoice.number,
+                    payment.amount_paise,
+                    invoice.number,
+                    invoice.total_paise(),
+                    invoice.amount_paise,
+                    invoice.tax_paise,
+                    paid_after,
+                    effective_status_with_paid(invoice, paid_after, Utc::now()),
+                );
+                a.event(a.title.as_deref().unwrap_or("Payment removed"), detail)
+            })
+        });
         let id = id.to_string();
-        self.commit(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
+        self.commit_money(crate::db::DbWrite::Batch(writes), &mut data, move |d| {
             d.payments.retain(|p| p.id != id);
             if let Some(invoice) = reopened {
                 if let Some(slot) = d.invoices.iter_mut().find(|i| i.id == invoice.id) {
                     *slot = invoice;
                 }
             }
-        })?;
+        }, event)?;
         Ok(true)
     }
 
@@ -2616,7 +2956,6 @@ mod tests {
             status: "draft".to_string(),
             issued_on: None,
             due_on: Some(ts(20)),
-            pdf_document_id: None,
             snapshot_client_name: None,
             snapshot_matter_title: None,
             snapshot_lines: Vec::new(),

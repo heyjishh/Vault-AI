@@ -1,13 +1,14 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, Pencil, Plus, Trash2 } from 'lucide-react'
-import { casesApi, clientsApi, mattersApi, spacesApi } from '../api/client'
+import { casesApi, clientsApi, mattersApi, spaceActivityApi, spacesApi } from '../api/client'
 import type { CaseCalendar, CaseReminder, Client, Space } from '../api/types'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Pager, Spinner, usePagination } from './ui'
 import { canDeleteClients, canWriteClients, linkedCases, spaceRole } from '../lib/clients'
 import { OutstandingTab } from './FeesTab'
+import { cardCls, iconBtn, inputCls, labelCls } from './CaseTabs'
 import { formatPaise } from '../lib/fees'
 import {
   addDaysKey, dueDayLabel, fmtIst, istDayEndIso, istDayKey, istDayStartIso,
@@ -325,9 +326,6 @@ function NewCaseForm({ spaces, open, close }: {
   const chosen = writable.find((s) => s.id === form.space_id)
   const responsibleOptions = (chosen?.members ?? [])
     .filter((m) => m.role === 'editor' || m.role === 'owner')
-  const inputCls =
-    'mt-1 w-full rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[14px] outline-none focus:border-stone-400 bg-white dark:bg-[#0a1a12]'
-  const labelCls = 'text-[12.5px] text-stone-400 dark:text-stone-500 font-medium'
   const field = (label: string, k: keyof typeof form, placeholder = '', type = 'text') => (
     <label className="block">
       <span className={labelCls}>{label}</span>
@@ -743,6 +741,14 @@ function ClientsTab({ spaces, open }: { spaces: Space[]; open: (id: string) => v
   const myId = useAuth((s) => s.user?.id)
   const clients = useQuery({ queryKey: ['clients'], queryFn: () => clientsApi.list() })
   const matters = useQuery({ queryKey: ['matters'], queryFn: mattersApi.list })
+  const audit = useQuery({
+    queryKey: ['space-activity', spaces.map((s) => s.id).join(',')],
+    queryFn: async () => {
+      const all = await Promise.all(spaces.map((s) => spaceActivityApi.list(s.id)))
+      return all.flat().sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 20)
+    },
+    enabled: spaces.length > 0,
+  })
   const [form, setForm] = useState(emptyClient)
   const [editing, setEditing] = useState<Client | null>(null)
   const [adding, setAdding] = useState(false)
@@ -755,7 +761,7 @@ function ClientsTab({ spaces, open }: { spaces: Space[]; open: (id: string) => v
   const writable = spaces.filter((s) => canWriteClients(roleIn(s.id)))
   const spaceName = (id: string) => spaces.find((s) => s.id === id)?.name ?? id
   const invalidate = () => {
-    for (const key of [['clients'], ['matters'], ['matter'], ['cases']]) {
+    for (const key of [['clients'], ['matters'], ['matter'], ['cases'], ['space-activity']]) {
       qc.invalidateQueries({ queryKey: key })
     }
   }
@@ -808,13 +814,6 @@ function ClientsTab({ spaces, open }: { spaces: Space[]; open: (id: string) => v
     },
   })
 
-  const inputCls =
-    'mt-1 w-full rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[14px] outline-none focus:border-stone-400 bg-white dark:bg-[#0a1a12] disabled:opacity-60'
-  const labelCls = 'text-[12.5px] text-stone-400 dark:text-stone-500 font-medium'
-  const cardCls =
-    'rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4'
-  const iconBtn =
-    'p-1 rounded-lex text-stone-400 dark:text-stone-500 hover:text-ink transition-colors'
   const field = (label: string, node: ReactNode) => (
     <label className="block">
       <span className={labelCls}>{label}</span>
@@ -1004,6 +1003,20 @@ function ClientsTab({ spaces, open }: { spaces: Space[]; open: (id: string) => v
         )}
       </div>
 
+      {(audit.data?.length ?? 0) > 0 && (
+        <div className="mt-8">
+          <h3 className="font-display text-lg tracking-tight">Client &amp; Space activity</h3>
+          <div className="space-y-1.5 mt-3">
+            {audit.data!.map((e) => (
+              <p key={e.id} className="text-[13px] text-stone-500 dark:text-stone-400">
+                <span className="text-ink dark:text-[#f4f2ee] font-medium">{e.title}</span>
+                {e.detail ? ` — ${e.detail}` : ''} · {e.user_email} · {fmtIst(e.created_at)}
+              </p>
+            ))}
+          </div>
+        </div>
+      )}
+
       {pendingDelete && (
         <ConfirmDialog
           title="Delete this client permanently?"
@@ -1032,7 +1045,7 @@ function WorkloadTab({ spaces }: { spaces: Space[] }) {
   })
   const rows = workload.data?.rows ?? []
   const weekLabel = workload.data
-    ? `${fmtIst(workload.data.week_start)} – ${fmtIst(workload.data.week_end)} (IST week, Mon–Sun)`
+    ? `${fmtIst(workload.data.week_start)} – ${fmtIst(new Date(Date.parse(workload.data.week_end) - 86_400_000).toISOString())} (IST week, Mon–Sun)`
     : ''
   return (
     <div className="mt-6">

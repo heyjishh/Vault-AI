@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_EVENTS: usize = 5000;
 
+/// Audit events kept in RAM (newest first). Postgres keeps the
+/// full trail; boot loads only this window and `record` trims to
+/// it in memory only (never a DB delete). JSON fallback keeps
+/// everything, since the file is the store.
+pub const MAX_AUDIT_IN_MEMORY: usize = 20_000;
+
 /// Audit kinds are exempt from the activity cap: case/space/admin
 /// history must not be truncated by ordinary user activity volume
 /// (audit finding 8). Normal activity keeps the newest MAX_EVENTS.
@@ -36,6 +42,11 @@ pub struct ActivityEvent {
     /// Matter this work belongs to, when scoped.
     #[serde(default)]
     pub matter_id: Option<String>,
+    /// Space this event belongs to (client/membership/money
+    /// audit), so Space members can read client changes that
+    /// have no matter to hang off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
     /// Short excerpt of the produced answer/output.
     pub result_excerpt: String,
     /// Full restorable result (answer + citations, research report,
@@ -68,6 +79,7 @@ impl ActivityEvent {
             title: excerpt(title, 300),
             detail: detail.to_string(),
             matter_id: None,
+            space_id: None,
             result_excerpt: excerpt(result, 400),
             payload: None,
             citations,
@@ -79,6 +91,11 @@ impl ActivityEvent {
     /// Tag this event with the matter it belongs to.
     pub fn with_matter(mut self, matter_id: Option<String>) -> Self {
         self.matter_id = matter_id;
+        self
+    }
+
+    pub fn with_space(mut self, space_id: Option<String>) -> Self {
+        self.space_id = space_id;
         self
     }
 
@@ -130,8 +147,28 @@ impl ActivityStore {
     }
 
     /// Replace the in-memory state with rows loaded from Postgres.
-    pub fn restore(&self, events: Vec<ActivityEvent>) {
+    pub fn restore(&self, mut events: Vec<ActivityEvent>) {
+        // Bounded RAM window (newest first): older audit rows stay
+        // in Postgres, they just do not load.
+        Self::trim_in_memory(&mut events);
         *self.events.write().unwrap() = events;
+    }
+
+    /// Keep the newest MAX_EVENTS normal + MAX_AUDIT_IN_MEMORY
+    /// audit events. Memory only — callers in Postgres mode have
+    /// already persisted; JSON mode must not call this (the file
+    /// would lose the trimmed audit trail).
+    fn trim_in_memory(events: &mut Vec<ActivityEvent>) {
+        let (mut normal, mut audit) = (0usize, 0usize);
+        events.retain(|e| {
+            if is_audit_kind(&e.kind) {
+                audit += 1;
+                audit <= MAX_AUDIT_IN_MEMORY
+            } else {
+                normal += 1;
+                normal <= MAX_EVENTS
+            }
+        });
     }
 
     /// Attach the Postgres writer; after this, every mutation is
@@ -193,10 +230,46 @@ impl ActivityStore {
         if !dropped.is_empty() {
             writes.push(crate::db_sql::delete_events(&dropped));
         }
+        let bounded = self.db.get().is_some();
         self.commit(&mut events, crate::db::DbWrite::Batch(writes), move |evs| {
             evs.insert(0, event);
             evs.retain(|e| !dropped_set.contains(&e.id));
+            if bounded {
+                Self::trim_in_memory(evs);
+            }
         })
+    }
+
+    /// An audit event already persisted inside another write's
+    /// acked batch (money audit atomic with the money write in
+    /// Postgres): insert into memory only. JSON fallback has no
+    /// cross-file transaction, so it records normally there.
+    pub fn record_bundled(&self, event: ActivityEvent) -> Result<(), String> {
+        if self.db.get().is_none() {
+            return self.record(event);
+        }
+        let mut events = self.events.write().unwrap();
+        events.insert(0, event);
+        Self::trim_in_memory(&mut events);
+        Ok(())
+    }
+
+    /// Space-level audit with no matter (client + membership
+    /// changes), newest first. Fee audit is excluded: amounts
+    /// stay behind the fee gate on the matter timeline.
+    pub fn for_space(&self, space_id: &str, limit: usize) -> Vec<ActivityEvent> {
+        self.events
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.space_id.as_deref() == Some(space_id)
+                    && e.matter_id.is_none()
+                    && (e.kind == "case" || e.kind == "space")
+            })
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     /// Events belonging to one matter, newest first (its living history).
@@ -244,9 +317,8 @@ impl ActivityStore {
     /// delete: system purge records, case audit entries (kind
     /// `case` — the case trail must not be erasable from the
     /// dashboard), and Space membership changes (kind `space` —
-    /// who was granted case access). Matter deletion is separate:
-    /// `remove_for_matter` still takes a deleted matter's case
-    /// entries with it, protecting only purge records.
+    /// who was granted case access). Matter deletion preserves
+    /// audit kinds too (`remove_for_matter`).
     fn is_audit_kind(kind: &str) -> bool {
         crate::activity::is_audit_kind(kind)
     }
@@ -284,7 +356,7 @@ impl ActivityStore {
         Ok(removed)
     }
 
-    /// Remove ALL history entries belonging to one matter (Brief) —
+    /// Remove history entries belonging to one matter (Brief) —
     /// used when the brief is deleted: its Ask / Interact / research /
     /// draft / upload history goes with it, so a deleted brief leaves
     /// nothing restorable behind. A brief is a shared scope, so the
@@ -300,7 +372,7 @@ impl ActivityStore {
         let removed_ids: Vec<String> = events
             .iter()
             .filter(|e| {
-                e.matter_id.as_deref() == Some(matter_id) && e.kind != Self::PURGE_KIND
+                e.matter_id.as_deref() == Some(matter_id) && !Self::is_audit_kind(&e.kind)
             })
             .map(|e| e.id.clone())
             .collect();
@@ -312,7 +384,7 @@ impl ActivityStore {
         self.commit(&mut events, crate::db_sql::delete_events(&removed_ids), move |evs| {
             evs.retain(|e| {
                 e.matter_id.as_deref() != Some(matter_id.as_str())
-                    || e.kind == Self::PURGE_KIND
+                    || Self::is_audit_kind(&e.kind)
             });
         })?;
         Ok(removed)
@@ -454,15 +526,16 @@ mod tests {
         store
             .record(ev("admin-1", ActivityStore::PURGE_KIND).with_matter(Some("matter-1".into())))
             .unwrap();
+        store.record(ev("user-a", "case_fee").with_matter(Some("matter-1".into()))).unwrap();
 
         assert_eq!(store.remove_for_matter("matter-1").unwrap(), 2);
 
         let remaining = store.all();
-        assert_eq!(remaining.len(), 3);
+        assert_eq!(remaining.len(), 4);
         assert!(remaining
             .iter()
             .all(|e| e.matter_id.as_deref() != Some("matter-1")
-                || e.kind == ActivityStore::PURGE_KIND));
+                || is_audit_kind(&e.kind)));
         assert_eq!(
             remaining
                 .iter()
@@ -475,7 +548,7 @@ mod tests {
         // Idempotent, and persisted to disk.
         assert_eq!(store.remove_for_matter("matter-1").unwrap(), 0);
         let reloaded = ActivityStore::load(path.clone());
-        assert_eq!(reloaded.all().len(), 3);
+        assert_eq!(reloaded.all().len(), 4);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -691,5 +764,22 @@ mod tests {
         let reloaded = ActivityStore::load(path.clone());
         assert_eq!(reloaded.all().len(), MAX_EVENTS + audit_ids.len());
         let _ = std::fs::remove_file(&path);
+    }
+    /// RAM bound: restore (Postgres boot) keeps only the newest
+    /// audit window; the full trail stays in the database.
+    #[test]
+    fn restore_bounds_audit_in_memory() {
+        let store = ActivityStore::new();
+        let events: Vec<ActivityEvent> = (0..MAX_AUDIT_IN_MEMORY + 5)
+            .map(|i| {
+                let mut e = ev("u", "case_fee");
+                e.title = format!("t{i}");
+                e
+            })
+            .collect();
+        store.restore(events);
+        let kept = store.all();
+        assert_eq!(kept.len(), MAX_AUDIT_IN_MEMORY);
+        assert_eq!(kept[0].title, "t0", "newest kept");
     }
 }

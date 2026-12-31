@@ -64,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
     // System DB (RDS PostgreSQL): required. Fail fast when
     // DATABASE_URL is unset or the database is unreachable — the
     // server must not boot against a missing system DB. Apply
-    // migrations 001-008 (via the migrate-json-to-pg binary,
+    // migrations 001-009 (via the migrate-json-to-pg binary,
     // --schema-only) before the first boot against a fresh
     // database, and before a deploy that needs new tables.
     let database_url = legal_rag_server::db::database_url_from_env()
@@ -680,6 +680,7 @@ async fn main() -> anyhow::Result<()> {
     let cases = std::sync::Arc::new(legal_rag_server::cases::CaseStore::new());
     cases.restore(pg_parties, pg_hearings, pg_case_tasks, pg_clients, pg_fee_entries, pg_client_invoices, pg_client_payments);
     cases.attach_db(db_writer.clone());
+    cases.attach_audit_sink(activity.clone());
     let spaces = std::sync::Arc::new(legal_rag_server::spaces::SpaceStore::new());
     spaces.restore(pg_spaces);
     spaces.attach_db(db_writer.clone());

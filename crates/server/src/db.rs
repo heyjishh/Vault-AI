@@ -86,7 +86,9 @@ pub const SCHEMA_SQL: &str = concat!(
     "\n",
     include_str!("../../../migrations/007_cnr_status.sql"),
     "\n",
-    include_str!("../../../migrations/008_invoice_snapshot_cnr_hearing.sql")
+    include_str!("../../../migrations/008_invoice_snapshot_cnr_hearing.sql"),
+    "\n",
+    include_str!("../../../migrations/009_activity_space.sql")
 );
 
 // ---------------------------------------------------------------------------
@@ -1315,7 +1317,7 @@ pub struct LoadedState {
 /// Activity restore order (I9): newest first, matching the
 /// in-memory invariant (record inserts at 0, cap drops the tail).
 /// ASC here made the cap drop the NEWEST events after a restart.
-pub const ACTIVITY_LOAD_SQL: &str = "SELECT id, user_id, user_email, kind, title, detail, matter_id, result_excerpt, payload::text, citations, tokens, created_at FROM activity ORDER BY created_at DESC";
+pub const ACTIVITY_LOAD_SQL: &str = "SELECT id, user_id, user_email, kind, title, detail, matter_id, result_excerpt, payload::text, citations, tokens, created_at, space_id FROM activity ORDER BY created_at DESC LIMIT 25000";
 
 /// Load every moved table. Missing tables (schema not applied yet)
 /// surface as an error naming the migration step.
@@ -1442,6 +1444,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             citations: row.try_get::<usize, i64>(9).map_err(|e| e.to_string())? as usize,
             tokens: row.try_get::<usize, i64>(10).map_err(|e| e.to_string())? as u64,
             created_at: row_time(&row, 11)?,
+            space_id: row_opt_text(&row, 12)?,
         });
     }
 
@@ -1617,7 +1620,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
     // tax_bps integer basis points, totals derived in the app.
     for row in handle
         .query(
-            "SELECT id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, pdf_document_id, created_by, created_at, updated_at, snapshot_client_name, snapshot_matter_title, snapshot_lines::text \
+            "SELECT id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, created_by, created_at, updated_at, snapshot_client_name, snapshot_matter_title, snapshot_lines::text \
              FROM client_invoices ORDER BY created_at",
             vec![],
         )
@@ -1635,15 +1638,14 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             status: row.try_get(8).map_err(|e| e.to_string())?,
             issued_on: row_opt_time(&row, 9)?,
             due_on: row_opt_time(&row, 10)?,
-            pdf_document_id: row_opt_text(&row, 11)?,
-            snapshot_client_name: row_opt_text(&row, 15)?,
-            snapshot_matter_title: row_opt_text(&row, 16)?,
-            snapshot_lines: row_opt_text(&row, 17)?
+            snapshot_client_name: row_opt_text(&row, 14)?,
+            snapshot_matter_title: row_opt_text(&row, 15)?,
+            snapshot_lines: row_opt_text(&row, 16)?
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_default(),
-            created_by: row.try_get(12).map_err(|e| e.to_string())?,
-            created_at: row_time(&row, 13)?,
-            updated_at: row_time(&row, 14)?,
+            created_by: row.try_get(11).map_err(|e| e.to_string())?,
+            created_at: row_time(&row, 12)?,
+            updated_at: row_time(&row, 13)?,
         });
     }
 
@@ -2146,6 +2148,10 @@ mod tests {
         assert_eq!(redacted, "postgres://u:***@db.internal:5432/jv");
     }
 
+    /// Live tests share one scratch DB and both apply SCHEMA_SQL:
+    /// serialize them (parallel DDL deadlocks).
+    static LIVE_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Live-DB round-trip. Gated on TEST_DATABASE_URL (skipped when
     /// unset) and requires the schema to be applied (see the
     /// migrate-json-to-pg binary). Exercises the real writer:
@@ -2160,6 +2166,10 @@ mod tests {
                 return;
             }
         };
+        let _live_guard = LIVE_DB_LOCK.lock().await;
+        let mut client = connect_client(&url).await.expect("connect scratch DB");
+        client.batch_execute(SCHEMA_SQL).await.expect("apply migrations 001-009");
+        drop(client);
         let (handle, _join) = spawn_writer(&url).await.expect("spawn writer");
         let stamp = legal_rag_common::new_id();
         let user_id = format!("u-live-{stamp}");
@@ -2224,6 +2234,180 @@ mod tests {
             "written user must load back"
         );
     }
+
+    /// Live-DB case-money round-trip (A12): applies SCHEMA_SQL
+    /// (migrations 001-009) itself, then writes one matter (CNR
+    /// fields, 007), client, fee (time columns, 005), invoice
+    /// (tax_bps 006 + snapshot 008), payment, CNR-imported
+    /// hearing (008) and Space-stamped audit event (009) through
+    /// the real writer and reads them back via load_all.
+    /// Gated on TEST_DATABASE_URL; point it at a SCRATCH database
+    /// (schema is applied, rows are left behind with fresh ids).
+    #[tokio::test]
+    async fn live_case_money_migrations_round_trip() {
+        let url = match std::env::var("TEST_DATABASE_URL") {
+            Ok(u) if !u.trim().is_empty() => u,
+            _ => {
+                eprintln!("skipping live case-money test: TEST_DATABASE_URL is unset");
+                return;
+            }
+        };
+        let _live_guard = LIVE_DB_LOCK.lock().await;
+        let mut client = connect_client(&url).await.expect("connect scratch DB");
+        client.batch_execute(SCHEMA_SQL).await.expect("apply migrations 001-009");
+        drop(client);
+        let (handle, _join) = spawn_writer(&url).await.expect("spawn writer");
+        let stamp = legal_rag_common::new_id();
+        let (space_id, matter_id, client_id) = (
+            format!("sp-live-{stamp}"),
+            format!("m-live-{stamp}"),
+            format!("c-live-{stamp}"),
+        );
+        let now = Utc::now();
+        handle.enqueue(crate::db_sql::upsert_matter(&Matter {
+            id: matter_id.clone(),
+            title: "Live v Test".into(),
+            client: "Live Client".into(),
+            kind: "Litigation".into(),
+            status: "Active".into(),
+            notes: String::new(),
+            document_ids: Vec::new(),
+            is_default: false,
+            space_id: Some(space_id.clone()),
+            case_number: Some("CS/1/2027".into()),
+            cnr: Some("DLHC010012342027".into()),
+            court: Some("Delhi High Court".into()),
+            bench: None,
+            case_type: None,
+            stage: Some("Arguments".into()),
+            filing_date: None,
+            responsible_user_id: None,
+            client_id: Some(client_id.clone()),
+            cnr_court_level: Some("high_court".into()),
+            status_source: Some("manual-ecourts".into()),
+            status_checked_at: Some(now),
+            status_checked_by: Some("live@example.test".into()),
+            last_order_date: Some(now),
+            created_by: "live@example.test".into(),
+            created_at: now,
+            updated_at: now,
+        }));
+        handle.enqueue(crate::db_sql::upsert_client(&CaseClient {
+            id: client_id.clone(),
+            space_id: space_id.clone(),
+            name: "Live Client".into(),
+            kind: "individual".into(),
+            email: None,
+            phone: None,
+            address: None,
+            notes: None,
+            created_by: "u-live".into(),
+            created_at: now,
+            updated_at: now,
+        }));
+        handle.enqueue(crate::db_sql::upsert_fee_entry(&FeeEntry {
+            id: format!("f-live-{stamp}"),
+            matter_id: matter_id.clone(),
+            space_id: space_id.clone(),
+            kind: "time".into(),
+            amount_paise: 300_000,
+            description: "Drafting".into(),
+            entry_date: now,
+            billable: true,
+            invoice_id: Some(format!("inv-live-{stamp}")),
+            minutes: Some(90),
+            rate_paise_per_hour: Some(200_000),
+            created_by: "u-live".into(),
+            created_at: now,
+            updated_at: now,
+        }));
+        handle.enqueue(crate::db_sql::upsert_client_invoice(&ClientInvoice {
+            id: format!("inv-live-{stamp}"),
+            space_id: space_id.clone(),
+            client_id: client_id.clone(),
+            matter_id: Some(matter_id.clone()),
+            number: format!("Ä-LIVE-{stamp}"),
+            amount_paise: 300_000,
+            tax_bps: 1800,
+            tax_paise: 54_000,
+            status: "sent".into(),
+            issued_on: Some(now),
+            due_on: Some(now),
+            snapshot_client_name: Some("Live Client".into()),
+            snapshot_matter_title: Some("Live v Test".into()),
+            snapshot_lines: vec![crate::cases::InvoiceLineSnapshot {
+                fee_entry_id: format!("f-live-{stamp}"),
+                description: "Drafting".into(),
+                kind: "time".into(),
+                entry_date: now,
+                amount_paise: 300_000,
+            }],
+            created_by: "u-live".into(),
+            created_at: now,
+            updated_at: now,
+        }));
+        handle.enqueue(crate::db_sql::upsert_client_payment(&ClientPayment {
+            id: format!("p-live-{stamp}"),
+            space_id: space_id.clone(),
+            invoice_id: format!("inv-live-{stamp}"),
+            amount_paise: 100_000,
+            paid_on: now,
+            method: "upi".into(),
+            reference: Some("UTR-LIVE".into()),
+            created_by: "u-live".into(),
+            created_at: now,
+            updated_at: now,
+        }));
+        handle.enqueue(crate::db_sql::upsert_hearing(&Hearing {
+            id: format!("h-live-{stamp}"),
+            matter_id: matter_id.clone(),
+            space_id: space_id.clone(),
+            hearing_at: now,
+            court: None,
+            bench: None,
+            purpose: "Arguments".into(),
+            outcome: None,
+            next_date: None,
+            next_hearing_id: None,
+            order_document_id: None,
+            source: Some("manual-ecourts".into()),
+            created_by: "u-live".into(),
+            created_at: now,
+            updated_at: now,
+        }));
+        handle.enqueue(crate::db_sql::insert_event(
+            &ActivityEvent::new("u-live", "live@example.test", "case",
+                "Client added", "Live Client (individual)", "", 0, 0)
+                .with_space(Some(space_id.clone())),
+        ));
+        handle.flush().await.expect("flush");
+
+        let loaded = load_all(&handle).await.expect("load_all");
+        let matter = loaded.matters.iter().find(|m| m.id == matter_id)
+            .expect("matter round-trips");
+        assert_eq!(matter.client_id.as_deref(), Some(client_id.as_str()));
+        assert_eq!(matter.cnr_court_level.as_deref(), Some("high_court"));
+        assert_eq!(matter.status_source.as_deref(), Some("manual-ecourts"));
+        assert!(loaded.clients.iter().any(|c| c.id == client_id));
+        let fee = loaded.fee_entries.iter()
+            .find(|f| f.id == format!("f-live-{stamp}")).expect("fee round-trips");
+        assert_eq!((fee.minutes, fee.rate_paise_per_hour), (Some(90), Some(200_000)));
+        let inv = loaded.client_invoices.iter()
+            .find(|i| i.id == format!("inv-live-{stamp}")).expect("invoice round-trips");
+        assert_eq!((inv.tax_bps, inv.tax_paise), (1800, 54_000));
+        assert_eq!(inv.snapshot_client_name.as_deref(), Some("Live Client"));
+        assert_eq!(inv.snapshot_lines.len(), 1);
+        assert_eq!(inv.snapshot_lines[0].amount_paise, 300_000);
+        assert!(loaded.client_payments.iter()
+            .any(|p| p.id == format!("p-live-{stamp}") && p.amount_paise == 100_000));
+        let hearing = loaded.hearings.iter()
+            .find(|h| h.id == format!("h-live-{stamp}")).expect("hearing round-trips");
+        assert_eq!(hearing.source.as_deref(), Some("manual-ecourts"));
+        assert!(loaded.activity.iter().any(|e|
+            e.space_id.as_deref() == Some(space_id.as_str()) && e.title == "Client added"),
+            "Space-stamped audit round-trips");
+    }
+
     #[test]
     fn critical_write_queue_full_errors_visibly() {
         let (handle, _rx) = DbWriterHandle::test_pair(1, 1);

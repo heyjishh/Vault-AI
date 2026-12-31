@@ -179,8 +179,8 @@ pub fn delete_runs(ids: &[String]) -> DbWrite {
 
 pub fn insert_event(e: &ActivityEvent) -> DbWrite {
     DbWrite::sql(
-        "INSERT INTO activity (id, user_id, user_email, kind, title, detail, matter_id, result_excerpt, payload, citations, tokens, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO activity (id, user_id, user_email, kind, title, detail, matter_id, result_excerpt, payload, citations, tokens, created_at, space_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13) ON CONFLICT (id) DO NOTHING",
         vec![
             p_text(&e.id),
             p_text(&e.user_id),
@@ -194,6 +194,7 @@ pub fn insert_event(e: &ActivityEvent) -> DbWrite {
             DbParam::int_usize(e.citations),
             DbParam::int_u64(e.tokens),
             p_time(e.created_at),
+            p_text_opt(&e.space_id),
         ],
     )
 }
@@ -399,14 +400,14 @@ pub fn upsert_fee_entry(f: &FeeEntry) -> DbWrite {
 
 pub fn upsert_client_invoice(i: &ClientInvoice) -> DbWrite {
     DbWrite::sql(
-        "INSERT INTO client_invoices (id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, pdf_document_id, created_by, created_at, updated_at, snapshot_client_name, snapshot_matter_title, snapshot_lines) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb) \
+        "INSERT INTO client_invoices (id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, created_by, created_at, updated_at, snapshot_client_name, snapshot_matter_title, snapshot_lines) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb) \
          ON CONFLICT (id) DO UPDATE SET space_id = EXCLUDED.space_id, \
          client_id = EXCLUDED.client_id, matter_id = EXCLUDED.matter_id, \
          number = EXCLUDED.number, amount_paise = EXCLUDED.amount_paise, \
          tax_bps = EXCLUDED.tax_bps, tax_paise = EXCLUDED.tax_paise, \
          status = EXCLUDED.status, issued_on = EXCLUDED.issued_on, \
-         due_on = EXCLUDED.due_on, pdf_document_id = EXCLUDED.pdf_document_id, \
+         due_on = EXCLUDED.due_on, \
          created_by = EXCLUDED.created_by, \
          created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, \
          snapshot_client_name = EXCLUDED.snapshot_client_name, \
@@ -424,7 +425,6 @@ pub fn upsert_client_invoice(i: &ClientInvoice) -> DbWrite {
             p_text(&i.status),
             p_time_opt(i.issued_on),
             p_time_opt(i.due_on),
-            p_text_opt(&i.pdf_document_id),
             p_text(&i.created_by),
             p_time(i.created_at),
             p_time(i.updated_at),

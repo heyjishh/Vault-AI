@@ -11,6 +11,7 @@ pub mod annotations;
 pub mod auth;
 pub mod billing;
 pub mod cases;
+pub mod order_proposal;
 pub mod create;
 pub mod feedback;
 pub mod golden;
@@ -230,6 +231,8 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/clients/{id}",
             get(cases::get_client).patch(cases::update_client).delete(cases::delete_client),
         )
+        // Space audit (client/membership changes): members only.
+        .route("/api/v1/spaces/{id}/activity", get(cases::space_activity))
         // Spaces: multi-tenant containers above Briefs.
         .route("/api/v1/spaces", get(spaces::list_spaces).post(spaces::create_space))
         .route(

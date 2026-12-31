@@ -403,6 +403,37 @@ impl MatterStore {
         Ok(Some(out))
     }
 
+    /// Client rename sync: every matter linked to the client
+    /// shows the new name (display text + client-update draft).
+    /// One acked batch in Postgres. Returns matters updated.
+    pub fn sync_client_name(&self, client_id: &str, name: &str) -> Result<usize, String> {
+        let mut matters = self.matters.write().unwrap();
+        let now = Utc::now();
+        let changed: Vec<Matter> = matters.iter()
+            .filter(|m| m.client_id.as_deref() == Some(client_id) && m.client != name)
+            .map(|m| {
+                let mut m = m.clone();
+                m.client = name.to_string();
+                m.updated_at = now;
+                m
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        let count = changed.len();
+        let write = crate::db::DbWrite::Batch(
+            changed.iter().map(crate::db_sql::upsert_matter).collect());
+        self.commit(write, &mut matters, move |ms| {
+            for m in changed {
+                if let Some(slot) = ms.iter_mut().find(|x| x.id == m.id) {
+                    *slot = m;
+                }
+            }
+        })?;
+        Ok(count)
+    }
+
     pub fn delete(&self, id: &str) -> Result<bool, String> {
         let mut matters = self.matters.write().unwrap();
         if !matters.iter().any(|m| m.id == id) {

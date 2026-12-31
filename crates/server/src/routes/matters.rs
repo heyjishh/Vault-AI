@@ -789,6 +789,34 @@ pub async fn update_matter(
             }
         }
     }
+    // Relink/unlink guard (R10): invoices billed to another
+    // client pin the link — relinking would strand them under
+    // the wrong client with nothing warning. Void+delete those
+    // invoices first (the A9 exit), then relink.
+    let mut client_text = body.client.clone();
+    if let Some(new_client) = &case_fields.client_id {
+        let new_id = new_client.as_deref().map(str::trim)
+            .filter(|v| !v.is_empty());
+        if new_id != matter.client_id.as_deref() {
+            let pinned = state.cases
+                .count_invoices_for_matter_other_client(&id, new_id);
+            if pinned > 0 {
+                return Err(legal_rag_common::Error::Conflict(format!(
+                    "this workspace has {pinned} invoice(s) billed to another client — void and delete them before changing the linked client"
+                )).into());
+            }
+        }
+        // Display text follows the link unless the caller sent
+        // its own: link shows the client's name, unlink clears
+        // it (no stale "Dear …" in client-update drafts).
+        if client_text.is_none() {
+            client_text = Some(match new_id {
+                Some(cid) => state.cases.get_client(cid)
+                    .map(|c| c.name).unwrap_or_default(),
+                None => String::new(),
+            });
+        }
+    }
     let edits_fields = body.title.is_some()
         || body.client.is_some()
         || body.kind.is_some()
@@ -799,7 +827,7 @@ pub async fn update_matter(
     }
     let updated = state
         .matters
-        .update(&id, body.title, body.client, body.kind, body.status, body.notes, space, case_fields)
+        .update(&id, body.title, client_text, body.kind, body.status, body.notes, space, case_fields)
         .map_err(crate::error::storage)?
         .ok_or_else(|| not_found("brief not found"))?;
     drop(guard);
@@ -815,7 +843,8 @@ pub async fn update_matter(
                 0,
                 0,
             )
-            .with_matter(Some(id.clone())),
+            .with_matter(Some(id.clone()))
+            .with_space(updated.space_id.clone()),
         ) {
             tracing::error!(error = %e, "case audit record not persisted");
         }
@@ -869,9 +898,19 @@ pub async fn delete_matter(
     // delete lands, under the same mutation lock).
     if state.cases.has_invoices_for_matter(&id) {
         return Err(legal_rag_common::Error::Conflict(
-            "this workspace has client invoices — it cannot be deleted while they exist"
+            "this workspace has client invoices — it cannot be deleted while they exist (void invoices can be deleted from the Fees tab)"
                 .to_string(),
         )
+        .into());
+    }
+    // Uninvoiced fees are billing history (A7): refuse with the
+    // count instead of cascade-deleting them and their audit.
+    let fees = state.cases.count_uninvoiced_fees(&id);
+    if fees > 0 {
+        return Err(legal_rag_common::Error::Conflict(format!(
+            "this workspace has {fees} uninvoiced fee entr{} — invoice or delete them in the Fees tab before deleting the workspace",
+            if fees == 1 { "y" } else { "ies" }
+        ))
         .into());
     }
     let filed = matter.document_ids.clone();

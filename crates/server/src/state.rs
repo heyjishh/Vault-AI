@@ -405,6 +405,7 @@ pub(crate) fn test_state(phasec_enabled: bool) -> (AppState, String) {
         vector_degraded: Arc::new(std::sync::RwLock::new(None)),
         health_cache: Arc::new(HealthCache::default()),
     };
+    state.cases.attach_audit_sink(state.activity.clone());
     (state, tokens.access_token)
 }
 }

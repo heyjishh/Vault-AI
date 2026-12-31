@@ -64,10 +64,19 @@ fn owner_space(state: &AppState, user: &legal_rag_auth::User, id: &str) -> Resul
 
 /// Audit a membership change in Activity (kind `space`, protected
 /// from user/purge deletion like case audit entries).
-fn log_membership(state: &AppState, user: &legal_rag_auth::User, title: &str, detail: String) {
-    if let Err(e) = state.activity.record(crate::activity::ActivityEvent::new(
-        &user.id, &user.email, "space", title, &detail, "", 0, 0,
-    )) {
+fn log_membership(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    space_id: &str,
+    title: &str,
+    detail: String,
+) {
+    if let Err(e) = state.activity.record(
+        crate::activity::ActivityEvent::new(
+            &user.id, &user.email, "space", title, &detail, "", 0, 0,
+        )
+        .with_space(Some(space_id.to_string())),
+    ) {
         tracing::error!(error = %e, "space membership audit record not persisted");
     }
 }
@@ -219,7 +228,7 @@ pub async fn add_member(
         let title = if space.members.iter().any(|m| m.user_id == target.id) {
             "Space member role changed"
         } else { "Space member added" };
-        log_membership(&state, &user, title,
+        log_membership(&state, &user, &id, title,
             format!("{} as {role} in Space {}", target.email, space.name));
     }
     Ok(Json(updated))
@@ -249,7 +258,7 @@ pub async fn remove_member(
         .ok_or_else(|| not_found("space not found"))?;
     drop(guard);
     if space.members.iter().any(|m| m.user_id == user_id) {
-        log_membership(&state, &user, "Space member removed",
+        log_membership(&state, &user, &id, "Space member removed",
             format!("{removed_email} from Space {}", space.name));
     }
     Ok(Json(updated))
@@ -283,7 +292,7 @@ pub async fn set_member_fee_access(
         .and_then(|o| o.ok_or_else(|| not_found("member not found")))?;
     drop(guard);
     if let Some(email) = member_email {
-        log_membership(&state, &user,
+        log_membership(&state, &user, &id,
             if body.granted { "Fee access granted" } else { "Fee access revoked" },
             format!("{email} in Space {}", space.name));
     }

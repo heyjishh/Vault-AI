@@ -371,7 +371,6 @@ export interface InvoiceView {
   number: string
   fee_entry_ids: string[]
   subtotal_paise: number
-  amount_paise: number
   tax_bps: number
   tax_paise: number
   total_paise: number
@@ -380,7 +379,6 @@ export interface InvoiceView {
   status: string // draft | sent | overdue (derived) | paid | void
   issued_on?: string | null
   due_on?: string | null
-  pdf_document_id?: string | null
   /** Fee lines frozen at send; void keeps them. */
   snapshot_lines?: {
     fee_entry_id: string
@@ -393,6 +391,16 @@ export interface InvoiceView {
   created_by: string
   created_at: string
   updated_at: string
+}
+
+/** Space-level audit entry (client/membership changes). */
+export interface SpaceActivity {
+  id: string
+  user_email: string
+  kind: string
+  title: string
+  detail: string
+  created_at: string
 }
 
 export interface OutstandingView {

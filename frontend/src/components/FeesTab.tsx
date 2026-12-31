@@ -46,12 +46,13 @@ function NoFeeAccess() {
   )
 }
 
-const emptyFee = {
+// Built fresh on open/reset so "today" is never stale overnight.
+const emptyFee = () => ({
   kind: 'fee', amount: '', description: '', entry_date: istTodayKey(),
   billable: true, minutes: '', rate: '',
-}
+})
 const emptyInvoice = { number: '', tax: '0', issued_on: '', due_on: '', client_id: '' }
-const emptyPayment = { amount: '', paid_on: istTodayKey(), method: 'UPI', reference: '' }
+const emptyPayment = () => ({ amount: '', paid_on: istTodayKey(), method: 'UPI', reference: '' })
 
 export function FeesTab({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
@@ -78,7 +79,7 @@ export function FeesTab({ matter }: { matter: MatterDetail }) {
     enabled: !!matter.space_id && feeAccess && !matter.client_id,
   })
 
-  const [feeForm, setFeeForm] = useState(emptyFee)
+  const [feeForm, setFeeForm] = useState(emptyFee())
   const [editingFee, setEditingFee] = useState<FeeEntry | null>(null)
   const [addingFee, setAddingFee] = useState(false)
   const [deleteFee, setDeleteFee] = useState<FeeEntry | null>(null)
@@ -87,8 +88,9 @@ export function FeesTab({ matter }: { matter: MatterDetail }) {
   const [editingInv, setEditingInv] = useState<InvoiceView | null>(null)
   const [addingInv, setAddingInv] = useState(false)
   const [deleteInv, setDeleteInv] = useState<InvoiceView | null>(null)
+  const [voidInv, setVoidInv] = useState<InvoiceView | null>(null)
   const [payingInv, setPayingInv] = useState<InvoiceView | null>(null)
-  const [payForm, setPayForm] = useState(emptyPayment)
+  const [payForm, setPayForm] = useState(emptyPayment())
   const [deletePayment, setDeletePayment] = useState<ClientPayment | null>(null)
 
   const invalidate = () => {
@@ -98,7 +100,7 @@ export function FeesTab({ matter }: { matter: MatterDetail }) {
     ]) qc.invalidateQueries({ queryKey: key })
   }
   const fail = (e: unknown) => { invalidate(); toast('error', (e as Error).message) }
-  const closeFee = () => { setFeeForm(emptyFee); setEditingFee(null); setAddingFee(false) }
+  const closeFee = () => { setFeeForm(emptyFee()); setEditingFee(null); setAddingFee(false) }
   const closeInv = () => {
     setInvForm(emptyInvoice); setInvFeeIds([]); setEditingInv(null); setAddingInv(false)
   }
@@ -154,14 +156,14 @@ export function FeesTab({ matter }: { matter: MatterDetail }) {
     mutationFn: ({ inv, status }: { inv: InvoiceView; status: string }) =>
       feesApi.updateInvoice(inv.id, { status, expected_updated_at: inv.updated_at }),
     onSuccess: (saved) => {
-      invalidate()
+      invalidate(); setVoidInv(null)
       toast('success', `Invoice ${saved.number} ${STATUS_LABEL[saved.status]?.toLowerCase() ?? saved.status} — balance ${formatPaise(saved.balance_paise)}`)
     },
     onError: fail,
   })
   const removeInvoice = useMutation({
     mutationFn: (inv: InvoiceView) => feesApi.removeInvoice(inv.id, inv.updated_at),
-    onSuccess: () => { invalidate(); setDeleteInv(null); toast('success', 'Draft invoice deleted — its fee entries are free to invoice again') },
+    onSuccess: () => { invalidate(); setDeleteInv(null); toast('success', 'Invoice deleted — its fee entries are free to invoice again') },
     onError: fail,
   })
   const recordPayment = useMutation({
@@ -173,7 +175,7 @@ export function FeesTab({ matter }: { matter: MatterDetail }) {
       reference: payForm.reference.trim() || null,
     }),
     onSuccess: (saved) => {
-      invalidate(); setPayingInv(null); setPayForm(emptyPayment)
+      invalidate(); setPayingInv(null); setPayForm(emptyPayment())
       toast('success', saved.balance_paise === 0
         ? `Invoice ${saved.number} paid in full — ${formatPaise(saved.total_paise)}`
         : `Payment recorded — balance ${formatPaise(saved.balance_paise)}`)
@@ -314,7 +316,7 @@ export function FeesTab({ matter }: { matter: MatterDetail }) {
         )}
       </div>
       {canWrite && !addingFee && !editingFee && (
-        <button onClick={() => { setAddingFee(true); setFeeForm(emptyFee) }} className={`${ghostBtn} mt-4 flex items-center gap-1.5`}>
+        <button onClick={() => { setAddingFee(true); setFeeForm(emptyFee()) }} className={`${ghostBtn} mt-4 flex items-center gap-1.5`}>
           <Plus size={13} /> Add fee entry
         </button>
       )}
@@ -473,7 +475,7 @@ export function FeesTab({ matter }: { matter: MatterDetail }) {
                       className={ghostBtn}
                       onClick={() => {
                         setPayingInv(inv)
-                        setPayForm({ ...emptyPayment, amount: rupeesText(inv.balance_paise) })
+                        setPayForm({ ...emptyPayment(), amount: rupeesText(inv.balance_paise) })
                       }}
                     >
                       Record payment
@@ -483,9 +485,14 @@ export function FeesTab({ matter }: { matter: MatterDetail }) {
                     && inv.paid_paise === 0 && (
                     <button
                       className={ghostBtn} disabled={invoiceAction.isPending}
-                      onClick={() => invoiceAction.mutate({ inv, status: 'void' })}
+                      onClick={() => setVoidInv(inv)}
                     >
                       Void
+                    </button>
+                  )}
+                  {canWrite && inv.status === 'void' && (
+                    <button className={`${ghostBtn} hover:text-[#a02c2c]`} onClick={() => setDeleteInv(inv)}>
+                      Delete void invoice
                     </button>
                   )}
                   <button
@@ -665,10 +672,19 @@ export function FeesTab({ matter }: { matter: MatterDetail }) {
           onCancel={() => setDeleteFee(null)}
         />
       )}
+      {voidInv && (
+        <ConfirmDialog
+          title="Void this invoice?"
+          body={`Invoice ${voidInv.number} (${formatPaise(voidInv.total_paise)}) will be voided and its fee entries released to invoice again. A void invoice can then be deleted.`}
+          busy={invoiceAction.isPending}
+          onConfirm={() => invoiceAction.mutate({ inv: voidInv, status: 'void' })}
+          onCancel={() => setVoidInv(null)}
+        />
+      )}
       {deleteInv && (
         <ConfirmDialog
-          title="Delete this draft invoice permanently?"
-          body={`Invoice ${deleteInv.number} (${formatPaise(deleteInv.total_paise)}) will be removed; its fee entries become free to invoice again.`}
+          title={`Delete this ${deleteInv.status} invoice permanently?`}
+          body={`Invoice ${deleteInv.number} (${formatPaise(deleteInv.total_paise)}) will be removed; its fee entries become free to invoice again and the client/workspace are unlocked for deletion. The audit record is kept.`}
           busy={removeInvoice.isPending}
           onConfirm={() => removeInvoice.mutate(deleteInv)}
           onCancel={() => setDeleteInv(null)}
