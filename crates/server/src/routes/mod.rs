@@ -289,18 +289,57 @@ pub fn router(state: AppState) -> Router {
 /// the vector store holds no chunks for (Piece 20) — the health watch
 /// alerts on hollowness but never restarts for it, since a restart
 /// cannot heal it.
-async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let documents = state.rag.list_documents();
-    let hollow = crate::durability::hollow_documents(state.store.as_ref(), &documents).await;
-    Json(serde_json::json!({
-        "status": "ok",
+/// /health counts cache (audit finding 12): the hollow check is a
+/// GROUP BY over ~10M chunks in SereneDB; it must not run per
+/// request. Cached 15s; `?fresh=1` bypasses.
+const HEALTH_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn health_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[derive(serde::Deserialize)]
+struct HealthQuery {
+    fresh: Option<String>,
+}
+
+async fn health(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<HealthQuery>,
+) -> Json<serde_json::Value> {
+    if q.fresh.as_deref() != Some("1") {
+        if let Ok(cache) = health_cache().lock() {
+            if let Some((at, value)) = &*cache {
+                if at.elapsed() < HEALTH_TTL {
+                    return Json(value.clone());
+                }
+            }
+        }
+    }
+    let documents = state.rag.doc_chunk_counts();
+    let hollow = crate::durability::hollow_documents_checked(state.store.as_ref(), &documents).await;
+    let (status, documents_hollow, vector_error) = match &hollow {
+        Ok(h) => ("ok", h.len(), None),
+        Err(e) => ("degraded", documents.len(), Some(e.clone())),
+    };
+    let value = serde_json::json!({
+        "status": status,
         "documents_total": documents.len(),
-        "documents_hollow": hollow.len(),
+        "documents_hollow": documents_hollow,
+        "vector_store_error": vector_error,
+        "standby": crate::json_store::is_standby(),
         // Writer lane counters: bulk drops/coalescing and critical
         // failures must be visible, never only in logs.
         "db": state.db_writer.as_ref().map(|h| h.health_json()),
         "billing": {
             "webhook_unknown_payment_success": state.billing.unknown_webhook_successes(),
         },
-    }))
+    });
+    if let Ok(mut cache) = health_cache().lock() {
+        *cache = Some((std::time::Instant::now(), value.clone()));
+    }
+    Json(value)
 }

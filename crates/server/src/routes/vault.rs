@@ -657,15 +657,13 @@ pub async fn list_documents(
     AuthUser(user): AuthUser,
     Query(q): Query<ListDocsQuery>,
 ) -> Result<Json<Vec<legal_rag_rag::DocumentInfo>>, ApiError> {
-    let docs = state.rag.list_documents();
     // Corpus documents (S3 batch ingest) are never Vault documents:
     // they power retrieval/citations but stay out of every Vault
     // listing, including matter-filtered ones (legacy filings of
     // corpus docs under the default matter are backfilled away at
-    // boot, and filtered here regardless).
-    let visible = |d: &legal_rag_rag::DocumentInfo| {
-        !d.is_corpus() && crate::routes::matters::doc_visible(&state, &user, &d.id)
-    };
+    // boot, and filtered here regardless). One registry pass
+    // cloning only visible matches (audit finding 12).
+    let vis = crate::routes::matters::Visibility::of(&state, &user);
     match q.matter_id {
         Some(mid) if !mid.trim().is_empty() => {
             let matter = state
@@ -675,13 +673,13 @@ pub async fn list_documents(
             crate::routes::matters::require_read(&state, &user, &matter)?;
             let filed: std::collections::HashSet<String> =
                 matter.document_ids.into_iter().collect();
-            Ok(Json(
-                docs.into_iter()
-                    .filter(|d| filed.contains(&d.id) && visible(d))
-                    .collect(),
-            ))
+            Ok(Json(state.rag.documents_where(|d| {
+                filed.contains(&d.id) && !d.is_corpus() && vis.visible_info(d)
+            })))
         }
-        _ => Ok(Json(docs.into_iter().filter(visible).collect())),
+        _ => Ok(Json(
+            state.rag.documents_where(|d| !d.is_corpus() && vis.visible_info(d)),
+        )),
     }
 }
 
@@ -848,19 +846,21 @@ pub async fn search_documents(
         i
     };
     let mut hits: Vec<DocSearchHit> = Vec::new();
-    for doc in state.rag.list_documents() {
-        // Vault search covers documents the caller may touch only;
-        // corpus documents are found through Knowledge, not the Vault.
-        if doc.is_corpus() || !crate::routes::matters::doc_visible(&state, &user, &doc.id) {
-            continue;
-        }
-        let text = state
+    // Vault search covers documents the caller may touch only;
+    // corpus documents are found through Knowledge, not the Vault.
+    // Summaries only — no corpus registry/chunk_ids clone per search.
+    let vis = crate::routes::matters::Visibility::of(&state, &user);
+    for (doc_id, doc_title) in state
+        .rag
+        .doc_summaries_where(|d| !d.is_corpus() && vis.visible_info(d))
+    {
+                let text = state
             .rag
-            .document_text(&doc.id, 200_000)
+            .document_text(&doc_id, 200_000)
             .await
             .unwrap_or_default();
         let lower = text.to_lowercase();
-        let title_l = doc.title.to_lowercase();
+        let title_l = doc_title.to_lowercase();
         let Some(m) = match_document(&terms, &title_l, &lower) else {
             continue;
         };
@@ -881,8 +881,8 @@ pub async fn search_documents(
             snippets.push(snippet);
         }
         hits.push(DocSearchHit {
-            doc_id: doc.id,
-            title: doc.title,
+            doc_id,
+            title: doc_title,
             matches: m.count,
             title_match: m.title_match,
             snippets,

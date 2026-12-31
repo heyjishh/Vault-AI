@@ -86,21 +86,47 @@ fn require_space_edit(state: &AppState, user: &legal_rag_auth::User, space_id: &
 /// including the shared default matter every upload lands in —
 /// grants nothing; unowned non-corpus documents fail closed.
 pub(crate) fn doc_visible(state: &AppState, user: &legal_rag_auth::User, doc_id: &str) -> bool {
-    match state.rag.doc_info(doc_id) {
-        Some(doc) => doc_visible_info(state, user, &doc),
-        None => false,
-    }
+    Visibility::of(state, user).visible_id(state, doc_id)
 }
 
-fn doc_visible_info(state: &AppState, user: &legal_rag_auth::User, doc: &legal_rag_rag::DocumentInfo) -> bool {
-    doc.is_corpus()
-        || is_admin(user)
-        || doc.uploaded_by.as_deref() == Some(user.id.as_str())
-        || state
-            .matters
-            .matters_of_document(&doc.id)
-            .iter()
-            .any(|m| m.space_id.is_some() && matter_role(state, user, m).is_some())
+/// A caller's document-visibility universe, computed ONCE per
+/// request (audit finding 12): the space-shared document set is
+/// built in one pass over matters instead of rescanning every
+/// matter (cloning each) for every document checked — that was
+/// quadratic over the corpus registry on every Ask/dashboard.
+pub(crate) struct Visibility {
+    admin: bool,
+    user_id: String,
+    shared: std::collections::HashSet<String>,
+}
+
+impl Visibility {
+    pub(crate) fn of(state: &AppState, user: &legal_rag_auth::User) -> Self {
+        let roles = state.spaces.roles_for(&user.id);
+        let shared = if roles.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            state
+                .matters
+                .list()
+                .into_iter()
+                .filter(|m| m.space_id.as_deref().is_some_and(|sid| roles.contains_key(sid)))
+                .flat_map(|m| m.document_ids)
+                .collect()
+        };
+        Self { admin: is_admin(user), user_id: user.id.clone(), shared }
+    }
+
+    pub(crate) fn visible_info(&self, doc: &legal_rag_rag::DocumentInfo) -> bool {
+        doc.is_corpus()
+            || self.admin
+            || doc.uploaded_by.as_deref() == Some(self.user_id.as_str())
+            || self.shared.contains(&doc.id)
+    }
+
+    pub(crate) fn visible_id(&self, state: &AppState, doc_id: &str) -> bool {
+        state.rag.with_document(doc_id, |d| self.visible_info(d)).unwrap_or(false)
+    }
 }
 
 /// Edit/delete gate: owner, admin, or editor+ in a Space matter the
@@ -140,8 +166,8 @@ pub(crate) fn doc_owner_or_admin(state: &AppState, user: &legal_rag_auth::User, 
 
 /// A matter as this caller may see it: document_ids filtered to
 /// visible documents (audit I4 — raw ids enumerate others' uploads).
-fn filtered_matter(state: &AppState, user: &legal_rag_auth::User, mut matter: Matter) -> Matter {
-    matter.document_ids.retain(|id| doc_visible(state, user, id));
+fn filtered_matter(state: &AppState, vis: &Visibility, mut matter: Matter) -> Matter {
+    matter.document_ids.retain(|id| vis.visible_id(state, id));
     matter
 }
 
@@ -278,7 +304,8 @@ pub(crate) fn require_filing_change(
 /// Space-shared. This is the unscoped-Ask universe — retrieval is
 /// never handed `None` (the whole index, all users) for a user.
 pub(crate) fn visible_doc_ids(state: &AppState, user: &legal_rag_auth::User) -> Vec<String> {
-    state.rag.document_ids_matching(|doc| doc_visible_info(state, user, doc))
+    let vis = Visibility::of(state, user);
+    state.rag.document_ids_matching(|doc| vis.visible_info(doc))
 }
 
 /// Corpus-only ids (alerts/background legs with no caller user).
@@ -300,10 +327,11 @@ pub fn scope_docs(
     require_read(state, user, &matter)?;
     // A spaceless/default matter holds every user's uploads: the
     // retrieval scope is only the documents this caller may touch.
+    let vis = Visibility::of(state, user);
     Ok(matter
         .document_ids
         .into_iter()
-        .filter(|id| doc_visible(state, user, id))
+        .filter(|id| vis.visible_id(state, id))
         .collect())
 }
 
@@ -315,9 +343,9 @@ pub struct MatterSummary {
     pub activity_count: usize,
 }
 
-fn summarize(state: &AppState, user: &legal_rag_auth::User, matter: Matter) -> MatterSummary {
+fn summarize(state: &AppState, user: &legal_rag_auth::User, vis: &Visibility, matter: Matter) -> MatterSummary {
     let activity_count = visible_activity(state, user, &matter).len();
-    let matter = filtered_matter(state, user, matter);
+    let matter = filtered_matter(state, vis, matter);
     MatterSummary {
         document_count: matter.document_ids.len(),
         activity_count,
@@ -332,6 +360,7 @@ pub async fn list_matters(
     AuthUser(user): AuthUser,
 ) -> Json<Vec<MatterSummary>> {
     let roles = state.spaces.roles_for(&user.id);
+    let vis = Visibility::of(&state, &user);
     Json(
         state
             .matters
@@ -343,7 +372,7 @@ pub async fn list_matters(
                         && crate::spaces::can_read(m.space_id.as_deref(), &roles, is_admin(&user)))
                     || is_admin(&user)
             })
-            .map(|m| summarize(&state, &user, m))
+            .map(|m| summarize(&state, &user, &vis, m))
             .collect(),
     )
 }
@@ -405,13 +434,14 @@ pub async fn get_matter(
 ) -> Result<Json<MatterDetail>, ApiError> {
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
     require_read(&state, &user, &matter)?;
+    let vis = Visibility::of(&state, &user);
     let documents = matter
         .document_ids
         .iter()
-        .filter(|doc_id| doc_visible(&state, &user, doc_id))
+        .filter(|doc_id| vis.visible_id(&state, doc_id))
         .filter_map(|doc_id| state.rag.doc_info(doc_id))
         .collect();
-    let matter = filtered_matter(&state, &user, matter);
+    let matter = filtered_matter(&state, &Visibility::of(&state, &user), matter);
     Ok(Json(MatterDetail { matter, documents }))
 }
 
@@ -469,7 +499,7 @@ pub async fn update_matter(
         .matters
         .update(&id, body.title, body.client, body.kind, body.status, body.notes, space)
         .map_err(crate::error::storage)?
-        .map(|m| Json(filtered_matter(&state, &user, m)))
+        .map(|m| Json(filtered_matter(&state, &Visibility::of(&state, &user), m)))
         .ok_or_else(|| not_found("brief not found"))
 }
 
@@ -549,7 +579,7 @@ pub async fn attach_document(
         .matters
         .add_document(&id, &body.doc_id)
         .map_err(crate::error::storage)?
-        .map(|m| Json(filtered_matter(&state, &user, m)))
+        .map(|m| Json(filtered_matter(&state, &Visibility::of(&state, &user), m)))
         .ok_or_else(|| not_found("brief not found"))
 }
 
@@ -583,7 +613,7 @@ pub async fn detach_document(
     state
         .matters
         .get(&id)
-        .map(|m| Json(filtered_matter(&state, &user, m)))
+        .map(|m| Json(filtered_matter(&state, &Visibility::of(&state, &user), m)))
         .ok_or_else(|| not_found("brief not found"))
 }
 

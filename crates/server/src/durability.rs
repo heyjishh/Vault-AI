@@ -100,13 +100,38 @@ pub fn hollow_from_presence(
 /// chunks and compare ids with the registry. A store read error is
 /// treated as "holds nothing" (and logged) so the document is flagged
 /// loudly rather than silently passed over.
+/// Hollow check that surfaces a store read failure instead of
+/// masking it as "everything hollow" — /health reports degraded
+/// on Err (audit finding 13).
+pub async fn hollow_documents_checked(
+    store: &dyn VectorStore,
+    documents: &[(String, usize)],
+) -> std::result::Result<Vec<HollowDoc>, String> {
+    // Count-based presence: one grouped pass over the store. Chunk
+    // ids are globally unique (store PK), so held-count == expected
+    // implies the expected ids are exactly the held set.
+    let counts = store
+        .chunk_counts_by_doc()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(documents
+        .iter()
+        .filter_map(|(id, expected)| {
+            let found = counts.get(id).copied().unwrap_or(0).min(*expected);
+            (found < *expected).then(|| HollowDoc {
+                doc_id: id.clone(),
+                title: String::new(),
+                expected: *expected,
+                found,
+            })
+        })
+        .collect())
+}
+
 pub async fn hollow_documents(
     store: &dyn VectorStore,
     documents: &[DocumentInfo],
 ) -> Vec<HollowDoc> {
-    // Count-based presence: one grouped pass over the store. Chunk
-    // ids are globally unique (store PK), so held-count == expected
-    // implies the expected ids are exactly the held set.
     let counts = match store.chunk_counts_by_doc().await {
         Ok(c) => c,
         Err(e) => {

@@ -1395,7 +1395,7 @@ pub async fn stats(
     AuthUser(_user): AuthUser,
 ) -> Result<Json<CorpusStats>, ApiError> {
     Ok(Json(CorpusStats {
-        documents: state.rag.list_documents().len(),
+        documents: state.rag.document_count(),
         chunks: state.rag.corpus_size().await,
         entities: state.graph.entity_count().await,
         relations: state.graph.relation_count().await,
@@ -1406,35 +1406,65 @@ pub async fn stats(
 pub struct GraphView {
     pub entities: Vec<Entity>,
     pub relations: Vec<Relation>,
+    /// Visible totals before paging, so truncation is never silent.
+    pub total_entities: usize,
+    pub total_relations: usize,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(serde::Deserialize)]
+pub struct GraphQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+/// Default/max graph page (audit finding 12): the whole-corpus
+/// graph must never serialize unbounded per request.
+pub const GRAPH_DEFAULT_LIMIT: usize = 2000;
+pub const GRAPH_MAX_LIMIT: usize = 5000;
+
+pub fn graph_page(limit: Option<usize>, offset: Option<usize>) -> (usize, usize) {
+    (
+        limit.unwrap_or(GRAPH_DEFAULT_LIMIT).clamp(1, GRAPH_MAX_LIMIT),
+        offset.unwrap_or(0),
+    )
 }
 
 /// Knowledge graph for visualization, confined to documents the
 /// caller may touch: entities/relations extracted from another
 /// user's uploads must not surface (names included).
+/// `?limit=&offset=` page entities and relations (each).
 pub async fn graph_view(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    axum::extract::Query(q): axum::extract::Query<GraphQuery>,
 ) -> Result<Json<GraphView>, ApiError> {
-    let visible: std::collections::HashSet<String> =
-        crate::routes::matters::visible_doc_ids(&state, &user).into_iter().collect();
-    let visible_chunks: std::collections::HashSet<String> = state
-        .rag
-        .list_documents()
-        .into_iter()
-        .filter(|d| visible.contains(&d.id))
-        .flat_map(|d| d.chunk_ids)
-        .collect();
+    let (limit, offset) = graph_page(q.limit, q.offset);
+    let vis = crate::routes::matters::Visibility::of(&state, &user);
+    let visible_chunks = state.rag.chunk_id_set_where(|d| vis.visible_info(d));
     let mut entities = state.graph.all_entities().await?;
     entities.retain_mut(|e| {
         e.chunk_ids.retain(|c| visible_chunks.contains(c));
         !e.chunk_ids.is_empty()
     });
+    let total_entities = entities.len();
+    let entities: Vec<Entity> = entities.into_iter().skip(offset).take(limit).collect();
     let mut relations = state.graph.all_relations().await?;
     relations.retain_mut(|r| {
         r.chunk_ids.retain(|c| visible_chunks.contains(c));
         !r.chunk_ids.is_empty()
     });
-    Ok(Json(GraphView { entities, relations }))
+    let total_relations = relations.len();
+    let relations: Vec<Relation> = relations.into_iter().skip(offset).take(limit).collect();
+    Ok(Json(GraphView {
+        entities,
+        relations,
+        total_entities,
+        total_relations,
+        limit,
+        offset,
+    }))
 }
 
 #[cfg(test)]
@@ -1442,7 +1472,7 @@ mod refine_validation_tests {
     //! Piece 13: the refine endpoint's input contract — empty and
     //! over-cap prompts are clean client errors (the client keeps
     //! the original text); valid text passes trimmed.
-    use super::{validate_refine_text, REFINE_MAX_CHARS};
+    use super::{graph_page, validate_refine_text, GRAPH_DEFAULT_LIMIT, GRAPH_MAX_LIMIT, REFINE_MAX_CHARS};
 
     #[test]
     fn empty_and_whitespace_prompts_are_rejected() {
@@ -1457,6 +1487,14 @@ mod refine_validation_tests {
         let over = "x".repeat(REFINE_MAX_CHARS + 1);
         let err = validate_refine_text(&over).unwrap_err();
         assert!(err.0.to_string().contains("too long"), "clean cap error: {}", err.0);
+    }
+
+    #[test]
+    fn graph_page_defaults_and_clamps() {
+        assert_eq!(graph_page(None, None), (GRAPH_DEFAULT_LIMIT, 0));
+        assert_eq!(graph_page(Some(10), Some(5)), (10, 5));
+        assert_eq!(graph_page(Some(usize::MAX), None).0, GRAPH_MAX_LIMIT);
+        assert_eq!(graph_page(Some(0), None).0, 1);
     }
 
     #[test]
