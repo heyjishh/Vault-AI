@@ -284,6 +284,21 @@ fn brief_vault_scope(
 }
 
 /// Ask a question; returns a grounded answer with citations.
+
+/// Degraded vector store gate (audit finding 13): when the
+/// configured store died at boot and an empty in-memory index is
+/// serving, Ask/research must fail plainly (503) instead of
+/// answering from nothing with a 200.
+fn ensure_vector_store(state: &AppState) -> Result<(), ApiError> {
+    match &state.vector_degraded {
+        Some(reason) => Err(legal_rag_common::Error::Unavailable(format!(
+            "corpus index unavailable ({reason}); answers are paused until the vector store is restored"
+        ))
+        .into()),
+        None => Ok(()),
+    }
+}
+
 pub async fn query(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -291,6 +306,9 @@ pub async fn query(
 ) -> Result<Json<QueryAnswer>, ApiError> {
     if body.query.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("query is empty".to_string()).into());
+    }
+    if body.private != Some(true) {
+        ensure_vector_store(&state)?;
     }
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let mode = body.mode.unwrap_or_else(|| settings_mode(&state));
@@ -451,6 +469,9 @@ pub async fn query_stream(
     if body.query.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("query is empty".to_string()).into());
     }
+    if body.private != Some(true) {
+        ensure_vector_store(&state)?;
+    }
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let mode = body.mode.unwrap_or_else(|| settings_mode(&state));
     let top_k = body.top_k.unwrap_or(state.config.default_top_k);
@@ -596,6 +617,7 @@ pub async fn research(
     if body.query.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("query is empty".to_string()).into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let scope = legal_rag_rag::usage::new_scope();
     let ctx = crate::routes::citator_context(body.state.as_deref(), body.applicant.as_deref());
@@ -1472,7 +1494,7 @@ mod refine_validation_tests {
     //! Piece 13: the refine endpoint's input contract — empty and
     //! over-cap prompts are clean client errors (the client keeps
     //! the original text); valid text passes trimmed.
-    use super::{graph_page, validate_refine_text, GRAPH_DEFAULT_LIMIT, GRAPH_MAX_LIMIT, REFINE_MAX_CHARS};
+    use super::{ensure_vector_store, graph_page, validate_refine_text, GRAPH_DEFAULT_LIMIT, GRAPH_MAX_LIMIT, REFINE_MAX_CHARS};
 
     #[test]
     fn empty_and_whitespace_prompts_are_rejected() {
@@ -1487,6 +1509,14 @@ mod refine_validation_tests {
         let over = "x".repeat(REFINE_MAX_CHARS + 1);
         let err = validate_refine_text(&over).unwrap_err();
         assert!(err.0.to_string().contains("too long"), "clean cap error: {}", err.0);
+    }
+
+    #[test]
+    fn degraded_vector_store_gates_ask() {
+        let (mut state, _token) = crate::state::test_support::test_state(false);
+        assert!(ensure_vector_store(&state).is_ok());
+        state.vector_degraded = Some("SereneDB unavailable at boot: refused".into());
+        assert!(ensure_vector_store(&state).is_err());
     }
 
     #[test]

@@ -321,9 +321,10 @@ async fn health(
     }
     let documents = state.rag.doc_chunk_counts();
     let hollow = crate::durability::hollow_documents_checked(state.store.as_ref(), &documents).await;
-    let (status, documents_hollow, vector_error) = match &hollow {
-        Ok(h) => ("ok", h.len(), None),
-        Err(e) => ("degraded", documents.len(), Some(e.clone())),
+    let (status, documents_hollow, vector_error) = match (&hollow, &state.vector_degraded) {
+        (Ok(h), None) => ("ok", h.len(), None),
+        (Ok(h), Some(d)) => ("degraded", h.len(), Some(d.clone())),
+        (Err(e), _) => ("degraded", documents.len(), Some(e.clone())),
     };
     let value = serde_json::json!({
         "status": status,

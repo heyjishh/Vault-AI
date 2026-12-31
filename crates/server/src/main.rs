@@ -302,6 +302,7 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     let mem_store: Option<Arc<InMemoryVectorStore>>;
+    let mut vector_degraded: Option<String> = None;
     let store: Arc<dyn VectorStore> = match choice.as_str() {
         "hnsw" => {
             let path = legal_rag_rag::persist::data_dir().join("hnsw-vectors.json");
@@ -312,7 +313,8 @@ async fn main() -> anyhow::Result<()> {
                     Arc::new(s)
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "HNSW store failed to open; falling back to in-memory index");
+                    tracing::error!(error = %e, "HNSW store unavailable; DEGRADED: empty in-memory index, Ask will 503");
+                    vector_degraded = Some(format!("HNSW store unavailable at boot: {e}"));
                     let m = Arc::new(InMemoryVectorStore::new());
                     mem_store = Some(m.clone());
                     m
@@ -333,7 +335,8 @@ async fn main() -> anyhow::Result<()> {
                     s
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "S3 Vectors unavailable; falling back to in-memory index");
+                    tracing::error!(error = %e, "S3 Vectors unavailable; DEGRADED: empty in-memory index, Ask will 503");
+                    vector_degraded = Some(format!("S3 Vectors unavailable at boot: {e}"));
                     let m = Arc::new(InMemoryVectorStore::new());
                     mem_store = Some(m.clone());
                     m
@@ -350,7 +353,8 @@ async fn main() -> anyhow::Result<()> {
                     Arc::new(s)
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "SereneDB unavailable; falling back to in-memory index");
+                    tracing::error!(error = %e, "SereneDB unavailable; DEGRADED: empty in-memory index, Ask will 503");
+                    vector_degraded = Some(format!("SereneDB unavailable at boot: {e}"));
                     let m = Arc::new(InMemoryVectorStore::new());
                     mem_store = Some(m.clone());
                     m
@@ -549,6 +553,7 @@ async fn main() -> anyhow::Result<()> {
         v2_treatments: rag.v2_treatments(),
         user_store: user_store.clone(),
         db_writer: Some(db_writer.clone()),
+        vector_degraded,
     };
     // Periodic saver every 5 minutes (also covers crash-durability between saves).
     let saver_handles = snapshot_handles.clone();
@@ -720,6 +725,7 @@ async fn main() -> anyhow::Result<()> {
         phasec_apply_enabled: env::var("LEGAL_RAG_PHASEC_APPLY").map(|v| v == "1").unwrap_or(false),
         translate: legal_rag_server::translate::TranslateStore::new(),
         db_writer: Some(db_writer.clone()),
+        vector_degraded,
     };
     if state.phasec_apply_enabled {
         info!("phasec apply endpoint enabled (LEGAL_RAG_PHASEC_APPLY=1)");

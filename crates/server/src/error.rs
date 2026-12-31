@@ -38,7 +38,9 @@ impl IntoResponse for ApiError {
         // Never leak internal detail for 5xx — except Upstream, whose
         // messages are our own provider-failure strings (users need them,
         // e.g. "cannot reach YouPI-PG gateway" at checkout).
-        let body = if status.is_server_error() && !matches!(self.0, DomainError::Upstream(_)) {
+        let body = if status.is_server_error()
+            && !matches!(self.0, DomainError::Upstream(_) | DomainError::Unavailable(_))
+        {
             json!({ "error": "internal server error" })
         } else {
             json!({ "error": message })

@@ -80,6 +80,12 @@ pub struct AppState {
     /// System-DB writer handle for /health lane counters.
     /// `None` in tests / JSON mode.
     pub db_writer: Option<crate::db::DbWriterHandle>,
+    /// Set when the configured vector store (SereneDB/HNSW/S3
+    /// Vectors) failed at boot and an EMPTY in-memory index is
+    /// serving instead (audit finding 13). /health reports
+    /// degraded and Ask/research answer 503 rather than empty
+    /// success. None = configured store healthy (or memory chosen).
+    pub vector_degraded: Option<String>,
 }
 
 impl FromRef<AppState> for Arc<AuthService> {
@@ -221,6 +227,7 @@ pub(crate) fn test_state(phasec_enabled: bool) -> (AppState, String) {
         boot_embedding_model: "mock".to_string(),
         phasec_apply_enabled: phasec_enabled,
         db_writer: None,
+        vector_degraded: None,
     };
     (state, tokens.access_token)
 }

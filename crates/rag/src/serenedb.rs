@@ -491,6 +491,34 @@ fn mask_url(url: &str) -> String {
     }
 }
 
+
+/// One transactional replace batch: BEGIN; DELETE conflicting ids;
+/// INSERT replacements; COMMIT. Pure, unit-testable.
+fn upsert_batch_sql(table: &str, batch: &[ChunkRecord]) -> String {
+    let ids: Vec<String> = batch.iter().map(|r| format!("'{}'", esc(&r.id))).collect();
+    let rows: Vec<String> = batch
+        .iter()
+        .map(|r| {
+            let meta = serde_json::to_string(&r.metadata).unwrap_or_default();
+            format!(
+                "('{}','{}',{},'{}','{}','{}')",
+                esc(&r.id),
+                esc(&r.doc_id),
+                r.ordinal,
+                esc(&r.text),
+                esc(&meta),
+                vector_literal(&r.embedding),
+            )
+        })
+        .collect();
+    format!(
+        "BEGIN; DELETE FROM {table} WHERE chunk_id IN ({}); \
+         INSERT INTO {table} (chunk_id, doc_id, ordinal, text, metadata, embedding) VALUES {}; COMMIT;",
+        ids.join(","),
+        rows.join(",")
+    )
+}
+
 #[async_trait]
 impl VectorStore for SereneDbVectorStore {
     async fn upsert(&self, records: Vec<ChunkRecord>) -> Result<()> {
@@ -516,46 +544,19 @@ impl VectorStore for SereneDbVectorStore {
             );
         }
 
-        // Portable upsert in small batches: delete only this batch's
-        // conflicting ids, then insert this batch before moving on.
+        // Transactional replace per batch (audit finding 13):
+        // DELETE+INSERT in ONE batch_execute wrapped in
+        // BEGIN/COMMIT — a failed insert can no longer leave the
+        // batch deleted. On error, best-effort ROLLBACK so the
+        // shared connection is not left in an aborted transaction.
         for batch in &plan.batches {
-            let ids: Vec<String> =
-                batch.iter().map(|r| format!("'{}'", esc(&r.id))).collect();
-            self.batch_execute(&format!(
-                    "DELETE FROM {} WHERE chunk_id IN ({})",
-                    self.table,
-                    ids.join(",")
-                ))
-                .await
-                .map_err(|e| {
-                    legal_rag_common::Error::BadRequest(format!(
-                        "serenedb delete failed: {e}"
-                    ))
-                })?;
-
-            let rows: Vec<String> = batch
-                .iter()
-                .map(|r| {
-                    let meta = serde_json::to_string(&r.metadata).unwrap_or_default();
-                    format!(
-                        "('{}','{}',{},'{}','{}','{}')",
-                        esc(&r.id),
-                        esc(&r.doc_id),
-                        r.ordinal,
-                        esc(&r.text),
-                        esc(&meta),
-                        vector_literal(&r.embedding),
-                    )
-                })
-                .collect();
-            let sql = format!(
-                "INSERT INTO {} (chunk_id, doc_id, ordinal, text, metadata, embedding) VALUES {}",
-                self.table,
-                rows.join(",")
-            );
-            self.batch_execute(&sql).await.map_err(|e| {
-                legal_rag_common::Error::BadRequest(format!("serenedb insert failed: {e}"))
-            })?;
+            let sql = upsert_batch_sql(&self.table, batch);
+            if let Err(e) = self.batch_execute(&sql).await {
+                let _ = self.batch_execute("ROLLBACK").await;
+                return Err(legal_rag_common::Error::BadRequest(format!(
+                    "serenedb upsert batch failed (rolled back): {e}"
+                )));
+            }
         }
         if !plan.batches.is_empty() {
             self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -688,12 +689,19 @@ impl VectorStore for SereneDbVectorStore {
 
     async fn len(&self) -> usize {
         let sql = format!("SELECT COUNT(*) AS n FROM {}", self.table);
-        self.query(&sql)
-            .await
-            .ok()
-            .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, i64>("n").ok()))
-            .map(|n| n.max(0) as usize)
-            .unwrap_or(0)
+        match self.query(&sql).await {
+            Ok(rows) => rows
+                .first()
+                .and_then(|row| row.try_get::<_, i64>("n").ok())
+                .map(|n| n.max(0) as usize)
+                .unwrap_or(0),
+            Err(e) => {
+                // 0 here means "unknown", not "empty" — /health's
+                // hollow check is the degraded signal (finding 13).
+                warn!(error = %e, "serenedb len failed; reporting 0");
+                0
+            }
+        }
     }
 
     async fn remove_doc(&self, doc_id: &str) -> Result<usize> {
@@ -1091,5 +1099,22 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(store.remove_doc("test-doc").await.unwrap(), 1);
         assert_eq!(store.len().await, 0);
+    }
+
+    #[test]
+    fn upsert_batch_is_one_transaction() {
+        let rec = ChunkRecord {
+            id: "c1".into(),
+            doc_id: "d1".into(),
+            ordinal: 0,
+            text: "hello".into(),
+            embedding: vec![0.1, 0.2],
+            metadata: Default::default(),
+        };
+        let sql = upsert_batch_sql("legal_chunks", &[rec]);
+        assert!(sql.starts_with("BEGIN; DELETE FROM legal_chunks"), "{sql}");
+        assert!(sql.contains("INSERT INTO legal_chunks"), "{sql}");
+        assert!(sql.trim_end().ends_with("COMMIT;"), "{sql}");
+        assert!(sql.find("DELETE").unwrap() < sql.find("INSERT").unwrap());
     }
 }
