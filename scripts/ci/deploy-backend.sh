@@ -20,6 +20,11 @@
 # the live port (never dual-load into an OOM). Standalone runs (no
 # orchestrator to flip nginx) always take the legacy path.
 # JV_DEPLOY_BLUEGREEN=0 forces the legacy path.
+# Single-writer lock: the warming process starts STANDBY (JSON
+# writes refused, snapshot saver skipped, /health standby:true)
+# while the old prod holds <data_dir>/.writer.lock, and promotes
+# itself within ~1s of the old process exiting. No script action
+# needed; LEGAL_RAG_WRITER_LOCK=off disables the guard.
 set -euo pipefail
 
 cd /home/hatch/workspace/legal-rag

@@ -39,6 +39,33 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::from_env().expect("invalid configuration");
     info!("starting legal-rag-server");
+    // Single-writer lock (blue-green): a second process sharing
+    // this data dir starts standby — JSON writes refused, snapshot
+    // saver skipped — and promotes itself when the writer exits.
+    let writer_lock = std::sync::Arc::new(std::sync::Mutex::new(
+        legal_rag_server::writer_lock::WriterLock::acquire(
+            &legal_rag_rag::persist::data_dir(),
+        ),
+    ));
+    {
+        let writer_lock = writer_lock.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let promoted = {
+                    let mut lock = writer_lock.lock().unwrap();
+                    lock.standby && lock.try_promote()
+                };
+                if promoted {
+                    info!("writer lock acquired; promoted from standby to writer");
+                    break;
+                }
+                if !writer_lock.lock().unwrap().standby {
+                    break;
+                }
+            }
+        });
+    }
     // Chunked-upload sessions are in-memory: staged parts from a
     // previous process are orphans. Age-gated sweep before
     // serving, so a still-live process's sessions survive.
@@ -553,7 +580,6 @@ async fn main() -> anyhow::Result<()> {
         v2_treatments: rag.v2_treatments(),
         user_store: user_store.clone(),
         db_writer: Some(db_writer.clone()),
-        vector_degraded,
     };
     // Periodic saver every 5 minutes (also covers crash-durability between saves).
     let saver_handles = snapshot_handles.clone();
@@ -894,6 +920,11 @@ impl SnapshotHandles {
     /// (registered, but chunk-less in the store) are recomputed and
     /// re-logged while any exist.
     async fn save_all(&self) -> legal_rag_common::Result<()> {
+        if legal_rag_server::json_store::is_standby() {
+            // Standby (blue-green warm-up): never snapshot over the
+            // writer's state.
+            return Ok(());
+        }
         // Bulk-apply guard (2026-12-04): the 5-minute chunk snapshot
         // dumps every vector from the store, merges with the on-disk
         // snapshot and rewrites chunks.json — O(corpus) IO + RAM per

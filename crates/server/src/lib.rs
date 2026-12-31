@@ -9,6 +9,7 @@
 
 pub mod activity;
 pub mod json_store;
+pub mod writer_lock;
 pub mod agent_chat;
 pub mod alerts;
 pub mod db;

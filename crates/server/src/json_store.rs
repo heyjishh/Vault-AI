@@ -16,20 +16,29 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::de::DeserializeOwned;
 
-static STANDBY: AtomicBool = AtomicBool::new(false);
+/// Data dir this process is standby for, if any. Scoped to the
+/// locked directory so unrelated paths (tests, other data dirs)
+/// are never refused.
+static STANDBY_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
-/// Mark this process standby (read-only) or writer. Set by the
-/// writer lock in main; library/test use defaults to writer.
-pub fn set_standby(standby: bool) {
-    STANDBY.store(standby, Ordering::SeqCst);
+/// Mark this process standby (read-only) for `dir`, or writer
+/// (None). Set by the writer lock in main.
+pub fn set_standby_dir(dir: Option<PathBuf>) {
+    *STANDBY_DIR.lock().unwrap() = dir;
 }
 
 pub fn is_standby() -> bool {
-    STANDBY.load(Ordering::SeqCst)
+    STANDBY_DIR.lock().unwrap().is_some()
+}
+
+fn standby_refuses(path: &Path) -> bool {
+    match &*STANDBY_DIR.lock().unwrap() {
+        Some(dir) => path.starts_with(dir),
+        None => false,
+    }
 }
 
 /// Load a JSON store file. Panics (after quarantining the file)
@@ -72,7 +81,7 @@ fn quarantine_path(path: &Path) -> PathBuf {
 /// Atomic write: tmp (pid-unique, so two processes never share a
 /// tmp name) + fsync + rename + parent-dir fsync.
 pub fn write(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
-    if is_standby() {
+    if standby_refuses(path) {
         return Err(format!(
             "standby process must not write {} (single-writer lock held by another process)",
             path.display()
