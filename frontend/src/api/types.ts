@@ -198,6 +198,8 @@ export interface Hearing {
   purpose: string
   outcome?: string | null
   next_date?: string | null
+  /** Server-maintained link to the hearing next_date created. */
+  next_hearing_id?: string | null
   order_document_id?: string | null
   created_by: string
   created_at: string

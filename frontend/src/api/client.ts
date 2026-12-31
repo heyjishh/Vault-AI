@@ -747,6 +747,8 @@ export const mattersApi = {
    *  unchanged. Setting any requires case write access server-side,
    *  so file into a Space first — one PATCH doing both is refused. */
   async update(id: string, patch: Partial<Pick<Matter, 'title' | 'client' | 'kind' | 'status' | 'notes'>> & {
+    /** Optimistic locking: mismatch is a plain 409 from the server. */
+    expected_updated_at?: string
     space_id?: string
     case_number?: string | null
     cnr?: string | null
@@ -804,6 +806,7 @@ export interface Party {
 }
 
 export interface PartyPatch {
+  expected_updated_at?: string
   name?: string
   role?: string
   advocate?: string | null
@@ -812,6 +815,7 @@ export interface PartyPatch {
 
 /** Dates are UTC instants; the UI enters/displays Asia/Kolkata. */
 export interface HearingPatch {
+  expected_updated_at?: string
   hearing_at?: string
   court?: string | null
   bench?: string | null
@@ -821,6 +825,7 @@ export interface HearingPatch {
 }
 
 export interface CaseTaskPatch {
+  expected_updated_at?: string
   title?: string
   due_at?: string | null
   assignee_user_id?: string | null
@@ -836,7 +841,7 @@ export interface CaseTaskPatch {
  *  spaceless refused). Every call wraps err(e) so the server's plain
  *  reason reaches the user, never generic axios text. */
 export const casesApi = {
-  async list(filters?: { court?: string; stage?: string; responsible?: string; due_before?: string }): Promise<CaseSummary[]> {
+  async list(filters?: { court?: string; stage?: string; responsible?: string; due_before?: string; include_closed?: boolean }): Promise<CaseSummary[]> {
     try {
       const r = await api.get<CaseSummary[]>('/cases', { params: filters }); return r.data
     } catch (e) { throw new Error(err(e)) }
@@ -846,10 +851,13 @@ export const casesApi = {
       const r = await api.get<CaseReminder[]>('/cases/reminders'); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  /** Hearings and open due tasks in [from, to], inclusive UTC instants. */
-  async calendar(from: string, to: string): Promise<CaseCalendar> {
+  /** Hearings and open due tasks in [from, to], inclusive UTC
+   *  instants. Closed cases excluded unless include_closed; the
+   *  hearing-inclusive range is capped server-side at 400 days,
+   *  tasks_only (open tasks, no hearings) is the uncapped route. */
+  async calendar(from: string, to: string, opts?: { tasks_only?: boolean; include_closed?: boolean }): Promise<CaseCalendar> {
     try {
-      const r = await api.get<CaseCalendar>('/cases/calendar', { params: { from, to } }); return r.data
+      const r = await api.get<CaseCalendar>('/cases/calendar', { params: { from, to, ...opts } }); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
   async parties(matterId: string): Promise<Party[]> {

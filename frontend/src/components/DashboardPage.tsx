@@ -8,10 +8,10 @@ import {
 } from 'lucide-react'
 import { billingApi, casesApi, dashboardApi, mattersApi, type ActivityEvent } from '../api/client'
 import { demoMode } from '../api/demo'
+import { calendarEvents, type CaseEvent } from './CaseManagementPage'
 import {
-  addDaysKey, calendarEvents, fmtIst, istDayEndIso, istDayKey, istDayStartIso, istTodayKey,
-  type CaseEvent,
-} from './CaseManagementPage'
+  addDaysKey, fmtIst, istDayEndIso, istDayKey, istDayStartIso, istTodayKey,
+} from '../lib/caseDates'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import type { View } from './AppShell'
@@ -233,16 +233,23 @@ function UsageRing({ pct }: { pct: number }) {
 function CaseWidget({ go, openMatter }: { go: (v: View) => void; openMatter?: (id: string) => void }) {
   const today = istTodayKey()
   const sunday = addDaysKey(today, 6 - ((new Date(`${today}T00:00:00Z`).getUTCDay() + 6) % 7))
-  // shortcut: one calendar range from the epoch catches every overdue
-  // task; past hearings in it are filtered out below. Split into a
-  // tasks-only endpoint if a long practice history makes it heavy.
-  const from = istDayStartIso('1970-01-01')
-  const to = istDayEndIso(sunday)
+  // This week (hearings + tasks) plus every overdue open task via
+  // tasks_only — past hearings never leave the server.
+  const weekFrom = istDayStartIso(today)
+  const weekTo = istDayEndIso(sunday)
   const cal = useQuery({
-    queryKey: ['cases', 'dashboard', from, to],
-    queryFn: () => casesApi.calendar(from, to),
+    queryKey: ['cases', 'dashboard', weekFrom, weekTo],
+    queryFn: () => casesApi.calendar(weekFrom, weekTo),
   })
-  const events = cal.data ? calendarEvents(cal.data) : []
+  const overdueTo = istDayEndIso(addDaysKey(today, -1))
+  const overdueCal = useQuery({
+    queryKey: ['cases', 'dashboard-overdue', overdueTo],
+    queryFn: () => casesApi.calendar(istDayStartIso('1970-01-01'), overdueTo, { tasks_only: true }),
+  })
+  const events = [
+    ...(cal.data ? calendarEvents(cal.data) : []),
+    ...(overdueCal.data ? calendarEvents(overdueCal.data) : []),
+  ]
   const sections: { title: string; rows: CaseEvent[]; empty: string; tag?: string }[] = [
     {
       title: "Today's hearings",

@@ -6,7 +6,8 @@ import type { CaseTask, Hearing, MatterDetail, SpaceMember } from '../api/types'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Spinner } from './ui'
-import { fmtIst, istDayKey, istTodayKey } from './CaseManagementPage'
+import { TASK_KIND_LABEL, taskKindDot } from './CaseManagementPage'
+import { fmtIst, istDayKey, istTodayKey, istToUtc, utcToIstInput } from '../lib/caseDates'
 
 /** Case tabs inside the Workspace (Phase 1): Overview case fields,
  *  Hearings, Tasks, Parties. Space roles govern: viewer reads,
@@ -24,24 +25,6 @@ const ghostBtn =
   'rounded-lex border border-stone-200 dark:border-white/10 px-3 py-1.5 text-[13px] font-medium hover:border-stone-300 transition-colors disabled:opacity-40'
 const iconBtn =
   'p-1 rounded-lex text-stone-400 dark:text-stone-500 hover:text-ink transition-colors'
-
-/** datetime-local / date value read as IST wall time → UTC instant. */
-function istToUtc(local: string): string {
-  const v = local.length === 10 ? `${local}T00:00:00` : local.length === 16 ? `${local}:00` : local
-  return new Date(`${v}+05:30`).toISOString()
-}
-
-/** UTC instant → IST wall time for a datetime-local (or date) input. */
-function utcToIstInput(iso: string, dateOnly = false): string {
-  const p = Object.fromEntries(
-    new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-    }).formatToParts(new Date(iso)).map((x) => [x.type, x.value]),
-  )
-  const date = `${p.year}-${p.month}-${p.day}`
-  return dateOnly ? date : `${date}T${p.hour}:${p.minute}`
-}
 
 /** Weekday check under a date input, so a wrong day is caught
  *  before save, not after. */
@@ -183,6 +166,7 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
 
   const save = useMutation({
     mutationFn: () => mattersApi.update(matter.id, {
+      expected_updated_at: matter.updated_at,
       case_number: form.case_number.trim() || null,
       cnr: form.cnr.trim() || null,
       court: form.court.trim() || null,
@@ -198,7 +182,9 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
         ? `Case details saved — filed ${new Date(istToUtc(form.filing_date)).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'short', year: 'numeric' })}`
         : 'Case details saved')
     },
-    onError: (e) => toast('error', (e as Error).message),
+    // A 409 here means someone else saved first: refetch so the
+    // form's next save starts from their version, not over it.
+    onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
   })
 
   if (!matter.space_id) return <div className="mt-5"><AssignSpacePrompt matter={matter} /></div>
@@ -266,7 +252,7 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
     enabled: !!matter.space_id,
   })
   const [form, setForm] = useState(emptyHearing)
-  const [editing, setEditing] = useState<string | null>(null)
+  const [editing, setEditing] = useState<Hearing | null>(null)
   const [adding, setAdding] = useState(false)
   const [pendingDelete, setPendingDelete] = useState<Hearing | null>(null)
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
@@ -274,7 +260,9 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
   const closeForm = () => { setForm(emptyHearing); setEditing(null); setAdding(false) }
 
   const save = useMutation({
-    mutationFn: async () => {
+    // The server maintains the linked next hearing from next_date
+    // (create/move/remove in one commit); the browser just saves.
+    mutationFn: () => {
       const body = {
         hearing_at: istToUtc(form.hearing_at),
         purpose: form.purpose.trim(),
@@ -282,43 +270,16 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
         bench: form.bench.trim() || null,
         outcome: form.outcome.trim() || null,
         next_date: form.next_date ? istToUtc(form.next_date) : null,
+        ...(editing ? { expected_updated_at: editing.updated_at } : {}),
       }
-      const saved = editing
-        ? await casesApi.updateHearing(editing, body)
-        : await casesApi.createHearing(matter.id, body)
-      // Calendar/reminders/next-hearing read hearing records only, so a
-      // future next_date must become a hearing of its own or it is a
-      // dead end. Fresh list check keeps re-edits from duplicating it;
-      // a failure here throws, so no success is claimed.
-      let nextAdded = false
-      if (body.next_date && new Date(body.next_date) > new Date()) {
-        try {
-          const existing = await casesApi.hearings(matter.id)
-          const at = new Date(body.next_date).getTime()
-          if (!existing.some((h) => new Date(h.hearing_at).getTime() === at)) {
-            await casesApi.createHearing(matter.id, {
-              hearing_at: body.next_date,
-              purpose: body.purpose || 'Hearing',
-              court: body.court,
-              bench: body.bench,
-            })
-            nextAdded = true
-          }
-        } catch (e) {
-          // The hearing itself is already persisted. Point the form at
-          // it (add → edit) so a retry updates it instead of creating
-          // a duplicate; the dedup check above covers the next date.
-          setEditing(saved.id); setAdding(false)
-          throw new Error(
-            `Hearing saved, but the next hearing could not be added: ${(e as Error).message} — press Save again to retry.`)
-        }
-      }
-      return { saved, nextAdded }
+      return editing
+        ? casesApi.updateHearing(editing.id, body)
+        : casesApi.createHearing(matter.id, body)
     },
-    onSuccess: ({ saved, nextAdded }) => {
+    onSuccess: (saved) => {
       invalidateCase(qc, matter.id)
-      toast('success', nextAdded && saved.next_date
-        ? `Hearing saved — next hearing added ${fmtIst(saved.next_date)} IST`
+      toast('success', saved.next_date
+        ? `Hearing saved — next hearing ${fmtIst(saved.next_date)} IST`
         : `Hearing saved — ${fmtIst(saved.hearing_at)} IST`)
       closeForm()
     },
@@ -369,7 +330,7 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
                   <button
                     title="Edit hearing" className={iconBtn}
                     onClick={() => {
-                      setEditing(h.id); setAdding(false)
+                      setEditing(h); setAdding(false)
                       setForm({
                         hearing_at: utcToIstInput(h.hearing_at),
                         purpose: h.purpose, court: h.court ?? '', bench: h.bench ?? '',
@@ -447,8 +408,6 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
 // ---------------------------------------------------------------- Tasks ---
 
 const emptyTask = { title: '', kind: 'task', priority: 'normal', due_at: '', assignee_user_id: '' }
-const KIND_LABEL: Record<string, string> = { task: 'Task', deadline: 'Deadline', limitation: 'Limitation' }
-const kindDot = (kind: string) => (kind === 'limitation' ? '#a02c2c' : kind === 'deadline' ? '#b7791f' : '#8f8b85')
 
 export function TasksTab({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
@@ -478,33 +437,36 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
         due_at: form.due_at ? istToUtc(form.due_at) : null,
         assignee_user_id: form.assignee_user_id || null,
       }
-      return editing ? casesApi.updateTask(editing.id, body) : casesApi.createTask(matter.id, body)
+      return editing
+        ? casesApi.updateTask(editing.id, { ...body, expected_updated_at: editing.updated_at })
+        : casesApi.createTask(matter.id, body)
     },
     onSuccess: (t) => {
       invalidateCase(qc, matter.id)
       toast('success', t.due_at ? `Task saved — due ${fmtIst(t.due_at)} IST` : 'Task saved')
       closeForm()
     },
-    onError: (e) => toast('error', (e as Error).message),
+    onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
   })
   const complete = useMutation({
     mutationFn: (t: CaseTask) => casesApi.updateTask(t.id, {
       status: 'done',
       completion_note: completionNote.trim() || null,
+      expected_updated_at: t.updated_at,
     }),
     onSuccess: () => {
       invalidateCase(qc, matter.id)
       setCompleting(null); setCompletionNote('')
       toast('success', 'Task completed')
     },
-    onError: (e) => toast('error', (e as Error).message),
+    onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
   })
   const reopen = useMutation({
     // Omit completion_note: the patch leaves it untouched, so the
     // limitation evidence survives a reopen.
-    mutationFn: (t: CaseTask) => casesApi.updateTask(t.id, { status: 'open' }),
+    mutationFn: (t: CaseTask) => casesApi.updateTask(t.id, { status: 'open', expected_updated_at: t.updated_at }),
     onSuccess: () => { invalidateCase(qc, matter.id); toast('success', 'Task reopened') },
-    onError: (e) => toast('error', (e as Error).message),
+    onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
   })
   const remove = useMutation({
     mutationFn: (id: string) => casesApi.deleteTask(id),
@@ -533,12 +495,12 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
             return (
               <div key={t.id} className={cardCls}>
                 <div className="flex gap-3">
-                  <span className="w-1.5 h-1.5 rounded-full shrink-0 mt-2" style={{ background: kindDot(t.kind) }} />
+                  <span className="w-1.5 h-1.5 rounded-full shrink-0 mt-2" style={{ background: taskKindDot(t.kind) }} />
                   <div className="min-w-0 flex-1">
                     <p className={`text-[14px] font-medium ${t.status === 'done' ? 'line-through text-stone-400 dark:text-stone-500' : ''}`}>
                       {t.title}
                       <span className={`ml-2 text-[11px] font-medium ${t.kind === 'limitation' ? 'text-[#a02c2c]' : 'text-stone-400 dark:text-stone-500'}`}>
-                        {KIND_LABEL[t.kind] ?? t.kind}{t.priority !== 'normal' ? ` · ${t.priority}` : ''}
+                        {TASK_KIND_LABEL[t.kind] ?? t.kind}{t.priority !== 'normal' ? ` · ${t.priority}` : ''}
                       </span>
                     </p>
                     <p className={`text-[13px] mt-0.5 ${overdue ? 'text-[#a02c2c] font-medium' : 'text-stone-500 dark:text-stone-400'}`}>
@@ -702,7 +664,7 @@ export function PartiesTab({ matter }: { matter: MatterDetail }) {
     enabled: !!matter.space_id,
   })
   const [form, setForm] = useState(emptyParty)
-  const [editing, setEditing] = useState<string | null>(null)
+  const [editing, setEditing] = useState<Party | null>(null)
   const [adding, setAdding] = useState(false)
   const [pendingDelete, setPendingDelete] = useState<Party | null>(null)
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
@@ -716,10 +678,12 @@ export function PartiesTab({ matter }: { matter: MatterDetail }) {
         advocate: form.advocate.trim() || null,
         contact: form.contact.trim() || null,
       }
-      return editing ? casesApi.updateParty(editing, body) : casesApi.createParty(matter.id, body)
+      return editing
+        ? casesApi.updateParty(editing.id, { ...body, expected_updated_at: editing.updated_at })
+        : casesApi.createParty(matter.id, body)
     },
     onSuccess: () => { invalidateCase(qc, matter.id); toast('success', 'Party saved'); closeForm() },
-    onError: (e) => toast('error', (e as Error).message),
+    onError: (e) => { invalidateCase(qc, matter.id); toast('error', (e as Error).message) },
   })
   const remove = useMutation({
     mutationFn: (id: string) => casesApi.deleteParty(id),
@@ -760,7 +724,7 @@ export function PartiesTab({ matter }: { matter: MatterDetail }) {
                   <button
                     title="Edit party" className={iconBtn}
                     onClick={() => {
-                      setEditing(p.id); setAdding(false)
+                      setEditing(p); setAdding(false)
                       setForm({ name: p.name, role: p.role, advocate: p.advocate ?? '', contact: p.contact ?? '' })
                     }}
                   >

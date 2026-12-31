@@ -4,42 +4,12 @@ import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { casesApi, spacesApi } from '../api/client'
 import type { CaseCalendar, CaseReminder } from '../api/types'
 import { EmptyState, Pager, Spinner, usePagination } from './ui'
+import {
+  addDaysKey, fmtIst, istDayEndIso, istDayKey, istDayStartIso, istTodayKey,
+} from '../lib/caseDates'
 
 const TABS = ['Cases', 'Calendar', 'Tasks'] as const
 type Tab = (typeof TABS)[number]
-
-/** UTC instant → Asia/Kolkata with weekday, e.g. "Mon, 5 Jan 2027, 10:30 am". */
-export function fmtIst(iso: string): string {
-  return new Date(iso).toLocaleString('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    weekday: 'short', day: 'numeric', month: 'short', year: 'numeric',
-    hour: 'numeric', minute: '2-digit',
-  })
-}
-
-/* IST day helpers. Asia/Kolkata is a fixed +05:30 (no DST), so a day
- * key is just the UTC date of the instant shifted by 5½ hours. */
-const IST_SHIFT_MS = 5.5 * 3_600_000
-
-/** UTC instant → its Asia/Kolkata calendar day, "YYYY-MM-DD". */
-export function istDayKey(iso: string): string {
-  return new Date(new Date(iso).getTime() + IST_SHIFT_MS).toISOString().slice(0, 10)
-}
-
-export function istTodayKey(): string {
-  return new Date(Date.now() + IST_SHIFT_MS).toISOString().slice(0, 10)
-}
-
-export function addDaysKey(dayKey: string, days: number): string {
-  const d = new Date(`${dayKey}T00:00:00Z`)
-  d.setUTCDate(d.getUTCDate() + days)
-  return d.toISOString().slice(0, 10)
-}
-
-/** Start / end of an IST day as UTC instants (calendar range is inclusive). */
-export const istDayStartIso = (dayKey: string) => new Date(`${dayKey}T00:00:00+05:30`).toISOString()
-export const istDayEndIso = (dayKey: string) =>
-  new Date(new Date(`${dayKey}T00:00:00+05:30`).getTime() + 86_400_000 - 1).toISOString()
 
 export const TASK_KIND_LABEL: Record<string, string> = {
   task: 'Task', deadline: 'Deadline', limitation: 'Limitation',
@@ -92,16 +62,20 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
   const [stage, setStage] = useState('')
   const [responsible, setResponsible] = useState('')
   const [dueOnOrBefore, setDueOnOrBefore] = useState('')
+  const [includeClosed, setIncludeClosed] = useState(false)
 
   // Unfiltered list feeds the filter options; the filtered list is a
   // second query only while a filter is actually set.
   const all = useQuery({
-    queryKey: ['cases', 'all'], queryFn: () => casesApi.list(), enabled: tab === 'Cases',
+    queryKey: ['cases', 'all', includeClosed],
+    queryFn: () => casesApi.list({ include_closed: includeClosed || undefined }),
+    enabled: tab === 'Cases',
   })
   const hasFilters = !!(court || stage || responsible || dueOnOrBefore)
   const filtered = useQuery({
-    queryKey: ['cases', court, stage, responsible, dueOnOrBefore],
+    queryKey: ['cases', court, stage, responsible, dueOnOrBefore, includeClosed],
     queryFn: () => casesApi.list({
+      include_closed: includeClosed || undefined,
       court: court || undefined,
       stage: stage || undefined,
       responsible: responsible || undefined,
@@ -455,13 +429,13 @@ function CalendarTab({ open }: { open: (id: string) => void }) {
  *  dashboard's) is where they stay visible. */
 function TasksTab({ open }: { open: (id: string) => void }) {
   const today = istTodayKey()
-  // shortcut: the calendar endpoint is the cross-case task source, so
-  // undated open tasks stay in their case's Tasks tab only.
+  // tasks_only: open due tasks over all time, no hearings shipped.
+  // Undated open tasks stay in their case's Tasks tab only.
   const from = istDayStartIso('1970-01-01')
   const to = istDayEndIso('2100-12-31')
   const cal = useQuery({
     queryKey: ['cases', 'tasks', from, to],
-    queryFn: () => casesApi.calendar(from, to),
+    queryFn: () => casesApi.calendar(from, to, { tasks_only: true }),
   })
   const tasks = (cal.data ? calendarEvents(cal.data) : []).filter((e) => e.isTask)
   const overdue = tasks.filter((e) => istDayKey(e.at) < today)
