@@ -12,6 +12,16 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_EVENTS: usize = 5000;
 
+/// Audit kinds are exempt from the activity cap: case/space/admin
+/// history must not be truncated by ordinary user activity volume
+/// (audit finding 8). Normal activity keeps the newest MAX_EVENTS.
+pub fn is_audit_kind(kind: &str) -> bool {
+    kind == "admin_purge"
+        || kind.starts_with("case")
+        || kind.starts_with("space")
+        || kind.starts_with("audit")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityEvent {
     pub id: String,
@@ -170,18 +180,28 @@ impl ActivityStore {
 
     pub fn record(&self, event: ActivityEvent) -> Result<(), String> {
         let mut events = self.events.write().unwrap();
+        // Cap counts NORMAL activity only; audit kinds are never
+        // dropped here, in memory or in Postgres.
+        let keep_normal = MAX_EVENTS - usize::from(!is_audit_kind(&event.kind));
+        let mut seen_normal = 0usize;
         let dropped: Vec<String> = events
             .iter()
-            .skip(MAX_EVENTS.saturating_sub(1))
+            .filter(|e| !is_audit_kind(&e.kind))
+            .filter(|_| {
+                seen_normal += 1;
+                seen_normal > keep_normal
+            })
             .map(|e| e.id.clone())
             .collect();
+        let dropped_set: std::collections::HashSet<String> =
+            dropped.iter().cloned().collect();
         let mut writes = vec![crate::db_sql::insert_event(&event)];
         if !dropped.is_empty() {
             writes.push(crate::db_sql::delete_events(&dropped));
         }
         self.commit(&mut events, crate::db::DbWrite::Batch(writes), move |evs| {
             evs.insert(0, event);
-            evs.truncate(MAX_EVENTS);
+            evs.retain(|e| !dropped_set.contains(&e.id));
         })
     }
 
@@ -582,5 +602,27 @@ mod tests {
         let store = ActivityStore::load(path);
         assert!(store.record(ev("user-a", "query")).is_err());
         assert!(store.all().is_empty());
+    }
+
+    #[test]
+    fn cap_exempts_audit_kinds_and_still_caps_normal_activity() {
+        let (store, path) = temp_store();
+        // Oldest entries are audit records; then a full cap of normal
+        // activity on top (newest first, as restore/load provides).
+        let mut seed: Vec<ActivityEvent> = (0..MAX_EVENTS).map(|_| ev("user-a", "query")).collect();
+        for kind in ["admin_purge", "case_created", "space_member_added", "audit_export"] {
+            seed.push(ev("admin-1", kind));
+        }
+        let audit_ids: Vec<String> = seed[MAX_EVENTS..].iter().map(|e| e.id.clone()).collect();
+        store.restore(seed);
+        store.record(ev("user-a", "query")).unwrap();
+        let all = store.all();
+        assert_eq!(all.iter().filter(|e| e.kind == "query").count(), MAX_EVENTS);
+        for id in &audit_ids {
+            assert!(all.iter().any(|e| &e.id == id), "audit event {id} truncated by cap");
+        }
+        let reloaded = ActivityStore::load(path.clone());
+        assert_eq!(reloaded.all().len(), MAX_EVENTS + audit_ids.len());
+        let _ = std::fs::remove_file(&path);
     }
 }
