@@ -272,3 +272,148 @@ pub fn can_edit(space_id: Option<&str>, roles: &HashMap<String, String>, is_admi
         }
     }
 }
+
+/// Why case data was denied. Routes map these: `NoSpace` and
+/// `ReadOnly` are a plain 403 (the caller may see the matter itself),
+/// `NotMember` is a 404 so a private case's existence stays hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseAccessError {
+    /// Legacy matter with no Space: case features stay locked until
+    /// it is assigned one — never the visible-to-everyone legacy rule.
+    NoSpace,
+    /// Not a member of the matter's Space (or the Space is gone).
+    NotMember,
+    /// Member, but viewer: reads case data, cannot write it.
+    ReadOnly,
+}
+
+/// Read gate for case data: the caller's Space role, or why not.
+/// Unlike [`can_read`], a spaceless matter denies everyone and there
+/// is no admin bypass — case data (parties, fees, clients) is never
+/// world-visible. Every case endpoint goes through this (or
+/// [`case_write_access`]).
+pub fn case_access(
+    spaces: &SpaceStore,
+    matter: &crate::matters::Matter,
+    user_id: &str,
+) -> Result<String, CaseAccessError> {
+    let sid = matter
+        .space_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(CaseAccessError::NoSpace)?;
+    let space = spaces.get(sid).ok_or(CaseAccessError::NotMember)?;
+    match space.role_of(user_id) {
+        Some(role) if valid_role(role) => Ok(role.to_string()),
+        _ => Err(CaseAccessError::NotMember),
+    }
+}
+
+/// Write gate for case data: editor/owner only, viewer is read-only.
+pub fn case_write_access(
+    spaces: &SpaceStore,
+    matter: &crate::matters::Matter,
+    user_id: &str,
+) -> Result<String, CaseAccessError> {
+    let role = case_access(spaces, matter, user_id)?;
+    if role_can_edit(&role) {
+        Ok(role)
+    } else {
+        Err(CaseAccessError::ReadOnly)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matters::Matter;
+
+    fn matter(space_id: Option<String>) -> Matter {
+        Matter {
+            id: "m-1".to_string(),
+            title: "Case".to_string(),
+            client: String::new(),
+            kind: String::new(),
+            status: "Active".to_string(),
+            notes: String::new(),
+            document_ids: Vec::new(),
+            is_default: false,
+            space_id,
+            case_number: None,
+            cnr: None,
+            court: None,
+            bench: None,
+            case_type: None,
+            stage: None,
+            filing_date: None,
+            client_id: None,
+            responsible_user_id: None,
+            created_by: "owner-1".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Store with one space: owner-1 owns, editor-1 edits, viewer-1 views.
+    fn store_with_space() -> (SpaceStore, String) {
+        let spaces = SpaceStore::new();
+        let space = spaces.create("Firm", "owner-1", "owner@example.com");
+        spaces.upsert_member(&space.id, "editor-1", "editor@example.com", ROLE_EDITOR);
+        spaces.upsert_member(&space.id, "viewer-1", "viewer@example.com", ROLE_VIEWER);
+        (spaces, space.id)
+    }
+
+    #[test]
+    fn legacy_matter_without_space_denied() {
+        let (spaces, _sid) = store_with_space();
+        // Even the space owner gets no case access on a spaceless matter:
+        // case data must never ride the legacy visible-to-everyone rule.
+        assert_eq!(
+            case_access(&spaces, &matter(None), "owner-1"),
+            Err(CaseAccessError::NoSpace)
+        );
+        assert_eq!(
+            case_write_access(&spaces, &matter(None), "owner-1"),
+            Err(CaseAccessError::NoSpace)
+        );
+        // An empty space id is no space, not a lookup that might match.
+        assert_eq!(
+            case_access(&spaces, &matter(Some("  ".to_string())), "owner-1"),
+            Err(CaseAccessError::NoSpace)
+        );
+    }
+
+    #[test]
+    fn viewer_cannot_write_case() {
+        let (spaces, sid) = store_with_space();
+        let m = matter(Some(sid));
+        assert_eq!(case_access(&spaces, &m, "viewer-1").unwrap(), ROLE_VIEWER);
+        assert_eq!(
+            case_write_access(&spaces, &m, "viewer-1"),
+            Err(CaseAccessError::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn editor_can_write_case() {
+        let (spaces, sid) = store_with_space();
+        let m = matter(Some(sid));
+        assert_eq!(case_write_access(&spaces, &m, "editor-1").unwrap(), ROLE_EDITOR);
+        assert_eq!(case_write_access(&spaces, &m, "owner-1").unwrap(), ROLE_OWNER);
+    }
+
+    #[test]
+    fn non_member_denied_case() {
+        let (spaces, sid) = store_with_space();
+        assert_eq!(
+            case_access(&spaces, &matter(Some(sid)), "outsider-1"),
+            Err(CaseAccessError::NotMember)
+        );
+        // A dangling space id (space deleted) denies the same way.
+        assert_eq!(
+            case_access(&spaces, &matter(Some("gone".to_string())), "owner-1"),
+            Err(CaseAccessError::NotMember)
+        );
+    }
+}

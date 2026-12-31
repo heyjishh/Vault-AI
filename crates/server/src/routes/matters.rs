@@ -69,6 +69,41 @@ fn require_space_edit(state: &AppState, user: &legal_rag_auth::User, space_id: &
     }
 }
 
+fn case_error(e: crate::spaces::CaseAccessError) -> ApiError {
+    use crate::spaces::CaseAccessError::*;
+    match e {
+        NoSpace => forbidden(
+            "assign this workspace to a Space before using case features",
+        ),
+        ReadOnly => forbidden("your role in this space is read-only"),
+        // Same 404 as require_read: a private case's existence is
+        // itself confidential.
+        NotMember => not_found("brief not found"),
+    }
+}
+
+/// Read gate for case data (parties, hearings, tasks, fees): Space
+/// membership required, legacy spaceless matters denied with a plain
+/// reason. Returns the caller's role. Every case endpoint calls this
+/// or [`require_case_write`] — never `require_read`, whose legacy
+/// rule would leak case data to every authenticated user.
+pub fn require_case_read(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    matter: &Matter,
+) -> Result<String, ApiError> {
+    crate::spaces::case_access(&state.spaces, matter, &user.id).map_err(case_error)
+}
+
+/// Write gate for case data: editor/owner only, viewer read-only.
+pub fn require_case_write(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    matter: &Matter,
+) -> Result<String, ApiError> {
+    crate::spaces::case_write_access(&state.spaces, matter, &user.id).map_err(case_error)
+}
+
 /// Document visibility under Spaces: a document filed only inside
 /// space briefs is visible solely to members of those spaces (and
 /// admins). Unfiled documents, and documents also filed in a spaceless
