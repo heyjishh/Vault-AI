@@ -458,14 +458,23 @@ async fn approve_create(
         );
     }
     state.rag.set_document_owner(&report.doc_id, &user.id);
-    let mut filed_note = String::new();
+    let mut note = String::new();
     if let Some(mid) = &rec.matter_id {
-        if matches!(state.matters.add_document(mid, &report.doc_id), Ok(Some(_))) {
-            filed_note = " Filed into the chat's Workspace.".to_string();
-        }
+        // Surface filing failure in the receipt (I9) instead of
+        // silently claiming nothing: Err is logged + noted, a
+        // vanished matter is noted as not filed.
+        let filed = match state.matters.add_document(mid, &report.doc_id) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(e) => {
+                tracing::error!(error = %e, matter_id = %mid, "created document filing not persisted");
+                Err(e)
+            }
+        };
+        note = filed_note(filed);
     }
     let receipt = format!(
-        "Created “{}” as a new document in the vault ({} chunks) and made it searchable.{filed_note}",
+        "Created “{}” as a new document in the vault ({} chunks) and made it searchable.{note}",
         rec.doc_title, report.chunks
     );
     crate::routes::billing::settle_with_payload(
@@ -1161,4 +1170,27 @@ pub async fn document_versions(
         });
     }
     Ok(Json(views))
+}
+
+/// Receipt note for filing a created document into a Workspace:
+/// failure is surfaced, never silently omitted (I9).
+fn filed_note(filed: Result<bool, String>) -> String {
+    match filed {
+        Ok(true) => " Filed into the chat's Workspace.".to_string(),
+        Ok(false) => " It was not filed into a Workspace (the Workspace no longer exists).".to_string(),
+        Err(_) => " It could not be filed into the chat's Workspace (filing failed; the document is in the vault).".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod filed_note_tests {
+    use super::filed_note;
+
+    #[test]
+    fn filing_failure_is_surfaced_in_receipt_note() {
+        assert!(filed_note(Ok(true)).contains("Filed into"));
+        assert!(filed_note(Ok(false)).contains("not filed"));
+        let note = filed_note(Err("db exploded".to_string()));
+        assert!(note.contains("could not be filed"), "{note}");
+    }
 }

@@ -242,6 +242,8 @@ impl ChatStore {
         let _ = self.db.set(handle);
     }
 
+    /// Enqueue a targeted bulk write. Callers hold the store
+    /// lock (I7) so enqueue order matches mutation order.
     fn persist(&self, write: crate::db::DbWrite) {
         if let Some(h) = self.db.get() {
             h.enqueue_bulk(write);
@@ -281,6 +283,7 @@ impl ChatStore {
         {
             let mut data = self.data.write().unwrap();
             data.threads.push(thread.clone());
+            // (persist below, still under the lock)
             if data.threads.len() > THREADS_CAP {
                 let excess = data.threads.len() - THREADS_CAP;
                 drained = data
@@ -293,10 +296,10 @@ impl ChatStore {
             } else {
                 drained = Vec::new();
             }
-        }
-        self.persist(crate::db_sql::upsert_thread(&thread));
-        for id in &drained {
-            self.persist(crate::db_sql::delete_thread(id));
+            self.persist(crate::db_sql::upsert_thread(&thread));
+            for id in &drained {
+                self.persist(crate::db_sql::delete_thread(id));
+            }
         }
         self.save();
         thread
@@ -317,8 +320,8 @@ impl ChatStore {
         }
         t.updated_at = Utc::now();
         let out = t.clone();
-        drop(data);
         self.persist(crate::db_sql::upsert_thread(&out));
+        drop(data);
         self.save();
         Some(out)
     }
@@ -343,8 +346,8 @@ impl ChatStore {
         t.events.extend(events);
         t.updated_at = Utc::now();
         let out = t.clone();
-        drop(data);
         self.persist(crate::db_sql::upsert_thread(&out));
+        drop(data);
         self.save();
         Some(out)
     }
@@ -368,8 +371,8 @@ impl ChatStore {
         t.events = events;
         t.updated_at = Utc::now();
         let out = t.clone();
-        drop(data);
         self.persist(crate::db_sql::upsert_thread(&out));
+        drop(data);
         self.save();
         Some(out)
     }
@@ -385,8 +388,8 @@ impl ChatStore {
         t.profile = profile.to_string();
         t.updated_at = Utc::now();
         let out = t.clone();
-        drop(data);
         self.persist(crate::db_sql::upsert_thread(&out));
+        drop(data);
         self.save();
         Some(out)
     }
@@ -410,8 +413,8 @@ impl ChatStore {
         t.matter_ids = matter_ids;
         t.updated_at = Utc::now();
         let out = t.clone();
-        drop(data);
         self.persist(crate::db_sql::upsert_thread(&out));
+        drop(data);
         self.save();
         Some(out)
     }
@@ -460,11 +463,11 @@ impl ChatStore {
         } else {
             drained = Vec::new();
         }
-        drop(data);
         self.persist(crate::db_sql::upsert_thread(&forked));
         for id in &drained {
             self.persist(crate::db_sql::delete_thread(id));
         }
+        drop(data);
         self.save();
         Some(forked)
     }

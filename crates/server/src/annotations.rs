@@ -100,7 +100,11 @@ impl AnnotationStore {
     }
 
     /// Targeted bulk write (one row); JSON fallback writes file.
-    fn persist(&self, write: crate::db::DbWrite) {
+    /// Called with the store lock held (I7) so enqueue order
+    /// matches mutation order — a delete can never be overtaken
+    /// by the upsert it superseded. `data` is the locked state,
+    /// used for the JSON branch (reading it here would deadlock).
+    fn persist<T: serde::Serialize>(&self, write: crate::db::DbWrite, data: &T) {
         if let Some(h) = self.db.get() {
             h.enqueue_bulk(write);
             return;
@@ -108,8 +112,8 @@ impl AnnotationStore {
         if self.path.as_os_str().is_empty() {
             return;
         }
-        if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*data) {
+        {
+            if let Ok(bytes) = serde_json::to_vec_pretty(data) {
                 let tmp = self.path.with_extension("json.tmp");
                 if std::fs::write(&tmp, bytes).is_ok() {
                     let _ = std::fs::rename(tmp, &self.path);
@@ -128,41 +132,35 @@ impl AnnotationStore {
     }
 
     pub fn add(&self, record: AnnotationRecord) -> AnnotationRecord {
-        {
-            let mut data = self.data.write().unwrap();
-            data.records.push(record.clone());
-        }
-        self.persist(crate::db_sql::upsert_annotation(&record));
+        let mut data = self.data.write().unwrap();
+        data.records.push(record.clone());
+        self.persist(crate::db_sql::upsert_annotation(&record), &*data);
         record
     }
 
     pub fn delete(&self, id: &str) -> bool {
-        let removed = {
-            let mut data = self.data.write().unwrap();
-            let before = data.records.len();
-            data.records.retain(|r| r.id != id);
-            data.records.len() != before
-        };
+        let mut data = self.data.write().unwrap();
+        let before = data.records.len();
+        data.records.retain(|r| r.id != id);
+        let removed = data.records.len() != before;
         if removed {
-            self.persist(crate::db_sql::delete_annotation(id));
+            self.persist(crate::db_sql::delete_annotation(id), &*data);
         }
         removed
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> bool {
-        let updated = {
-            let mut data = self.data.write().unwrap();
-            match data.records.iter_mut().find(|r| r.id == id) {
-                Some(r) => {
-                    r.enabled = enabled;
-                    Some(r.clone())
-                }
-                None => None,
+        let mut data = self.data.write().unwrap();
+        let updated = match data.records.iter_mut().find(|r| r.id == id) {
+            Some(r) => {
+                r.enabled = enabled;
+                Some(r.clone())
             }
+            None => None,
         };
         match updated {
             Some(r) => {
-                self.persist(crate::db_sql::upsert_annotation(&r));
+                self.persist(crate::db_sql::upsert_annotation(&r), &*data);
                 true
             }
             None => false,

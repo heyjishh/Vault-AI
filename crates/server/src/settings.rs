@@ -118,6 +118,14 @@ impl Default for Settings {
 
 pub const QUERY_MODES: [&str; 6] = ["naive", "local", "global", "hybrid", "mix", "bypass"];
 
+/// Settings update failure: validation (400) vs storage (500).
+/// The route must not report a DB/file failure as a bad request.
+#[derive(Debug)]
+pub enum UpdateError {
+    Invalid(String),
+    Storage(String),
+}
+
 pub struct SettingsStore {
     path: PathBuf,
     inner: RwLock<Settings>,
@@ -182,40 +190,97 @@ impl SettingsStore {
         self.inner.read().unwrap().clone()
     }
 
-    pub fn update(&self, settings: Settings) -> Result<Settings, String> {
+    pub fn update(&self, settings: Settings) -> Result<Settings, UpdateError> {
         if !QUERY_MODES.contains(&settings.default_mode.as_str()) {
-            return Err(format!("unknown query mode: {}", settings.default_mode));
+            return Err(UpdateError::Invalid(format!(
+                "unknown query mode: {}",
+                settings.default_mode
+            )));
         }
         if settings.brand.product_name.trim().is_empty() {
-            return Err("product name cannot be empty".to_string());
+            return Err(UpdateError::Invalid("product name cannot be empty".to_string()));
         }
         for tab in &settings.tabs {
             if tab.label.trim().is_empty() {
-                return Err("every tab needs a label".to_string());
+                return Err(UpdateError::Invalid("every tab needs a label".to_string()));
             }
             match tab.kind {
                 TabKind::Link if tab.url.as_deref().unwrap_or("").trim().is_empty() => {
-                    return Err(format!("link tab '{}' needs a URL", tab.label));
+                    return Err(UpdateError::Invalid(format!(
+                        "link tab '{}' needs a URL",
+                        tab.label
+                    )));
                 }
                 TabKind::Page if tab.content.as_deref().unwrap_or("").trim().is_empty() => {
-                    return Err(format!("page tab '{}' needs content", tab.label));
+                    return Err(UpdateError::Invalid(format!(
+                        "page tab '{}' needs content",
+                        tab.label
+                    )));
                 }
                 _ => {}
             }
         }
+        // Lock held across the ack (C2 settings order): concurrent
+        // updates persist and apply in lock order, never crossed.
+        let mut inner = self.inner.write().unwrap();
         if self.db.get().is_some() {
-            // Postgres path: acked critical write, no JSON file.
-            // Memory updates only after the ack (below).
-            self.persist(crate::db_sql::upsert_settings(&settings))?;
-        } else if self.path.as_os_str().is_empty() {
-            // In-memory only (tests / no-DB): nothing to persist.
-        } else {
-            let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+            self.persist(crate::db_sql::upsert_settings(&settings))
+                .map_err(UpdateError::Storage)?;
+        } else if !self.path.as_os_str().is_empty() {
+            let text = serde_json::to_string_pretty(&settings)
+                .map_err(|e| UpdateError::Storage(e.to_string()))?;
             let tmp = self.path.with_extension("json.tmp");
-            std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+            std::fs::write(&tmp, text).map_err(|e| UpdateError::Storage(e.to_string()))?;
+            std::fs::rename(&tmp, &self.path)
+                .map_err(|e| UpdateError::Storage(e.to_string()))?;
         }
-        *self.inner.write().unwrap() = settings.clone();
+        *inner = settings.clone();
         Ok(settings)
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_and_storage_errors_are_distinct() {
+        let store = SettingsStore::new();
+        let mut bad = Settings::default();
+        bad.default_mode = "nope".into();
+        assert!(matches!(store.update(bad), Err(UpdateError::Invalid(_))));
+        // JSON storage failure is Storage (route maps it to 500, not 400).
+        let path = std::env::temp_dir().join("no-such-dir-b1b/settings.json");
+        let store = SettingsStore::load(path);
+        assert!(matches!(store.update(Settings::default()), Err(UpdateError::Storage(_))));
+        assert_eq!(store.get().default_mode, "mix");
+    }
+
+    #[test]
+    fn concurrent_updates_persist_in_lock_order() {
+        let store = std::sync::Arc::new(SettingsStore::new());
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(8, 8);
+        store.attach_db(handle);
+        let mut a = Settings::default();
+        a.brand.product_name = "A".into();
+        let mut b = Settings::default();
+        b.brand.product_name = "B".into();
+        let s1 = store.clone();
+        let t1 = std::thread::spawn(move || s1.update(a));
+        let job1 = rx.critical.blocking_recv().expect("first update job");
+        let crate::db::CriticalJob::Write { ack: ack1, .. } = job1 else { panic!("write job") };
+        let s2 = store.clone();
+        let t2 = std::thread::spawn(move || s2.update(b));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let job2 = rx.critical.try_recv().ok();
+        assert!(job2.is_none(), "second update must wait for first ack (lock held)");
+        let _ = ack1.send(Ok(()));
+        t1.join().unwrap().unwrap();
+        let job2 = rx.critical.blocking_recv().expect("second update job");
+        let crate::db::CriticalJob::Write { ack: ack2, .. } = job2 else { panic!("write job") };
+        let _ = ack2.send(Ok(()));
+        t2.join().unwrap().unwrap();
+        assert_eq!(store.get().brand.product_name, "B");
     }
 }

@@ -102,7 +102,7 @@ impl SpaceStore {
     }
 
     /// Critical commit: persist-then-apply with Postgres (acked);
-    /// JSON fallback applies then writes the file.
+    /// JSON fallback saves the would-be state, then applies.
     fn commit(
         &self,
         write: crate::db::DbWrite,
@@ -114,8 +114,13 @@ impl SpaceStore {
             apply(spaces);
             Ok(())
         } else {
-            apply(spaces);
-            self.save_json(spaces)
+            // JSON persist-then-apply (I10): save the would-be
+            // state first; a failed save leaves memory untouched.
+            let mut next = spaces.clone();
+            apply(&mut next);
+            self.save_json(&next)?;
+            *spaces = next;
+            Ok(())
         }
     }
 
@@ -320,5 +325,13 @@ mod tests {
         let _ = ack.send(Ok(()));
         t.join().unwrap().unwrap();
         assert_eq!(store.list_all().len(), 1);
+    }
+
+    #[test]
+    fn json_save_failure_leaves_memory_untouched() {
+        let path = std::env::temp_dir().join("no-such-dir-b1b/spaces.json");
+        let store = SpaceStore::load(path);
+        assert!(store.create("Team", "u1", "u@x").is_err());
+        assert!(store.list_all().is_empty(), "failed JSON save must not apply in memory");
     }
 }

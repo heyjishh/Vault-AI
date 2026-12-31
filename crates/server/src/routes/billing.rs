@@ -103,7 +103,9 @@ pub fn settle_matter_payload(
     payload: Option<serde_json::Value>,
 ) {
     let totals = scope.lock().map(|t| *t).unwrap_or_default();
-    state.billing.add_usage(&user.id, &totals);
+    if let Err(e) = state.billing.add_usage(&user.id, &totals) {
+        tracing::error!(error = %e, "usage not persisted");
+    }
     if let Err(e) = state.activity.record(
         crate::activity::ActivityEvent::new(
             &user.id,
@@ -339,26 +341,45 @@ pub async fn youpi_webhook(
                 .and_then(|v| v.as_str())
                 .and_then(|order| state.billing.payment_id_by_order(order))
         });
-    if let Some(payment_id) = payment_id {
-        match event {
-            "SUCCESS" => {
-                let utr = payload
-                    .get("utr")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                state
+    match event {
+        "SUCCESS" => {
+            let utr = payload
+                .get("utr")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let paid = match &payment_id {
+                Some(id) => state
                     .billing
-                    .mark_paid(&payment_id, utr)
-                    .map_err(crate::error::storage)?;
+                    .mark_paid(id, utr)
+                    .map_err(crate::error::storage)?,
+                None => None,
+            };
+            if paid.is_none() {
+                // Money moved for a payment we do not know (C4):
+                // 500 so the gateway retries instead of dropping
+                // the confirmation behind a 200. Counted in
+                // /health; a retry after the payment row lands
+                // (or an operator reconciles) settles it.
+                let count = state.billing.note_unknown_webhook_success();
+                tracing::error!(
+                    payment_id = ?payment_id,
+                    count,
+                    "YouPI webhook SUCCESS for unknown payment; asking gateway to retry"
+                );
+                return Err(crate::error::storage(
+                    "unknown payment for SUCCESS webhook; retry".to_string(),
+                ));
             }
-            "FAILED" | "EXPIRED" | "CANCELLED" => {
-                state
-                    .billing
-                    .set_payment_status(&payment_id, &event.to_lowercase())
-                    .map_err(crate::error::storage)?;
-            }
-            _ => {}
         }
+        "FAILED" | "EXPIRED" | "CANCELLED" => {
+            if let Some(payment_id) = &payment_id {
+                state
+                    .billing
+                    .set_payment_status(payment_id, &event.to_lowercase())
+                    .map_err(crate::error::storage)?;
+            }
+        }
+        _ => {}
     }
     Ok(Json(serde_json::json!({ "received": true })))
 }
@@ -424,21 +445,64 @@ pub async fn admin_update_settings(
     if body.provider != "mock" && body.provider != "youpi" {
         return Err(legal_rag_common::Error::BadRequest("provider must be mock or youpi".into()).into());
     }
-    let mut settings = state.billing.settings();
-    settings.provider = body.provider;
-    settings.youpi_base_url = body.youpi_base_url.trim().to_string();
-    settings.youpi_merchant_id = body.youpi_merchant_id.trim().to_string();
-    if let Some(secret) = body.youpi_webhook_secret {
-        // Blank (incl. whitespace-only) keeps the stored secret;
-        // a real value is trimmed on save.
-        let secret = secret.trim();
-        if !secret.is_empty() {
-            settings.youpi_webhook_secret = secret.to_string();
-        }
-    }
-    state
+    // Read-modify-write under the billing lock (C2): blank secret
+    // keeps the currently stored one, evaluated at write time.
+    let settings = state
         .billing
-        .update_settings(settings.clone())
+        .update_settings_fields(
+            body.provider,
+            body.youpi_base_url,
+            body.youpi_merchant_id,
+            body.youpi_webhook_secret,
+        )
         .map_err(crate::error::storage)?;
     Ok(Json(settings.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    fn signed(state: &AppState, body: &str) -> (HeaderMap, Bytes) {
+        let sig = crate::billing::sign_youpi_webhook("s3cret", body.as_bytes());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-gateway-signature", sig.parse().unwrap());
+        let _ = state;
+        (headers, Bytes::from(body.to_string()))
+    }
+
+    #[tokio::test]
+    async fn webhook_unknown_payment_success_is_500_and_counted() {
+        let (state, _token) = crate::state::test_support::test_state(false);
+        state.billing.update_settings(PaymentSettings {
+            provider: "youpi".into(),
+            youpi_base_url: String::new(),
+            youpi_merchant_id: String::new(),
+            youpi_webhook_secret: "s3cret".into(),
+        }).unwrap();
+        // Unknown payment SUCCESS: gateway must retry (500), not 200-drop.
+        let body = r#"{"event":"SUCCESS","metadata":{"payment_id":"no-such-payment"}}"#;
+        let (headers, bytes) = signed(&state, body);
+        let err = youpi_webhook(State(state.clone()), headers, bytes).await.unwrap_err();
+        assert_eq!(err.into_response().status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(state.billing.unknown_webhook_successes(), 1);
+        // Unknown order id (no metadata) SUCCESS: same.
+        let body = r#"{"event":"SUCCESS","orderId":"JV-unknown"}"#;
+        let (headers, bytes) = signed(&state, body);
+        assert!(youpi_webhook(State(state.clone()), headers, bytes).await.is_err());
+        assert_eq!(state.billing.unknown_webhook_successes(), 2);
+        // Unknown FAILED: no money moved, ack it.
+        let body = r#"{"event":"FAILED","metadata":{"payment_id":"no-such-payment"}}"#;
+        let (headers, bytes) = signed(&state, body);
+        assert!(youpi_webhook(State(state.clone()), headers, bytes).await.is_ok());
+        assert_eq!(state.billing.unknown_webhook_successes(), 2);
+        // Known payment SUCCESS settles.
+        let plan = plan_by_id("basic").unwrap();
+        let p = state.billing.create_payment("u1", "a@b.c", &plan, "youpi").unwrap();
+        let body = format!(r#"{{"event":"SUCCESS","metadata":{{"payment_id":"{}"}}}}"#, p.id);
+        let (headers, bytes) = signed(&state, &body);
+        assert!(youpi_webhook(State(state.clone()), headers, bytes).await.is_ok());
+        assert_eq!(state.billing.payment_by_id(&p.id).unwrap().status, "success");
+    }
 }

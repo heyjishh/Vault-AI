@@ -514,7 +514,9 @@ pub async fn query_stream(
             Err(e) => Err(legal_rag_common::Error::Other(anyhow::anyhow!("stream task failed: {e}"))),
         };
         let totals = scope.lock().map(|t| *t).unwrap_or_default();
-        billing.add_usage(&user_id, &totals);
+        if let Err(e) = billing.add_usage(&user_id, &totals) {
+            tracing::error!(error = %e, "usage not persisted");
+        }
         // Private answers may quote confidential text — keep them out of
         // the plaintext activity log.
         let activity_result = if want_private { String::new() } else { answer_text.clone() };
@@ -685,7 +687,9 @@ pub async fn refine(
     })
     .await?;
     let totals = scope.lock().map(|t| *t).unwrap_or_default();
-    state.billing.add_usage(&user.id, &totals);
+    if let Err(e) = state.billing.add_usage(&user.id, &totals) {
+        tracing::error!(error = %e, "usage not persisted");
+    }
     Ok(Json(RefineResponse {
         refined: out.refined,
         terms: out.terms,
@@ -1311,7 +1315,9 @@ async fn autonomous_stream(
                     &run.final_report,
                     None,
                 );
-                billing.add_usage(&user_id, &totals);
+                if let Err(e) = billing.add_usage(&user_id, &totals) {
+            tracing::error!(error = %e, "usage not persisted");
+        }
                 if let Err(e) = activity.record(
                     crate::activity::ActivityEvent::new(
                         &user_id,

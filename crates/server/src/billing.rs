@@ -186,7 +186,7 @@ impl Default for PaymentSettings {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BillingData {
     subscriptions: HashMap<String, Subscription>,
     usage: HashMap<String, UsagePeriod>,
@@ -199,6 +199,9 @@ struct BillingData {
 pub struct BillingStore {
     data: RwLock<BillingData>,
     path: PathBuf,
+    /// Webhook SUCCESS events for payments we do not know (C4):
+    /// answered 500 so the gateway retries; counted for /health.
+    unknown_webhook_successes: std::sync::atomic::AtomicU64,
     /// Postgres writer (RDS). Attached by main.rs; when present,
     /// mutations write through to Postgres and `save()` is a no-op.
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
@@ -217,9 +220,11 @@ impl BillingStore {
             data: RwLock::new(data),
             path,
             db: std::sync::OnceLock::new(),
+            unknown_webhook_successes: std::sync::atomic::AtomicU64::new(0),
         };
-        store.seed_from_env();
-        store.save();
+        if let Err(e) = store.seed_from_env() {
+            tracing::error!(error = %e, "billing settings seed not persisted");
+        }
         store
     }
 
@@ -230,6 +235,7 @@ impl BillingStore {
             data: RwLock::new(BillingData::default()),
             path: PathBuf::new(),
             db: std::sync::OnceLock::new(),
+            unknown_webhook_successes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -254,68 +260,76 @@ impl BillingStore {
         let _ = self.db.set(handle);
     }
 
-    /// Critical persist (payments/subscriptions/settings): acked,
-    /// Err surfaces to the caller. JSON mode: caller applies first
-    /// and `save()` writes the file, so this is a no-op there.
-    fn persist(&self, write: crate::db::DbWrite) -> Result<(), String> {
-        match self.db.get() {
-            Some(h) => h.write_critical_sync(write),
-            None => Ok(()),
+    /// Critical commit under the store lock (C2): callers hold
+    /// the data write lock across the ack, so concurrent
+    /// mark_paid / set_payment_status / settings updates persist
+    /// in lock order and read each other's applied state. With
+    /// Postgres, persist FIRST (Err leaves memory untouched);
+    /// JSON fallback saves the would-be state first (I10).
+    fn commit(
+        &self,
+        data: &mut BillingData,
+        write: crate::db::DbWrite,
+        apply: impl FnOnce(&mut BillingData),
+    ) -> Result<(), String> {
+        if let Some(h) = self.db.get() {
+            h.write_critical_sync(write)?;
+            apply(data);
+            Ok(())
+        } else {
+            let mut next = data.clone();
+            apply(&mut next);
+            self.save_json(&next)?;
+            *data = next;
+            Ok(())
         }
     }
 
-    fn persist_bulk(&self, write: crate::db::DbWrite) {
-        if let Some(h) = self.db.get() {
-            h.enqueue_bulk(write);
+    fn save_json(&self, data: &BillingData) -> Result<(), String> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
         }
+        let bytes = serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())
+    }
+
+    pub fn unknown_webhook_successes(&self) -> u64 {
+        self.unknown_webhook_successes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn note_unknown_webhook_success(&self) -> u64 {
+        self.unknown_webhook_successes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
     }
 
     /// Seed payment settings from env when still on the mock
     /// defaults (same rule `load` always applied). Persists only
-    /// when something actually changed.
-    pub fn seed_from_env(&self) {
-        let changed = {
-            let mut data = self.data.write().unwrap();
-            if data.settings.provider == "mock"
-                && data.settings.youpi_base_url.is_empty()
-                && std::env::var("LEGAL_RAG_YOUPI_URL").is_ok()
-            {
-                data.settings.provider =
-                    std::env::var("LEGAL_RAG_PAYMENT_PROVIDER").unwrap_or_else(|_| "youpi".into());
-                data.settings.youpi_base_url =
-                    std::env::var("LEGAL_RAG_YOUPI_URL").unwrap_or_default();
-                data.settings.youpi_merchant_id =
-                    std::env::var("LEGAL_RAG_YOUPI_MERCHANT_ID").unwrap_or_default();
-                data.settings.youpi_webhook_secret = std::env::var("LEGAL_RAG_YOUPI_WEBHOOK_SECRET")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            let settings = self.settings();
-            if let Err(e) = self.persist(crate::db_sql::upsert_billing_settings(&settings)) {
-                tracing::error!(error = %e, "billing settings seed not persisted");
-            }
-            self.save();
+    /// when something actually changed; a persist failure
+    /// surfaces as Err and leaves settings untouched (I9).
+    pub fn seed_from_env(&self) -> Result<(), String> {
+        let mut data = self.data.write().unwrap();
+        if !(data.settings.provider == "mock"
+            && data.settings.youpi_base_url.is_empty()
+            && std::env::var("LEGAL_RAG_YOUPI_URL").is_ok())
+        {
+            return Ok(());
         }
-    }
-
-    fn save(&self) {
-        if self.db.get().is_some() || self.path.as_os_str().is_empty() {
-            return;
-        }
-        if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
-        }
+        let mut settings = data.settings.clone();
+        settings.provider =
+            std::env::var("LEGAL_RAG_PAYMENT_PROVIDER").unwrap_or_else(|_| "youpi".into());
+        settings.youpi_base_url = std::env::var("LEGAL_RAG_YOUPI_URL").unwrap_or_default();
+        settings.youpi_merchant_id =
+            std::env::var("LEGAL_RAG_YOUPI_MERCHANT_ID").unwrap_or_default();
+        settings.youpi_webhook_secret = std::env::var("LEGAL_RAG_YOUPI_WEBHOOK_SECRET")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let write = crate::db_sql::upsert_billing_settings(&settings);
+        self.commit(&mut data, write, move |d| d.settings = settings)
     }
 
     // ----- subscriptions & quota -----
@@ -363,28 +377,52 @@ impl BillingStore {
         self.usage_of(user_id).total() >= plan.monthly_tokens
     }
 
-    /// Bill a completed operation's tokens to the user.
-    pub fn add_usage(&self, user_id: &str, totals: &UsageTotals) {
+    /// Bill a completed operation's tokens to the user. The DB
+    /// write is a mergeable delta keyed per user (C5), enqueued
+    /// while holding the store lock (I7) so delta order matches
+    /// mutation order; JSON save failures surface (I10).
+    pub fn add_usage(&self, user_id: &str, totals: &UsageTotals) -> Result<(), String> {
         if totals.total() == 0 {
-            return;
+            return Ok(());
         }
-        let updated = {
-            let mut data = self.data.write().unwrap();
-            let sub = self.effective_subscription(&data, user_id);
-            let entry = data.usage.entry(user_id.to_string()).or_insert(UsagePeriod {
-                period_start: sub.period_start,
+        let mut data = self.data.write().unwrap();
+        let sub = self.effective_subscription(&data, user_id);
+        let period_start = match data.usage.get(user_id) {
+            Some(u) if u.period_start >= sub.period_start - Duration::seconds(1) => {
+                u.period_start
+            }
+            _ => sub.period_start,
+        };
+        let delta = UsagePeriod {
+            period_start,
+            llm_prompt_tokens: totals.llm_prompt_tokens,
+            llm_completion_tokens: totals.llm_completion_tokens,
+            embedding_tokens: totals.embedding_tokens,
+        };
+        let apply = |d: &mut BillingData| {
+            let entry = d.usage.entry(user_id.to_string()).or_insert(UsagePeriod {
+                period_start,
                 ..Default::default()
             });
-            if entry.period_start < sub.period_start - Duration::seconds(1) {
-                *entry = UsagePeriod { period_start: sub.period_start, ..Default::default() };
+            if entry.period_start < period_start - Duration::seconds(1) {
+                *entry = UsagePeriod { period_start, ..Default::default() };
             }
             entry.add(totals);
-            entry.clone()
         };
-        // Usage counters ride the bulk lane (drops counted in
-        // /health); payments/subscriptions below are critical.
-        self.persist_bulk(crate::db_sql::upsert_usage(user_id, &updated));
-        self.save();
+        if let Some(h) = self.db.get() {
+            apply(&mut data);
+            h.enqueue_bulk_keyed(
+                &format!("usage:{user_id}"),
+                crate::db_sql::add_usage_delta(user_id, &delta),
+            );
+            Ok(())
+        } else {
+            let mut next = data.clone();
+            apply(&mut next);
+            self.save_json(&next)?;
+            *data = next;
+            Ok(())
+        }
     }
 
     // ----- payments -----
@@ -412,14 +450,11 @@ impl BillingStore {
             created_at: Utc::now(),
             completed_at: None,
         };
-        // Persist-then-apply: a failed ack leaves no ghost payment.
-        self.persist(crate::db_sql::upsert_payment(&payment))?;
-        {
-            let mut data = self.data.write().unwrap();
-            data.payments.push(payment.clone());
-        }
-        self.save();
-        Ok(payment)
+        let mut data = self.data.write().unwrap();
+        let write = crate::db_sql::upsert_payment(&payment);
+        let out = payment.clone();
+        self.commit(&mut data, write, move |d| d.payments.push(payment))?;
+        Ok(out)
     }
 
     pub fn payment_by_id(&self, id: &str) -> Option<Payment> {
@@ -442,46 +477,37 @@ impl BillingStore {
         provider_payment_id: &str,
         checkout_url: &str,
     ) -> Result<(), String> {
-        let updated = {
-            let data = self.data.read().unwrap();
-            data.payments.iter().find(|p| p.id == id).map(|p| {
-                let mut p = p.clone();
-                p.provider_payment_id = Some(provider_payment_id.to_string());
-                p.checkout_url = Some(checkout_url.to_string());
-                p
-            })
+        let mut data = self.data.write().unwrap();
+        let Some(mut payment) = data.payments.iter().find(|p| p.id == id).cloned() else {
+            return Ok(());
         };
-        if let Some(p) = updated {
-            self.persist(crate::db_sql::upsert_payment(&p))?;
-            let mut data = self.data.write().unwrap();
-            if let Some(slot) = data.payments.iter_mut().find(|x| x.id == p.id) {
-                *slot = p;
+        payment.provider_payment_id = Some(provider_payment_id.to_string());
+        payment.checkout_url = Some(checkout_url.to_string());
+        let write = crate::db_sql::upsert_payment(&payment);
+        self.commit(&mut data, write, move |d| {
+            if let Some(slot) = d.payments.iter_mut().find(|x| x.id == payment.id) {
+                *slot = payment;
             }
-        }
-        self.save();
-        Ok(())
+        })
     }
 
     pub fn set_payment_status(&self, id: &str, status: &str) -> Result<(), String> {
-        let updated = {
-            let data = self.data.read().unwrap();
-            data.payments.iter().find(|p| p.id == id).map(|p| {
-                let mut p = p.clone();
-                if p.status != "success" {
-                    p.status = status.to_string();
-                }
-                p
-            })
+        // Lock held across the ack (C2): a concurrent mark_paid
+        // either lands first (and this sees "success" and keeps
+        // it) or waits and overwrites this status afterwards.
+        let mut data = self.data.write().unwrap();
+        let Some(mut payment) = data.payments.iter().find(|p| p.id == id).cloned() else {
+            return Ok(());
         };
-        if let Some(p) = updated {
-            self.persist(crate::db_sql::upsert_payment(&p))?;
-            let mut data = self.data.write().unwrap();
-            if let Some(slot) = data.payments.iter_mut().find(|x| x.id == p.id) {
-                *slot = p;
-            }
+        if payment.status != "success" {
+            payment.status = status.to_string();
         }
-        self.save();
-        Ok(())
+        let write = crate::db_sql::upsert_payment(&payment);
+        self.commit(&mut data, write, move |d| {
+            if let Some(slot) = d.payments.iter_mut().find(|x| x.id == payment.id) {
+                *slot = payment;
+            }
+        })
     }
 
     /// Mark a payment successful and activate/extend the buyer's
@@ -494,71 +520,58 @@ impl BillingStore {
         payment_id: &str,
         utr: Option<String>,
     ) -> Result<Option<Payment>, String> {
-        let (payment, subscription, usage) = {
-            let data = self.data.read().unwrap();
-            let Some(existing_payment) =
-                data.payments.iter().find(|p| p.id == payment_id)
-            else {
-                return Ok(None);
-            };
-            if existing_payment.status == "success" {
-                return Ok(Some(existing_payment.clone()));
-            }
-            let mut payment = existing_payment.clone();
-            payment.status = "success".into();
-            payment.completed_at = Some(Utc::now());
-            if utr.is_some() {
-                payment.utr = utr;
-            }
-            let now = Utc::now();
-            // Extend from the current period end when renewing the same
-            // plan early; otherwise start a fresh period today.
-            let existing = data.subscriptions.get(&payment.user_id);
-            let renewing = matches!(existing, Some(s) if s.plan_id == payment.plan_id && s.period_end > now);
-            let (start, end) = if renewing {
-                let s = existing.unwrap();
-                (s.period_start, s.period_end + Duration::days(PERIOD_DAYS))
-            } else {
-                (now, now + Duration::days(PERIOD_DAYS))
-            };
-            let subscription = Subscription {
-                user_id: payment.user_id.clone(),
-                plan_id: payment.plan_id.clone(),
-                status: "active".into(),
-                period_start: start,
-                period_end: end,
-                updated_at: now,
-            };
-            // New paid period: reset the usage window.
-            let usage = UsagePeriod {
-                period_start: start,
-                ..Default::default()
-            };
-            (payment, subscription, usage)
+        // Lock held across the ack (C2): two payments for the same
+        // user serialize, so the second extends from the first's
+        // applied subscription instead of both extending from the
+        // same stale read (one lost period).
+        let mut data = self.data.write().unwrap();
+        let Some(existing_payment) = data.payments.iter().find(|p| p.id == payment_id) else {
+            return Ok(None);
         };
-        self.persist(crate::db::DbWrite::Batch(vec![
+        if existing_payment.status == "success" {
+            return Ok(Some(existing_payment.clone()));
+        }
+        let mut payment = existing_payment.clone();
+        payment.status = "success".into();
+        payment.completed_at = Some(Utc::now());
+        if utr.is_some() {
+            payment.utr = utr;
+        }
+        let now = Utc::now();
+        let existing = data.subscriptions.get(&payment.user_id);
+        let renewing = matches!(existing, Some(s) if s.plan_id == payment.plan_id && s.period_end > now);
+        let (start, end) = if renewing {
+            let s = existing.unwrap();
+            (s.period_start, s.period_end + Duration::days(PERIOD_DAYS))
+        } else {
+            (now, now + Duration::days(PERIOD_DAYS))
+        };
+        let subscription = Subscription {
+            user_id: payment.user_id.clone(),
+            plan_id: payment.plan_id.clone(),
+            status: "active".into(),
+            period_start: start,
+            period_end: end,
+            updated_at: now,
+        };
+        let usage = UsagePeriod {
+            period_start: start,
+            ..Default::default()
+        };
+        let write = crate::db::DbWrite::Batch(vec![
             crate::db_sql::upsert_payment(&payment),
             crate::db_sql::upsert_subscription(&subscription),
             crate::db_sql::upsert_usage(&payment.user_id, &usage),
-        ]))?;
-        {
-            let mut data = self.data.write().unwrap();
-            // Re-check under the write lock: a concurrent mark_paid
-            // may have landed while we waited for the ack. The batch
-            // above already persisted the same extension, so only
-            // apply if still not success to avoid double-extending
-            // in memory beyond what was persisted.
-            if let Some(slot) = data.payments.iter_mut().find(|p| p.id == payment.id) {
-                if slot.status != "success" {
-                    *slot = payment.clone();
-                    data.subscriptions
-                        .insert(payment.user_id.clone(), subscription);
-                    data.usage.insert(payment.user_id.clone(), usage);
-                }
+        ]);
+        let out = payment.clone();
+        self.commit(&mut data, write, move |d| {
+            if let Some(slot) = d.payments.iter_mut().find(|p| p.id == payment.id) {
+                *slot = payment.clone();
             }
-        }
-        self.save();
-        Ok(Some(payment))
+            d.subscriptions.insert(payment.user_id.clone(), subscription);
+            d.usage.insert(payment.user_id.clone(), usage);
+        })?;
+        Ok(Some(out))
     }
 
     pub fn payments_of(&self, user_id: &str) -> Vec<Payment> {
@@ -582,15 +595,39 @@ impl BillingStore {
     }
 
     pub fn update_settings(&self, settings: PaymentSettings) -> Result<(), String> {
-        let mut settings = settings.clone();
+        let mut settings = settings;
         settings.youpi_webhook_secret = settings.youpi_webhook_secret.trim().to_string();
-        self.persist(crate::db_sql::upsert_billing_settings(&settings))?;
-        {
-            let mut data = self.data.write().unwrap();
-            data.settings = settings.clone();
+        let mut data = self.data.write().unwrap();
+        let write = crate::db_sql::upsert_billing_settings(&settings);
+        self.commit(&mut data, write, move |d| d.settings = settings)
+    }
+
+    /// Read-modify-write of payment settings under the store lock
+    /// (C2 settings order): the blank-secret-keeps-stored rule is
+    /// evaluated against the current stored secret, not a stale
+    /// snapshot read before another admin's update.
+    pub fn update_settings_fields(
+        &self,
+        provider: String,
+        youpi_base_url: String,
+        youpi_merchant_id: String,
+        youpi_webhook_secret: Option<String>,
+    ) -> Result<PaymentSettings, String> {
+        let mut data = self.data.write().unwrap();
+        let mut settings = data.settings.clone();
+        settings.provider = provider;
+        settings.youpi_base_url = youpi_base_url.trim().to_string();
+        settings.youpi_merchant_id = youpi_merchant_id.trim().to_string();
+        if let Some(secret) = youpi_webhook_secret {
+            let secret = secret.trim();
+            if !secret.is_empty() {
+                settings.youpi_webhook_secret = secret.to_string();
+            }
         }
-        self.save();
-        Ok(())
+        let write = crate::db_sql::upsert_billing_settings(&settings);
+        let out = settings.clone();
+        self.commit(&mut data, write, move |d| d.settings = settings)?;
+        Ok(out)
     }
 
     // ----- admin overview -----
@@ -782,6 +819,11 @@ pub fn verify_youpi_webhook(secret: &str, raw_body: &[u8], signature_header: &st
     diff == 0
 }
 
+/// Sign a webhook body the way YouPI-PG does (test seam + docs).
+pub(crate) fn sign_youpi_webhook(secret: &str, raw_body: &[u8]) -> String {
+    format!("sha256={}", hmac_sha256_hex(secret.trim().as_bytes(), raw_body))
+}
+
 fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut key_block = [0u8; 64];
@@ -826,14 +868,14 @@ mod tests {
         let (plan, _) = s.current_plan("u1");
         assert_eq!(plan.id, "free");
         assert!(!s.quota_exceeded("u1"));
-        s.add_usage("u1", &UsageTotals { llm_prompt_tokens: 60_000, ..Default::default() });
+        s.add_usage("u1", &UsageTotals { llm_prompt_tokens: 60_000, ..Default::default() }).unwrap();
         assert!(s.quota_exceeded("u1"));
     }
 
     #[test]
     fn payment_activates_plan_and_resets_usage() {
         let s = store();
-        s.add_usage("u1", &UsageTotals { llm_prompt_tokens: 40_000, ..Default::default() });
+        s.add_usage("u1", &UsageTotals { llm_prompt_tokens: 40_000, ..Default::default() }).unwrap();
         let basic = plan_by_id("basic").unwrap();
         let p = s.create_payment("u1", "a@b.c", &basic, "mock").unwrap();
         let paid = s.mark_paid(&p.id, None).unwrap().unwrap();
@@ -906,7 +948,7 @@ mod tests {
         let (start, end) = free_period_bounds(Utc::now());
         assert_eq!(sub.period_start, start);
         assert_eq!(sub.period_end, end);
-        s.add_usage("u1", &UsageTotals { llm_prompt_tokens: 60_000, ..Default::default() });
+        s.add_usage("u1", &UsageTotals { llm_prompt_tokens: 60_000, ..Default::default() }).unwrap();
         assert_eq!(s.usage_of("u1").total(), 60_000);
         assert!(s.quota_exceeded("u1"));
         // Period does not slide between calls.
@@ -921,5 +963,114 @@ mod tests {
         assert_eq!(s.current_plan("u1").0.id, "free", "initiated payment grants nothing");
         s.set_payment_status(&p.id, "failed").unwrap();
         assert_eq!(s.current_plan("u1").0.id, "free", "failed payment grants nothing");
+    }
+
+    #[test]
+    fn concurrent_mark_paid_two_payments_extend_twice() {
+        let store = std::sync::Arc::new(store());
+        let basic = plan_by_id("basic").unwrap();
+        let p1 = store.create_payment("u1", "a@b.c", &basic, "mock").unwrap();
+        let p2 = store.create_payment("u1", "a@b.c", &basic, "mock").unwrap();
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(8, 8);
+        store.attach_db(handle);
+        let s1 = store.clone();
+        let id1 = p1.id.clone();
+        let t1 = std::thread::spawn(move || s1.mark_paid(&id1, None));
+        let s2 = store.clone();
+        let id2 = p2.id.clone();
+        let t2 = std::thread::spawn(move || s2.mark_paid(&id2, None));
+        // Gate acks: collect the first job, give the second caller a
+        // chance to queue too, then ack in arrival order. Without
+        // the store lock held across the ack both callers read the
+        // same pre-payment subscription and extend only once.
+        let job1 = rx.critical.blocking_recv().expect("first mark_paid job");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let job2 = rx.critical.try_recv().ok();
+        let crate::db::CriticalJob::Write { ack, .. } = job1 else { panic!("write job") };
+        let _ = ack.send(Ok(()));
+        let job2 = match job2 {
+            Some(j) => j,
+            None => rx.critical.blocking_recv().expect("second mark_paid job"),
+        };
+        let crate::db::CriticalJob::Write { ack, .. } = job2 else { panic!("write job") };
+        let _ = ack.send(Ok(()));
+        t1.join().unwrap().unwrap().unwrap();
+        t2.join().unwrap().unwrap().unwrap();
+        let (_, sub) = store.current_plan("u1");
+        assert!(
+            sub.period_end > sub.period_start + Duration::days(2 * PERIOD_DAYS - 1),
+            "two payments must extend twice: {} -> {}",
+            sub.period_start, sub.period_end
+        );
+    }
+
+    #[test]
+    fn failed_status_cannot_overwrite_concurrent_success() {
+        let store = std::sync::Arc::new(store());
+        let basic = plan_by_id("basic").unwrap();
+        let p = store.create_payment("u1", "a@b.c", &basic, "mock").unwrap();
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(8, 8);
+        store.attach_db(handle);
+        let s1 = store.clone();
+        let id = p.id.clone();
+        let paid = std::thread::spawn(move || s1.mark_paid(&id, None));
+        let job1 = rx.critical.blocking_recv().expect("paid job");
+        let crate::db::CriticalJob::Write { ack: ack1, .. } = job1 else { panic!("write job") };
+        let s2 = store.clone();
+        let id2 = p.id.clone();
+        let failed = std::thread::spawn(move || s2.set_payment_status(&id2, "failed"));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let job2 = rx.critical.try_recv().ok();
+        let _ = ack1.send(Ok(()));
+        paid.join().unwrap().unwrap().unwrap();
+        let job2 = match job2 {
+            Some(j) => j,
+            None => rx.critical.blocking_recv().expect("failed job after paid ack"),
+        };
+        let crate::db::CriticalJob::Write { ack: ack2, .. } = job2 else { panic!("write job") };
+        let _ = ack2.send(Ok(()));
+        failed.join().unwrap().unwrap();
+        assert_eq!(store.payment_by_id(&p.id).unwrap().status, "success");
+    }
+
+    #[test]
+    fn json_save_failure_surfaces_and_leaves_memory_untouched() {
+        let path = std::env::temp_dir().join("no-such-dir-b1b/billing.json");
+        let s = BillingStore::load(path);
+        let basic = plan_by_id("basic").unwrap();
+        assert!(s.create_payment("u1", "a@b.c", &basic, "mock").is_err());
+        assert!(s.payments_of("u1").is_empty());
+    }
+
+    #[test]
+    fn usage_writes_are_keyed_per_user_and_coalesce() {
+        let s = store();
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        s.attach_db(handle);
+        s.add_usage("u1", &UsageTotals { llm_prompt_tokens: 10, ..Default::default() }).unwrap();
+        s.add_usage("u1", &UsageTotals { llm_prompt_tokens: 5, ..Default::default() }).unwrap();
+        let job = rx.bulk.blocking_recv().expect("one coalesced usage job");
+        assert_eq!(job.key.as_deref(), Some("usage:u1"));
+        assert!(rx.bulk.try_recv().is_err(), "second usage write coalesces into first");
+        assert_eq!(s.usage_of("u1").total(), 15);
+    }
+
+    #[test]
+    fn seed_from_env_persist_failure_surfaces_and_leaves_settings() {
+        std::env::set_var("LEGAL_RAG_YOUPI_URL", "https://pay.example.test");
+        std::env::set_var("LEGAL_RAG_PAYMENT_PROVIDER", "youpi");
+        let store = std::sync::Arc::new(store());
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let t = std::thread::spawn(move || s2.seed_from_env());
+        let job = rx.critical.blocking_recv().expect("seed persist job");
+        let crate::db::CriticalJob::Write { ack, .. } = job else { panic!("write job") };
+        let _ = ack.send(Err("db exploded".to_string()));
+        let result = t.join().unwrap();
+        std::env::remove_var("LEGAL_RAG_YOUPI_URL");
+        std::env::remove_var("LEGAL_RAG_PAYMENT_PROVIDER");
+        assert!(result.is_err(), "seed persist failure must surface");
+        assert_eq!(store.settings().provider, "mock", "failed ack leaves settings untouched");
     }
 }

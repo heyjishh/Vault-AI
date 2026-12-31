@@ -103,7 +103,7 @@ impl MatterStore {
 
     /// Critical commit: with Postgres, persist the targeted write
     /// FIRST (acked — Err leaves memory untouched, caller surfaces
-    /// it); JSON fallback applies then writes the file.
+    /// it); JSON fallback saves the would-be state, then applies.
     fn commit(
         &self,
         write: crate::db::DbWrite,
@@ -115,8 +115,13 @@ impl MatterStore {
             apply(matters);
             Ok(())
         } else {
-            apply(matters);
-            self.save_json(matters)
+            // JSON persist-then-apply (I10): save the would-be
+            // state first; a failed save leaves memory untouched.
+            let mut next = matters.clone();
+            apply(&mut next);
+            self.save_json(&next)?;
+            *matters = next;
+            Ok(())
         }
     }
 
@@ -665,6 +670,14 @@ mod tests {
         let _ = ack.send(Err("db down".to_string()));
         assert_eq!(t.join().unwrap().unwrap_err(), "db down");
         assert_eq!(store.list().len(), 1, "failed delete must not apply");
+    }
+
+    #[test]
+    fn json_save_failure_leaves_memory_untouched() {
+        let path = std::env::temp_dir().join("no-such-dir-b1b/matters.json");
+        let store = MatterStore::load(path);
+        assert!(store.create("T", "", "", "", "u1", None).is_err());
+        assert!(store.list().is_empty(), "failed JSON save must not apply in memory");
     }
 }
 

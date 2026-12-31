@@ -54,13 +54,6 @@ async fn main() -> anyhow::Result<()> {
     let (db_writer, _db_writer_join) = legal_rag_server::db::spawn_writer(&database_url)
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
-    // Claim this boot's snapshot epoch (migration 002, additive):
-    // whole-table snapshots from an older process are refused once
-    // this boot has claimed a newer generation.
-    let snapshot_epoch = legal_rag_server::db::claim_snapshot_epoch(&db_writer)
-        .await
-        .map_err(|e| anyhow::anyhow!("snapshot epoch claim failed: {e}"))?;
-    info!(snapshot_epoch, "snapshot generation claimed");
     let legal_rag_server::db::LoadedState {
         users: pg_users,
         threads: pg_threads,
@@ -89,6 +82,14 @@ async fn main() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
     info!("system DB connected; state loaded from Postgres");
+    // Claim this boot's snapshot epoch (migration 003, additive)
+    // only AFTER state loaded successfully (C3): a boot that
+    // fails to load must not bump the epoch and thereby refuse
+    // the still-running process's snapshots.
+    let snapshot_epoch = legal_rag_server::db::claim_snapshot_epoch(&db_writer)
+        .await
+        .map_err(|e| anyhow::anyhow!("snapshot epoch claim failed: {e}"))?;
+    info!(snapshot_epoch, "snapshot generation claimed");
 
     // Auth: local user store + JWT; OIDC (Auth0-compatible) when configured.
     // Keep a concrete handle for persistence snapshots.
@@ -387,30 +388,29 @@ async fn main() -> anyhow::Result<()> {
     let manifest_batcher = Arc::new(std::sync::Mutex::new(
         legal_rag_server::db_sql::ManifestBatcher::new(&boot_embedding_model),
     ));
+    let manifest_flush_task;
     {
         let hook_writer = db_writer.clone();
         let batcher = manifest_batcher.clone();
         rag.set_manifest_hook(Arc::new(move |event| {
-            let writes = {
-                let mut b = batcher.lock().unwrap();
-                if b.push(event) {
-                    b.drain()
-                } else {
-                    Vec::new()
+            // Enqueue under the batcher lock (I7): manifest batches
+            // reach the bulk lane in drain order, so an older batch
+            // cannot overwrite a newer chunk status.
+            let mut b = batcher.lock().unwrap();
+            if b.push(event) {
+                for write in b.drain() {
+                    hook_writer.enqueue_bulk(write);
                 }
-            };
-            for write in writes {
-                hook_writer.enqueue_bulk(write);
             }
         }));
         let flush_writer = db_writer.clone();
         let batcher = manifest_batcher.clone();
-        tokio::spawn(async move {
+        manifest_flush_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 interval.tick().await;
-                let writes = batcher.lock().unwrap().drain();
-                for write in writes {
+                let mut b = batcher.lock().unwrap();
+                for write in b.drain() {
                     flush_writer.enqueue_bulk(write);
                 }
             }
@@ -552,7 +552,7 @@ async fn main() -> anyhow::Result<()> {
     };
     // Periodic saver every 5 minutes (also covers crash-durability between saves).
     let saver_handles = snapshot_handles.clone();
-    tokio::spawn(async move {
+    let saver_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             interval.tick().await;
@@ -565,7 +565,9 @@ async fn main() -> anyhow::Result<()> {
     let billing = std::sync::Arc::new(legal_rag_server::billing::BillingStore::new());
     billing.restore(pg_subscriptions, pg_usage, pg_payments, pg_billing_settings);
     billing.attach_db(db_writer.clone());
-    billing.seed_from_env();
+    if let Err(e) = billing.seed_from_env() {
+        tracing::error!(error = %e, "billing settings seed not persisted; env seed will retry next boot");
+    }
     tracing::info!(provider = %billing.settings().provider, "billing ready");
     let activity = std::sync::Arc::new(legal_rag_server::activity::ActivityStore::new());
     activity.restore(pg_activity);
@@ -811,15 +813,25 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
         .await?;
     info!("shutting down; writing final snapshot");
-    for write in manifest_batcher.lock().unwrap().drain() {
-        db_writer.enqueue_bulk(write);
+    // Stop the periodic producers before the final drain (I11):
+    // a manifest interval tick or periodic snapshot landing after
+    // the flush would be lost (or overwrite the final state).
+    manifest_flush_task.abort();
+    saver_task.abort();
+    {
+        let mut b = manifest_batcher.lock().unwrap();
+        for write in b.drain() {
+            db_writer.enqueue_bulk(write);
+        }
     }
     if let Err(e) = snapshot_handles.save_all().await {
         tracing::warn!(error = %e, "final snapshot failed");
     }
     // Drain the system-DB writer so the final snapshot + any
     // in-flight write-throughs land before the process exits.
-    db_writer.flush().await;
+    if let Err(e) = db_writer.flush().await {
+        tracing::error!(error = %e, "system-db flush on shutdown failed; final writes may be lost");
+    }
     Ok(())
 }
 

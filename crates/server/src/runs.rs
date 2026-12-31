@@ -141,6 +141,8 @@ impl RunStore {
         let _ = self.db.set(handle);
     }
 
+    /// Enqueue a targeted bulk write. Callers hold the store
+    /// lock (I7) so enqueue order matches mutation order.
     fn persist(&self, write: crate::db::DbWrite) {
         if let Some(h) = self.db.get() {
             h.enqueue_bulk(write);
@@ -218,10 +220,10 @@ impl RunStore {
             } else {
                 drained = Vec::new();
             }
-        }
-        self.persist(crate::db_sql::upsert_run(&record));
-        if !drained.is_empty() {
-            self.persist(crate::db_sql::delete_runs(&drained));
+            self.persist(crate::db_sql::upsert_run(&record));
+            if !drained.is_empty() {
+                self.persist(crate::db_sql::delete_runs(&drained));
+            }
         }
         self.save();
         record

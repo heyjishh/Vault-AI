@@ -133,51 +133,56 @@ impl ActivityStore {
         let _ = self.db.set(handle);
     }
 
-    /// Audit writes are critical: acked, Err to the caller.
-    fn persist(&self, write: crate::db::DbWrite) -> Result<(), String> {
-        match self.db.get() {
-            Some(h) => h.write_critical_sync(write),
-            None => Ok(()),
+    /// Critical commit under the store lock (C1/C2): with
+    /// Postgres, persist FIRST (acked — Err leaves memory
+    /// untouched); JSON fallback saves the would-be state first
+    /// and applies only after the file write succeeds (I10).
+    /// Callers hold the events write lock across the ack, so
+    /// record/remove cannot interleave.
+    fn commit(
+        &self,
+        events: &mut Vec<ActivityEvent>,
+        write: crate::db::DbWrite,
+        apply: impl FnOnce(&mut Vec<ActivityEvent>),
+    ) -> Result<(), String> {
+        if let Some(h) = self.db.get() {
+            h.write_critical_sync(write)?;
+            apply(events);
+            Ok(())
+        } else {
+            let mut next = events.clone();
+            apply(&mut next);
+            self.save_json(&next)?;
+            *events = next;
+            Ok(())
         }
     }
 
-    fn save(&self) {
-        if self.db.get().is_some() || self.path.as_os_str().is_empty() {
-            return;
+    fn save_json(&self, events: &[ActivityEvent]) -> Result<(), String> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
         }
-        if let Ok(events) = self.events.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*events) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
-        }
+        let bytes = serde_json::to_vec(events).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())
     }
 
     pub fn record(&self, event: ActivityEvent) -> Result<(), String> {
-        // Persist first (insert + retention deletes, one batch);
-        // memory changes only after the ack.
-        let dropped: Vec<String> = {
-            let events = self.events.read().unwrap();
-            events
-                .iter()
-                .skip(MAX_EVENTS.saturating_sub(1))
-                .map(|e| e.id.clone())
-                .collect()
-        };
+        let mut events = self.events.write().unwrap();
+        let dropped: Vec<String> = events
+            .iter()
+            .skip(MAX_EVENTS.saturating_sub(1))
+            .map(|e| e.id.clone())
+            .collect();
         let mut writes = vec![crate::db_sql::insert_event(&event)];
         if !dropped.is_empty() {
             writes.push(crate::db_sql::delete_events(&dropped));
         }
-        self.persist(crate::db::DbWrite::Batch(writes))?;
-        {
-            let mut events = self.events.write().unwrap();
-            events.insert(0, event);
-            events.truncate(MAX_EVENTS);
-        }
-        self.save();
-        Ok(())
+        self.commit(&mut events, crate::db::DbWrite::Batch(writes), move |evs| {
+            evs.insert(0, event);
+            evs.truncate(MAX_EVENTS);
+        })
     }
 
     /// Events belonging to one matter, newest first (its living history).
@@ -236,22 +241,21 @@ impl ActivityStore {
     /// many entries were removed. System purge records and every
     /// other user's entries are preserved. Idempotent: a second call
     /// removes nothing.
-    pub fn remove_for_user(&self, user_id: &str)  -> Result<usize, String> {
-        let removed_ids: Vec<String> = {
-            let mut events = self.events.write().unwrap();
-            let ids: Vec<String> = events
-                .iter()
-                .filter(|e| e.user_id == user_id && e.kind != Self::PURGE_KIND)
-                .map(|e| e.id.clone())
-                .collect();
-            events.retain(|e| e.user_id != user_id || e.kind == Self::PURGE_KIND);
-            ids
-        };
+    pub fn remove_for_user(&self, user_id: &str) -> Result<usize, String> {
+        let mut events = self.events.write().unwrap();
+        let removed_ids: Vec<String> = events
+            .iter()
+            .filter(|e| e.user_id == user_id && e.kind != Self::PURGE_KIND)
+            .map(|e| e.id.clone())
+            .collect();
         let removed = removed_ids.len();
-        if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&removed_ids))?;
-            self.save();
+        if removed == 0 {
+            return Ok(0);
         }
+        let user_id = user_id.to_string();
+        self.commit(&mut events, crate::db_sql::delete_events(&removed_ids), move |evs| {
+            evs.retain(|e| e.user_id != user_id || e.kind == Self::PURGE_KIND);
+        })?;
         Ok(removed)
     }
 
@@ -266,26 +270,26 @@ impl ActivityStore {
     /// payment records live in other stores and are NOT touched here —
     /// only this history store. Returns how many entries were removed.
     /// Idempotent: a second call removes nothing.
-    pub fn remove_for_matter(&self, matter_id: &str)  -> Result<usize, String> {
-        let removed_ids: Vec<String> = {
-            let mut events = self.events.write().unwrap();
-            let ids: Vec<String> = events
-                .iter()
-                .filter(|e| {
-                    e.matter_id.as_deref() == Some(matter_id) && e.kind != Self::PURGE_KIND
-                })
-                .map(|e| e.id.clone())
-                .collect();
-            events.retain(|e| {
-                e.matter_id.as_deref() != Some(matter_id) || e.kind == Self::PURGE_KIND
-            });
-            ids
-        };
+    pub fn remove_for_matter(&self, matter_id: &str) -> Result<usize, String> {
+        let mut events = self.events.write().unwrap();
+        let removed_ids: Vec<String> = events
+            .iter()
+            .filter(|e| {
+                e.matter_id.as_deref() == Some(matter_id) && e.kind != Self::PURGE_KIND
+            })
+            .map(|e| e.id.clone())
+            .collect();
         let removed = removed_ids.len();
-        if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&removed_ids))?;
-            self.save();
+        if removed == 0 {
+            return Ok(0);
         }
+        let matter_id = matter_id.to_string();
+        self.commit(&mut events, crate::db_sql::delete_events(&removed_ids), move |evs| {
+            evs.retain(|e| {
+                e.matter_id.as_deref() != Some(matter_id.as_str())
+                    || e.kind == Self::PURGE_KIND
+            });
+        })?;
         Ok(removed)
     }
 
@@ -295,35 +299,29 @@ impl ActivityStore {
     /// caller's own entries go, system purge records never, and
     /// unknown or foreign ids are silently skipped. Returns how many
     /// entries were removed; persisted once.
-    pub fn remove_entries_for_user(&self, user_id: &str, event_ids: &[String])  -> Result<usize, String> {
+    pub fn remove_entries_for_user(&self, user_id: &str, event_ids: &[String]) -> Result<usize, String> {
         if event_ids.is_empty() {
             return Ok(0);
         }
-        let ids: std::collections::HashSet<&str> =
-            event_ids.iter().map(String::as_str).collect();
-        let removed_ids: Vec<String> = {
-            let mut events = self.events.write().unwrap();
-            let gone: Vec<String> = events
-                .iter()
-                .filter(|e| {
-                    ids.contains(e.id.as_str())
-                        && e.user_id == user_id
-                        && e.kind != Self::PURGE_KIND
-                })
-                .map(|e| e.id.clone())
-                .collect();
-            events.retain(|e| {
-                !(ids.contains(e.id.as_str())
-                    && e.user_id == user_id
-                    && e.kind != Self::PURGE_KIND)
-            });
-            gone
-        };
+        let ids: std::collections::HashSet<String> = event_ids.iter().cloned().collect();
+        let mut events = self.events.write().unwrap();
+        let removed_ids: Vec<String> = events
+            .iter()
+            .filter(|e| {
+                ids.contains(&e.id) && e.user_id == user_id && e.kind != Self::PURGE_KIND
+            })
+            .map(|e| e.id.clone())
+            .collect();
         let removed = removed_ids.len();
-        if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&removed_ids))?;
-            self.save();
+        if removed == 0 {
+            return Ok(0);
         }
+        let user_id = user_id.to_string();
+        self.commit(&mut events, crate::db_sql::delete_events(&removed_ids), move |evs| {
+            evs.retain(|e| {
+                !(ids.contains(&e.id) && e.user_id == user_id && e.kind != Self::PURGE_KIND)
+            });
+        })?;
         Ok(removed)
     }
 
@@ -333,21 +331,27 @@ impl ActivityStore {
     /// purge records are untouchable as everywhere else in this store.
     /// Returns true when an entry was removed (and persisted).
     pub fn remove_entry_for_user(&self, user_id: &str, event_id: &str) -> Result<bool, String> {
-        let removed = {
-            let mut events = self.events.write().unwrap();
-            let before = events.len();
-            events.retain(|e| {
-                !(e.id == event_id && e.user_id == user_id && e.kind != Self::PURGE_KIND)
-            });
-            before - events.len()
-        };
-        if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&[event_id.to_string()]))?;
-            self.save();
-            Ok(true)
-        } else {
-            Ok(false)
+        let mut events = self.events.write().unwrap();
+        let exists = events
+            .iter()
+            .any(|e| e.id == event_id && e.user_id == user_id && e.kind != Self::PURGE_KIND);
+        if !exists {
+            return Ok(false);
         }
+        let user_id = user_id.to_string();
+        let event_id_owned = event_id.to_string();
+        self.commit(
+            &mut events,
+            crate::db_sql::delete_events(&[event_id.to_string()]),
+            move |evs| {
+                evs.retain(|e| {
+                    !(e.id == event_id_owned
+                        && e.user_id == user_id
+                        && e.kind != Self::PURGE_KIND)
+                });
+            },
+        )?;
+        Ok(true)
     }
 }
 
@@ -523,5 +527,60 @@ mod tests {
         let reloaded = ActivityStore::load(path.clone());
         assert_eq!(reloaded.all().len(), 2);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remove_ack_failure_leaves_events_in_memory() {
+        let store = std::sync::Arc::new(ActivityStore::new());
+        store.record(ev("user-a", "query")).unwrap();
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let t = std::thread::spawn(move || s2.remove_for_user("user-a"));
+        let job = rx.critical.blocking_recv().expect("critical job");
+        let crate::db::CriticalJob::Write { ack, .. } = job else { panic!("write job") };
+        let _ = ack.send(Err("db exploded".to_string()));
+        assert!(t.join().unwrap().is_err());
+        assert_eq!(store.all().len(), 1, "failed ack must not remove from memory");
+    }
+
+    #[test]
+    fn record_and_remove_are_serialized_across_ack() {
+        let store = std::sync::Arc::new(ActivityStore::new());
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let rec = std::thread::spawn(move || s2.record(ev("user-a", "query")));
+        let job = rx.critical.blocking_recv().expect("record job");
+        let crate::db::CriticalJob::Write { ack, .. } = job else { panic!("write job") };
+        let s3 = store.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = done_tx.send(s3.remove_for_user("user-a")); });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(rx.critical.try_recv().is_err(), "remove must wait for record ack (store lock held)");
+        let _ = ack.send(Ok(()));
+        rec.join().unwrap().unwrap();
+        // Ack the remove job when it arrives; collect its result.
+        let removed = loop {
+            if let Ok(job) = rx.critical.try_recv() {
+                let crate::db::CriticalJob::Write { ack, .. } = job else { panic!("write job") };
+                let _ = ack.send(Ok(()));
+            }
+            match done_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(r) => break r.unwrap(),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(e) => panic!("remove thread died: {e}"),
+            }
+        };
+        assert_eq!(removed, 1, "remove serialized after record must see the new event");
+        assert!(store.all().is_empty());
+    }
+
+    #[test]
+    fn json_save_failure_surfaces_and_leaves_memory_untouched() {
+        let path = std::env::temp_dir().join("no-such-dir-b1b/activity.json");
+        let store = ActivityStore::load(path);
+        assert!(store.record(ev("user-a", "query")).is_err());
+        assert!(store.all().is_empty());
     }
 }

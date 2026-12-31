@@ -148,6 +148,8 @@ impl EditStore {
         let _ = self.db.set(handle);
     }
 
+    /// Enqueue a targeted bulk write. Callers hold the store
+    /// lock (I7) so enqueue order matches mutation order.
     fn persist(&self, write: crate::db::DbWrite) {
         if let Some(h) = self.db.get() {
             h.enqueue_bulk(write);
@@ -268,10 +270,10 @@ impl EditStore {
             } else {
                 drained = Vec::new();
             }
-        }
-        self.persist(crate::db_sql::upsert_edit(&record));
-        for id in &drained {
-            self.persist(crate::db_sql::delete_edit(id));
+            self.persist(crate::db_sql::upsert_edit(&record));
+            for id in &drained {
+                self.persist(crate::db_sql::delete_edit(id));
+            }
         }
         self.save();
         record
@@ -346,10 +348,10 @@ impl EditStore {
             } else {
                 drained = Vec::new();
             }
-        }
-        self.persist(crate::db_sql::upsert_edit(&record));
-        for id in &drained {
-            self.persist(crate::db_sql::delete_edit(id));
+            self.persist(crate::db_sql::upsert_edit(&record));
+            for id in &drained {
+                self.persist(crate::db_sql::delete_edit(id));
+            }
         }
         self.save();
         record
@@ -362,8 +364,8 @@ impl EditStore {
         if let Some(e) = data.edits.iter_mut().find(|e| e.id == id) {
             e.run_id = Some(run_id.to_string());
             let out = e.clone();
-            drop(data);
             self.persist(crate::db_sql::upsert_edit(&out));
+            drop(data);
             self.save();
         }
     }
@@ -494,8 +496,8 @@ impl EditStore {
         }
         e.edited_text = String::new();
         let out = e.clone();
-        drop(data);
         self.persist(crate::db_sql::upsert_edit(&out));
+        drop(data);
         self.save();
         Some(out)
     }
@@ -527,8 +529,8 @@ impl EditStore {
         e.result_doc_id = already_in_doc;
         e.edited_text = String::new();
         let out = e.clone();
-        drop(data);
         self.persist(crate::db_sql::upsert_edit(&out));
+        drop(data);
         self.save();
         Some(out)
     }

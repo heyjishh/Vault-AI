@@ -207,7 +207,9 @@ pub async fn run_rules(
     let scope = new_scope();
     let run = run_ruleset(&state, &scope).await;
     if let Ok(totals) = scope.lock() {
-        state.billing.add_usage(&admin.id, &totals);
+        if let Err(e) = state.billing.add_usage(&admin.id, &totals) {
+            tracing::error!(error = %e, "usage not persisted");
+        }
     }
     Ok(Json(RunResponse {
         ran_at: run.summary.ran_at,
