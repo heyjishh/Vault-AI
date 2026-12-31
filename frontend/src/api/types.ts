@@ -228,6 +228,8 @@ export interface Hearing {
   /** Server-maintained link to the hearing next_date created. */
   next_hearing_id?: string | null
   order_document_id?: string | null
+  /** "manual-ecourts" when a CNR import created/moved it. */
+  source?: string | null
   created_by: string
   created_at: string
   updated_at: string
@@ -379,6 +381,14 @@ export interface InvoiceView {
   issued_on?: string | null
   due_on?: string | null
   pdf_document_id?: string | null
+  /** Fee lines frozen at send; void keeps them. */
+  snapshot_lines?: {
+    fee_entry_id: string
+    description: string
+    kind: string
+    entry_date: string
+    amount_paise: number
+  }[]
   payments: ClientPayment[]
   created_by: string
   created_at: string

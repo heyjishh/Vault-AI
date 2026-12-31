@@ -408,6 +408,15 @@ export function FeesTab({ matter }: { matter: MatterDetail }) {
                   </div>
                   <span className="text-[15px] font-medium tabular-nums shrink-0">{formatPaise(inv.total_paise)}</span>
                 </div>
+                {(inv.snapshot_lines?.length ?? 0) > 0 && (
+                  <div className="mt-2 space-y-1">
+                    {inv.snapshot_lines!.map((l) => (
+                      <p key={l.fee_entry_id} className="text-[13px] text-stone-500 dark:text-stone-400">
+                        {l.description || l.kind} · {fmtDateIst(l.entry_date)} · {formatPaise(l.amount_paise)}
+                      </p>
+                    ))}
+                  </div>
+                )}
                 {inv.payments.length > 0 && (
                   <div className="mt-2 space-y-1">
                     {inv.payments.map((p) => (

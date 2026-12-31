@@ -325,6 +325,27 @@ impl MatterStore {
         space: Option<Option<String>>,
         case_fields: CaseFieldUpdate,
     ) -> Result<Option<Matter>, String> {
+        self.update_batched(id, title, client, kind, status, notes, space, case_fields, None)
+    }
+
+    /// `update` plus one extra write in the SAME acked batch
+    /// (CNR import: matter stamp + hearing land atomically in
+    /// Postgres — a failure leaves neither). In JSON fallback the
+    /// extra write is not persisted here; the caller persists the
+    /// hearing first, then stamps, so a retry converges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_batched(
+        &self,
+        id: &str,
+        title: Option<String>,
+        client: Option<String>,
+        kind: Option<String>,
+        status: Option<String>,
+        notes: Option<String>,
+        space: Option<Option<String>>,
+        case_fields: CaseFieldUpdate,
+        extra_write: Option<crate::db::DbWrite>,
+    ) -> Result<Option<Matter>, String> {
         let mut matters = self.matters.write().unwrap();
         let Some(mut matter) = matters.iter().find(|m| m.id == id).cloned() else {
             return Ok(None);
@@ -368,7 +389,11 @@ impl MatterStore {
         if let Some(v) = case_fields.status_checked_by { matter.status_checked_by = clean(v); }
         if let Some(v) = case_fields.last_order_date { matter.last_order_date = v; }
         matter.updated_at = Utc::now();
-        let write = crate::db_sql::upsert_matter(&matter);
+        let write = match extra_write {
+            Some(extra) => crate::db::DbWrite::Batch(
+                vec![crate::db_sql::upsert_matter(&matter), extra]),
+            None => crate::db_sql::upsert_matter(&matter),
+        };
         let out = matter.clone();
         self.commit(write, &mut matters, move |ms| {
             if let Some(slot) = ms.iter_mut().find(|m| m.id == matter.id) {

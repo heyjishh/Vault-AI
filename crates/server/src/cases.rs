@@ -15,6 +15,27 @@ use std::sync::RwLock;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// One money amount (fee, rate, payment, invoice total) may not
+/// exceed this: 10^13 paise = ₹10,000 crore, far above any real
+/// legal bill, and far inside JS safe integers (9.007x10^15) so
+/// the frontend formats every stored amount exactly. Aggregates
+/// sum in i128 and clamp at the JS safe bound (routes).
+pub const MAX_MONEY_PAISE: i64 = 10_000_000_000_000;
+
+/// Asia/Kolkata calendar date of a UTC instant (UTC+05:30, no DST).
+/// Due dates are IST calendar days: an invoice due 12 Mar is
+/// overdue from 13 Mar IST, not from 00:01 on the 12th.
+pub fn ist_date(d: DateTime<Utc>) -> chrono::NaiveDate {
+    (d + chrono::Duration::minutes(330)).date_naive()
+}
+
+fn check_money(field: &str, amount_paise: i64) -> Result<(), String> {
+    if amount_paise > MAX_MONEY_PAISE {
+        return Err(format!("{field} is too large (max {MAX_MONEY_PAISE} paise)"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Party {
     pub id: String,
@@ -137,9 +158,31 @@ pub struct ClientInvoice {
     pub due_on: Option<DateTime<Utc>>,
     #[serde(default)]
     pub pdf_document_id: Option<String>,
+    /// Frozen at send (or void from draft): what the client was
+    /// billed. Export/view render these once present, so renaming
+    /// the client/matter or editing/releasing fee entries after
+    /// send cannot rewrite the sent document. Null/empty on drafts
+    /// and on invoices sent before snapshots existed (export then
+    /// falls back to live records; void backfills from linked fees).
+    #[serde(default)]
+    pub snapshot_client_name: Option<String>,
+    #[serde(default)]
+    pub snapshot_matter_title: Option<String>,
+    #[serde(default)]
+    pub snapshot_lines: Vec<InvoiceLineSnapshot>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// One fee line frozen onto an invoice at send time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvoiceLineSnapshot {
+    pub fee_entry_id: String,
+    pub description: String,
+    pub kind: String,
+    pub entry_date: DateTime<Utc>,
+    pub amount_paise: i64,
 }
 
 fn default_invoice_status() -> String {
@@ -148,7 +191,7 @@ fn default_invoice_status() -> String {
 
 impl ClientInvoice {
     pub fn total_paise(&self) -> i64 {
-        self.amount_paise + self.tax_paise
+        self.amount_paise.saturating_add(self.tax_paise)
     }
 }
 
@@ -200,6 +243,12 @@ pub struct Hearing {
     /// Vault (user-uploaded) order document; never a corpus doc.
     #[serde(default)]
     pub order_document_id: Option<String>,
+    /// How this hearing got here: "manual-ecourts" for the next
+    /// hearing a CNR status import created/moved (a corrected
+    /// re-import moves this record instead of duplicating it);
+    /// null for hand-entered hearings. Server-set only.
+    #[serde(default)]
+    pub source: Option<String>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -273,6 +322,22 @@ pub struct CaseStore {
     /// mutations are targeted single-row critical writes (acked),
     /// mirroring MatterStore — never whole-table replaces.
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
+}
+
+/// A prepared CNR-import hearing change (upserts + duplicate
+/// deletes), committed with the matter stamp in one batch.
+pub struct CnrHearingChange {
+    pub upserts: Vec<Hearing>,
+    pub deletes: Vec<String>,
+}
+
+impl CnrHearingChange {
+    pub fn write(&self) -> crate::db::DbWrite {
+        let mut writes: Vec<crate::db::DbWrite> =
+            self.upserts.iter().map(crate::db_sql::upsert_hearing).collect();
+        writes.extend(self.deletes.iter().map(|id| crate::db_sql::delete_hearing(id)));
+        crate::db::DbWrite::Batch(writes)
+    }
 }
 
 impl CaseStore {
@@ -489,6 +554,9 @@ impl CaseStore {
             )?;
             hearing.created_by = existing.created_by.clone();
             hearing.created_at = existing.created_at;
+            if hearing.source.is_none() {
+                hearing.source = existing.source.clone();
+            }
             if hearing.next_hearing_id.is_none() {
                 hearing.next_hearing_id = existing.next_hearing_id.clone();
             }
@@ -572,6 +640,7 @@ impl CaseStore {
                                         next_date: None,
                                         next_hearing_id: None,
                                         order_document_id: None,
+                                        source: None,
                                         created_by: hearing.created_by.clone(),
                                         created_at: now,
                                         updated_at: now,
@@ -709,6 +778,129 @@ impl CaseStore {
         Ok(true)
     }
 
+
+    /// Prepare the hearing change for a CNR status import without
+    /// committing: the previous import's hearing (source =
+    /// "manual-ecourts", no outcome yet) is MOVED to the corrected
+    /// date, extra imported duplicates are removed, a same-IST-day
+    /// hand-entered hearing is adopted, otherwise a fresh hearing
+    /// is created. A held hearing (outcome set) is history and is
+    /// never moved or adopted. The route commits this with the
+    /// matter stamp in one acked batch (see `apply_cnr_hearing`).
+    pub fn prepare_cnr_hearing(
+        &self,
+        matter_id: &str,
+        space_id: &str,
+        next: DateTime<Utc>,
+        stage: Option<&str>,
+        created_by: &str,
+        now: DateTime<Utc>,
+    ) -> CnrHearingChange {
+        let data = self.data.read().unwrap();
+        let mut candidates: Vec<Hearing> = data.hearings.iter()
+            .filter(|h| h.matter_id == matter_id && h.space_id == space_id
+                && h.outcome.is_none())
+            .cloned().collect();
+        candidates.sort_by(|a, b| a.hearing_at.cmp(&b.hearing_at));
+        let imported: Vec<&Hearing> = candidates.iter()
+            .filter(|h| h.source.as_deref() == Some("manual-ecourts")).collect();
+        let mut deletes: Vec<String> = Vec::new();
+        let picked = if let Some(first) = imported.first() {
+            // Legacy duplicate imports: drop the extras that carry
+            // no data of their own.
+            for extra in &imported[1..] {
+                if extra.next_date.is_none() && extra.order_document_id.is_none() {
+                    deletes.push(extra.id.clone());
+                }
+            }
+            Some((*first).clone())
+        } else {
+            candidates.iter()
+                .find(|h| ist_date(h.hearing_at) == ist_date(next)).cloned()
+        };
+        let hearing = match picked {
+            Some(mut h) => {
+                let was_imported = h.source.as_deref() == Some("manual-ecourts");
+                h.hearing_at = next;
+                h.source = Some("manual-ecourts".to_string());
+                if let Some(stage) = stage {
+                    if was_imported || h.purpose.trim().is_empty() {
+                        h.purpose = stage.to_string();
+                    }
+                }
+                h.updated_at = now;
+                h
+            }
+            None => Hearing {
+                id: legal_rag_common::new_id(),
+                matter_id: matter_id.to_string(),
+                space_id: space_id.to_string(),
+                hearing_at: next,
+                court: None,
+                bench: None,
+                purpose: stage.unwrap_or_default().to_string(),
+                outcome: None,
+                next_date: None,
+                next_hearing_id: None,
+                order_document_id: None,
+                source: Some("manual-ecourts".to_string()),
+                created_by: created_by.to_string(),
+                created_at: now,
+                updated_at: now,
+            },
+        };
+        // A parent hearing linked to the moved record follows it;
+        // a parent linked to a deleted duplicate is unlinked.
+        let mut upserts = vec![hearing.clone()];
+        for parent in data.hearings.iter().filter(|h| h.id != hearing.id) {
+            if parent.next_hearing_id.as_deref() == Some(hearing.id.as_str())
+                && parent.next_date != Some(next)
+            {
+                let mut parent = parent.clone();
+                parent.next_date = Some(next);
+                parent.updated_at = now;
+                upserts.push(parent);
+            } else if parent.next_hearing_id.as_ref()
+                .is_some_and(|lid| deletes.contains(lid))
+            {
+                let mut parent = parent.clone();
+                parent.next_date = None;
+                parent.next_hearing_id = None;
+                parent.updated_at = now;
+                upserts.push(parent);
+            }
+        }
+        CnrHearingChange { upserts, deletes }
+    }
+
+    /// Apply a prepared CNR hearing change. `already_persisted`
+    /// when the route already acked it in the matter batch
+    /// (Postgres): memory only. Otherwise commit it here (JSON
+    /// fallback: hearing first, matter stamp after).
+    pub fn apply_cnr_hearing(
+        &self,
+        change: CnrHearingChange,
+        already_persisted: bool,
+    ) -> Result<(), String> {
+        let mut data = self.data.write().unwrap();
+        let apply = |d: &mut CaseData| {
+            for rec in &change.upserts {
+                match d.hearings.iter_mut().find(|h| h.id == rec.id) {
+                    Some(slot) => *slot = rec.clone(),
+                    None => d.hearings.push(rec.clone()),
+                }
+            }
+            d.hearings.retain(|h| !change.deletes.contains(&h.id));
+        };
+        if already_persisted {
+            apply(&mut data);
+            Ok(())
+        } else {
+            let write = change.write();
+            self.commit(write, &mut data, apply)
+        }
+    }
+
     // ---------------------------------------------------------------- tasks ---
 
     pub fn list_tasks(&self, matter_id: &str) -> Vec<CaseTask> {
@@ -811,15 +1003,37 @@ impl CaseStore {
         self.data.read().unwrap().tasks.clone()
     }
 
+    /// The one "is this matter a case" record test, shared by
+    /// unfiling, the practice list, workload and reports: parties,
+    /// hearings, tasks, fee entries AND invoices all count — a
+    /// fee/invoice-only matter is a case everywhere, so reports
+    /// and Outstanding cannot disagree about its money.
+    fn record_keys(data: &CaseData) -> std::collections::HashSet<(String, String)> {
+        let mut out = std::collections::HashSet::new();
+        for p in &data.parties { out.insert((p.matter_id.clone(), p.space_id.clone())); }
+        for h in &data.hearings { out.insert((h.matter_id.clone(), h.space_id.clone())); }
+        for t in &data.tasks { out.insert((t.matter_id.clone(), t.space_id.clone())); }
+        for f in &data.fee_entries { out.insert((f.matter_id.clone(), f.space_id.clone())); }
+        for i in &data.invoices {
+            if let Some(m) = &i.matter_id { out.insert((m.clone(), i.space_id.clone())); }
+        }
+        out
+    }
+
+    /// (matter_id, space_id) pairs holding any case records.
+    pub fn matter_ids_with_records(&self) -> std::collections::HashSet<(String, String)> {
+        Self::record_keys(&self.data.read().unwrap())
+    }
+
     /// Does this matter hold any case child records? Gates unfiling
     /// it from its Space (routes).
     pub fn has_records(&self, matter_id: &str) -> bool {
-        let data = self.data.read().unwrap();
-        data.parties.iter().any(|p| p.matter_id == matter_id)
-            || data.hearings.iter().any(|h| h.matter_id == matter_id)
-            || data.tasks.iter().any(|t| t.matter_id == matter_id)
-            || data.fee_entries.iter().any(|f| f.matter_id == matter_id)
-            || data.invoices.iter().any(|i| i.matter_id.as_deref() == Some(matter_id))
+        Self::record_keys(&self.data.read().unwrap())
+            .iter().any(|(m, _)| m == matter_id)
+    }
+
+    pub fn has_db(&self) -> bool {
+        self.db.get().is_some()
     }
 
     pub fn delete_task(&self, id: &str) -> Result<bool, String> {
@@ -1029,6 +1243,7 @@ impl CaseStore {
             if minutes > 60 * 24 * 366 {
                 return Err("minutes is implausibly large for one time entry".to_string());
             }
+            check_money("rate_paise_per_hour", rate)?;
             let amount = (minutes as i128 * rate as i128 + 30) / 60;
             fee.amount_paise = i64::try_from(amount)
                 .map_err(|_| "time entry amount is too large".to_string())?;
@@ -1043,6 +1258,7 @@ impl CaseStore {
                 return Err("amount_paise cannot be negative".to_string());
             }
         }
+        check_money("amount_paise", fee.amount_paise)?;
         if fee.id.is_empty() {
             fee.id = legal_rag_common::new_id();
         }
@@ -1173,14 +1389,15 @@ impl CaseStore {
     }
 
     pub fn invoice_paid_paise(&self, invoice_id: &str) -> i64 {
-        self.data
+        let paid: i128 = self.data
             .read()
             .unwrap()
             .payments
             .iter()
             .filter(|p| p.invoice_id == invoice_id)
-            .map(|p| p.amount_paise)
-            .sum()
+            .map(|p| p.amount_paise as i128)
+            .sum();
+        i64::try_from(paid).unwrap_or(i64::MAX)
     }
 
     pub fn invoice_balance_paise(&self, invoice: &ClientInvoice) -> i64 {
@@ -1193,7 +1410,9 @@ impl CaseStore {
     pub fn effective_status(&self, invoice: &ClientInvoice, now: DateTime<Utc>) -> String {
         match invoice.status.as_str() {
             "sent" | "overdue" => {
-                if invoice.due_on.is_some_and(|d| d < now)
+                // Due date is an IST calendar day: overdue only
+                // once that whole day has ended in IST.
+                if invoice.due_on.is_some_and(|d| ist_date(d) < ist_date(now))
                     && self.invoice_balance_paise(invoice) > 0
                 {
                     "overdue".to_string()
@@ -1271,12 +1490,14 @@ impl CaseStore {
         }
         let subtotal = i64::try_from(subtotal)
             .map_err(|_| "invoice subtotal is too large".to_string())?;
+        check_money("invoice subtotal", subtotal)?;
         // tax_bps is integer basis points; half-up to the paise.
         let tax = (subtotal as i128 * invoice.tax_bps as i128 + 5_000) / 10_000;
         let tax = i64::try_from(tax).map_err(|_| "invoice tax is too large".to_string())?;
-        subtotal
+        let total = subtotal
             .checked_add(tax)
             .ok_or_else(|| "invoice total is too large".to_string())?;
+        check_money("invoice total", total)?;
         Ok((subtotal, tax))
     }
 
@@ -1304,7 +1525,9 @@ impl CaseStore {
             check_date("due_on", d)?;
         }
         if let (Some(issued), Some(due)) = (invoice.issued_on, invoice.due_on) {
-            if due < issued {
+            // IST calendar days: due the same IST day as issued is
+            // fine even though due is stored at IST midnight.
+            if ist_date(due) < ist_date(issued) {
                 return Err("due_on cannot be before issued_on".to_string());
             }
         }
@@ -1336,6 +1559,9 @@ impl CaseStore {
         fee_entry_ids: &[String],
     ) -> Result<ClientInvoice, String> {
         invoice.number = invoice.number.trim().to_string();
+        invoice.snapshot_client_name = None;
+        invoice.snapshot_matter_title = None;
+        invoice.snapshot_lines = Vec::new();
         Self::check_invoice_fields(&invoice)?;
         if invoice.status != "draft" {
             return Err("a new invoice starts as a draft".to_string());
@@ -1412,6 +1638,13 @@ impl CaseStore {
         invoice.created_by = existing.created_by.clone();
         invoice.created_at = existing.created_at;
         invoice.pdf_document_id = existing.pdf_document_id.clone();
+        // Snapshot is server-captured at send; a caller-supplied
+        // matter title is only a capture hint for that transition
+        // (the store does not know matter titles), never an edit.
+        let capture_title = invoice.snapshot_matter_title.take();
+        invoice.snapshot_client_name = existing.snapshot_client_name.clone();
+        invoice.snapshot_matter_title = existing.snapshot_matter_title.clone();
+        invoice.snapshot_lines = existing.snapshot_lines.clone();
         Self::check_invoice_number_unique(&data, &invoice)?;
         let paid: i64 = data
             .payments
@@ -1459,6 +1692,39 @@ impl CaseStore {
             invoice.tax_paise = tax;
             if to == "sent" && invoice.issued_on.is_none() {
                 invoice.issued_on = Some(now);
+            }
+            // Re-check after stamping issued_on: sending a draft
+            // whose due day already passed would birth an invoice
+            // issued after its due date, overdue immediately.
+            if to == "sent" {
+                if let (Some(issued), Some(due)) = (invoice.issued_on, invoice.due_on) {
+                    if ist_date(due) < ist_date(issued) {
+                        return Err(
+                            "due_on is in the past — move the due date before sending"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            // Leaving draft freezes what was billed: client name,
+            // matter title (capture hint) and the fee lines.
+            if to == "sent" || to == "void" {
+                invoice.snapshot_client_name = data.clients.iter()
+                    .find(|c| c.id == invoice.client_id).map(|c| c.name.clone());
+                if capture_title.is_some() {
+                    invoice.snapshot_matter_title = capture_title.clone();
+                }
+                invoice.snapshot_lines = ids.iter().filter_map(|id| {
+                    data.fee_entries.iter().find(|f| &f.id == id).map(|f| {
+                        InvoiceLineSnapshot {
+                            fee_entry_id: f.id.clone(),
+                            description: f.description.clone(),
+                            kind: f.kind.clone(),
+                            entry_date: f.entry_date,
+                            amount_paise: f.amount_paise,
+                        }
+                    })
+                }).collect();
             }
             // A zero-total invoice has nothing to collect: sending
             // it settles it (no payment could ever land on it).
@@ -1523,6 +1789,25 @@ impl CaseStore {
         invoice.amount_paise = existing.amount_paise;
         invoice.tax_paise = existing.tax_paise;
         if from == "sent" && to == "void" {
+            // Legacy invoice sent before snapshots: freeze the
+            // lines/client now, before releasing the fees, so the
+            // void document still says what was billed.
+            if invoice.snapshot_lines.is_empty() {
+                invoice.snapshot_client_name = data.clients.iter()
+                    .find(|c| c.id == invoice.client_id).map(|c| c.name.clone());
+                if capture_title.is_some() && invoice.snapshot_matter_title.is_none() {
+                    invoice.snapshot_matter_title = capture_title.clone();
+                }
+                invoice.snapshot_lines = data.fee_entries.iter()
+                    .filter(|f| f.invoice_id.as_deref() == Some(invoice.id.as_str()))
+                    .map(|f| InvoiceLineSnapshot {
+                        fee_entry_id: f.id.clone(),
+                        description: f.description.clone(),
+                        kind: f.kind.clone(),
+                        entry_date: f.entry_date,
+                        amount_paise: f.amount_paise,
+                    }).collect();
+            }
             // Release the fee entries so they can be re-invoiced.
             let released: Vec<FeeEntry> = data
                 .fee_entries
@@ -1609,6 +1894,7 @@ impl CaseStore {
         if payment.amount_paise <= 0 {
             return Err("amount_paise must be greater than zero".to_string());
         }
+        check_money("amount_paise", payment.amount_paise)?;
         check_date("paid_on", payment.paid_on)?;
         check_len("method", &payment.method, 100)?;
         check_len_opt("reference", &payment.reference, 500)?;
@@ -1808,6 +2094,7 @@ mod tests {
             next_date: None,
             next_hearing_id: None,
             order_document_id: None,
+            source: None,
             created_by: "user-1".to_string(),
             created_at: ts(1),
             updated_at: ts(1),
@@ -2330,6 +2617,9 @@ mod tests {
             issued_on: None,
             due_on: Some(ts(20)),
             pdf_document_id: None,
+            snapshot_client_name: None,
+            snapshot_matter_title: None,
+            snapshot_lines: Vec::new(),
             created_by: "user-1".to_string(),
             created_at: ts(1),
             updated_at: ts(1),
@@ -2531,5 +2821,95 @@ mod tests {
         assert!(t.join().unwrap().unwrap_err().starts_with("storage: "));
         assert!(store.get_invoice("inv-1").is_none());
         assert_eq!(store.get_fee_entry("f-1").unwrap().invoice_id, None);
+    }
+
+    #[test]
+    fn money_amounts_capped_at_safe_bound() {
+        let store = CaseStore::new();
+        // Cap is 10^13 paise: at cap ok, one paise over refused.
+        store.upsert_fee_entry(fee("f-cap", "fee", 10_000_000_000_000)).unwrap();
+        let err = store.upsert_fee_entry(fee("f-over", "fee", 10_000_000_000_001)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        // Time rate is money too, and the derived amount is capped.
+        let mut t = fee("f-t", "time", 0);
+        t.minutes = Some(60);
+        t.rate_paise_per_hour = Some(10_000_000_000_001);
+        assert!(store.upsert_fee_entry(t).is_err(), "rate over cap");
+        // Two at-cap fees cannot make an over-cap invoice total.
+        store.upsert_fee_entry(fee("f-cap2", "fee", 10_000_000_000_000)).unwrap();
+        assert!(store.create_invoice(invoice("inv-big", "INV-BIG", 0),
+            &["f-cap".into(), "f-cap2".into()]).is_err(), "invoice total over cap");
+        // Payments capped at the same bound.
+        let store = invoiced_store();
+        send(&store, "inv-1");
+        assert!(store.add_payment(payment("p-big", "inv-1", 10_000_000_000_001)).is_err());
+    }
+
+    #[test]
+    fn overdue_only_after_due_day_ends_ist_and_send_rejects_past_due() {
+        let store = invoiced_store();
+        let mut inv = store.get_invoice("inv-1").unwrap();
+        // Due 20 Jan IST: stored as IST midnight = 19 Jan 18:30Z.
+        inv.due_on = Some("2027-01-19T18:30:00Z".parse().unwrap());
+        let inv = store.update_invoice(inv, None).unwrap();
+        let inv = send(&store, "inv-1");
+        let _ = inv;
+        let inv = store.get_invoice("inv-1").unwrap();
+        // All of 20 Jan IST is still "sent", overdue from 21 Jan IST.
+        assert_eq!(store.effective_status(&inv, "2027-01-19T19:30:00Z".parse().unwrap()), "sent");
+        assert_eq!(store.effective_status(&inv, "2027-01-20T18:29:00Z".parse().unwrap()), "sent");
+        assert_eq!(store.effective_status(&inv, "2027-01-20T18:31:00Z".parse().unwrap()), "overdue");
+
+        // Sending a draft whose due date already passed (issued_on
+        // would stamp to now, after due) is refused, still draft.
+        let store = invoiced_store();
+        let mut inv = store.get_invoice("inv-1").unwrap();
+        inv.due_on = Some(Utc::now() - chrono::Duration::days(1));
+        store.update_invoice(inv, None).unwrap();
+        let mut inv = store.get_invoice("inv-1").unwrap();
+        inv.status = "sent".to_string();
+        let err = store.update_invoice(inv, None).unwrap_err();
+        assert!(err.contains("due"), "{err}");
+        assert_eq!(store.get_invoice("inv-1").unwrap().status, "draft");
+        // Due today (IST) sends fine.
+        let store = invoiced_store();
+        let mut inv = store.get_invoice("inv-1").unwrap();
+        inv.due_on = Some(Utc::now());
+        store.update_invoice(inv, None).unwrap();
+        assert_eq!(send(&store, "inv-1").status, "sent");
+    }
+
+    #[test]
+    fn sent_invoice_snapshots_client_and_lines_void_keeps_them() {
+        let store = CaseStore::new();
+        store.upsert_client(client("c-1")).unwrap();
+        store.upsert_fee_entry(fee("f-1", "fee", 100_000)).unwrap();
+        store.create_invoice(invoice("inv-1", "INV-1", 0), &["f-1".into()]).unwrap();
+        let inv = send(&store, "inv-1");
+        assert_eq!(inv.snapshot_client_name.as_deref(), Some("Rao"));
+        assert_eq!(inv.snapshot_lines.len(), 1);
+        assert_eq!(inv.snapshot_lines[0].description, "Appearance");
+        assert_eq!(inv.snapshot_lines[0].amount_paise, 100_000);
+        // Rename client + edit fee description after send, then void:
+        // snapshot is what was sent, fees are released.
+        let mut c = client("c-1");
+        c.name = "Renamed".to_string();
+        store.upsert_client(c).unwrap();
+        let mut f = fee("f-1", "fee", 100_000);
+        f.description = "Changed later".to_string();
+        store.upsert_fee_entry(f).unwrap();
+        let mut inv = store.get_invoice("inv-1").unwrap();
+        inv.status = "void".to_string();
+        let inv = store.update_invoice(inv, None).unwrap();
+        assert_eq!(inv.snapshot_client_name.as_deref(), Some("Rao"));
+        assert_eq!(inv.snapshot_lines[0].description, "Appearance");
+        assert_eq!(store.get_fee_entry("f-1").unwrap().invoice_id, None, "released");
+        // JSON round-trip keeps the snapshot.
+        let (store2, path) = temp_store();
+        store2.restore(vec![], vec![], vec![], vec![], vec![], vec![inv], vec![]);
+        let bytes = serde_json::to_string(&store2.get_invoice("inv-1").unwrap()).unwrap();
+        let back: ClientInvoice = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(back.snapshot_lines[0].description, "Appearance");
+        let _ = std::fs::remove_file(&path);
     }
 }

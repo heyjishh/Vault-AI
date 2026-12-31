@@ -84,7 +84,9 @@ pub const SCHEMA_SQL: &str = concat!(
     "\n",
     include_str!("../../../migrations/006_invoice_tax_bps.sql"),
     "\n",
-    include_str!("../../../migrations/007_cnr_status.sql")
+    include_str!("../../../migrations/007_cnr_status.sql"),
+    "\n",
+    include_str!("../../../migrations/008_invoice_snapshot_cnr_hearing.sql")
 );
 
 // ---------------------------------------------------------------------------
@@ -1508,7 +1510,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
 
     for row in handle
         .query(
-            "SELECT id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, next_hearing_id, order_document_id, created_by, created_at, updated_at \
+            "SELECT id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, next_hearing_id, order_document_id, created_by, created_at, updated_at, source \
              FROM hearings ORDER BY hearing_at",
             vec![],
         )
@@ -1526,6 +1528,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             next_date: row_opt_time(&row, 8)?,
             next_hearing_id: row_opt_text(&row, 9)?,
             order_document_id: row_opt_text(&row, 10)?,
+            source: row_opt_text(&row, 14)?,
             created_by: row.try_get(11).map_err(|e| e.to_string())?,
             created_at: row_time(&row, 12)?,
             updated_at: row_time(&row, 13)?,
@@ -1614,7 +1617,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
     // tax_bps integer basis points, totals derived in the app.
     for row in handle
         .query(
-            "SELECT id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, pdf_document_id, created_by, created_at, updated_at \
+            "SELECT id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, pdf_document_id, created_by, created_at, updated_at, snapshot_client_name, snapshot_matter_title, snapshot_lines::text \
              FROM client_invoices ORDER BY created_at",
             vec![],
         )
@@ -1633,6 +1636,11 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             issued_on: row_opt_time(&row, 9)?,
             due_on: row_opt_time(&row, 10)?,
             pdf_document_id: row_opt_text(&row, 11)?,
+            snapshot_client_name: row_opt_text(&row, 15)?,
+            snapshot_matter_title: row_opt_text(&row, 16)?,
+            snapshot_lines: row_opt_text(&row, 17)?
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default(),
             created_by: row.try_get(12).map_err(|e| e.to_string())?,
             created_at: row_time(&row, 13)?,
             updated_at: row_time(&row, 14)?,

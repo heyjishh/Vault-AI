@@ -13,7 +13,21 @@ use chrono::{DateTime, Utc};
 use legal_rag_auth::AuthUser;
 use serde::{Deserialize, Serialize};
 
-use crate::cases::{CaseTask, Client, ClientInvoice, ClientPayment, FeeEntry, Hearing, Party};
+use crate::cases::{
+    ist_date, CaseTask, Client, ClientInvoice, ClientPayment, FeeEntry, Hearing,
+    InvoiceLineSnapshot, Party,
+};
+
+/// Aggregate money sums clamp here: the largest integer JS
+/// represents exactly, so a total can never render imprecisely
+/// or wrap negative. Per-amount caps (cases::MAX_MONEY_PAISE)
+/// make reaching it practically impossible.
+const MAX_SAFE_PAISE: i128 = 9_007_199_254_740_991;
+
+fn sum_paise(values: impl Iterator<Item = i64>) -> i64 {
+    let total: i128 = values.map(|v| v as i128).sum();
+    total.clamp(-MAX_SAFE_PAISE, MAX_SAFE_PAISE) as i64
+}
 use crate::error::ApiError;
 use crate::matters::Matter;
 use crate::routes::matters::{require_case_read, require_case_write};
@@ -684,6 +698,7 @@ pub async fn create_hearing(
             next_date: body.next_date.flatten(),
             next_hearing_id: None,
             order_document_id: clean(body.order_document_id.flatten()),
+            source: None,
             created_by: user.id.clone(),
             created_at: now,
             updated_at: now,
@@ -840,7 +855,18 @@ pub async fn propose_hearing_from_order(
     // private Vault material. Any failure or dateless answer falls
     // back to the deterministic scan — never an error to the user.
     if state.dyn_llm.is_some() {
-        if let Some(p) = llm_order_proposal(&state, &text).await {
+        // Metered like every other LLM endpoint: quota first, then
+        // charge the usage scope whether or not the answer is used.
+        crate::routes::billing::ensure_quota(&state, &user.id)?;
+        let scope = legal_rag_rag::usage::new_scope();
+        let llm_result = legal_rag_rag::usage::scope_usage(scope.clone(), async {
+            llm_order_proposal(&state, &text).await
+        }).await;
+        let totals = scope.lock().map(|t| *t).unwrap_or_default();
+        if let Err(e) = state.billing.add_usage(&user.id, &totals) {
+            tracing::error!(error = %e, "usage not persisted");
+        }
+        if let Some(p) = llm_result {
             if p.1.is_some() || deterministic.1.is_none() {
                 return Ok(Json(HearingProposal {
                     outcome: p.0.or(deterministic.0),
@@ -872,18 +898,49 @@ async fn llm_order_proposal(
         \"next_date\": \"YYYY-MM-DD\" or null, \"confidence\": number 0..1}. \
         next_date is the date the matter is next listed/adjourned to, never the order's own date. \
         If the order gives no next date, use null. Do not invent a date.";
-    let excerpt: String = text.chars().take(12_000).collect();
+    let excerpt = order_excerpt(text);
     let raw = state.llm_uncached.complete_json(system, &excerpt).await.ok()?;
+    parse_llm_proposal(&raw, ist_date(Utc::now()))
+}
+
+/// Head + tail of the order text for the LLM: the operative part
+/// (outcome, next date) is at the END of a long order, so reading
+/// only the first 12k chars misses exactly what matters.
+fn order_excerpt(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 12_000 {
+        return text.to_string();
+    }
+    let head: String = chars[..6_000].iter().collect();
+    let tail: String = chars[chars.len() - 6_000..].iter().collect();
+    format!("{head}\n…\n{tail}")
+}
+
+/// A proposed next date must be a plausible future listing: not
+/// before today (IST), not more than ~5 years out. Applies to
+/// LLM and deterministic proposals alike.
+fn sane_next_date(date: chrono::NaiveDate, today: chrono::NaiveDate) -> bool {
+    date >= today && date <= today + chrono::Duration::days(5 * 366)
+}
+
+/// Parse + sanitise the LLM's JSON answer: outcome capped at 300
+/// chars (like the deterministic disposition), date sanity-checked
+/// instead of trusted, confidence clamped.
+fn parse_llm_proposal(
+    raw: &str,
+    today: chrono::NaiveDate,
+) -> Option<(Option<String>, Option<DateTime<Utc>>, f64)> {
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
     let v: serde_json::Value = serde_json::from_str(&raw[start..=end]).ok()?;
     let outcome = v["outcome"].as_str().map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(300).collect());
     let next_date = v["next_date"].as_str().and_then(|s| {
         chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok()
-            .map(order_date_to_utc)
-            .or_else(|| DateTime::parse_from_rfc3339(s.trim()).ok().map(|d| d.with_timezone(&Utc)))
-    });
+            .or_else(|| DateTime::parse_from_rfc3339(s.trim()).ok()
+                .map(|d| ist_date(d.with_timezone(&Utc))))
+    }).filter(|d| sane_next_date(*d, today)).map(order_date_to_utc);
     if outcome.is_none() && next_date.is_none() {
         return None;
     }
@@ -902,11 +959,21 @@ fn order_date_to_utc(d: chrono::NaiveDate) -> DateTime<Utc> {
 /// "next date" …). No keyword = low confidence, never presented
 /// as certain. Outcome is the disposition sentence when present.
 fn extract_order_proposal(text: &str) -> (Option<String>, Option<DateTime<Utc>>, f64) {
-    let lower = text.to_lowercase();
-    let today = Utc::now().date_naive();
+    let today = ist_date(Utc::now());
     let mut best: Option<(f64, chrono::NaiveDate)> = None;
     for (pos, date) in find_dates(text) {
-        let window = &lower[pos.saturating_sub(90)..pos.min(lower.len())];
+        if !sane_next_date(date, today) {
+            continue;
+        }
+        // Keyword window from the ORIGINAL text, sliced only on a
+        // char boundary: order text is untrusted and routinely
+        // Hindi/accented — a raw byte slice panics mid-character.
+        let mut start = pos.saturating_sub(90);
+        while start > 0 && !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        let window = text[start..pos].to_lowercase();
+        let window = window.as_str();
         let score = if window.contains("next date") {
             0.95
         } else if [
@@ -917,14 +984,12 @@ fn extract_order_proposal(text: &str) -> (Option<String>, Option<DateTime<Utc>>,
             0.85
         } else if window.contains("adjourn") {
             0.75
-        } else if date >= today {
-            0.4
         } else {
-            0.2
+            0.4
         };
         let better = match best {
             None => true,
-            Some((s, d)) => score > s || (score == s && date >= today && (d < today || date < d)),
+            Some((s, d)) => score > s || (score == s && date < d),
         };
         if better {
             best = Some((score, date));
@@ -976,7 +1041,9 @@ fn find_dates(text: &str) -> Vec<(usize, chrono::NaiveDate)> {
         t.parse().ok()
     };
     let month = |t: &str| -> Option<u32> {
-        Some(match &t[..t.len().min(3)] {
+        // First 3 BYTES only when they are a char boundary: a
+        // multi-byte token (éé, Hindi) is not a month name.
+        Some(match t.get(..3).unwrap_or("") {
             "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4, "may" => 5,
             "jun" => 6, "jul" => 7, "aug" => 8, "sep" => 9, "oct" => 10,
             "nov" => 11, "dec" => 12, _ => return None,
@@ -1336,6 +1403,9 @@ pub struct InvoiceView {
     pub issued_on: Option<DateTime<Utc>>,
     pub due_on: Option<DateTime<Utc>>,
     pub pdf_document_id: Option<String>,
+    /// Fee lines frozen at send; empty on drafts/legacy invoices
+    /// (render fee_entry_ids live then). Void keeps these.
+    pub snapshot_lines: Vec<InvoiceLineSnapshot>,
     pub payments: Vec<ClientPayment>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
@@ -1348,13 +1418,15 @@ fn invoice_view(state: &AppState, invoice: &ClientInvoice) -> InvoiceView {
         id: invoice.id.clone(),
         space_id: invoice.space_id.clone(),
         client_id: invoice.client_id.clone(),
-        client_name: state.cases.get_client(&invoice.client_id).map(|c| c.name),
+        // Sent invoice: the snapshot name/title, not today's.
+        client_name: invoice.snapshot_client_name.clone()
+            .or_else(|| state.cases.get_client(&invoice.client_id).map(|c| c.name)),
         matter_id: invoice.matter_id.clone(),
-        matter_title: invoice
+        matter_title: invoice.snapshot_matter_title.clone().or_else(|| invoice
             .matter_id
             .as_deref()
             .and_then(|id| state.matters.get(id))
-            .map(|m| m.title),
+            .map(|m| m.title)),
         number: invoice.number.clone(),
         fee_entry_ids: state.cases.invoice_fee_entry_ids(&invoice.id),
         subtotal_paise: invoice.amount_paise,
@@ -1368,6 +1440,7 @@ fn invoice_view(state: &AppState, invoice: &ClientInvoice) -> InvoiceView {
         issued_on: invoice.issued_on,
         due_on: invoice.due_on,
         pdf_document_id: invoice.pdf_document_id.clone(),
+        snapshot_lines: invoice.snapshot_lines.clone(),
         payments: state.cases.list_payments(&invoice.id),
         created_by: invoice.created_by.clone(),
         created_at: invoice.created_at,
@@ -1503,6 +1576,9 @@ pub async fn create_invoice(
                 issued_on: body.issued_on.clone().flatten(),
                 due_on: body.due_on.clone().flatten(),
                 pdf_document_id: None,
+                snapshot_client_name: None,
+                snapshot_matter_title: None,
+                snapshot_lines: Vec::new(),
                 created_by: user.id.clone(),
                 created_at: now,
                 updated_at: now,
@@ -1558,6 +1634,9 @@ pub async fn update_invoice(
     if let Some(v) = body.due_on.clone() {
         invoice.due_on = v;
     }
+    // Capture hint only: the store freezes this title onto the
+    // invoice when it leaves draft, and ignores it otherwise.
+    invoice.snapshot_matter_title = Some(matter.title.clone());
     let invoice = state
         .cases
         .update_invoice(invoice, body.fee_entry_ids.clone())
@@ -1724,10 +1803,18 @@ fn fmt_paise(paise: i64, symbol: &str) -> String {
 }
 
 fn csv_field(s: &str) -> String {
+    // Spreadsheet formula injection: a cell starting (after
+    // spaces/tabs) with = + - @, or with a tab/CR, becomes a live
+    // formula in Excel/Sheets. Prefix a single quote so it reads
+    // as text. Descriptions/names are editor-typed free text.
+    let trimmed = s.trim_start_matches([' ', '\t']);
+    let dangerous = trimmed.starts_with(['=', '+', '-', '@'])
+        || s.starts_with(['\t', '\r']);
+    let s = if dangerous { format!("'{s}") } else { s.to_string() };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        s.to_string()
+        s
     }
 }
 
@@ -1766,8 +1853,18 @@ pub async fn export_invoice(
         .ok_or_else(|| not_found("invoice not found"))?;
     invoice_gate(&state, &user, &invoice, false)?;
     let view = invoice_view(&state, &invoice);
-    let fees: Vec<FeeEntry> = view.fee_entry_ids.iter()
-        .filter_map(|fid| state.cases.get_fee_entry(fid)).collect();
+    // Frozen lines once sent; live linked fees only for drafts /
+    // legacy invoices with no snapshot. Void keeps its lines.
+    let fees: Vec<InvoiceLineSnapshot> = if !view.snapshot_lines.is_empty() {
+        view.snapshot_lines.clone()
+    } else {
+        view.fee_entry_ids.iter()
+            .filter_map(|fid| state.cases.get_fee_entry(fid))
+            .map(|f| InvoiceLineSnapshot {
+                fee_entry_id: f.id, description: f.description, kind: f.kind,
+                entry_date: f.entry_date, amount_paise: f.amount_paise,
+            }).collect()
+    };
     let tax_label = {
         let whole = view.tax_bps / 100;
         let frac = format!("{:02}", (view.tax_bps % 100).abs());
@@ -1927,11 +2024,10 @@ pub async fn outstanding(
         (None, None) => a.created_at.cmp(&b.created_at),
     });
     Ok(Json(OutstandingView {
-        total_outstanding_paise: invoices.iter().map(|v| v.balance_paise).sum(),
-        overdue_paise: invoices.iter()
+        total_outstanding_paise: sum_paise(invoices.iter().map(|v| v.balance_paise)),
+        overdue_paise: sum_paise(invoices.iter()
             .filter(|v| v.status == "overdue")
-            .map(|v| v.balance_paise)
-            .sum(),
+            .map(|v| v.balance_paise)),
         overdue_count: invoices.iter().filter(|v| v.status == "overdue").count(),
         invoices,
     }))
@@ -2009,19 +2105,16 @@ pub async fn list_cases(
             tasks_by.entry(t.matter_id.clone()).or_default().push(t);
         }
     }
-    let mut parties_by: std::collections::HashMap<String, usize> = Default::default();
-    for x in state.cases.all_parties() {
-        if space_of.get(x.matter_id.as_str()) == Some(&x.space_id.as_str()) {
-            *parties_by.entry(x.matter_id.clone()).or_default() += 1;
-        }
-    }
+    // Shared record test (includes fees/invoices): a fee-only
+    // matter is a case here, in workload and in reports.
+    let with_records = state.cases.matter_ids_with_records();
     let mut out: Vec<CaseSummary> = Vec::new();
     for matter in matters {
         let mut hearings = hearings_by.remove(&matter.id).unwrap_or_default();
         hearings.sort_by(|a, b| a.hearing_at.cmp(&b.hearing_at));
         let tasks = tasks_by.remove(&matter.id).unwrap_or_default();
-        let has_records = !hearings.is_empty() || !tasks.is_empty()
-            || parties_by.get(&matter.id).copied().unwrap_or(0) > 0;
+        let has_records = with_records.contains(&(
+            matter.id.clone(), matter.space_id.clone().unwrap_or_default()));
         if !matter.has_case_fields() && !has_records {
             continue;
         }
@@ -2199,6 +2292,13 @@ pub async fn import_cnr_status(
 ) -> Result<Json<Matter>, ApiError> {
     let guard = state.cases.mutation_guard();
     let (matter, space_id) = gate(&state, &user, &matter_id, true)?;
+    // No CNR, no "manual eCourts check" stamp: the check this
+    // import claims cannot have happened without one.
+    if matter.cnr.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Err(bad_request(
+            "add this case's CNR first — a manual eCourts check needs a CNR to check"
+                .to_string()));
+    }
     let stage = clean(body.stage);
     if stage.as_deref().is_some_and(|s| s.chars().count() > 500) {
         return Err(bad_request("stage is too long (max 500 characters)".to_string()));
@@ -2209,11 +2309,26 @@ pub async fn import_cnr_status(
                 "court_level must be district or high_court".to_string()));
         }
     }
-    use chrono::Datelike;
-    for (name, date) in [("next_hearing_at", body.next_hearing_at),
-                         ("last_order_date", body.last_order_date)] {
-        if date.is_some_and(|d| !(1900..=2100).contains(&d.year())) {
-            return Err(bad_request(format!("{name} is not a sane date")));
+    // Date sanity (IST calendar days): next hearing is today or
+    // later (within ~5 years), last order is today or earlier,
+    // and next is not before the last order.
+    let today = ist_date(Utc::now());
+    if let Some(next) = body.next_hearing_at {
+        if !sane_next_date(ist_date(next), today) {
+            return Err(bad_request(
+                "next_hearing_at must be today or a future date".to_string()));
+        }
+    }
+    if let Some(last) = body.last_order_date {
+        if ist_date(last) > today {
+            return Err(bad_request(
+                "last_order_date cannot be in the future".to_string()));
+        }
+    }
+    if let (Some(next), Some(last)) = (body.next_hearing_at, body.last_order_date) {
+        if ist_date(next) < ist_date(last) {
+            return Err(bad_request(
+                "next_hearing_at cannot be before last_order_date".to_string()));
         }
     }
     if stage.is_none() && body.next_hearing_at.is_none() && body.last_order_date.is_none() {
@@ -2221,7 +2336,24 @@ pub async fn import_cnr_status(
             "enter at least one of stage, next hearing date or last order date".to_string()));
     }
     let now = Utc::now();
-    let updated = state.matters.update(
+    // Prepare the hearing change first (corrected date moves the
+    // imported hearing, never duplicates it), then land matter
+    // stamp + hearing in ONE acked batch in Postgres: a failure
+    // leaves neither the stamp nor a half-import. JSON fallback
+    // has no cross-file transaction, so the hearing lands first
+    // and the stamp last — a retry converges to one hearing.
+    let change = body.next_hearing_at.map(|next| state.cases.prepare_cnr_hearing(
+        &matter_id, &space_id, next, stage.as_deref(), &user.id, now));
+    let batched = state.cases.has_db();
+    if !batched {
+        if let Some(change) = &change {
+            let change = crate::cases::CnrHearingChange {
+                upserts: change.upserts.clone(), deletes: change.deletes.clone(),
+            };
+            state.cases.apply_cnr_hearing(change, false).map_err(case_store_error)?;
+        }
+    }
+    let updated = state.matters.update_batched(
         &matter_id, None, None, None, None, None, None,
         crate::matters::CaseFieldUpdate {
             stage: stage.clone().map(Some),
@@ -2233,30 +2365,13 @@ pub async fn import_cnr_status(
             last_order_date: body.last_order_date.map(Some),
             ..Default::default()
         },
+        if batched { change.as_ref().map(|c| c.write()) } else { None },
     ).map_err(crate::error::storage)?
         .ok_or_else(|| not_found("brief not found"))?;
-    // Next hearing lands as a hearing record; the same instant
-    // already on the case is not duplicated on re-import.
-    if let Some(next) = body.next_hearing_at {
-        let exists = state.cases.list_hearings(&matter_id).iter()
-            .any(|h| h.space_id == space_id && h.hearing_at == next);
-        if !exists {
-            state.cases.upsert_hearing(Hearing {
-                id: String::new(),
-                matter_id: matter_id.clone(),
-                space_id: space_id.clone(),
-                hearing_at: next,
-                court: None,
-                bench: None,
-                purpose: stage.clone().unwrap_or_default(),
-                outcome: None,
-                next_date: None,
-                next_hearing_id: None,
-                order_document_id: None,
-                created_by: user.id.clone(),
-                created_at: now,
-                updated_at: now,
-            }).map_err(case_store_error)?;
+    if batched {
+        if let Some(change) = change {
+            // Already acked in the batch above; memory only.
+            state.cases.apply_cnr_hearing(change, true).map_err(case_store_error)?;
         }
     }
     drop(guard);
@@ -2345,16 +2460,11 @@ pub async fn reports(
     let space_ids: std::collections::HashSet<&str> =
         spaces.iter().map(|s| s.id.as_str()).collect();
     let hearings = state.cases.all_hearings();
-    let tasks = state.cases.all_tasks();
-    let parties = state.cases.all_parties();
-    // Same case definition as the practice list: case fields or
-    // child records whose Space still matches the matter's.
-    let has_records = |m: &Matter| {
-        let sid = m.space_id.as_deref().unwrap_or_default();
-        hearings.iter().any(|h| h.matter_id == m.id && h.space_id == sid)
-            || tasks.iter().any(|t| t.matter_id == m.id && t.space_id == sid)
-            || parties.iter().any(|x| x.matter_id == m.id && x.space_id == sid)
-    };
+    // Same shared case definition as the practice list (fees and
+    // invoices count), Space still matching the matter's.
+    let with_records = state.cases.matter_ids_with_records();
+    let has_records = |m: &Matter| with_records.contains(&(
+        m.id.clone(), m.space_id.clone().unwrap_or_default()));
     let cases: Vec<Matter> = state.matters.list().into_iter()
         .filter(|m| m.space_id.as_deref().is_some_and(|sid| space_ids.contains(sid)))
         .filter(|m| m.has_case_fields() || has_records(m))
@@ -2382,20 +2492,20 @@ pub async fn reports(
                 .and_then(|id| case_space.get(id))
                 .is_some_and(|sid| *sid == i.space_id))
             .collect();
-        let billed: i64 = invoices.iter()
+        let billed: i64 = sum_paise(invoices.iter()
             .filter(|i| ["sent", "overdue", "paid"].contains(&i.status.as_str()))
-            .map(|i| i.total_paise()).sum();
+            .map(|i| i.total_paise()));
         let billed_ids: std::collections::HashSet<&str> = invoices.iter()
             .filter(|i| ["sent", "overdue", "paid"].contains(&i.status.as_str()))
             .map(|i| i.id.as_str()).collect();
-        let collected: i64 = state.cases.all_payments().iter()
+        let collected: i64 = sum_paise(state.cases.all_payments().iter()
             .filter(|p| fee_spaces.contains(p.space_id.as_str())
                 && billed_ids.contains(p.invoice_id.as_str()))
-            .map(|p| p.amount_paise).sum();
+            .map(|p| p.amount_paise));
         Some(ReportFees {
             billed_paise: billed,
             collected_paise: collected,
-            outstanding_paise: billed - collected,
+            outstanding_paise: billed.saturating_sub(collected),
         })
     };
     Ok(Json(ReportsView {
@@ -2465,7 +2575,7 @@ fn workload_rows(
     matters: &[Matter],
     hearings: &[Hearing],
     tasks: &[CaseTask],
-    parties: &[Party],
+    with_records: &std::collections::HashSet<(String, String)>,
     now: DateTime<Utc>,
 ) -> Vec<WorkloadRow> {
     let (week_start, week_end) = ist_week_bounds(now);
@@ -2504,12 +2614,9 @@ fn workload_rows(
     // still matches the matter's.
     let space_by_id: std::collections::HashMap<&str, &crate::spaces::Space> =
         spaces.iter().map(|s| (s.id.as_str(), s)).collect();
-    let has_records = |m: &Matter| {
-        let sid = m.space_id.as_deref().unwrap_or_default();
-        hearings.iter().any(|h| h.matter_id == m.id && h.space_id == sid)
-            || tasks.iter().any(|t| t.matter_id == m.id && t.space_id == sid)
-            || parties.iter().any(|x| x.matter_id == m.id && x.space_id == sid)
-    };
+    // Shared record test (fees/invoices count), same as list/reports.
+    let has_records = |m: &Matter| with_records.contains(&(
+        m.id.clone(), m.space_id.clone().unwrap_or_default()));
     let open: std::collections::HashMap<&str, &Matter> = matters.iter()
         .filter(|m| m.status != "Closed")
         .filter(|m| m.space_id.as_deref().is_some_and(|sid| space_by_id.contains_key(sid)))
@@ -2567,7 +2674,7 @@ pub async fn workload(
         week_end,
         rows: workload_rows(&spaces, &state.matters.list(),
             &state.cases.all_hearings(), &state.cases.all_tasks(),
-            &state.cases.all_parties(), now),
+            &state.cases.matter_ids_with_records(), now),
     }))
 }
 
@@ -3597,7 +3704,7 @@ mod tests {
             id: String::new(), matter_id: f.plain_id.clone(),
             space_id: "some-other-space".into(), hearing_at: at,
             court: None, bench: None, purpose: "Stale".into(), outcome: None,
-            next_date: None, next_hearing_id: None, order_document_id: None,
+            next_date: None, next_hearing_id: None, order_document_id: None, source: None,
             created_by: "owner@case.test".into(),
             created_at: Utc::now(), updated_at: Utc::now(),
         }).unwrap();
@@ -4189,7 +4296,7 @@ mod tests {
             id: id.into(), matter_id: matter_id.into(), space_id: "s1".into(),
             hearing_at: at(when), court: None, bench: None, purpose: String::new(),
             outcome: outcome.then(|| "Adjourned".to_string()), next_date: None,
-            next_hearing_id: None, order_document_id: None,
+            next_hearing_id: None, order_document_id: None, source: None,
             created_by: "owner".into(), created_at: now, updated_at: now,
         };
         let hearings = vec![
@@ -4219,7 +4326,8 @@ mod tests {
             // Assignee who is only a viewer (legacy data): unassigned.
             task("t-viewer", "m2", Some("viewer"), "2027-01-01T04:30:00Z", "open"),
         ];
-        let rows = workload_rows(&[space], &matters, &hearings, &tasks, &[], now);
+        let rows = workload_rows(&[space], &matters, &hearings, &tasks,
+            &Default::default(), now);
         let row = |user: Option<&str>| rows.iter()
             .find(|r| r.user_id.as_deref() == user)
             .unwrap_or_else(|| panic!("row {user:?} in {rows:?}"));
@@ -4716,7 +4824,7 @@ mod tests {
         let path = format!("/api/v1/matters/{}/cnr-status", f.matter_id);
         let import = serde_json::json!({ "stage": "Evidence",
             "next_hearing_at": "2027-07-01T04:30:00Z",
-            "last_order_date": "2027-06-01T00:00:00Z" });
+            "last_order_date": "2026-12-01T00:00:00Z" });
         for (token, want) in [(&f.viewer, 403), (&f.outsider, 404), (&f.admin, 404)] {
             let (status, _) = call(&f, "POST", &path, token, Some(import.clone())).await;
             assert_eq!(status, want, "manual import gate");
@@ -4727,7 +4835,7 @@ mod tests {
         assert_eq!(body["status_source"], "manual-ecourts");
         assert_eq!(body["status_checked_by"], "editor@case.test");
         assert!(body["status_checked_at"].is_string(), "{body}");
-        assert_eq!(body["last_order_date"], "2027-06-01T00:00:00Z");
+        assert_eq!(body["last_order_date"], "2026-12-01T00:00:00Z");
         // Re-import of the same next date does not duplicate it.
         let (status, _) = call(&f, "POST", &path, &f.editor, Some(import)).await;
         assert_eq!(status, 200);
@@ -4820,5 +4928,193 @@ mod tests {
                 &format!("/api/v1/cases/reports?space_id={}", f.space_id), token, None).await;
             assert_eq!(status, 404);
         }
+    }
+
+    #[test]
+    fn proposal_scan_survives_hindi_and_llm_answer_is_sanitised() {
+        // Hindi + accented tokens before the date: byte-slicing the
+        // 90-byte window or a token's first 3 bytes used to panic.
+        let hindi = "मामला ".repeat(30);
+        let text = format!("{hindi} éé मामला adjourned. List on 12.03.2027 for arguments.");
+        let (_, date, score) = extract_order_proposal(&text);
+        assert_eq!(date.map(|d| d.to_rfc3339()), Some("2027-03-12T05:00:00+00:00".to_string()));
+        assert!(score >= 0.8, "{score}");
+        // Month-name path with a multi-byte token first.
+        let (_, date, _) = extract_order_proposal("éé List on 12 March 2027.");
+        assert!(date.is_some());
+        // Past / absurd deterministic dates are not proposed.
+        let (_, date, _) = extract_order_proposal("List on 12.03.2020.");
+        assert_eq!(date, None, "past date not proposed as next hearing");
+
+        // LLM answer: outcome capped at 300 chars, date sanity window.
+        let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let long = "x".repeat(1000);
+        let raw = format!(r#"{{"outcome":"{long}","next_date":"2027-03-12","confidence":2}}"#);
+        let (outcome, date, conf) = parse_llm_proposal(&raw, today).unwrap();
+        assert_eq!(outcome.unwrap().chars().count(), 300);
+        assert!(date.is_some());
+        assert_eq!(conf, 1.0);
+        for bad in ["1899-01-01", "2026-12-31", "9999-01-01", "2040-01-01"] {
+            let raw = format!(r#"{{"outcome":"Adjourned","next_date":"{bad}","confidence":0.9}}"#);
+            let (_, date, _) = parse_llm_proposal(&raw, today).unwrap();
+            assert_eq!(date, None, "{bad} rejected");
+        }
+        // Excerpt carries head AND tail (operative part is at the end).
+        let text = format!("HEAD{}TAIL-MARKER", "a".repeat(30_000));
+        let excerpt = order_excerpt(&text);
+        assert!(excerpt.starts_with("HEAD") && excerpt.contains("TAIL-MARKER"), "head+tail");
+        assert!(excerpt.chars().count() <= 12_100);
+    }
+
+    #[test]
+    fn csv_field_neutralises_formula_injection() {
+        for bad in ["=HYPERLINK(\"http://evil\",\"click\")", "+2+2", "-2+2", "@SUM(A1:A9)",
+                    "  =cmd", "\t=cmd", "\r=cmd"] {
+            let out = csv_field(bad);
+            assert!(out.starts_with('\'') || out.starts_with("\"'"), "{bad:?} -> {out:?}");
+        }
+        assert_eq!(csv_field("Appearance"), "Appearance");
+        assert_eq!(csv_field("Rao, Sons"), "\"Rao, Sons\"");
+        assert_eq!(csv_field("12345"), "12345");
+    }
+
+    /// Fee/invoice-only matter (no case fields, no party/hearing/
+    /// task) is a case everywhere: practice list, workload, reports,
+    /// and reports outstanding == Outstanding total.
+    #[tokio::test]
+    async fn fee_only_matter_visible_and_reports_match_outstanding() {
+        let f = fixture().await;
+        let (status, client) = call(&f, "POST", "/api/v1/clients", &f.owner,
+            Some(serde_json::json!({ "space_id": f.space_id, "name": "Fee Only" }))).await;
+        assert_eq!(status, 200, "{client}");
+        let (status, fee) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/fees", f.plain_id), &f.owner,
+            Some(serde_json::json!({ "kind": "fee", "amount_paise": 50_000,
+                "description": "Advisory" }))).await;
+        assert_eq!(status, 200, "{fee}");
+        let (status, inv) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/invoices", f.plain_id), &f.owner,
+            Some(serde_json::json!({ "number": "INV-FEE-ONLY", "client_id": client["id"],
+                "fee_entry_ids": [fee["id"]] }))).await;
+        assert_eq!(status, 200, "{inv}");
+        let inv_id = inv["id"].as_str().unwrap().to_string();
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/invoices/{inv_id}"),
+            &f.owner, Some(serde_json::json!({ "status": "sent" }))).await;
+        assert_eq!(status, 200, "{body}");
+
+        let (status, body) = call(&f, "GET", "/api/v1/cases", &f.owner, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.as_array().unwrap().iter().any(|c| c["id"] == f.plain_id.as_str()),
+            "fee-only matter in practice list: {body}");
+        let (status, body) = call(&f, "GET", "/api/v1/cases/workload", &f.owner, None).await;
+        assert_eq!(status, 200, "{body}");
+        let open: u64 = body["rows"].as_array().unwrap().iter()
+            .map(|r| r["open_cases"].as_u64().unwrap()).sum();
+        assert_eq!(open, 2, "case + fee-only in workload: {body}");
+        let (status, reports) = call(&f, "GET", "/api/v1/cases/reports", &f.owner, None).await;
+        assert_eq!(status, 200, "{reports}");
+        assert_eq!(reports["total_cases"], 2, "{reports}");
+        assert_eq!(reports["fees"]["billed_paise"], 50_000, "{reports}");
+        let (status, outstanding) = call(&f, "GET", "/api/v1/cases/outstanding", &f.owner, None).await;
+        assert_eq!(status, 200, "{outstanding}");
+        assert_eq!(reports["fees"]["outstanding_paise"], outstanding["total_outstanding_paise"],
+            "reports == outstanding");
+        assert_eq!(outstanding["total_outstanding_paise"], 50_000);
+    }
+
+    /// CNR import: CNR required, date sanity, corrected date moves
+    /// the imported hearing instead of duplicating it.
+    #[tokio::test]
+    async fn cnr_import_requires_cnr_sane_dates_and_moves_corrected_hearing() {
+        let f = fixture().await;
+        // Plain matter has no CNR: no manual-ecourts stamp.
+        let (status, body) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/cnr-status", f.plain_id), &f.owner,
+            Some(serde_json::json!({ "stage": "Evidence" }))).await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(f.state.matters.get(&f.plain_id).unwrap().status_source, None);
+
+        let path = format!("/api/v1/matters/{}/cnr-status", f.matter_id);
+        for bad in [
+            serde_json::json!({ "next_hearing_at": "2020-01-01T04:30:00Z" }),
+            serde_json::json!({ "last_order_date": "2999-01-01T00:00:00Z" }),
+            serde_json::json!({ "next_hearing_at": "2027-07-01T04:30:00Z",
+                                "last_order_date": "2027-07-02T00:00:00Z" }),
+        ] {
+            let (status, body) = call(&f, "POST", &path, &f.owner, Some(bad)).await;
+            assert_eq!(status, 400, "{body}");
+        }
+        assert_eq!(f.state.matters.get(&f.matter_id).unwrap().status_source, None,
+            "failed imports stamp nothing");
+
+        let (status, body) = call(&f, "POST", &path, &f.owner,
+            Some(serde_json::json!({ "stage": "Evidence",
+                "next_hearing_at": "2027-07-01T04:30:00Z" }))).await;
+        assert_eq!(status, 200, "{body}");
+        // Corrected date (different day, then same day new time):
+        // one hearing, moved.
+        for when in ["2027-07-02T04:30:00Z", "2027-07-02T05:30:00Z"] {
+            let (status, body) = call(&f, "POST", &path, &f.owner,
+                Some(serde_json::json!({ "next_hearing_at": when }))).await;
+            assert_eq!(status, 200, "{body}");
+            let hearings = f.state.cases.list_hearings(&f.matter_id);
+            assert_eq!(hearings.len(), 1, "no duplicate: {hearings:?}");
+            assert_eq!(hearings[0].hearing_at.to_rfc3339(),
+                when.replace('Z', "+00:00"));
+        }
+    }
+
+    /// Sent invoice export is frozen: client rename + fee edit after
+    /// send, and voiding, do not change the exported lines/client.
+    #[tokio::test]
+    async fn invoice_export_immutable_after_send_and_void_keeps_lines() {
+        let f = fixture().await;
+        let (status, client) = call(&f, "POST", "/api/v1/clients", &f.owner,
+            Some(serde_json::json!({ "space_id": f.space_id, "name": "Original Client" }))).await;
+        assert_eq!(status, 200, "{client}");
+        let client_id = client["id"].as_str().unwrap().to_string();
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "client_id": client_id }))).await;
+        assert_eq!(status, 200);
+        let (status, fee) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/fees", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "kind": "fee", "amount_paise": 100_000,
+                "description": "=Original line" }))).await;
+        assert_eq!(status, 200, "{fee}");
+        let fee_id = fee["id"].as_str().unwrap().to_string();
+        let (status, inv) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/invoices", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "number": "INV-SNAP", "fee_entry_ids": [fee_id] }))).await;
+        assert_eq!(status, 200, "{inv}");
+        let inv_id = inv["id"].as_str().unwrap().to_string();
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/invoices/{inv_id}"),
+            &f.owner, Some(serde_json::json!({ "status": "sent" }))).await;
+        assert_eq!(status, 200);
+        // Rename client, retitle matter, edit fee description, void.
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/clients/{client_id}"),
+            &f.owner, Some(serde_json::json!({ "name": "Renamed Client" }))).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.owner, Some(serde_json::json!({ "title": "Retitled Matter" }))).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/fees/{fee_id}"),
+            &f.owner, Some(serde_json::json!({ "description": "Changed line" }))).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/invoices/{inv_id}"),
+            &f.owner, Some(serde_json::json!({ "status": "void" }))).await;
+        assert_eq!(status, 200);
+
+        let resp = reqwest::Client::new()
+            .get(format!("{}/api/v1/invoices/{inv_id}/export?format=csv", f.base))
+            .bearer_auth(&f.owner).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let csv = resp.text().await.unwrap();
+        assert!(csv.contains("Original Client"), "snapshot client: {csv}");
+        assert!(!csv.contains("Renamed Client"), "{csv}");
+        assert!(csv.contains("Rao v State"), "snapshot matter title: {csv}");
+        assert!(!csv.contains("Retitled Matter"), "{csv}");
+        assert!(csv.contains("'=Original line"), "snapshot line, formula-neutralised: {csv}");
+        assert!(!csv.contains("Changed line"), "{csv}");
+        assert!(csv.contains("100000"), "line amount kept after void: {csv}");
     }
 }

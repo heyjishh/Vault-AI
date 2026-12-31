@@ -286,14 +286,14 @@ pub fn upsert_party(p: &Party) -> DbWrite {
 
 pub fn upsert_hearing(h: &Hearing) -> DbWrite {
     DbWrite::sql(
-        "INSERT INTO hearings (id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, next_hearing_id, order_document_id, created_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+        "INSERT INTO hearings (id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, next_hearing_id, order_document_id, created_by, created_at, updated_at, source) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
          ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
          hearing_at = EXCLUDED.hearing_at, court = EXCLUDED.court, bench = EXCLUDED.bench, \
          purpose = EXCLUDED.purpose, outcome = EXCLUDED.outcome, next_date = EXCLUDED.next_date, \
          next_hearing_id = EXCLUDED.next_hearing_id, \
          order_document_id = EXCLUDED.order_document_id, created_by = EXCLUDED.created_by, \
-         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, source = EXCLUDED.source",
         vec![
             p_text(&h.id),
             p_text(&h.matter_id),
@@ -309,6 +309,7 @@ pub fn upsert_hearing(h: &Hearing) -> DbWrite {
             p_text(&h.created_by),
             p_time(h.created_at),
             p_time(h.updated_at),
+            p_text_opt(&h.source),
         ],
     )
 }
@@ -398,8 +399,8 @@ pub fn upsert_fee_entry(f: &FeeEntry) -> DbWrite {
 
 pub fn upsert_client_invoice(i: &ClientInvoice) -> DbWrite {
     DbWrite::sql(
-        "INSERT INTO client_invoices (id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, pdf_document_id, created_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+        "INSERT INTO client_invoices (id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, pdf_document_id, created_by, created_at, updated_at, snapshot_client_name, snapshot_matter_title, snapshot_lines) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb) \
          ON CONFLICT (id) DO UPDATE SET space_id = EXCLUDED.space_id, \
          client_id = EXCLUDED.client_id, matter_id = EXCLUDED.matter_id, \
          number = EXCLUDED.number, amount_paise = EXCLUDED.amount_paise, \
@@ -407,7 +408,10 @@ pub fn upsert_client_invoice(i: &ClientInvoice) -> DbWrite {
          status = EXCLUDED.status, issued_on = EXCLUDED.issued_on, \
          due_on = EXCLUDED.due_on, pdf_document_id = EXCLUDED.pdf_document_id, \
          created_by = EXCLUDED.created_by, \
-         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, \
+         snapshot_client_name = EXCLUDED.snapshot_client_name, \
+         snapshot_matter_title = EXCLUDED.snapshot_matter_title, \
+         snapshot_lines = EXCLUDED.snapshot_lines",
         vec![
             p_text(&i.id),
             p_text(&i.space_id),
@@ -424,6 +428,9 @@ pub fn upsert_client_invoice(i: &ClientInvoice) -> DbWrite {
             p_text(&i.created_by),
             p_time(i.created_at),
             p_time(i.updated_at),
+            p_text_opt(&i.snapshot_client_name),
+            p_text_opt(&i.snapshot_matter_title),
+            p_json(&i.snapshot_lines),
         ],
     )
 }

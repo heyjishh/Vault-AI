@@ -11,6 +11,7 @@ import { fmtIst, istDayKey, istTodayKey, istToUtc, utcToIstInput } from '../lib/
 import { clientLinkPatch } from '../lib/clients'
 import { ECOURTS_SMS_NUMBER, ecourtsUrl, normaliseCnr, smsText } from '../lib/cnr'
 import { clientUpdateDraft } from '../lib/clientUpdate'
+import { proposalConfirmBody, proposalEditOutcome } from '../lib/proposal'
 
 /** Case tabs inside the Workspace (Phase 1): Overview case fields,
  *  Hearings, Tasks, Parties. Space roles govern: viewer reads,
@@ -537,11 +538,10 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
     onError: (e) => toast('error', (e as Error).message),
   })
   const confirmProposal = useMutation({
-    mutationFn: (p: HearingProposal) => casesApi.createHearing(matter.id, {
-      hearing_at: p.next_date ?? undefined,
-      outcome: p.outcome,
-      order_document_id: p.source_document_id,
-    }),
+    // Outcome stays on the proposal only: putting it on the
+    // future hearing hides it from next-hearing/calendar/reminders.
+    mutationFn: (p: HearingProposal) =>
+      casesApi.createHearing(matter.id, proposalConfirmBody(p)),
     onSuccess: (saved) => {
       invalidateCase(qc, matter.id)
       setProposal(null)
@@ -554,7 +554,7 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
     setForm({
       ...emptyHearing,
       hearing_at: p.next_date ? utcToIstInput(p.next_date) : '',
-      outcome: p.outcome ?? '',
+      outcome: proposalEditOutcome(),
       order_document_id: p.source_document_id,
     })
   }

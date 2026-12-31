@@ -7,7 +7,7 @@
 //!   migrate-json-to-pg [--data-dir ./data] [--schema-only] [--skip-schema]
 //! ```
 //!
-//! Steps: apply migrations 001-006 (`SCHEMA_SQL`), then parse each JSON
+//! Steps: apply migrations 001-008 (`SCHEMA_SQL`), then parse each JSON
 //! file in the data dir and upsert its rows. Every write is an
 //! idempotent upsert, so re-running is safe — with one caveat: run it
 //! once, BEFORE the server first boots on Postgres. After the server
@@ -85,7 +85,7 @@ async fn run(
             .batch_execute(SCHEMA_SQL)
             .await
             .map_err(|e| format!("schema apply failed: {e}"))?;
-        println!("schema applied (migrations 001-006)");
+        println!("schema applied (migrations 001-008)");
     }
     if schema_only {
         return Ok(());

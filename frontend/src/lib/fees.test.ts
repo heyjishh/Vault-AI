@@ -56,3 +56,14 @@ test('hasFeeAccess: owner, or editor with explicit grant only', () => {
   assert.equal(hasFeeAccess(undefined), false)
   assert.equal(hasFeeAccess(null), false)
 })
+
+test('money cap: parse refuses over-cap, format never throws on big integers', () => {
+  // Server cap 10^13 paise = ₹1,00,00,00,00,000.00
+  assert.equal(parseRupeesToPaise('100000000000'), 10_000_000_000_000)
+  assert.equal(parseRupeesToPaise('100000000000.01'), null)
+  assert.equal(parseRupeesToPaise('99999999999999999999'), null)
+  // A legacy/aggregate value beyond JS safe integers must render,
+  // not crash the Fees tab.
+  assert.equal(formatPaise(9_007_199_254_740_992), '₹9,00,71,99,25,47,409.92')
+  assert.throws(() => formatPaise(1.5))
+})
