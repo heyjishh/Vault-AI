@@ -109,10 +109,7 @@ fn cap_chars(s: &str, cap: usize) -> String {
 
 impl RunStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: RunData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: RunData = crate::json_store::load(&path);
         Self {
             data: RwLock::new(data),
             path,
@@ -154,12 +151,7 @@ impl RunStore {
             return;
         }
         if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
+            crate::json_store::save(&self.path, &*data, false);
         }
     }
 

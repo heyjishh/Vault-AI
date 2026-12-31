@@ -106,10 +106,7 @@ pub fn curated() -> Vec<Prompt> {
 
 impl PromptStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: PromptData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: PromptData = crate::json_store::load(&path);
         Self {
             data: RwLock::new(data),
             path,
@@ -157,14 +154,7 @@ impl PromptStore {
         if self.path.as_os_str().is_empty() {
             return;
         }
-        {
-            if let Ok(bytes) = serde_json::to_vec_pretty(data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
-        }
+        crate::json_store::save(&self.path, data, false);
     }
 
     /// Everything one user may see: curated + their own + prompts

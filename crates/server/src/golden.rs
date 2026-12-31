@@ -56,10 +56,7 @@ pub struct GoldenStore {
 
 impl GoldenStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: GoldenData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: GoldenData = crate::json_store::load(&path);
         Self {
             data: RwLock::new(data),
             path,
@@ -103,14 +100,7 @@ impl GoldenStore {
         if self.path.as_os_str().is_empty() {
             return;
         }
-        {
-            if let Ok(bytes) = serde_json::to_vec_pretty(data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
-        }
+        crate::json_store::save(&self.path, data, false);
     }
 
     pub fn list(&self) -> Vec<GoldenRule> {

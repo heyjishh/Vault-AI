@@ -72,10 +72,7 @@ pub struct AlertStore {
 
 impl AlertStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: AlertData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: AlertData = crate::json_store::load(&path);
         Self {
             data: RwLock::new(data),
             path,
@@ -84,12 +81,7 @@ impl AlertStore {
 
     fn save(&self) {
         if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
+            crate::json_store::save(&self.path, &*data, false);
         }
     }
 

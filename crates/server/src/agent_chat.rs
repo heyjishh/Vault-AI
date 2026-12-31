@@ -208,10 +208,7 @@ fn title_of(first_message: &str) -> String {
 
 impl ChatStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: ChatData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: ChatData = crate::json_store::load(&path);
         Self {
             data: RwLock::new(data),
             path,
@@ -255,12 +252,7 @@ impl ChatStore {
             return;
         }
         if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
+            crate::json_store::save(&self.path, &*data, false);
         }
     }
 

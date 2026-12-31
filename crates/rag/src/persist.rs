@@ -28,12 +28,23 @@ pub fn data_dir() -> PathBuf {
 pub fn save_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
     std::fs::create_dir_all(dir)
         .map_err(|e| Error::Storage(format!("create data dir: {e}")))?;
-    let tmp = dir.join(format!("{name}.tmp"));
+    // Pid-unique tmp: two processes (blue-green) never share a tmp name.
+    let tmp = dir.join(format!("{name}.tmp-{}", std::process::id()));
     let final_path = dir.join(name);
     let bytes =
-        serde_json::to_vec_pretty(value).map_err(|e| Error::Storage(format!("encode {name}: {e}")))?;
-    std::fs::write(&tmp, bytes).map_err(|e| Error::Storage(format!("write {name}: {e}")))?;
+        serde_json::to_vec(value).map_err(|e| Error::Storage(format!("encode {name}: {e}")))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| Error::Storage(format!("write {name}: {e}")))?;
+        f.write_all(&bytes)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| Error::Storage(format!("write {name}: {e}")))?;
+    }
     std::fs::rename(&tmp, &final_path).map_err(|e| Error::Storage(format!("commit {name}: {e}")))?;
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
 }
 
@@ -45,7 +56,21 @@ pub fn load_json<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::Storage(format!("read {name}: {e}"))),
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|e| Error::Storage(format!("decode {name}: {e}")))
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => {
+            // Quarantine, never leave corrupt bytes where the next
+            // snapshot save would overwrite them (audit finding 11).
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let quarantine = dir.join(format!("{name}.corrupt-{secs}"));
+            let _ = std::fs::rename(&path, &quarantine);
+            Err(Error::Storage(format!(
+                "decode {name}: {e}; quarantined to {}",
+                quarantine.display()
+            )))
+        }
+    }
 }

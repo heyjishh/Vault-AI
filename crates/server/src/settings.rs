@@ -137,10 +137,7 @@ pub struct SettingsStore {
 
 impl SettingsStore {
     pub fn load(path: PathBuf) -> Self {
-        let mut settings: Settings = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let mut settings: Settings = crate::json_store::load(&path);
         // Migrate the legacy single system prompt into the Ask slot.
         if settings.prompts.ask.is_none() && settings.system_prompt.is_some() {
             settings.prompts.ask = settings.system_prompt.take();
@@ -227,12 +224,10 @@ impl SettingsStore {
             self.persist(crate::db_sql::upsert_settings(&settings))
                 .map_err(UpdateError::Storage)?;
         } else if !self.path.as_os_str().is_empty() {
-            let text = serde_json::to_string_pretty(&settings)
+            let bytes = serde_json::to_vec(&settings)
                 .map_err(|e| UpdateError::Storage(e.to_string()))?;
-            let tmp = self.path.with_extension("json.tmp");
-            std::fs::write(&tmp, text).map_err(|e| UpdateError::Storage(e.to_string()))?;
-            std::fs::rename(&tmp, &self.path)
-                .map_err(|e| UpdateError::Storage(e.to_string()))?;
+            crate::json_store::write(&self.path, &bytes, false)
+                .map_err(UpdateError::Storage)?;
         }
         *inner = settings.clone();
         Ok(settings)

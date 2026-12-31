@@ -212,10 +212,7 @@ impl BillingStore {
     /// on first boot: `LEGAL_RAG_PAYMENT_PROVIDER`, `LEGAL_RAG_YOUPI_URL`,
     /// `LEGAL_RAG_YOUPI_MERCHANT_ID`, `LEGAL_RAG_YOUPI_WEBHOOK_SECRET`.
     pub fn load(path: PathBuf) -> Self {
-        let data: BillingData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: BillingData = crate::json_store::load(&path);
         let store = Self {
             data: RwLock::new(data),
             path,
@@ -289,10 +286,7 @@ impl BillingStore {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        let bytes = serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())
+        let bytes = serde_json::to_vec(data).map_err(|e| e.to_string())?;        crate::json_store::write(&self.path, &bytes, false)
     }
 
     pub fn unknown_webhook_successes(&self) -> u64 {

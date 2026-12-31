@@ -69,10 +69,7 @@ pub struct MatterStore {
 
 impl MatterStore {
     pub fn load(path: PathBuf) -> Self {
-        let matters: Vec<Matter> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let matters: Vec<Matter> = crate::json_store::load(&path);
         Self {
             matters: RwLock::new(matters),
             path,
@@ -129,10 +126,7 @@ impl MatterStore {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        let bytes = serde_json::to_vec(matters).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())
+        let bytes = serde_json::to_vec(matters).map_err(|e| e.to_string())?;        crate::json_store::write(&self.path, &bytes, false)
     }
 
     pub fn list(&self) -> Vec<Matter> {

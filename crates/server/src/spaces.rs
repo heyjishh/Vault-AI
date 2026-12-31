@@ -69,10 +69,7 @@ pub struct SpaceStore {
 
 impl SpaceStore {
     pub fn load(path: PathBuf) -> Self {
-        let spaces: Vec<Space> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let spaces: Vec<Space> = crate::json_store::load(&path);
         Self {
             spaces: RwLock::new(spaces),
             path,
@@ -128,10 +125,7 @@ impl SpaceStore {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        let bytes = serde_json::to_vec(spaces).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())
+        let bytes = serde_json::to_vec(spaces).map_err(|e| e.to_string())?;        crate::json_store::write(&self.path, &bytes, false)
     }
 
     pub fn create(

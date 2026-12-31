@@ -150,19 +150,14 @@ pub struct PrivateVault {
 
 impl PrivateVault {
     pub fn load(path: PathBuf) -> Self {
-        let file: VaultFile = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let file: VaultFile = crate::json_store::load(&path);
         Self { path, inner: RwLock::new(file), keys: RwLock::new(HashMap::new()) }
     }
 
     fn save(&self, file: &VaultFile) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
-        Ok(())
+        let bytes = serde_json::to_vec(file).map_err(|e| e.to_string())?;
+        // Confidential vault: 0600 even though contents are ciphertext.
+        crate::json_store::write(&self.path, &bytes, true)
     }
 
     fn session_key(&self, user_id: &str) -> Option<[u8; 32]> {
