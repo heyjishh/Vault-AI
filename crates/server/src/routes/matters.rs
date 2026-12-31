@@ -128,6 +128,7 @@ fn visible_matter(state: &AppState, user: &legal_rag_auth::User, mut matter: Mat
         matter.stage = None;
         matter.filing_date = None;
         matter.responsible_user_id = None;
+        matter.client_id = None;
     }
     matter
 }
@@ -545,6 +546,10 @@ pub struct UpdateMatterRequest {
     pub filing_date: Option<Option<chrono::DateTime<chrono::Utc>>>,
     #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
     pub responsible_user_id: Option<Option<String>>,
+    /// Linked client (Phase 2): must name a client in the matter's
+    /// (target) Space; null unlinks. Case-write gated like the rest.
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub client_id: Option<Option<String>>,
 }
 
 /// Update matter fields (title, client, kind, status, notes, space).
@@ -606,6 +611,7 @@ pub async fn update_matter(
         stage: body.stage,
         filing_date: body.filing_date,
         responsible_user_id: body.responsible_user_id,
+        client_id: body.client_id,
     };
     let has_case_fields = !case_fields.is_empty();
     // Status of a case matter is case data: changing it requires
@@ -662,7 +668,7 @@ pub async fn update_matter(
         fn bad(msg: String) -> ApiError {
             legal_rag_common::Error::BadRequest(msg).into()
         }
-        let fields: [(&str, &Option<Option<String>>); 7] = [
+        let fields: [(&str, &Option<Option<String>>); 8] = [
             ("case_number", &case_fields.case_number),
             ("cnr", &case_fields.cnr),
             ("court", &case_fields.court),
@@ -670,6 +676,7 @@ pub async fn update_matter(
             ("case_type", &case_fields.case_type),
             ("stage", &case_fields.stage),
             ("responsible_user_id", &case_fields.responsible_user_id),
+            ("client_id", &case_fields.client_id),
         ];
         for (name, value) in fields {
             if let Some(Some(v)) = value {
@@ -716,6 +723,27 @@ pub async fn update_matter(
                     }
                     Some(_) => {}
                 }
+            }
+        }
+    }
+    // A linked client must exist in the matter's (target) Space.
+    // Unknown and other-Space ids get the same 400, so the response
+    // never confirms a client exists in a Space the caller is not in.
+    if let Some(Some(client_id)) = &case_fields.client_id {
+        let client_id = client_id.trim();
+        if !client_id.is_empty() {
+            let effective_space = match &space {
+                Some(Some(sid)) => Some(sid.as_str()),
+                Some(None) => None,
+                None => matter.space_id.as_deref(),
+            };
+            let ok = state.cases.get_client(client_id)
+                .is_some_and(|c| Some(c.space_id.as_str()) == effective_space);
+            if !ok {
+                return Err(legal_rag_common::Error::BadRequest(
+                    "client not found in this Space".to_string(),
+                )
+                .into());
             }
         }
     }

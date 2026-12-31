@@ -368,6 +368,7 @@ mod tests {
             stage: None,
             filing_date: None,
             responsible_user_id: None,
+            client_id: None,
             created_by: "owner-1".to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),

@@ -154,12 +154,13 @@ pub async fn delete_space(
     ownable_space(&state, &user, &id)?;
     // Deleting the Space unfiles its briefs; a brief holding case
     // data must stay filed, so the Space cannot go while one does.
-    if state
-        .matters
-        .list()
-        .iter()
-        .any(|m| m.space_id.as_deref() == Some(id.as_str())
-            && (m.has_case_fields() || state.cases.has_records(&m.id)))
+    if state.cases.has_clients_in_space(&id)
+        || state
+            .matters
+            .list()
+            .iter()
+            .any(|m| m.space_id.as_deref() == Some(id.as_str())
+                && (m.has_case_fields() || state.cases.has_records(&m.id)))
     {
         return Err(forbidden(
             "this Space holds case data and cannot be deleted; delete the case Workspaces in it as their owner, or keep this Space",

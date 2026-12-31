@@ -1,9 +1,10 @@
-//! Case API routes (case management Phase 1): parties, hearings and
-//! tasks/deadlines under a Workspace, the practice list (`/cases`)
-//! and the calendar. Every handler runs the Task 3 Space gate
-//! (`require_case_read` / `require_case_write`) — legacy spaceless
-//! matters get a plain 403, non-members a 404, viewers cannot write,
-//! and there is no admin bypass. Changes write Activity.
+//! Case API routes: parties, hearings and tasks/deadlines under a
+//! Workspace, the practice list (`/cases`), the calendar (Phase 1),
+//! and Space-scoped clients (Phase 2). Every handler runs the
+//! Task 3 Space gate — legacy spaceless matters get a plain 403,
+//! non-members a 404, viewers cannot write, client deletion is
+//! Space-owner only, and there is no admin bypass. Changes write
+//! Activity.
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
@@ -11,7 +12,7 @@ use chrono::{DateTime, Utc};
 use legal_rag_auth::AuthUser;
 use serde::{Deserialize, Serialize};
 
-use crate::cases::{CaseTask, Hearing, Party};
+use crate::cases::{CaseTask, Client, Hearing, Party};
 use crate::error::ApiError;
 use crate::matters::Matter;
 use crate::routes::matters::{require_case_read, require_case_write};
@@ -294,6 +295,228 @@ pub async fn delete_party(
     state.cases.delete_party(&id).map_err(case_store_error)?;
     drop(guard);
     record_activity(&state, &user, &matter, "Party removed", party.name);
+    Ok(Json(serde_json::json!({ "deleted": true })))
+}
+
+
+// -------------------------------------------------------------- clients ---
+
+/// Client gate: the caller's role in the client's Space. Clients
+/// are case data with no matter of their own, so the Space role is
+/// the whole rule (spec: viewer reads, editor writes, owner
+/// deletes). Non-members — platform admins included — get the same
+/// 404 as a missing record, so client existence never leaks.
+fn client_role(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    space_id: &str,
+    missing: &str,
+) -> Result<String, ApiError> {
+    state
+        .spaces
+        .get(space_id)
+        .and_then(|sp| sp.role_of(&user.id).map(|r| r.to_string()))
+        .filter(|r| crate::spaces::valid_role(r))
+        .ok_or_else(|| not_found(missing))
+}
+
+fn require_client_write(role: &str) -> Result<(), ApiError> {
+    if crate::spaces::role_can_edit(role) {
+        Ok(())
+    } else {
+        Err(legal_rag_common::Error::Forbidden(
+            "your role in this space is read-only".to_string(),
+        )
+        .into())
+    }
+}
+
+fn record_client_activity(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    title: &str,
+    client: &Client,
+) {
+    if let Err(e) = state.activity.record(crate::activity::ActivityEvent::new(
+        &user.id,
+        &user.email,
+        "case",
+        title,
+        &format!("{} ({})", client.name, client.kind),
+        "",
+        0,
+        0,
+    )) {
+        tracing::error!(error = %e, "client audit record not persisted");
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ClientsQuery {
+    pub space_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ClientRequest {
+    pub expected_updated_at: Option<DateTime<Utc>>,
+    /// Create only: the Space the client belongs to. On PATCH it
+    /// must match the client's Space (clients cannot move Spaces).
+    pub space_id: Option<String>,
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub phone: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub address: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub notes: Option<Option<String>>,
+}
+
+/// Clients in every Space the caller belongs to, optionally one
+/// Space (`?space_id=`; a Space the caller is not in is a 404).
+pub async fn list_clients(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Query(q): Query<ClientsQuery>,
+) -> Result<Json<Vec<Client>>, ApiError> {
+    if let Some(space_id) = q.space_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        client_role(&state, &user, space_id, "space not found")?;
+        return Ok(Json(
+            state.cases.list_clients().into_iter()
+                .filter(|c| c.space_id == space_id).collect(),
+        ));
+    }
+    let roles = state.spaces.roles_for(&user.id);
+    Ok(Json(
+        state.cases.list_clients().into_iter()
+            .filter(|c| roles.contains_key(&c.space_id)).collect(),
+    ))
+}
+
+pub async fn create_client(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<ClientRequest>,
+) -> Result<Json<Client>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let space_id = body.space_id.as_deref().map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad_request("space_id is required".to_string()))?
+        .to_string();
+    let role = client_role(&state, &user, &space_id, "space not found")?;
+    require_client_write(&role)?;
+    let now = Utc::now();
+    let client = state
+        .cases
+        .upsert_client(Client {
+            id: String::new(),
+            space_id,
+            name: body.name.unwrap_or_default(),
+            kind: body.kind.unwrap_or_else(|| "individual".to_string()),
+            email: clean(body.email.flatten()),
+            phone: clean(body.phone.flatten()),
+            address: clean(body.address.flatten()),
+            notes: clean(body.notes.flatten()),
+            created_by: user.id.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+        .map_err(case_store_error)?;
+    drop(guard);
+    record_client_activity(&state, &user, "Client added", &client);
+    Ok(Json(client))
+}
+
+pub async fn get_client(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Client>, ApiError> {
+    let client = state.cases.get_client(&id)
+        .ok_or_else(|| not_found("client not found"))?;
+    client_role(&state, &user, &client.space_id, "client not found")?;
+    Ok(Json(client))
+}
+
+pub async fn update_client(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<ClientRequest>,
+) -> Result<Json<Client>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let mut client = state.cases.get_client(&id)
+        .ok_or_else(|| not_found("client not found"))?;
+    let role = client_role(&state, &user, &client.space_id, "client not found")?;
+    require_client_write(&role)?;
+    check_expected(body.expected_updated_at, client.updated_at)?;
+    if let Some(space_id) = body.space_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if space_id != client.space_id {
+            return Err(bad_request(
+                "a client cannot be moved to another Space".to_string(),
+            ));
+        }
+    }
+    if let Some(v) = body.name {
+        client.name = v;
+    }
+    if let Some(v) = body.kind {
+        client.kind = v;
+    }
+    if let Some(v) = body.email {
+        client.email = clean(v);
+    }
+    if let Some(v) = body.phone {
+        client.phone = clean(v);
+    }
+    if let Some(v) = body.address {
+        client.address = clean(v);
+    }
+    if let Some(v) = body.notes {
+        client.notes = clean(v);
+    }
+    let client = state.cases.upsert_client(client).map_err(case_store_error)?;
+    drop(guard);
+    record_client_activity(&state, &user, "Client updated", &client);
+    Ok(Json(client))
+}
+
+/// Owner-only (spec: owner deletes). Refused with 409 while any
+/// matter links to the client; unlink via matter PATCH first.
+/// The linked count and the delete run under the case mutation
+/// lock, which matter PATCH also holds, so no link can land
+/// between the check and the delete.
+pub async fn delete_client(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let guard = state.cases.mutation_guard();
+    let client = state.cases.get_client(&id)
+        .ok_or_else(|| not_found("client not found"))?;
+    let role = client_role(&state, &user, &client.space_id, "client not found")?;
+    if role != crate::spaces::ROLE_OWNER {
+        return Err(legal_rag_common::Error::Forbidden(
+            "only the Space owner can delete a client".to_string(),
+        )
+        .into());
+    }
+    check_expected(q.expected_updated_at, client.updated_at)?;
+    let linked = state.matters.list().iter()
+        .filter(|m| m.client_id.as_deref() == Some(id.as_str()))
+        .count();
+    if linked > 0 {
+        return Err(legal_rag_common::Error::Conflict(format!(
+            "this client is linked to {linked} workspace(s) — unlink them before deleting the client"
+        ))
+        .into());
+    }
+    state.cases.delete_client(&id, linked).map_err(case_store_error)?;
+    drop(guard);
+    record_client_activity(&state, &user, "Client removed", &client);
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
@@ -1079,6 +1302,7 @@ mod tests {
             stage: with_case.then(|| "Arguments".to_string()),
             filing_date: None,
             responsible_user_id: None,
+            client_id: None,
             created_by: "owner@case.test".to_string(),
             created_at: now,
             updated_at: now,
@@ -2217,4 +2441,162 @@ mod tests {
         assert_eq!(status, 400, "viewer assignee: {body}");
     }
 
+    /// Phase 2 Task 9: clients are Space-scoped case data — viewer
+    /// reads, editor writes, owner deletes, non-members (incl. a
+    /// platform admin) get 404, and a client linked from a matter
+    /// cannot be deleted until unlinked.
+    #[tokio::test]
+    async fn clients_permission_matrix_and_matter_linking() {
+        let f = fixture().await;
+        let create = serde_json::json!({
+            "space_id": f.space_id, "name": "Rao", "kind": "individual",
+            "email": "rao@example.test", "phone": "+91 98100 00000",
+        });
+        // Create: viewer 403, outsider/admin (non-members) 404.
+        let (status, _) = call(&f, "POST", "/api/v1/clients", &f.viewer, Some(create.clone())).await;
+        assert_eq!(status, 403, "viewer create");
+        for token in [&f.outsider, &f.admin] {
+            let (status, _) = call(&f, "POST", "/api/v1/clients", token, Some(create.clone())).await;
+            assert_eq!(status, 404, "non-member create");
+        }
+        // Validation: bad kind / email / blank name / missing space.
+        for body in [
+            serde_json::json!({ "space_id": f.space_id, "name": "X", "kind": "trust" }),
+            serde_json::json!({ "space_id": f.space_id, "name": "X", "email": "nope" }),
+            serde_json::json!({ "space_id": f.space_id, "name": "  " }),
+            serde_json::json!({ "name": "X" }),
+        ] {
+            let (status, resp) = call(&f, "POST", "/api/v1/clients", &f.editor, Some(body)).await;
+            assert_eq!(status, 400, "{resp}");
+        }
+        let (status, client) = call(&f, "POST", "/api/v1/clients", &f.editor, Some(create)).await;
+        assert_eq!(status, 200, "{client}");
+        let client_id = client["id"].as_str().unwrap().to_string();
+        assert_eq!(client["space_id"], f.space_id.as_str());
+
+        // List/get: members (incl. viewer) see it; outsider/admin
+        // see an empty list and 404 on the record. ?space_id= for a
+        // Space the caller is not in is 404, not an empty leak-check.
+        for token in [&f.owner, &f.editor, &f.viewer] {
+            let (status, body) = call(&f, "GET", "/api/v1/clients", token, None).await;
+            assert_eq!(status, 200);
+            assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+            let (status, _) = call(&f, "GET", &format!("/api/v1/clients/{client_id}"), token, None).await;
+            assert_eq!(status, 200);
+        }
+        for token in [&f.outsider, &f.admin] {
+            let (status, body) = call(&f, "GET", "/api/v1/clients", token, None).await;
+            assert_eq!(status, 200);
+            assert!(body.as_array().unwrap().is_empty(), "client leaked: {body}");
+            let (status, _) = call(&f, "GET", &format!("/api/v1/clients/{client_id}"), token, None).await;
+            assert_eq!(status, 404);
+            let (status, _) = call(&f, "GET",
+                &format!("/api/v1/clients?space_id={}", f.space_id), token, None).await;
+            assert_eq!(status, 404);
+        }
+        let (status, body) = call(&f, "GET",
+            &format!("/api/v1/clients?space_id={}", f.space_id), &f.viewer, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body.as_array().unwrap().len(), 1);
+
+        // Patch: viewer 403, outsider 404, stale version 409,
+        // editor succeeds and can clear a field with null.
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/clients/{client_id}"),
+            &f.viewer, Some(serde_json::json!({ "name": "Nope" }))).await;
+        assert_eq!(status, 403);
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/clients/{client_id}"),
+            &f.outsider, Some(serde_json::json!({ "name": "Nope" }))).await;
+        assert_eq!(status, 404);
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/clients/{client_id}"),
+            &f.editor, Some(serde_json::json!({ "name": "Rao S.",
+                "expected_updated_at": "2000-01-01T00:00:00Z" }))).await;
+        assert_eq!(status, 409);
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/clients/{client_id}"),
+            &f.editor, Some(serde_json::json!({ "name": "Rao S.", "phone": null,
+                "expected_updated_at": client["updated_at"] }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["name"], "Rao S.");
+        assert!(body["phone"].is_null(), "{body}");
+
+        // Matter linking via PATCH: viewer 403, unknown id 400, a
+        // client from another Space 400 (same message, no leak),
+        // legacy spaceless matter 403, editor in the Space succeeds.
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.viewer, Some(serde_json::json!({ "client_id": client_id }))).await;
+        assert_eq!(status, 403, "viewer link");
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.editor, Some(serde_json::json!({ "client_id": "no-such-client" }))).await;
+        assert_eq!(status, 400, "unknown client");
+        let (status, space2) = call(&f, "POST", "/api/v1/spaces", &f.owner,
+            Some(serde_json::json!({ "name": "Other Chamber" }))).await;
+        assert_eq!(status, 200, "{space2}");
+        let (status, other) = call(&f, "POST", "/api/v1/clients", &f.owner,
+            Some(serde_json::json!({ "space_id": space2["id"], "name": "Other" }))).await;
+        assert_eq!(status, 200, "{other}");
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.editor, Some(serde_json::json!({ "client_id": other["id"] }))).await;
+        assert_eq!(status, 400, "cross-Space client");
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.legacy_id),
+            &f.owner, Some(serde_json::json!({ "client_id": client_id }))).await;
+        assert_eq!(status, 403, "legacy matter link");
+        // A Space holding clients cannot be deleted (orphan guard).
+        let (status, _) = call(&f, "DELETE",
+            &format!("/api/v1/spaces/{}", space2["id"].as_str().unwrap()), &f.owner, None).await;
+        assert_eq!(status, 403, "space delete with clients");
+        // Combined move-into-Space + link in one PATCH works for a
+        // spaceless matter (target-Space client, editor member).
+        let (status, fresh) = call(&f, "POST", "/api/v1/matters", &f.owner,
+            Some(serde_json::json!({ "title": "Fresh workspace" }))).await;
+        assert_eq!(status, 200, "{fresh}");
+        let fresh_id = fresh["id"].as_str().unwrap().to_string();
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/matters/{fresh_id}"),
+            &f.owner, Some(serde_json::json!({
+                "space_id": f.space_id, "client_id": client_id }))).await;
+        assert_eq!(status, 200, "combined move+link: {body}");
+        assert_eq!(body["client_id"], client_id.as_str());
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/matters/{fresh_id}"),
+            &f.owner, Some(serde_json::json!({ "client_id": null }))).await;
+        assert_eq!(status, 200);
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.editor, Some(serde_json::json!({ "client_id": client_id }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["client_id"], client_id.as_str());
+        // client_id is case data: stripped for a non-member admin.
+        let (status, body) = call(&f, "GET", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.admin, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body["client_id"].is_null(), "client_id leaked to admin: {body}");
+
+        // Delete: editor/viewer 403 (owner-only), outsider 404,
+        // owner refused 409 while the matter links, then unlink
+        // (null) and owner delete succeeds.
+        for (token, want) in [(&f.editor, 403), (&f.viewer, 403), (&f.outsider, 404)] {
+            let (status, _) = call(&f, "DELETE", &format!("/api/v1/clients/{client_id}"),
+                token, None).await;
+            assert_eq!(status, want);
+        }
+        let (status, body) = call(&f, "DELETE", &format!("/api/v1/clients/{client_id}"),
+            &f.owner, None).await;
+        assert_eq!(status, 409, "linked delete: {body}");
+        assert!(f.state.cases.get_client(&client_id).is_some());
+        let (status, body) = call(&f, "PATCH", &format!("/api/v1/matters/{}", f.matter_id),
+            &f.editor, Some(serde_json::json!({ "client_id": null }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body["client_id"].is_null());
+        let (status, _) = call(&f, "DELETE", &format!("/api/v1/clients/{client_id}"),
+            &f.owner, None).await;
+        assert_eq!(status, 200);
+        let (status, _) = call(&f, "GET", &format!("/api/v1/clients/{client_id}"),
+            &f.owner, None).await;
+        assert_eq!(status, 404);
+
+        // Audit: client changes are case-kind Activity entries.
+        let titles: Vec<String> = f.state.activity.all().into_iter()
+            .filter(|e| e.kind == "case")
+            .map(|e| e.title)
+            .collect();
+        for want in ["Client added", "Client updated", "Client removed"] {
+            assert!(titles.iter().any(|t| t == want), "missing audit {want}: {titles:?}");
+        }
+    }
 }

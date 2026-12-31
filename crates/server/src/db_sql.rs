@@ -20,7 +20,7 @@ use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
 use crate::db::{DbParam, DbWrite};
 use crate::edits::EditRecord;
 use crate::golden::{GoldenRule, RunSummary};
-use crate::cases::{CaseTask, Hearing, Party};
+use crate::cases::{CaseTask, Client, Hearing, Party};
 use crate::matters::Matter;
 use crate::prompts::Prompt;
 use crate::runs::RunRecord;
@@ -211,15 +211,15 @@ pub fn delete_events(ids: &[String]) -> DbWrite {
 pub fn upsert_matter(m: &Matter) -> DbWrite {
     DbWrite::sql(
         "INSERT INTO matters (id, title, client, kind, status, notes, document_ids, is_default, space_id, created_by, created_at, updated_at, \
-         case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
+         case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id, client_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
          ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, client = EXCLUDED.client, kind = EXCLUDED.kind, \
          status = EXCLUDED.status, notes = EXCLUDED.notes, document_ids = EXCLUDED.document_ids, \
          is_default = EXCLUDED.is_default, space_id = EXCLUDED.space_id, created_by = EXCLUDED.created_by, \
          created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, \
          case_number = EXCLUDED.case_number, cnr = EXCLUDED.cnr, court = EXCLUDED.court, bench = EXCLUDED.bench, \
          case_type = EXCLUDED.case_type, stage = EXCLUDED.stage, filing_date = EXCLUDED.filing_date, \
-         responsible_user_id = EXCLUDED.responsible_user_id",
+         responsible_user_id = EXCLUDED.responsible_user_id, client_id = EXCLUDED.client_id",
         vec![
             p_text(&m.id),
             p_text(&m.title),
@@ -241,6 +241,7 @@ pub fn upsert_matter(m: &Matter) -> DbWrite {
             p_text_opt(&m.stage),
             p_time_opt(m.filing_date),
             p_text_opt(&m.responsible_user_id),
+            p_text_opt(&m.client_id),
         ],
     )
 }
@@ -329,6 +330,35 @@ pub fn upsert_case_task(t: &CaseTask) -> DbWrite {
             p_time(t.updated_at),
         ],
     )
+}
+
+pub fn upsert_client(c: &Client) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO clients (id, space_id, name, kind, email, phone, address, notes, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+         ON CONFLICT (id) DO UPDATE SET space_id = EXCLUDED.space_id, \
+         name = EXCLUDED.name, kind = EXCLUDED.kind, email = EXCLUDED.email, \
+         phone = EXCLUDED.phone, address = EXCLUDED.address, notes = EXCLUDED.notes, \
+         created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&c.id),
+            p_text(&c.space_id),
+            p_text(&c.name),
+            p_text(&c.kind),
+            p_text_opt(&c.email),
+            p_text_opt(&c.phone),
+            p_text_opt(&c.address),
+            p_text_opt(&c.notes),
+            p_text(&c.created_by),
+            p_time(c.created_at),
+            p_time(c.updated_at),
+        ],
+    )
+}
+
+pub fn delete_client(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM clients WHERE id = $1", vec![p_text(id)])
 }
 
 pub fn delete_party(id: &str) -> DbWrite {

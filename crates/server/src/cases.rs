@@ -1,5 +1,7 @@
-//! Case records (case management Phase 1): parties, hearings and
-//! tasks/deadlines as child records of a Workspace (matter). Space
+//! Case records (case management Phase 1) and clients (Phase 2):
+//! parties, hearings and tasks/deadlines as child records of a
+//! Workspace (matter); clients as Space-scoped records linked from
+//! matters (`matters.client_id`, one client, many matters). Space
 //! roles govern access (enforced in routes); every record carries
 //! its `space_id` denormalised for those checks, so a legacy matter
 //! with no Space can hold no case records. Persisted like
@@ -32,6 +34,35 @@ pub struct Party {
 
 fn default_party_role() -> String {
     "other".to_string()
+}
+
+/// A client of the practice (Phase 2). Scoped to one Space — the
+/// firm/chamber — never to a single matter and never world-visible:
+/// viewer reads, editor writes, owner deletes (routes enforce).
+/// Matter.client free text stays until a matter is linked here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Client {
+    pub id: String,
+    pub space_id: String,
+    pub name: String,
+    /// individual | company
+    #[serde(default = "default_client_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub phone: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_client_kind() -> String {
+    "individual".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +143,8 @@ struct CaseData {
     hearings: Vec<Hearing>,
     #[serde(default)]
     tasks: Vec<CaseTask>,
+    #[serde(default)]
+    clients: Vec<Client>,
 }
 
 pub struct CaseStore {
@@ -151,11 +184,18 @@ impl CaseStore {
     }
 
     /// Replace the in-memory state with rows loaded from Postgres.
-    pub fn restore(&self, parties: Vec<Party>, hearings: Vec<Hearing>, tasks: Vec<CaseTask>) {
+    pub fn restore(
+        &self,
+        parties: Vec<Party>,
+        hearings: Vec<Hearing>,
+        tasks: Vec<CaseTask>,
+        clients: Vec<Client>,
+    ) {
         *self.data.write().unwrap() = CaseData {
             parties,
             hearings,
             tasks,
+            clients,
         };
     }
 
@@ -702,6 +742,109 @@ impl CaseStore {
         })
     }
 
+    // ------------------------------------------------------------ clients ---
+
+    /// Every client across Spaces (routes filter by the caller's
+    /// Space membership before showing any of them), name order.
+    pub fn list_clients(&self) -> Vec<Client> {
+        let mut out = self.data.read().unwrap().clients.clone();
+        out.sort_by(|a, b| {
+            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+                .then(a.created_at.cmp(&b.created_at))
+        });
+        out
+    }
+
+    pub fn get_client(&self, id: &str) -> Option<Client> {
+        self.data.read().unwrap().clients.iter().find(|c| c.id == id).cloned()
+    }
+
+    /// Does this Space hold any clients? Gates Space deletion
+    /// (routes): deleting the Space would orphan client records.
+    pub fn has_clients_in_space(&self, space_id: &str) -> bool {
+        self.data.read().unwrap().clients.iter().any(|c| c.space_id == space_id)
+    }
+
+    pub fn upsert_client(&self, mut client: Client) -> Result<Client, String> {
+        client.name = client.name.trim().to_string();
+        client.email = clean_opt(client.email);
+        client.phone = clean_opt(client.phone);
+        client.address = clean_opt(client.address);
+        client.notes = clean_opt(client.notes);
+        if client.name.is_empty() {
+            return Err("client name is required".to_string());
+        }
+        if client.space_id.trim().is_empty() {
+            return Err("clients require a Space".to_string());
+        }
+        if !matches!(client.kind.as_str(), "individual" | "company") {
+            return Err(format!("unknown client kind: {}", client.kind));
+        }
+        check_len("client name", &client.name, 500)?;
+        check_len_opt("email", &client.email, 500)?;
+        check_len_opt("phone", &client.phone, 50)?;
+        check_len_opt("address", &client.address, 2000)?;
+        check_len_opt("notes", &client.notes, 5000)?;
+        if let Some(email) = &client.email {
+            let mut parts = email.split('@');
+            let shape_ok = matches!((parts.next(), parts.next(), parts.next()),
+                (Some(local), Some(domain), None)
+                    if !local.is_empty() && domain.contains('.')
+                        && !domain.starts_with('.') && !domain.ends_with('.'))
+                && !email.chars().any(char::is_whitespace);
+            if !shape_ok {
+                return Err("email is not a valid email address".to_string());
+            }
+        }
+        if let Some(phone) = &client.phone {
+            if !phone.chars().all(|c| c.is_ascii_digit() || "+-() ".contains(c)) {
+                return Err("phone may contain only digits, spaces and + - ( )".to_string());
+            }
+        }
+        if client.id.is_empty() {
+            client.id = legal_rag_common::new_id();
+        }
+        client.updated_at = Utc::now();
+        let mut data = self.data.write().unwrap();
+        if let Some(existing) = data.clients.iter().find(|c| c.id == client.id) {
+            // A client's Space is immutable: moving it would cross
+            // the Space-role boundary governing it (and its matters).
+            if existing.space_id != client.space_id {
+                return Err("a client cannot be moved to another Space".to_string());
+            }
+            client.created_by = existing.created_by.clone();
+            client.created_at = existing.created_at;
+        }
+        let write = crate::db_sql::upsert_client(&client);
+        let out = client.clone();
+        self.commit(write, &mut data, move |d| {
+            match d.clients.iter_mut().find(|c| c.id == client.id) {
+                Some(slot) => *slot = client,
+                None => d.clients.push(client),
+            }
+        })?;
+        Ok(out)
+    }
+
+    /// Delete a client. `linked_matters` is the count of matters
+    /// whose `client_id` names it, computed by the caller under the
+    /// mutation lock (the store does not own matters): any link
+    /// refuses the delete, so a matter never points at a gone
+    /// client. Unlink first (matter PATCH `client_id: null`).
+    pub fn delete_client(&self, id: &str, linked_matters: usize) -> Result<bool, String> {
+        if linked_matters > 0 {
+            return Err(format!(
+                "this client is linked to {linked_matters} workspace(s) — unlink them before deleting the client"
+            ));
+        }
+        self.delete_from(
+            crate::db_sql::delete_client(id),
+            |d| &mut d.clients,
+            |c: &Client| &c.id,
+            id,
+        )
+    }
+
     fn delete_from<T>(
         &self,
         write: crate::db::DbWrite,
@@ -1143,5 +1286,67 @@ mod tests {
         assert_eq!(store.get_hearing("h-1").unwrap().next_date, Some(ts(20)));
     }
 
+    fn client(id: &str) -> Client {
+        Client {
+            id: id.to_string(),
+            space_id: "space-1".to_string(),
+            name: "Rao".to_string(),
+            kind: "individual".to_string(),
+            email: Some("rao@example.test".to_string()),
+            phone: None,
+            address: None,
+            notes: None,
+            created_by: "user-1".to_string(),
+            created_at: ts(1),
+            updated_at: ts(1),
+        }
+    }
 
+    #[test]
+    fn client_delete_refused_when_linked() {
+        let (store, path) = temp_store();
+        store.upsert_client(client("c-1")).unwrap();
+        // One matter links to it: refused, record kept.
+        let err = store.delete_client("c-1", 1).unwrap_err();
+        assert!(err.contains("linked"), "{err}");
+        assert!(store.get_client("c-1").is_some());
+        // Unlinked: deletes; missing id is Ok(false).
+        assert_eq!(store.delete_client("c-1", 0), Ok(true));
+        assert_eq!(store.delete_client("c-1", 0), Ok(false));
+        assert!(store.list_clients().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn client_validation_scope_and_json_round_trip() {
+        let (store, path) = temp_store();
+        let mut bad = client("c-bad");
+        bad.kind = "trust".to_string();
+        assert!(store.upsert_client(bad).is_err(), "kind vocabulary");
+        let mut bad = client("c-bad");
+        bad.name = "   ".to_string();
+        assert!(store.upsert_client(bad).is_err(), "name required");
+        let mut bad = client("c-bad");
+        bad.email = Some("not-an-email".to_string());
+        assert!(store.upsert_client(bad).is_err(), "email shape");
+        let mut bad = client("c-bad");
+        bad.space_id = String::new();
+        assert!(store.upsert_client(bad).is_err(), "clients require a Space");
+
+        store.upsert_client(client("c-1")).unwrap();
+        // Space is immutable; creator is preserved on edit.
+        let mut moved = client("c-1");
+        moved.space_id = "space-2".to_string();
+        assert!(store.upsert_client(moved).is_err());
+        let mut edit = client("c-1");
+        edit.name = "Rao S.".to_string();
+        edit.created_by = "user-2".to_string();
+        assert_eq!(store.upsert_client(edit).unwrap().created_by, "user-1");
+        assert!(store.has_clients_in_space("space-1"));
+        assert!(!store.has_clients_in_space("space-2"));
+
+        let reloaded = CaseStore::load(path.clone());
+        assert_eq!(reloaded.list_clients()[0].name, "Rao S.");
+        let _ = std::fs::remove_file(&path);
+    }
 }

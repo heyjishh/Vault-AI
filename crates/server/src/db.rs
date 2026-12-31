@@ -57,15 +57,16 @@ use crate::annotations::AnnotationRecord;
 use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
 use crate::edits::EditRecord;
 use crate::golden::{GoldenRule, RunSummary};
-use crate::cases::{CaseTask, Hearing, Party};
+use crate::cases::{CaseTask, Client as CaseClient, Hearing, Party};
 use crate::matters::Matter;
 use crate::prompts::Prompt;
 use crate::runs::RunRecord;
 use crate::settings::Settings;
 use crate::spaces::Space;
 
-/// Schema migration SQL (applied by the migrate-json-to-pg binary).
-/// All migrations are idempotent (`IF NOT EXISTS` throughout), so
+/// Schema migration SQL (applied by the migrate-json-to-pg binary,
+/// `--schema-only` before a deploy that needs new tables). All
+/// migrations are idempotent (`IF NOT EXISTS` throughout), so
 /// applying the concatenation to an existing database is additive.
 /// 003 is also applied at server boot.
 pub const SCHEMA_SQL: &str = concat!(
@@ -73,7 +74,9 @@ pub const SCHEMA_SQL: &str = concat!(
     "\n",
     include_str!("../../../migrations/002_case_management.sql"),
     "\n",
-    include_str!("../../../migrations/003_snapshot_meta.sql")
+    include_str!("../../../migrations/003_snapshot_meta.sql"),
+    "\n",
+    include_str!("../../../migrations/004_clients_money.sql")
 );
 
 // ---------------------------------------------------------------------------
@@ -1275,6 +1278,7 @@ pub struct LoadedState {
     pub parties: Vec<Party>,
     pub hearings: Vec<Hearing>,
     pub case_tasks: Vec<CaseTask>,
+    pub clients: Vec<CaseClient>,
     pub documents: HashMap<String, DocumentInfo>,
     pub doc_status: HashMap<String, DocStatusRecord>,
     pub settings: Settings,
@@ -1431,7 +1435,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
     for row in handle
         .query(
             "SELECT id, title, client, kind, status, notes, document_ids::text, is_default, space_id, created_by, created_at, updated_at, \
-             case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id \
+             case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id, client_id \
              FROM matters ORDER BY created_at",
             vec![],
         )
@@ -1458,6 +1462,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             stage: row_opt_text(&row, 17)?,
             filing_date: row_opt_time(&row, 18)?,
             responsible_user_id: row_opt_text(&row, 19)?,
+            client_id: row_opt_text(&row, 20)?,
         });
     }
 
@@ -1533,6 +1538,30 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             created_by: row.try_get(11).map_err(|e| e.to_string())?,
             created_at: row_time(&row, 12)?,
             updated_at: row_time(&row, 13)?,
+        });
+    }
+
+    // Clients (migration 004): Space-scoped, linked from matters.
+    for row in handle
+        .query(
+            "SELECT id, space_id, name, kind, email, phone, address, notes, created_by, created_at, updated_at \
+             FROM clients ORDER BY created_at",
+            vec![],
+        )
+        .await?
+    {
+        out.clients.push(CaseClient {
+            id: row.try_get(0).map_err(|e| e.to_string())?,
+            space_id: row.try_get(1).map_err(|e| e.to_string())?,
+            name: row.try_get(2).map_err(|e| e.to_string())?,
+            kind: row.try_get(3).map_err(|e| e.to_string())?,
+            email: row_opt_text(&row, 4)?,
+            phone: row_opt_text(&row, 5)?,
+            address: row_opt_text(&row, 6)?,
+            notes: row_opt_text(&row, 7)?,
+            created_by: row.try_get(8).map_err(|e| e.to_string())?,
+            created_at: row_time(&row, 9)?,
+            updated_at: row_time(&row, 10)?,
         });
     }
 
