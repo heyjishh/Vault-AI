@@ -1,6 +1,6 @@
 //! Case API routes: parties, hearings and tasks/deadlines under a
 //! Workspace, the practice list (`/cases`), the calendar (Phase 1),
-//! and Space-scoped clients (Phase 2). Every handler runs the
+//! Space-scoped clients and per-member workload (Phase 2). Every handler runs the
 //! Task 3 Space gate — legacy spaceless matters get a plain 403,
 //! non-members a 404, viewers cannot write, client deletion is
 //! Space-owner only, and there is no admin bypass. Changes write
@@ -1071,6 +1071,169 @@ pub async fn calendar(
         .collect();
     tasks.sort_by(|a, b| a.task.due_at.cmp(&b.task.due_at));
     Ok(Json(CalendarView { hearings, tasks }))
+}
+
+// --------------------------------------------------------------- workload ---
+
+#[derive(Deserialize)]
+pub struct WorkloadQuery {
+    pub space_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkloadRow {
+    pub space_id: String,
+    pub space_name: String,
+    /// Null = unassigned (no responsible/assignee, or one who is
+    /// no longer an editor/owner member of the Space).
+    pub user_id: Option<String>,
+    pub email: Option<String>,
+    pub role: Option<String>,
+    /// Open (not Closed) cases this member is responsible for.
+    pub open_cases: usize,
+    /// Hearings without an outcome in the current IST week
+    /// (Mon 00:00 – next Mon 00:00 Asia/Kolkata) on cases this
+    /// member is responsible for.
+    pub hearings_this_week: usize,
+    /// Open tasks assigned to this member whose due instant has
+    /// passed (closed cases excluded).
+    pub overdue_tasks: usize,
+}
+
+#[derive(Serialize)]
+pub struct WorkloadView {
+    /// Current IST week bounds as UTC instants, [start, end).
+    pub week_start: DateTime<Utc>,
+    pub week_end: DateTime<Utc>,
+    pub rows: Vec<WorkloadRow>,
+}
+
+/// Asia/Kolkata is UTC+05:30 year-round (no DST): fixed offset.
+fn ist_week_bounds(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    use chrono::{Datelike, TimeZone};
+    let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+    let today = now.with_timezone(&ist).date_naive();
+    let monday = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+    let start = ist.from_local_datetime(&monday.and_hms_opt(0, 0, 0).unwrap())
+        .unwrap().with_timezone(&Utc);
+    (start, start + chrono::Duration::days(7))
+}
+
+/// Per-member workload for exactly the Spaces passed in (the
+/// handler passes only Spaces the caller belongs to — no admin
+/// bypass). Rows for every editor/owner member, even at zero;
+/// viewers cannot be assigned so they get no row, and work with
+/// no valid assignee/responsible lands in one unassigned row
+/// per Space (only when it holds something).
+fn workload_rows(
+    spaces: &[crate::spaces::Space],
+    matters: &[Matter],
+    hearings: &[Hearing],
+    tasks: &[CaseTask],
+    parties: &[Party],
+    now: DateTime<Utc>,
+) -> Vec<WorkloadRow> {
+    let (week_start, week_end) = ist_week_bounds(now);
+    let mut rows: Vec<WorkloadRow> = Vec::new();
+    // (space_id, user_id) -> row index; unassigned keyed by None.
+    let mut index: std::collections::HashMap<(String, Option<String>), usize> = Default::default();
+    for space in spaces {
+        for m in space.members.iter().filter(|m| crate::spaces::role_can_edit(&m.role)) {
+            index.insert((space.id.clone(), Some(m.user_id.clone())), rows.len());
+            rows.push(WorkloadRow {
+                space_id: space.id.clone(), space_name: space.name.clone(),
+                user_id: Some(m.user_id.clone()), email: Some(m.email.clone()),
+                role: Some(m.role.clone()),
+                open_cases: 0, hearings_this_week: 0, overdue_tasks: 0,
+            });
+        }
+    }
+    // Row for an assignee/responsible id, falling back to the
+    // Space's unassigned row (created on first use).
+    let mut row_for = |rows: &mut Vec<WorkloadRow>, space: &crate::spaces::Space,
+                       user_id: &Option<String>| -> usize {
+        let key = (space.id.clone(), user_id.clone());
+        if let Some(&i) = index.get(&key) { return i; }
+        let key = (space.id.clone(), None);
+        if let Some(&i) = index.get(&key) { return i; }
+        index.insert(key, rows.len());
+        rows.push(WorkloadRow {
+            space_id: space.id.clone(), space_name: space.name.clone(),
+            user_id: None, email: None, role: None,
+            open_cases: 0, hearings_this_week: 0, overdue_tasks: 0,
+        });
+        rows.len() - 1
+    };
+    // Open cases in these Spaces, same definition as the practice
+    // list: not Closed, case fields or child records whose Space
+    // still matches the matter's.
+    let space_by_id: std::collections::HashMap<&str, &crate::spaces::Space> =
+        spaces.iter().map(|s| (s.id.as_str(), s)).collect();
+    let has_records = |m: &Matter| {
+        let sid = m.space_id.as_deref().unwrap_or_default();
+        hearings.iter().any(|h| h.matter_id == m.id && h.space_id == sid)
+            || tasks.iter().any(|t| t.matter_id == m.id && t.space_id == sid)
+            || parties.iter().any(|x| x.matter_id == m.id && x.space_id == sid)
+    };
+    let open: std::collections::HashMap<&str, &Matter> = matters.iter()
+        .filter(|m| m.status != "Closed")
+        .filter(|m| m.space_id.as_deref().is_some_and(|sid| space_by_id.contains_key(sid)))
+        .filter(|m| m.has_case_fields() || has_records(m))
+        .map(|m| (m.id.as_str(), m)).collect();
+    for m in open.values() {
+        let space = space_by_id[m.space_id.as_deref().unwrap()];
+        let i = row_for(&mut rows, space, &m.responsible_user_id);
+        rows[i].open_cases += 1;
+    }
+    for h in hearings {
+        if h.outcome.is_some() || h.hearing_at < week_start || h.hearing_at >= week_end {
+            continue;
+        }
+        let Some(m) = open.get(h.matter_id.as_str()) else { continue };
+        if m.space_id.as_deref() != Some(h.space_id.as_str()) { continue; }
+        let i = row_for(&mut rows, space_by_id[h.space_id.as_str()], &m.responsible_user_id);
+        rows[i].hearings_this_week += 1;
+    }
+    for t in tasks {
+        if t.status != "open" || !t.due_at.is_some_and(|d| d < now) { continue; }
+        let Some(m) = open.get(t.matter_id.as_str()) else { continue };
+        if m.space_id.as_deref() != Some(t.space_id.as_str()) { continue; }
+        let i = row_for(&mut rows, space_by_id[t.space_id.as_str()], &t.assignee_user_id);
+        rows[i].overdue_tasks += 1;
+    }
+    // By Space, then member email, unassigned last in its Space.
+    rows.sort_by(|a, b| a.space_name.cmp(&b.space_name)
+        .then_with(|| a.email.is_none().cmp(&b.email.is_none()))
+        .then_with(|| a.email.cmp(&b.email)));
+    rows
+}
+
+/// Workload per member across the caller's Spaces, or one Space
+/// (`?space_id=`; a Space the caller is not in — platform admins
+/// included — is a 404, so its workload never leaks).
+pub async fn workload(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Query(q): Query<WorkloadQuery>,
+) -> Result<Json<WorkloadView>, ApiError> {
+    let mut spaces: Vec<crate::spaces::Space> = state.spaces.for_user(&user.id).into_iter()
+        .filter(|sp| sp.role_of(&user.id).is_some_and(crate::spaces::valid_role))
+        .collect();
+    if let Some(space_id) = q.space_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        spaces.retain(|sp| sp.id == space_id);
+        if spaces.is_empty() {
+            return Err(not_found("space not found"));
+        }
+    }
+    let now = Utc::now();
+    let (week_start, week_end) = ist_week_bounds(now);
+    Ok(Json(WorkloadView {
+        week_start,
+        week_end,
+        rows: workload_rows(&spaces, &state.matters.list(),
+            &state.cases.all_hearings(), &state.cases.all_tasks(),
+            &state.cases.all_parties(), now),
+    }))
 }
 
 // -------------------------------------------------------------- reminders ---
@@ -2597,6 +2760,157 @@ mod tests {
             .collect();
         for want in ["Client added", "Client updated", "Client removed"] {
             assert!(titles.iter().any(|t| t == want), "missing audit {want}: {titles:?}");
+        }
+    }
+
+    /// Phase 2 Task 11: assignee (task) and responsible (case)
+    /// must be an editor/owner member of the Space — a real user
+    /// outside the Space, and a viewer member, are both refused.
+    #[tokio::test]
+    async fn assignee_must_be_space_member() {
+        let f = fixture().await;
+        let id_of = |email: &str| f.state.auth.list_users().unwrap().into_iter()
+            .find(|u| u.email == email).unwrap().id;
+        let (outsider_id, viewer_id, editor_id) = (
+            id_of("outsider@case.test"), id_of("viewer@case.test"), id_of("editor@case.test"));
+        for bad in [&outsider_id, &viewer_id] {
+            let (status, body) = call(&f, "POST",
+                &format!("/api/v1/matters/{}/tasks", f.matter_id), &f.owner,
+                Some(serde_json::json!({ "title": "File", "assignee_user_id": bad }))).await;
+            assert_eq!(status, 400, "assignee {bad}: {body}");
+            let (status, body) = call(&f, "PATCH",
+                &format!("/api/v1/matters/{}", f.matter_id), &f.owner,
+                Some(serde_json::json!({ "responsible_user_id": bad }))).await;
+            assert_eq!(status, 400, "responsible {bad}: {body}");
+        }
+        // Editor member: both assignments stick; reassigning the
+        // task to an outsider is refused and keeps the editor.
+        let (status, task) = call(&f, "POST",
+            &format!("/api/v1/matters/{}/tasks", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "title": "File", "assignee_user_id": editor_id }))).await;
+        assert_eq!(status, 200, "{task}");
+        assert_eq!(task["assignee_user_id"], editor_id.as_str());
+        let task_id = task["id"].as_str().unwrap().to_string();
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/tasks/{task_id}"), &f.owner,
+            Some(serde_json::json!({ "assignee_user_id": outsider_id }))).await;
+        assert_eq!(status, 400);
+        assert_eq!(f.state.cases.get_task(&task_id).unwrap().assignee_user_id.as_deref(),
+            Some(editor_id.as_str()));
+        let (status, body) = call(&f, "PATCH",
+            &format!("/api/v1/matters/{}", f.matter_id), &f.owner,
+            Some(serde_json::json!({ "responsible_user_id": editor_id }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["responsible_user_id"], editor_id.as_str());
+    }
+
+    /// Phase 2 Task 11: workload counts, IST week = Mon 00:00 to
+    /// next Mon 00:00 Asia/Kolkata. 2027-01-06 is a Wednesday, so
+    /// the week is [2027-01-03T18:30Z, 2027-01-10T18:30Z).
+    #[test]
+    fn workload_counts_ist_week_boundary() {
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let now = at("2027-01-06T04:30:00Z"); // Wed 10:00 IST
+        assert_eq!(ist_week_bounds(now),
+            (at("2027-01-03T18:30:00Z"), at("2027-01-10T18:30:00Z")));
+        // Sunday 23:59 IST still belongs to the week ending that
+        // night; Monday 00:00 IST starts the next.
+        assert_eq!(ist_week_bounds(at("2027-01-10T18:29:00Z")).0, at("2027-01-03T18:30:00Z"));
+        assert_eq!(ist_week_bounds(at("2027-01-10T18:30:00Z")).0, at("2027-01-10T18:30:00Z"));
+
+        let member = |id: &str, role: &str| crate::spaces::SpaceMember {
+            user_id: id.into(), email: format!("{id}@case.test"), role: role.into(),
+        };
+        let space = crate::spaces::Space {
+            id: "s1".into(), name: "Chamber".into(), owner_id: "owner".into(),
+            members: vec![member("owner", "owner"), member("editor", "editor"),
+                          member("viewer", "viewer")],
+            created_at: now, updated_at: now,
+        };
+        let matter = |id: &str, resp: Option<&str>, closed: bool, case: bool| {
+            let mut m = seeded_matter(id, id, Some("s1".into()), case);
+            m.responsible_user_id = resp.map(str::to_string);
+            if closed { m.status = "Closed".into(); }
+            m
+        };
+        let matters = vec![
+            matter("m1", Some("owner"), false, true),
+            matter("m2", Some("editor"), false, true),
+            matter("m3", None, false, true),
+            matter("m4", Some("owner"), true, true),
+            // Responsible set is itself a case field, so a truly
+            // plain workspace has none and is not an open case.
+            matter("m5", None, false, false),
+        ];
+        let hearing = |id: &str, matter_id: &str, when: &str, outcome: bool| Hearing {
+            id: id.into(), matter_id: matter_id.into(), space_id: "s1".into(),
+            hearing_at: at(when), court: None, bench: None, purpose: String::new(),
+            outcome: outcome.then(|| "Adjourned".to_string()), next_date: None,
+            next_hearing_id: None, order_document_id: None,
+            created_by: "owner".into(), created_at: now, updated_at: now,
+        };
+        let hearings = vec![
+            hearing("h-start", "m1", "2027-01-03T18:30:00Z", false), // Mon 00:00 IST: in
+            hearing("h-before", "m1", "2027-01-03T18:29:00Z", false), // Sun 23:59 IST: out
+            hearing("h-sunday", "m1", "2027-01-10T18:29:00Z", false), // Sun 23:59 IST: in
+            hearing("h-next", "m1", "2027-01-10T18:30:00Z", false), // next Mon: out
+            hearing("h-done", "m2", "2027-01-07T04:30:00Z", true), // outcome: history
+            hearing("h-closed", "m4", "2027-01-07T04:30:00Z", false),
+            hearing("h-unassigned", "m3", "2027-01-08T04:30:00Z", false),
+        ];
+        let task = |id: &str, matter_id: &str, assignee: Option<&str>,
+                    due: &str, status: &str| CaseTask {
+            id: id.into(), matter_id: matter_id.into(), space_id: "s1".into(),
+            title: id.into(), due_at: Some(at(due)),
+            assignee_user_id: assignee.map(str::to_string), status: status.into(),
+            priority: "normal".into(), kind: "task".into(), completed_at: None,
+            completion_note: None, created_by: "owner".into(),
+            created_at: now, updated_at: now,
+        };
+        let tasks = vec![
+            task("t-overdue", "m1", Some("editor"), "2027-01-05T04:30:00Z", "open"),
+            task("t-done", "m1", Some("editor"), "2027-01-05T04:30:00Z", "done"),
+            task("t-future", "m2", Some("editor"), "2027-01-09T04:30:00Z", "open"),
+            task("t-unassigned", "m3", None, "2027-01-01T04:30:00Z", "open"),
+            task("t-closed", "m4", Some("owner"), "2027-01-01T04:30:00Z", "open"),
+            // Assignee who is only a viewer (legacy data): unassigned.
+            task("t-viewer", "m2", Some("viewer"), "2027-01-01T04:30:00Z", "open"),
+        ];
+        let rows = workload_rows(&[space], &matters, &hearings, &tasks, &[], now);
+        let row = |user: Option<&str>| rows.iter()
+            .find(|r| r.user_id.as_deref() == user)
+            .unwrap_or_else(|| panic!("row {user:?} in {rows:?}"));
+        assert_eq!((row(Some("owner")).open_cases, row(Some("owner")).hearings_this_week,
+                    row(Some("owner")).overdue_tasks), (1, 2, 0));
+        assert_eq!((row(Some("editor")).open_cases, row(Some("editor")).hearings_this_week,
+                    row(Some("editor")).overdue_tasks), (1, 0, 1));
+        assert_eq!((row(None).open_cases, row(None).hearings_this_week,
+                    row(None).overdue_tasks), (1, 1, 2));
+        assert!(rows.iter().all(|r| r.user_id.as_deref() != Some("viewer")),
+            "viewers cannot be assigned, so no viewer row: {rows:?}");
+    }
+
+    /// Phase 2 Task 11: only Space members see that Space's
+    /// workload — outsider and platform admin get no rows, and a
+    /// named Space they are not in is a plain 404.
+    #[tokio::test]
+    async fn workload_only_members_no_admin_bypass() {
+        let f = fixture().await;
+        for token in [&f.owner, &f.editor, &f.viewer] {
+            let (status, body) = call(&f, "GET",
+                &format!("/api/v1/cases/workload?space_id={}", f.space_id), token, None).await;
+            assert_eq!(status, 200, "{body}");
+            let owner_row = body["rows"].as_array().unwrap().iter()
+                .find(|r| r["user_id"] == f.owner_id.as_str()).expect("owner row");
+            assert_eq!(owner_row["open_cases"], 1, "{body}");
+            assert!(body["week_start"].is_string() && body["week_end"].is_string());
+        }
+        for token in [&f.outsider, &f.admin] {
+            let (status, body) = call(&f, "GET", "/api/v1/cases/workload", token, None).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["rows"].as_array().unwrap().len(), 0, "no bypass: {body}");
+            let (status, _) = call(&f, "GET",
+                &format!("/api/v1/cases/workload?space_id={}", f.space_id), token, None).await;
+            assert_eq!(status, 404);
         }
     }
 }

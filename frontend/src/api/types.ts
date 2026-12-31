@@ -271,6 +271,28 @@ export interface CaseCalendar {
   tasks: (CaseTask & { matter_title: string })[]
 }
 
+/** One member's workload row (GET /cases/workload). user_id null =
+ *  unassigned work in that Space. Viewers get no row — they cannot
+ *  be assignee/responsible. */
+export interface WorkloadRow {
+  space_id: string
+  space_name: string
+  user_id: string | null
+  email: string | null
+  role: string | null // owner | editor
+  open_cases: number
+  hearings_this_week: number
+  overdue_tasks: number
+}
+
+export interface WorkloadView {
+  /** Current IST week (Mon 00:00 – next Mon 00:00 Asia/Kolkata)
+   *  as UTC instants, [week_start, week_end). */
+  week_start: string
+  week_end: string
+  rows: WorkloadRow[]
+}
+
 export interface TimelineItem {
   at: string
   kind: string

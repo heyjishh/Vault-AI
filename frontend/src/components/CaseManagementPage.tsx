@@ -12,7 +12,7 @@ import {
   istToUtc, istTodayKey,
 } from '../lib/caseDates'
 
-const TABS = ['Cases', 'Calendar', 'Tasks', 'Clients'] as const
+const TABS = ['Cases', 'Calendar', 'Tasks', 'Clients', 'Workload'] as const
 type Tab = (typeof TABS)[number]
 
 export const TASK_KIND_LABEL: Record<string, string> = {
@@ -166,8 +166,9 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
         ))}
         {/* One Show-closed toggle governs Cases, Calendar, Tasks
             and reminders alike (I8 consistency); Clients has no
-            closed state, so it is not shown there. */}
-        {tab !== 'Clients' && (
+            closed state and Workload counts open work only, so it
+            is not shown there. */}
+        {tab !== 'Clients' && tab !== 'Workload' && (
         <label className="ml-auto flex items-center gap-1.5 text-[13px] text-stone-500 dark:text-stone-400 pb-2">
           <input
             type="checkbox" checked={includeClosed}
@@ -181,6 +182,7 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
       {tab === 'Calendar' && <CalendarTab open={open} includeClosed={includeClosed} />}
       {tab === 'Tasks' && <TasksTab open={open} includeClosed={includeClosed} />}
       {tab === 'Clients' && <ClientsTab spaces={spaces ?? []} open={open} />}
+      {tab === 'Workload' && <WorkloadTab spaces={spaces ?? []} />}
 
       {tab === 'Cases' && (
         <>
@@ -1009,6 +1011,90 @@ function ClientsTab({ spaces, open }: { spaces: Space[]; open: (id: string) => v
           onCancel={() => setPendingDelete(null)}
         />
       )}
+    </div>
+  )
+}
+
+/** Per-member workload (Phase 2): open cases responsible for,
+ *  hearings this IST week (Mon–Sun, Asia/Kolkata), overdue
+ *  assigned tasks — per Space the caller belongs to. Assignment
+ *  is editor/owner only, so viewers have no row; work with no
+ *  valid assignee/responsible shows as Unassigned. */
+function WorkloadTab({ spaces }: { spaces: Space[] }) {
+  const [spaceId, setSpaceId] = useState('')
+  const workload = useQuery({
+    queryKey: ['case-workload', spaceId],
+    queryFn: () => casesApi.workload(spaceId || undefined),
+  })
+  const rows = workload.data?.rows ?? []
+  const weekLabel = workload.data
+    ? `${fmtIst(workload.data.week_start)} – ${fmtIst(workload.data.week_end)} (IST week, Mon–Sun)`
+    : ''
+  return (
+    <div className="mt-6">
+      <div className="flex items-center gap-2 flex-wrap">
+        <h2 className="font-display text-xl tracking-tight mr-2">Workload</h2>
+        {spaces.length > 1 && (
+          <select value={spaceId} onChange={(e) => setSpaceId(e.target.value)}
+            className={selectCls} aria-label="Filter workload by Space">
+            <option value="">All my Spaces</option>
+            {spaces.map((sp) => <option key={sp.id} value={sp.id}>{sp.name}</option>)}
+          </select>
+        )}
+      </div>
+      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1">
+        Open cases each member is responsible for, their hearings this
+        week, and overdue tasks assigned to them.{weekLabel ? ` ${weekLabel}.` : ''}
+      </p>
+      <div className="mt-4">
+        {workload.isLoading ? (
+          <Spinner label="Loading workload…" />
+        ) : workload.error ? (
+          <EmptyState title="Workload unavailable" hint={(workload.error as Error).message} />
+        ) : rows.length === 0 ? (
+          <EmptyState
+            title="No workload to show"
+            hint="Workload covers Spaces you belong to. Create a case first (that creates its Space), then assign a responsible person and tasks."
+          />
+        ) : (
+          <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-x-auto">
+            <table className="w-full text-[13.5px]">
+              <thead>
+                <tr className="text-left text-meta text-stone-500 dark:text-stone-400 border-b border-stone-200 dark:border-white/10">
+                  <th className="px-5 py-3 font-medium">Member</th>
+                  <th className="px-5 py-3 font-medium">Space</th>
+                  <th className="px-5 py-3 font-medium">Open cases</th>
+                  <th className="px-5 py-3 font-medium">Hearings this week</th>
+                  <th className="px-5 py-3 font-medium">Overdue tasks</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={`${r.space_id}-${r.user_id ?? 'unassigned'}`}
+                    className="border-b border-stone-100 dark:border-white/10 last:border-0">
+                    <td className="px-5 py-3">
+                      <span className="font-medium text-ink dark:text-[#f4f2ee]">
+                        {r.email ?? 'Unassigned'}
+                      </span>
+                      {r.role && (
+                        <span className="block text-[12px] text-stone-500 dark:text-stone-400 capitalize">
+                          {r.role}
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-5 py-3">{r.space_name}</td>
+                    <td className="px-5 py-3 tabular-nums">{r.open_cases}</td>
+                    <td className="px-5 py-3 tabular-nums">{r.hearings_this_week}</td>
+                    <td className={`px-5 py-3 tabular-nums${r.overdue_tasks > 0 ? ' text-[#a02c2c] font-medium' : ''}`}>
+                      {r.overdue_tasks}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

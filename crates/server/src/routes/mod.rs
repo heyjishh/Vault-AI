@@ -189,6 +189,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/cases", get(cases::list_cases))
         .route("/api/v1/cases/calendar", get(cases::calendar))
         .route("/api/v1/cases/reminders", get(cases::reminders))
+        .route("/api/v1/cases/workload", get(cases::workload))
         // Clients (Phase 2): Space-scoped; viewer reads, editor
         // writes, owner deletes. Matter linking via matter PATCH.
         .route("/api/v1/clients", get(cases::list_clients).post(cases::create_client))

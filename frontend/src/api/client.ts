@@ -6,7 +6,7 @@ import type {
   WorkflowDef, WorkflowRun, AutonomousRun, PlanBranch, PlannedStep, RunRecord, RunSummary, ToolRun,
   EditRecord, VersionView,
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
-  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing,
+  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, WorkloadView,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -846,6 +846,16 @@ export const casesApi = {
   async list(filters?: { court?: string; stage?: string; responsible?: string; due_before?: string; include_closed?: boolean }): Promise<CaseSummary[]> {
     try {
       const r = await api.get<CaseSummary[]>('/cases', { params: filters }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Per-member workload across the caller's Spaces (or one
+   *  Space): open cases responsible for, hearings this IST week,
+   *  overdue assigned tasks. Members only, no admin bypass. */
+  async workload(spaceId?: string): Promise<WorkloadView> {
+    try {
+      const r = await api.get<WorkloadView>('/cases/workload', {
+        params: spaceId ? { space_id: spaceId } : undefined,
+      }); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
   async reminders(include_closed?: boolean): Promise<CaseReminder[]> {
