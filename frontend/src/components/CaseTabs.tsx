@@ -292,16 +292,25 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
       // a failure here throws, so no success is claimed.
       let nextAdded = false
       if (body.next_date && new Date(body.next_date) > new Date()) {
-        const existing = await casesApi.hearings(matter.id)
-        const at = new Date(body.next_date).getTime()
-        if (!existing.some((h) => new Date(h.hearing_at).getTime() === at)) {
-          await casesApi.createHearing(matter.id, {
-            hearing_at: body.next_date,
-            purpose: body.purpose || 'Hearing',
-            court: body.court,
-            bench: body.bench,
-          })
-          nextAdded = true
+        try {
+          const existing = await casesApi.hearings(matter.id)
+          const at = new Date(body.next_date).getTime()
+          if (!existing.some((h) => new Date(h.hearing_at).getTime() === at)) {
+            await casesApi.createHearing(matter.id, {
+              hearing_at: body.next_date,
+              purpose: body.purpose || 'Hearing',
+              court: body.court,
+              bench: body.bench,
+            })
+            nextAdded = true
+          }
+        } catch (e) {
+          // The hearing itself is already persisted. Point the form at
+          // it (add → edit) so a retry updates it instead of creating
+          // a duplicate; the dedup check above covers the next date.
+          setEditing(saved.id); setAdding(false)
+          throw new Error(
+            `Hearing saved, but the next hearing could not be added: ${(e as Error).message} — press Save again to retry.`)
         }
       }
       return { saved, nextAdded }
