@@ -272,7 +272,11 @@ pub async fn payment_status(
         .payment_by_id(&id)
         .filter(|p| p.user_id == user.id)
         .ok_or_else(|| legal_rag_common::Error::NotFound("payment not found".into()))?;
-    if payment.provider == "youpi" && payment.status == "initiated" {
+    // Standby (B2-1): this GET settles on SUCCESS, i.e. it writes —
+    // a standby process must not poll or mark_paid on stale state.
+    // Return the stored payment; the writer (or this process after
+    // promotion) settles it.
+    if !state.is_standby() && payment.provider == "youpi" && payment.status == "initiated" {
         if let Some(provider_id) = &payment.provider_payment_id {
             let settings = state.billing.settings();
             if let Ok(status) = youpi_get_status(&settings, provider_id).await {
@@ -504,5 +508,54 @@ mod tests {
         let (headers, bytes) = signed(&state, &body);
         assert!(youpi_webhook(State(state.clone()), headers, bytes).await.is_ok());
         assert_eq!(state.billing.payment_by_id(&p.id).unwrap().status, "success");
+    }
+
+    /// B2-1: GET payment status is a read while standby — it must
+    /// not poll the provider or settle (mark_paid writes on stale
+    /// state); it returns the stored payment. Once promoted, the
+    /// same GET polls and settles as before.
+    #[tokio::test]
+    async fn payment_status_standby_returns_stored_without_polling() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let provider = axum::Router::new().route(
+            "/api/v1/payments/{id}",
+            axum::routing::get(move || {
+                let hits = hits2.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "status": "SUCCESS" }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+
+        let (state, token) = crate::state::test_support::test_state(false);
+        let user = state.auth.authenticate(&token).unwrap();
+        state.billing.update_settings(PaymentSettings {
+            provider: "youpi".into(),
+            youpi_base_url: base,
+            youpi_merchant_id: String::new(),
+            youpi_webhook_secret: "s3cret".into(),
+        }).unwrap();
+        let plan = plan_by_id("basic").unwrap();
+        let p = state.billing.create_payment(&user.id, &user.email, &plan, "youpi").unwrap();
+        state.billing.set_provider_session(&p.id, "prov-1", "http://checkout").unwrap();
+
+        state.set_standby(true);
+        let got = payment_status(State(state.clone()), AuthUser(user.clone()), Path(p.id.clone()))
+            .await.ok().expect("payment_status ok").0;
+        assert_eq!(got.status, "initiated", "standby returns the stored payment");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "standby must not poll the provider");
+        assert_eq!(state.billing.payment_by_id(&p.id).unwrap().status, "initiated");
+
+        state.set_standby(false);
+        let got = payment_status(State(state.clone()), AuthUser(user), Path(p.id.clone()))
+            .await.ok().expect("payment_status ok").0;
+        assert_eq!(got.status, "success", "promoted writer polls and settles");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

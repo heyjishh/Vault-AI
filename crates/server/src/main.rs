@@ -867,7 +867,13 @@ async fn main() -> anyhow::Result<()> {
                 }
                 info!("writer lock acquired; reloading state before serving writes");
                 loop {
-                    let reloaded = legal_rag_server::state::reload_state(
+                    // Guarded (B2-3): a reload panic (corrupt JSON
+                    // quarantines + panics by design) becomes an
+                    // Err here — logged loud below, retried after
+                    // the sleep, standby still set — instead of
+                    // killing this task and stranding the process
+                    // standby forever.
+                    let reloaded = legal_rag_server::state::reload_state_guarded(
                         &promo_state,
                         &promo_user_store,
                         &promo_graph,
@@ -894,6 +900,13 @@ async fn main() -> anyhow::Result<()> {
                                     promo_state.clear_degraded();
                                 }
                             }
+                            // BM25 re-warm (B2-2): the writer mutated
+                            // the shared store during warm-up while
+                            // this process's store version never
+                            // moved, so the boot BM25 index is stale
+                            // but version-fresh. Invalidate + rebuild
+                            // before serving writes.
+                            promo_state.query.warm_bm25().await;
                             legal_rag_server::routes::annotations::sync(&promo_state);
                             let settings = promo_state.settings.get();
                             legal_rag_server::routes::settings::apply_prompts(

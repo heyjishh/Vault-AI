@@ -229,6 +229,35 @@ pub async fn reload_state(
     ensure_default_and_backfill(&state.rag, &state.matters)
 }
 
+/// `reload_state` under catch_unwind (B2-3): reload panics by
+/// design on corrupt JSON (json_store quarantine + panic) and on
+/// poisoned locks. Uncaught, that panic kills the promotion task
+/// and strands the process standby forever — mutations 503 with
+/// no retry and no writer. As an Err, the promotion loop logs it
+/// loud and keeps retrying; standby stays set meanwhile, so no
+/// writes ever serve on stale state.
+pub async fn reload_state_guarded(
+    state: &AppState,
+    user_store: &legal_rag_auth::InMemoryUserStore,
+    graph_store: &legal_rag_rag::InMemoryGraphStore,
+) -> Result<(), String> {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(reload_state(state, user_store, graph_store))
+        .catch_unwind()
+        .await
+    {
+        Ok(result) => result,
+        Err(panic) => {
+            let detail = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic payload".to_string());
+            Err(format!("promotion reload panicked: {detail}"))
+        }
+    }
+}
+
 impl FromRef<AppState> for Arc<AuthService> {
     fn from_ref(state: &AppState) -> Arc<AuthService> {
         state.auth.clone()
@@ -453,6 +482,41 @@ mod reload_tests {
             "writer-token",
             "connectors reloaded"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B2-3: promotion reload panics on corrupt JSON by design
+    /// (json_store) — the guarded reload must turn that panic into
+    /// an Err the retry loop logs and retries, not kill the
+    /// promotion task and strand the process standby forever.
+    /// After the file is fixed, the retry must succeed (no
+    /// poisoned lock left behind).
+    #[tokio::test]
+    async fn guarded_reload_turns_corrupt_json_panic_into_retryable_err() {
+        let dir = std::env::temp_dir().join(format!(
+            "reload-guarded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut state, _token) = test_support::test_state(false);
+        state.feedback = Arc::new(crate::feedback::FeedbackStore::load(dir.join("feedback.json")));
+        let user_store = legal_rag_auth::InMemoryUserStore::new();
+        let graph_store = legal_rag_rag::InMemoryGraphStore::new();
+
+        std::fs::write(dir.join("feedback.json"), "{corrupt").unwrap();
+        let err = reload_state_guarded(&state, &user_store, &graph_store)
+            .await
+            .expect_err("corrupt JSON reload must be an Err, not a dead task");
+        assert!(err.contains("panic"), "panic named in the error: {err}");
+
+        std::fs::write(dir.join("feedback.json"), r#"{"votes":[]}"#).unwrap();
+        reload_state_guarded(&state, &user_store, &graph_store)
+            .await
+            .expect("retry after fixing the file must succeed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

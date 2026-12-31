@@ -630,6 +630,10 @@ pub struct QueryService {
     /// True while a background BM25 rebuild is running (stale-while-
     /// revalidate: queries never wait for a rebuild).
     bm25_rebuilding: std::sync::atomic::AtomicBool,
+    /// Bumped by warm_bm25 (promotion re-warm, B2-2): a build that
+    /// started before the bump must not store its older snapshot
+    /// over the re-warmed index.
+    bm25_generation: std::sync::atomic::AtomicU64,
     /// Retrieval-tier results cache (Spice pattern): replays a
     /// `retrieve()` result under stale-while-revalidate semantics.
     retrieval_cache: Arc<crate::retrieval_cache::RetrievalCache>,
@@ -688,6 +692,7 @@ impl QueryService {
                 .clamp(0.85, 0.999),
             bm25: std::sync::RwLock::new(None),
             bm25_rebuilding: std::sync::atomic::AtomicBool::new(false),
+            bm25_generation: std::sync::atomic::AtomicU64::new(0),
             source_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -1031,6 +1036,7 @@ impl QueryService {
     /// the fetch correctly leaves the index stale for one more
     /// rebuild rather than mislabelled fresh).
     async fn build_bm25(&self, version: u64) -> Option<Arc<Bm25Engine>> {
+        let generation = self.bm25_generation.load(std::sync::atomic::Ordering::SeqCst);
         let chunks = self.store.all_chunks_text().await.ok()?;
         // Keyword search runs over the same match units as vector search:
         // child chunks + un-split parents, never context-only parents.
@@ -1048,7 +1054,11 @@ impl QueryService {
             })
             .collect();
         let idx = Arc::new(Bm25Engine::build(&searchable));
-        *self.bm25.write().unwrap() = Some((version, idx.clone()));
+        // Store only if no re-warm superseded this build while it
+        // fetched (B2-2); the caller may still use the index.
+        if self.bm25_generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            *self.bm25.write().unwrap() = Some((version, idx.clone()));
+        }
         Some(idx)
     }
 
@@ -1092,15 +1102,26 @@ impl QueryService {
     }
 
     /// Build the BM25 index ahead of the first query (server boot
-    /// warm-up), so no user query pays the cold build.
+    /// warm-up), so no user query pays the cold build. Always a
+    /// fresh build, never the cached index: at standby promotion
+    /// (B2-2) the writer has been mutating the shared external
+    /// store during warm-up while this process's store version —
+    /// a process-local counter — never moved, so the boot index
+    /// looks fresh by version and would serve stale forever. The
+    /// generation bump invalidates any in-flight older build; the
+    /// cached index is replaced only on a successful build, so a
+    /// failed re-warm keeps serving the stale index rather than
+    /// none (and read traffic never stampedes a cold build).
     pub async fn warm_bm25(&self) {
-        // Bulk-apply mode: skip the boot warm build (it dumps every
-        // chunk into RAM); the first query pays the cold build, or
-        // the post-apply restart warms against the final store.
+        // Bulk-apply mode: skip the warm build (it dumps every
+        // chunk into RAM) and keep serving the stale index; the
+        // post-apply restart warms against the final store.
         if std::env::var("LEGAL_RAG_BM25_REBUILD").map(|v| v == "0").unwrap_or(false) {
             return;
         }
-        let _ = self.bm25_index().await;
+        self.bm25_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.build_bm25(self.store.version()).await;
     }
 
     /// Replace the research prompts at runtime (admin customization):
@@ -4086,6 +4107,65 @@ mod tests {
             None,
         );
         (svc, rag)
+    }
+
+    /// B2-2: promotion re-warm. The writer mutates the EXTERNAL
+    /// store during standby warm-up; this process's store version
+    /// never moves (it is a process-local counter), so the cached
+    /// BM25 index looks fresh forever. warm_bm25 must therefore
+    /// force a rebuild — a second warm after an external mutation
+    /// at an unchanged version must see the new chunk.
+    #[tokio::test]
+    async fn warm_bm25_rebuilds_after_external_mutation_at_same_version() {
+        struct ExternalStore {
+            inner: InMemoryVectorStore,
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for ExternalStore {
+            async fn upsert(&self, r: Vec<ChunkRecord>) -> Result<()> { self.inner.upsert(r).await }
+            async fn search(&self, q: &[f32], k: usize) -> Result<Vec<ScoredChunk>> { self.inner.search(q, k).await }
+            async fn get_by_ids(&self, ids: &[String]) -> Result<Vec<ChunkRecord>> { self.inner.get_by_ids(ids).await }
+            async fn len(&self) -> usize { self.inner.len().await }
+            async fn remove_doc(&self, id: &str) -> Result<usize> { self.inner.remove_doc(id).await }
+            async fn chunks_of_doc(&self, id: &str) -> Result<Vec<ChunkRecord>> { self.inner.chunks_of_doc(id).await }
+            async fn chunk_ids(&self) -> Result<Vec<String>> { self.inner.chunk_ids().await }
+            async fn all_chunks(&self) -> Result<Vec<ChunkRecord>> { self.inner.all_chunks().await }
+            // version() stays the trait default 0: another process
+            // writing the shared store never moves this counter.
+        }
+        let rec = |id: &str, text: &str| ChunkRecord {
+            id: id.into(),
+            doc_id: "d".into(),
+            ordinal: 0,
+            text: text.into(),
+            embedding: vec![1.0, 0.0],
+            metadata: Default::default(),
+        };
+        let store = Arc::new(ExternalStore { inner: InMemoryVectorStore::new() });
+        store.inner.upsert(vec![rec("c1", "alpha confidentiality clause")]).await.unwrap();
+        let svc = QueryService::new(
+            Arc::new(MockEmbeddings::new(2)),
+            store.clone(),
+            Arc::new(InMemoryGraphStore::new()),
+            Arc::new(MockLlm::new("x")),
+            Arc::new(|_: &str| None),
+            Arc::new(crate::web::NoopWebSearch),
+            None,
+        );
+        svc.warm_bm25().await;
+        let idx = svc.bm25_index().await.expect("warmed index");
+        assert!(idx.search("zqxbeta", 5).is_empty(), "not indexed yet");
+
+        // The writer ingests during warm-up; version still 0.
+        store.inner.upsert(vec![rec("c2", "zqxbeta arbitration clause")]).await.unwrap();
+        assert_eq!(store.version(), 0);
+
+        // Promotion re-warm must invalidate + rebuild, not serve
+        // the boot index as fresh.
+        svc.warm_bm25().await;
+        let idx = svc.bm25_index().await.expect("re-warmed index");
+        let hits = idx.search("zqxbeta", 5);
+        assert_eq!(hits.first().map(|(id, _)| id.as_str()), Some("c2"), "re-warm sees writer's chunk: {hits:?}");
     }
 
     /// An LLM whose ANSWER call first returns a provider failure page

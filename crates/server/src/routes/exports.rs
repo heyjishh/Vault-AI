@@ -104,6 +104,11 @@ pub async fn download_export(
             (bytes, stored_type)
         }
         "pdf" | "docx" | "rtf" => {
+            // Degraded store (B2-4): the render reads chunk text
+            // from the store; serving it now would hand back a
+            // blank document as success. `original` above serves
+            // retained bytes and stays ungated.
+            crate::routes::knowledge::ensure_vector_store(&state)?;
             let text = state.rag.document_text(&rec.doc_id, EXPORT_TEXT_CAP).await?;
             match rec.format.as_str() {
                 "docx" => (

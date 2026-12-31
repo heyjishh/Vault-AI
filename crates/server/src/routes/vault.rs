@@ -721,6 +721,9 @@ pub async fn document_chunks(
     if doc.is_corpus() {
         return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
     }
+    // Degraded store (B2-4): chunk text comes from the store; an
+    // empty list would read as "not indexed", not "index down".
+    crate::routes::knowledge::ensure_vector_store(&state)?;
     // Per-doc fetch: dumping the whole corpus (all_chunks) to
     // filter one document db-errored at corpus scale.
     let all = state.store.chunks_of_doc(&id).await?;

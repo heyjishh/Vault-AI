@@ -596,6 +596,55 @@ mod degraded_tests {
         assert_eq!(resp.status(), reqwest::StatusCode::OK, "corpus-off draft must not be gated");
     }
 
+    /// B2-4: document_chunks and the export text-render download
+    /// read chunk text from the store — while degraded they must
+    /// 503 plain, not serve an empty chunk list / blank document.
+    /// An `original` export serves retained bytes, not the store,
+    /// so it is not gated (404 here: nothing retained).
+    #[tokio::test]
+    async fn degraded_store_gates_document_chunks_and_export_render() {
+        let (state, token) = crate::state::test_support::test_state(false);
+        let mut docs = std::collections::HashMap::new();
+        docs.insert(
+            "doc-1".to_string(),
+            legal_rag_rag::DocumentInfo {
+                id: "doc-1".to_string(),
+                title: "Note".to_string(),
+                source_uri: "note.pdf".to_string(),
+                chars: 10,
+                chunks: 1,
+                chunk_ids: vec!["c1".to_string()],
+                ingested_at: chrono::Utc::now(),
+                meta: Default::default(),
+                uploaded_by: None,
+            },
+        );
+        state.rag.restore_documents(docs, std::collections::HashMap::new());
+        let pdf = state.exports.record("admin@phasec.test", "doc-1", "Note", "pdf", "Note.pdf");
+        let original = state.exports.record("admin@phasec.test", "doc-1", "Note", "original", "note.pdf");
+        state.set_degraded("SereneDB unavailable at boot: refused 10.0.0.9");
+        let base = spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        for path in [
+            "/api/v1/vault/documents/doc-1/chunks".to_string(),
+            format!("/api/v1/agent/exports/{}/download", pdf.id),
+        ] {
+            let resp = client.get(format!("{base}{path}")).bearer_auth(&token).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE, "{path} must 503 while degraded");
+            let text = resp.text().await.unwrap();
+            assert!(!text.contains("10.0.0.9") && !text.contains("SereneDB"), "{path} leaks detail: {text}");
+        }
+        let resp = client
+            .get(format!("{base}/api/v1/agent/exports/{}/download", original.id))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "original export is not store-backed");
+        state.clear_degraded();
+        let resp = client
+            .get(format!("{base}/api/v1/vault/documents/doc-1/chunks"))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "healed store serves chunks again");
+    }
+
     /// I5: /health is 503 when degraded (plain reason), 200 while
     /// standby (deploy warm-up must pass) and 200 when merely
     /// hollow (alert, never restart). ?fresh=1 needs admin.
