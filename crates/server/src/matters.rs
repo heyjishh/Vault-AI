@@ -50,8 +50,6 @@ pub struct Matter {
     #[serde(default)]
     pub filing_date: Option<DateTime<Utc>>,
     #[serde(default)]
-    pub client_id: Option<String>,
-    #[serde(default)]
     pub responsible_user_id: Option<String>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
@@ -71,7 +69,6 @@ impl Matter {
             || set(&self.case_type)
             || set(&self.stage)
             || self.filing_date.is_some()
-            || set(&self.client_id)
             || set(&self.responsible_user_id)
     }
 }
@@ -87,7 +84,6 @@ pub struct CaseFieldUpdate {
     pub case_type: Option<Option<String>>,
     pub stage: Option<Option<String>>,
     pub filing_date: Option<Option<DateTime<Utc>>>,
-    pub client_id: Option<Option<String>>,
     pub responsible_user_id: Option<Option<String>>,
 }
 
@@ -100,7 +96,6 @@ impl CaseFieldUpdate {
             && self.case_type.is_none()
             && self.stage.is_none()
             && self.filing_date.is_none()
-            && self.client_id.is_none()
             && self.responsible_user_id.is_none()
     }
 }
@@ -247,7 +242,6 @@ impl MatterStore {
             case_type: None,
             stage: None,
             filing_date: None,
-            client_id: None,
             responsible_user_id: None,
             created_by: created_by.to_string(),
             created_at: now,
@@ -310,7 +304,6 @@ impl MatterStore {
         if let Some(v) = case_fields.case_type { matter.case_type = clean(v); }
         if let Some(v) = case_fields.stage { matter.stage = clean(v); }
         if let Some(v) = case_fields.filing_date { matter.filing_date = v; }
-        if let Some(v) = case_fields.client_id { matter.client_id = clean(v); }
         if let Some(v) = case_fields.responsible_user_id { matter.responsible_user_id = clean(v); }
         matter.updated_at = Utc::now();
         let write = crate::db_sql::upsert_matter(&matter);
@@ -513,7 +506,6 @@ impl MatterStore {
                     case_type: None,
                     stage: None,
                     filing_date: None,
-                    client_id: None,
                     responsible_user_id: None,
                     created_by: "system".to_string(),
                     created_at: now,
@@ -583,7 +575,6 @@ mod tests {
         assert_eq!(m.case_type, None);
         assert_eq!(m.stage, None);
         assert_eq!(m.filing_date, None);
-        assert_eq!(m.client_id, None);
         assert_eq!(m.responsible_user_id, None);
     }
 
@@ -598,7 +589,6 @@ mod tests {
         m.case_type = Some("Civil Suit".to_string());
         m.stage = Some("Arguments".to_string());
         m.filing_date = Some("2026-01-15T00:00:00Z".parse().unwrap());
-        m.client_id = Some("client-1".to_string());
         m.responsible_user_id = Some("user-2".to_string());
 
         let json = serde_json::to_string(&m).unwrap();
@@ -610,7 +600,6 @@ mod tests {
         assert_eq!(back.case_type.as_deref(), Some("Civil Suit"));
         assert_eq!(back.stage.as_deref(), Some("Arguments"));
         assert_eq!(back.filing_date, m.filing_date);
-        assert_eq!(back.client_id.as_deref(), Some("client-1"));
         assert_eq!(back.responsible_user_id.as_deref(), Some("user-2"));
         let _ = std::fs::remove_file(&path);
     }

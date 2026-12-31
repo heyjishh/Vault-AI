@@ -74,16 +74,12 @@ async fn run(
     schema_only: bool,
     skip_schema: bool,
 ) -> Result<(), String> {
-    let (mut client, connection) = tokio_postgres::connect(database_url, tokio_postgres::NoTls)
+    // Same connect path as the server (LEGAL_RAG_DB_TLS opt-in,
+    // NoTls default). Never print the raw URL: it carries the
+    // database password; the redacted form keeps host/database.
+    let mut client = db::connect_client(database_url)
         .await
-        // Never print the raw URL: it carries the database password.
-        // The redacted form keeps host/database for debugging.
         .map_err(|e| format!("cannot connect to {}: {e}", db::redact_database_url(database_url)))?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("system-db connection ended: {e}");
-        }
-    });
 
     if !skip_schema {
         client

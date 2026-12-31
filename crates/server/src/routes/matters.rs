@@ -127,7 +127,6 @@ fn visible_matter(state: &AppState, user: &legal_rag_auth::User, mut matter: Mat
         matter.case_type = None;
         matter.stage = None;
         matter.filing_date = None;
-        matter.client_id = None;
         matter.responsible_user_id = None;
     }
     matter
@@ -545,8 +544,6 @@ pub struct UpdateMatterRequest {
     #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
     pub filing_date: Option<Option<chrono::DateTime<chrono::Utc>>>,
     #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
-    pub client_id: Option<Option<String>>,
-    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
     pub responsible_user_id: Option<Option<String>>,
 }
 
@@ -608,7 +605,6 @@ pub async fn update_matter(
         case_type: body.case_type,
         stage: body.stage,
         filing_date: body.filing_date,
-        client_id: body.client_id,
         responsible_user_id: body.responsible_user_id,
     };
     let has_case_fields = !case_fields.is_empty();
@@ -661,20 +657,18 @@ pub async fn update_matter(
     // responsible person who is actually in the (target) Space.
     // Court/stage/case_type are free text by design — no fixed
     // vocabulary covers Indian courts and stages — so they are
-    // length-capped, not enumerated. client_id has no registry
-    // until Phase 2 clients land; its id shape is checked here.
+    // length-capped, not enumerated.
     {
         fn bad(msg: String) -> ApiError {
             legal_rag_common::Error::BadRequest(msg).into()
         }
-        let fields: [(&str, &Option<Option<String>>); 8] = [
+        let fields: [(&str, &Option<Option<String>>); 7] = [
             ("case_number", &case_fields.case_number),
             ("cnr", &case_fields.cnr),
             ("court", &case_fields.court),
             ("bench", &case_fields.bench),
             ("case_type", &case_fields.case_type),
             ("stage", &case_fields.stage),
-            ("client_id", &case_fields.client_id),
             ("responsible_user_id", &case_fields.responsible_user_id),
         ];
         for (name, value) in fields {
@@ -690,15 +684,6 @@ pub async fn update_matter(
                 && !(cnr.len() == 16 && cnr.chars().all(|c| c.is_ascii_alphanumeric()))
             {
                 return Err(bad("cnr must be the 16-character CNR".to_string()));
-            }
-        }
-        if let Some(Some(client_id)) = &case_fields.client_id {
-            let client_id = client_id.trim();
-            if !client_id.is_empty()
-                && !(client_id.len() <= 128
-                    && client_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            {
-                return Err(bad("client_id is not a valid id".to_string()));
             }
         }
         if let Some(Some(filing)) = &case_fields.filing_date {

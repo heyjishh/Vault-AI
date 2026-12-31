@@ -211,15 +211,15 @@ pub fn delete_events(ids: &[String]) -> DbWrite {
 pub fn upsert_matter(m: &Matter) -> DbWrite {
     DbWrite::sql(
         "INSERT INTO matters (id, title, client, kind, status, notes, document_ids, is_default, space_id, created_by, created_at, updated_at, \
-         case_number, cnr, court, bench, case_type, stage, filing_date, client_id, responsible_user_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
+         case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
          ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, client = EXCLUDED.client, kind = EXCLUDED.kind, \
          status = EXCLUDED.status, notes = EXCLUDED.notes, document_ids = EXCLUDED.document_ids, \
          is_default = EXCLUDED.is_default, space_id = EXCLUDED.space_id, created_by = EXCLUDED.created_by, \
          created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, \
          case_number = EXCLUDED.case_number, cnr = EXCLUDED.cnr, court = EXCLUDED.court, bench = EXCLUDED.bench, \
          case_type = EXCLUDED.case_type, stage = EXCLUDED.stage, filing_date = EXCLUDED.filing_date, \
-         client_id = EXCLUDED.client_id, responsible_user_id = EXCLUDED.responsible_user_id",
+         responsible_user_id = EXCLUDED.responsible_user_id",
         vec![
             p_text(&m.id),
             p_text(&m.title),
@@ -240,7 +240,6 @@ pub fn upsert_matter(m: &Matter) -> DbWrite {
             p_text_opt(&m.case_type),
             p_text_opt(&m.stage),
             p_time_opt(m.filing_date),
-            p_text_opt(&m.client_id),
             p_text_opt(&m.responsible_user_id),
         ],
     )

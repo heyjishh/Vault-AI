@@ -1,7 +1,10 @@
 -- Juris Vault AI — case management schema (Phase 1).
 --
 -- Additive only: nullable case columns on matters plus child tables
--- for clients, parties, hearings, tasks, fees, invoices, payments.
+-- for parties, hearings, tasks. (Phase 2/3 clients/fees/invoices/
+-- payments tables were dropped from this migration before first
+-- deploy — dead schema; they land with their own migration when
+-- built. The client link column went with them: no registry.)
 -- Existing workspaces load unchanged; case fields stay NULL until
 -- filled. Spec: docs/superpowers/specs/2026-12-31-case-management-design.md
 --
@@ -24,27 +27,8 @@ ALTER TABLE matters ADD COLUMN IF NOT EXISTS bench TEXT;
 ALTER TABLE matters ADD COLUMN IF NOT EXISTS case_type TEXT;
 ALTER TABLE matters ADD COLUMN IF NOT EXISTS stage TEXT;
 ALTER TABLE matters ADD COLUMN IF NOT EXISTS filing_date TIMESTAMPTZ;
-ALTER TABLE matters ADD COLUMN IF NOT EXISTS client_id TEXT;
 ALTER TABLE matters ADD COLUMN IF NOT EXISTS responsible_user_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_matters_cnr ON matters (cnr);
-CREATE INDEX IF NOT EXISTS idx_matters_client ON matters (client_id);
-
--- One client, many matters (matters.client_id points here).
-CREATE TABLE IF NOT EXISTS clients (
-    id         TEXT PRIMARY KEY,
-    space_id   TEXT NOT NULL,
-    name       TEXT NOT NULL,
-    kind       TEXT NOT NULL DEFAULT 'individual'
-               CHECK (kind IN ('individual', 'company')),
-    email      TEXT,
-    phone      TEXT,
-    address    TEXT,
-    notes      TEXT NOT NULL DEFAULT '',
-    created_by TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_clients_space ON clients (space_id);
 
 CREATE TABLE IF NOT EXISTS case_parties (
     id         TEXT PRIMARY KEY,
@@ -110,56 +94,3 @@ CREATE TABLE IF NOT EXISTS case_tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_case_tasks_matter ON case_tasks (matter_id, due_at);
 CREATE INDEX IF NOT EXISTS idx_case_tasks_space ON case_tasks (space_id, due_at);
-
-CREATE TABLE IF NOT EXISTS fee_entries (
-    id           TEXT PRIMARY KEY,
-    matter_id    TEXT NOT NULL,
-    space_id     TEXT NOT NULL,
-    kind         TEXT NOT NULL DEFAULT 'fee'
-                 CHECK (kind IN ('fee', 'expense', 'time')),
-    amount_paise BIGINT NOT NULL,
-    description  TEXT NOT NULL DEFAULT '',
-    entry_date   DATE NOT NULL,
-    billable     BOOLEAN NOT NULL DEFAULT TRUE,
-    invoice_id   TEXT,
-    created_by   TEXT NOT NULL,
-    created_at   TIMESTAMPTZ NOT NULL,
-    updated_at   TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_fee_entries_matter ON fee_entries (matter_id);
-CREATE INDEX IF NOT EXISTS idx_fee_entries_invoice ON fee_entries (invoice_id);
-
-CREATE TABLE IF NOT EXISTS client_invoices (
-    id              TEXT PRIMARY KEY,
-    number          TEXT NOT NULL,
-    client_id       TEXT NOT NULL,
-    matter_id       TEXT,
-    space_id        TEXT NOT NULL,
-    amount_paise    BIGINT NOT NULL,
-    tax_paise       BIGINT NOT NULL DEFAULT 0,
-    status          TEXT NOT NULL DEFAULT 'draft'
-                    CHECK (status IN ('draft', 'sent', 'paid',
-                                      'overdue', 'void')),
-    issued_on       DATE,
-    due_on          DATE,
-    pdf_document_id TEXT,
-    created_by      TEXT NOT NULL,
-    created_at      TIMESTAMPTZ NOT NULL,
-    updated_at      TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_client_invoices_space ON client_invoices (space_id, status);
-CREATE INDEX IF NOT EXISTS idx_client_invoices_client ON client_invoices (client_id);
-
-CREATE TABLE IF NOT EXISTS client_payments (
-    id           TEXT PRIMARY KEY,
-    invoice_id   TEXT NOT NULL,
-    space_id     TEXT NOT NULL,
-    amount_paise BIGINT NOT NULL,
-    paid_on      DATE NOT NULL,
-    method       TEXT NOT NULL DEFAULT '',
-    reference    TEXT,
-    created_by   TEXT NOT NULL,
-    created_at   TIMESTAMPTZ NOT NULL,
-    updated_at   TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_client_payments_invoice ON client_payments (invoice_id);

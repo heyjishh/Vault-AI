@@ -30,6 +30,15 @@ def make_shard_ref():
                          "_bootstrap/jv-phasec/HC/shard-0001")
 
 
+class TestMumbaiOnlyDefault(unittest.TestCase):
+    def test_default_regions_mumbai_only(self):
+        # Standing order: fleet compute Mumbai-only; us-east-1 only
+        # when explicitly passed via --regions.
+        self.assertEqual(orch.Config().regions, ("ap-south-1",))
+        cfg = orch.build_config(_args(mode="embed"))
+        self.assertEqual(cfg.regions, ("ap-south-1",))
+
+
 class TestResolvedBatchRecords(unittest.TestCase):
     def test_per_mode_defaults(self):
         self.assertEqual(orch.Config(mode="embed").resolved_batch_records, 8192)
@@ -378,7 +387,9 @@ class TestRegionFallback(unittest.TestCase):
         def boom(**kwargs):
             raise CapacityError("InsufficientInstanceCapacity")
         primary.run_instances = boom
-        cfg = make_cfg()
+        # Cross-region fallback only on explicit opt-in now
+        # (Mumbai-only default); mechanism still covered here.
+        cfg = make_cfg(regions=("ap-south-1", "us-east-1"))
         backend = orch.AwsBackend(
             cfg, primary,
             ec2_by_region={"ap-south-1": primary, "us-east-1": fallback})

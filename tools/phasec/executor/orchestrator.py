@@ -70,7 +70,7 @@ class Config:
     mode: str = "extract"
     itype: str = "g5.12xlarge"
     region: str = "ap-south-1"   # primary + S3 contract region
-    regions: tuple = ("ap-south-1", "us-east-1")  # Spot launch order
+    regions: tuple = ("ap-south-1",)  # Mumbai-only (standing order); --regions opts out explicitly
     max_concurrency: int = 8
     dry_run: bool = False
     local_root: str = None
@@ -2769,10 +2769,10 @@ def build_config(args):
     if regions_arg:
         regions = tuple(r.strip() for r in regions_arg.split(",")
                         if r.strip()) or (args.region,)
-    elif args.mode == "ocr":
-        regions = ("ap-south-1",)
     else:
-        regions = ("ap-south-1", "us-east-1")
+        # Mumbai-only default for every mode (standing order);
+        # another region only via explicit --regions above.
+        regions = ("ap-south-1",)
     itype = args.itype
     max_concurrency = args.max_concurrency
     tp = args.tp
@@ -2852,8 +2852,8 @@ def main(argv=None):
     ap.add_argument("--region", default="ap-south-1")
     ap.add_argument("--regions", default=None,
                     help="Spot launch order; capacity fallback across "
-                         "regions (default: ocr ap-south-1 only, "
-                         "else ap-south-1,us-east-1)")
+                         "regions (default: ap-south-1 only, "
+                         "Mumbai-only standing order)")
     ap.add_argument("--max-concurrency", type=int, default=8)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--local", default=None,

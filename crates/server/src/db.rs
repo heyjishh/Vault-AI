@@ -749,14 +749,168 @@ pub async fn claim_snapshot_epoch(handle: &DbWriterHandle) -> Result<i64, String
     Ok(generation)
 }
 
-async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
-    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            warn!(error = %e, "system-db connection ended");
-        }
-    });
-    Ok(client)
+/// DB TLS is opt-in via `LEGAL_RAG_DB_TLS` (1/true/require/
+/// verify-full). Default off: prod RDS runs the `jv-pg16-nossl`
+/// parameter group, so NoTls must stay the default or prod cannot
+/// connect. When on, TLS is required and the server certificate
+/// is verified against the OS trust store (set `SSL_CERT_FILE`
+/// to the RDS CA bundle if the OS store lacks it).
+pub fn db_tls_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on" | "require" | "verify-full")
+    )
+}
+
+fn db_tls_from_env() -> bool {
+    db_tls_enabled(std::env::var("LEGAL_RAG_DB_TLS").ok().as_deref())
+}
+
+/// Minimal rustls connector for tokio-postgres (no postgres-rustls
+/// crate in the offline registry cache; rustls/tokio-rustls are
+/// already locked via reqwest). Channel binding is `none`:
+/// SCRAM without channel binding, as with NoTls today.
+struct RustlsConnect(std::sync::Arc<rustls::ClientConfig>);
+
+struct RustlsConnector {
+    config: std::sync::Arc<rustls::ClientConfig>,
+    domain: String,
+}
+
+struct PgTlsStream<S>(tokio_rustls::client::TlsStream<S>);
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>
+    tokio_postgres::tls::MakeTlsConnect<S> for RustlsConnect
+{
+    type Stream = PgTlsStream<S>;
+    type TlsConnect = RustlsConnector;
+    type Error = std::io::Error;
+    fn make_tls_connect(&mut self, domain: &str) -> Result<RustlsConnector, std::io::Error> {
+        Ok(RustlsConnector {
+            config: self.0.clone(),
+            domain: domain.to_string(),
+        })
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>
+    tokio_postgres::tls::TlsConnect<S> for RustlsConnector
+{
+    type Stream = PgTlsStream<S>;
+    type Error = std::io::Error;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PgTlsStream<S>, std::io::Error>> + Send>,
+    >;
+    fn connect(self, stream: S) -> Self::Future {
+        Box::pin(async move {
+            let name = rustls_pki_types::ServerName::try_from(self.domain)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            let tls = tokio_rustls::TlsConnector::from(self.config)
+                .connect(name, stream)
+                .await?;
+            Ok(PgTlsStream(tls))
+        })
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncRead for PgTlsStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PgTlsStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
+    tokio_postgres::tls::TlsStream for PgTlsStream<S>
+{
+    fn channel_binding(&self) -> tokio_postgres::tls::ChannelBinding {
+        tokio_postgres::tls::ChannelBinding::none()
+    }
+}
+
+fn rustls_client_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    let loaded = rustls_native_certs::load_native_certs();
+    if loaded.certs.is_empty() && !loaded.errors.is_empty() {
+        return Err(format!(
+            "LEGAL_RAG_DB_TLS: cannot load OS trust store: {:?}",
+            loaded.errors
+        ));
+    }
+    let certs = loaded.certs;
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(
+            "LEGAL_RAG_DB_TLS: no usable root certificates (set SSL_CERT_FILE to the RDS CA bundle)"
+                .to_string(),
+        );
+    }
+    Ok(std::sync::Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+/// Connect to the system DB, spawning the connection driver.
+/// NoTls unless `LEGAL_RAG_DB_TLS` opts in (see `db_tls_enabled`);
+/// when on, `sslmode` is forced to require regardless of the URL.
+pub async fn connect_client(url: &str) -> Result<Client, String> {
+    if db_tls_from_env() {
+        let mut config: tokio_postgres::Config = url
+            .parse()
+            .map_err(|e| format!("cannot parse DATABASE_URL: {e}"))?;
+        config.ssl_mode(tokio_postgres::config::SslMode::Require);
+        let (client, connection) = config
+            .connect(RustlsConnect(rustls_client_config()?))
+            .await
+            .map_err(|e| format!("cannot connect to system DB over TLS: {e}"))?;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                warn!(error = %e, "system-db connection ended");
+            }
+        });
+        Ok(client)
+    } else {
+        let (client, connection) = tokio_postgres::connect(url, NoTls)
+            .await
+            .map_err(|e| format!("cannot connect to system DB: {e}"))?;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                warn!(error = %e, "system-db connection ended");
+            }
+        });
+        Ok(client)
+    }
+}
+
+async fn connect(url: &str) -> Result<Client, String> {
+    connect_client(url).await
 }
 
 /// Start the writer thread. Fails fast when the URL is bad or the
@@ -788,8 +942,7 @@ pub async fn spawn_writer(
                         writer_loop(client, url, critical_rx, bulk_rx, pending, stats).await;
                     }
                     Err(e) => {
-                        let _ = ready_tx
-                            .send(Err(format!("cannot connect to system DB: {e}")));
+                        let _ = ready_tx.send(Err(e));
                     }
                 }
             });
@@ -844,7 +997,7 @@ async fn execute_with_retry(
             warn!(error = %e, detail = %db_error_detail(&e), "system-db connection dropped; reconnecting and retrying once");
             *client = reconnect(url)
                 .await
-                .map_err(|e| format!("system-db reconnect failed: {}", db_error_detail(&e)))?;
+                .map_err(|e| format!("system-db reconnect failed: {e}"))?;
             execute(client, write)
                 .await
                 .map_err(|e| format!("system-db write failed after reconnect: {}", db_error_detail(&e)))
@@ -919,8 +1072,7 @@ async fn writer_loop(
                                             .map_err(|e| db_error_detail(&e))
                                     }
                                     Err(e) => Err(format!(
-                                        "system-db reconnect failed: {}",
-                                        db_error_detail(&e)
+                                        "system-db reconnect failed: {e}"
                                     )),
                                 }
                             }
@@ -1025,9 +1177,9 @@ fn merge_usage_delta(existing: &mut DbWrite, incoming: &DbWrite) -> bool {
     true
 }
 
-async fn reconnect(url: &str) -> Result<Client, tokio_postgres::Error> {
+async fn reconnect(url: &str) -> Result<Client, String> {
     let mut delay = Duration::from_millis(200);
-    let mut last: Option<tokio_postgres::Error> = None;
+    let mut last: Option<String> = None;
     for _ in 0..3 {
         match connect(url).await {
             Ok(c) => return Ok(c),
@@ -1279,7 +1431,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
     for row in handle
         .query(
             "SELECT id, title, client, kind, status, notes, document_ids::text, is_default, space_id, created_by, created_at, updated_at, \
-             case_number, cnr, court, bench, case_type, stage, filing_date, client_id, responsible_user_id \
+             case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id \
              FROM matters ORDER BY created_at",
             vec![],
         )
@@ -1305,8 +1457,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             case_type: row_opt_text(&row, 16)?,
             stage: row_opt_text(&row, 17)?,
             filing_date: row_opt_time(&row, 18)?,
-            client_id: row_opt_text(&row, 19)?,
-            responsible_user_id: row_opt_text(&row, 20)?,
+            responsible_user_id: row_opt_text(&row, 19)?,
         });
     }
 
@@ -1811,6 +1962,17 @@ mod tests {
             ACTIVITY_LOAD_SQL.contains("ORDER BY created_at DESC"),
             "{ACTIVITY_LOAD_SQL}"
         );
+    }
+
+    #[test]
+    fn db_tls_env_is_opt_in_only() {
+        // Prod RDS runs nossl (jv-pg16-nossl): unset/off stays NoTls.
+        for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no")] {
+            assert!(!db_tls_enabled(off), "{off:?}");
+        }
+        for on in ["1", "true", "TRUE", "require", "verify-full"] {
+            assert!(db_tls_enabled(Some(on)), "{on}");
+        }
     }
 
     #[test]

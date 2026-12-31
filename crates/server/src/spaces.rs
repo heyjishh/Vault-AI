@@ -367,7 +367,6 @@ mod tests {
             case_type: None,
             stage: None,
             filing_date: None,
-            client_id: None,
             responsible_user_id: None,
             created_by: "owner-1".to_string(),
             created_at: Utc::now(),

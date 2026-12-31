@@ -549,22 +549,7 @@ impl CaseStore {
         Ok(true)
     }
 
-    /// Earliest hearing at or after `now` with no outcome yet —
-    /// the derived `next_hearing_at`, never typed by hand. A
-    /// future hearing already carrying an outcome is history
-    /// recorded early, not the next hearing (I3).
-    pub fn next_hearing(&self, matter_id: &str, now: DateTime<Utc>) -> Option<Hearing> {
-        self.data
-            .read()
-            .unwrap()
-            .hearings
-            .iter()
-            .filter(|h| h.matter_id == matter_id && h.hearing_at >= now && h.outcome.is_none())
-            .min_by(|a, b| a.hearing_at.cmp(&b.hearing_at))
-            .cloned()
-    }
-
-    // -------------------------------------------------------------- tasks ---
+    // ---------------------------------------------------------------- tasks ---
 
     pub fn list_tasks(&self, matter_id: &str) -> Vec<CaseTask> {
         let mut out: Vec<CaseTask> = self
@@ -850,33 +835,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn next_hearing_picks_earliest_future() {
-        let (store, path) = temp_store();
-        store.upsert_hearing(hearing("h-past", "m-1", ts(2))).unwrap();
-        store.upsert_hearing(hearing("h-later", "m-1", ts(15))).unwrap();
-        store.upsert_hearing(hearing("h-next", "m-1", ts(9))).unwrap();
-        store.upsert_hearing(hearing("h-other", "m-2", ts(5))).unwrap();
 
-        let next = store.next_hearing("m-1", ts(3)).expect("a future hearing");
-        assert_eq!(next.id, "h-next");
-        // All hearings in the past: no next hearing, never a stale one.
-        assert!(store.next_hearing("m-1", ts(16)).is_none());
-        assert!(store.next_hearing("m-none", ts(3)).is_none());
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn next_hearing_includes_hearing_exactly_now() {
-        let (store, path) = temp_store();
-        store.upsert_hearing(hearing("h-now", "m-1", ts(9))).unwrap();
-        store.upsert_hearing(hearing("h-later", "m-1", ts(15))).unwrap();
-
-        // At exactly `now` the hearing is still the next one (>=).
-        let next = store.next_hearing("m-1", ts(9)).expect("hearing at now");
-        assert_eq!(next.id, "h-now");
-        let _ = std::fs::remove_file(&path);
-    }
 
     #[test]
     fn upsert_cannot_move_records_or_rewrite_creator() {
@@ -1184,16 +1143,5 @@ mod tests {
         assert_eq!(store.get_hearing("h-1").unwrap().next_date, Some(ts(20)));
     }
 
-    /// Wave C-b I3: a future hearing that already has an outcome is
-    /// not the next hearing.
-    #[test]
-    fn outcome_hearing_is_not_next_hearing() {
-        let store = CaseStore::new();
-        let mut done = hearing("h-done", "m-1", ts(10));
-        done.outcome = Some("Adjourned".to_string());
-        store.upsert_hearing(done).unwrap();
-        store.upsert_hearing(hearing("h-next", "m-1", ts(15))).unwrap();
-        assert_eq!(store.next_hearing("m-1", ts(3)).unwrap().id, "h-next");
-    }
 
 }
