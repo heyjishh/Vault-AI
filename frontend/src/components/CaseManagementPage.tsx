@@ -496,7 +496,7 @@ function TasksTab({ open }: { open: (id: string) => void }) {
         <EmptyState title="Tasks unavailable" hint={(cal.error as Error).message} />
       ) : tasks.length === 0 ? (
         <EmptyState
-          title="No open tasks"
+          title="No open tasks with a due date."
           hint="Add a task, a deadline or a limitation date inside a case and it will appear here."
         />
       ) : (

@@ -6,7 +6,7 @@ import type { CaseTask, Hearing, MatterDetail, SpaceMember } from '../api/types'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Spinner } from './ui'
-import { fmtIst } from './CaseManagementPage'
+import { fmtIst, istDayKey, istTodayKey } from './CaseManagementPage'
 
 /** Case tabs inside the Workspace (Phase 1): Overview case fields,
  *  Hearings, Tasks, Parties. Space roles govern: viewer reads,
@@ -528,7 +528,8 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
       ) : (
         <div className="space-y-2">
           {tasks.map((t) => {
-            const overdue = t.status === 'open' && t.due_at && new Date(t.due_at) < new Date()
+            // IST calendar day, matching practice Tasks/dashboard: due today is not overdue.
+            const overdue = t.status === 'open' && t.due_at && istDayKey(t.due_at) < istTodayKey()
             return (
               <div key={t.id} className={cardCls}>
                 <div className="flex gap-3">

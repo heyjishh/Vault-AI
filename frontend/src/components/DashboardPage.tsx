@@ -4,6 +4,7 @@ import {
   ArrowRight, ArrowUp, Bot, Briefcase, Check, FileSearch, FlaskConical, ListChecks, Lock, MessageSquare, PenLine, Search, Sparkles, Trash2, Upload, X,
 } from 'lucide-react'
 import { casesApi, dashboardApi, mattersApi, type ActivityEvent } from '../api/client'
+import { demoMode } from '../api/demo'
 import {
   addDaysKey, calendarEvents, fmtIst, istDayEndIso, istDayKey, istDayStartIso, istTodayKey,
   type CaseEvent,
@@ -484,7 +485,7 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   </div>
 </div>
 </div>
-      <CaseWidget go={go} openMatter={openMatter} />
+      {!demoMode && <CaseWidget go={go} openMatter={openMatter} />}
 
     {/* ——— What would you like to do? ——— */}
       <h2 className="font-display text-xl mt-9 mb-3">What would you like to do?</h2>
