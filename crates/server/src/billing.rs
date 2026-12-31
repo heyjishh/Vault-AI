@@ -563,14 +563,34 @@ impl BillingStore {
             crate::db_sql::upsert_subscription(&subscription),
             crate::db_sql::upsert_usage(&payment.user_id, &usage),
         ]);
+        // Drop any pending bulk usage delta for this user before
+        // the critical ack, still under the store lock (C5): it is
+        // pre-reset by construction (add_usage enqueues under
+        // this same lock), but the critical lane drains before
+        // bulk, so left pending it would land after the reset —
+        // on renewal period_start is unchanged, so the delta SQL
+        // adds it straight back — and post-reset usage would
+        // merge into it. The queued bulk job then resolves to
+        // nothing, or to a post-reset delta queued after this
+        // lock releases. Restored below if the commit fails, so
+        // a failed payment loses no usage. (Idempotent retries
+        // return above and never drop post-reset usage.)
+        let usage_key = format!("usage:{}", payment.user_id);
+        let dropped = self.db.get().and_then(|h| h.drop_pending_keyed(&usage_key));
         let out = payment.clone();
-        self.commit(&mut data, write, move |d| {
+        let result = self.commit(&mut data, write, move |d| {
             if let Some(slot) = d.payments.iter_mut().find(|p| p.id == payment.id) {
                 *slot = payment.clone();
             }
             d.subscriptions.insert(payment.user_id.clone(), subscription);
             d.usage.insert(payment.user_id.clone(), usage);
-        })?;
+        });
+        if result.is_err() {
+            if let (Some(h), Some(write)) = (self.db.get(), dropped) {
+                h.enqueue_bulk_keyed(&usage_key, write);
+            }
+        }
+        result?;
         Ok(Some(out))
     }
 

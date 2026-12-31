@@ -348,8 +348,10 @@ pub struct DbStats {
     pub bulk_failed: AtomicU64,
     /// Bulk writes dropped because the lane was full / writer gone.
     pub bulk_dropped: AtomicU64,
-    /// Keyed bulk writes replaced by a newer write for the same key
-    /// before the writer picked them up (snapshots, manifest).
+    /// Keyed bulk writes superseded before the writer picked them
+    /// up: replaced by a newer write for the same key (snapshots,
+    /// manifest) or dropped by a critical write that replaces
+    /// them (billing usage reset, `drop_pending_keyed`).
     pub bulk_coalesced: AtomicU64,
     pub stale_snapshots_refused: AtomicU64,
 }
@@ -578,6 +580,24 @@ impl DbWriterHandle {
             self.stats.bulk_dropped.fetch_add(1, Ordering::Relaxed);
             warn!(key, "system-db bulk lane full/gone; keyed bulk write dropped");
         }
+    }
+
+    /// Drop the pending keyed bulk write for `key`, returning it
+    /// (counted as coalesced: superseded before pickup). The
+    /// queued job for the key then resolves to nothing, unless a
+    /// newer write for the key lands first. For a critical write
+    /// that supersedes the pending bulk write (billing usage
+    /// reset): the caller drops under its store lock before the
+    /// critical ack, so the bulk write cannot land after the
+    /// critical one (critical lane drains first) or absorb newer
+    /// writes by merging into it, and restores the returned
+    /// write if the critical write fails.
+    pub fn drop_pending_keyed(&self, key: &str) -> Option<DbWrite> {
+        let dropped = self.bulk_pending.lock().unwrap().remove(key).map(|(_, w)| w);
+        if dropped.is_some() {
+            self.stats.bulk_coalesced.fetch_add(1, Ordering::Relaxed);
+        }
+        dropped
     }
 
     /// Legacy fire-and-forget entry: bulk lane. Critical stores must
@@ -1917,6 +1937,97 @@ mod tests {
             }
             other => panic!("expected merged usage delta, got {other:?}"),
         }
+    }
+
+    /// Store with an active basic subscription, a second (renewing)
+    /// payment initiated, and 40k pre-renewal usage sitting as a
+    /// pending bulk delta (writer attached, bulk not drained).
+    fn renewing_store_with_pending_usage() -> (
+        Arc<crate::billing::BillingStore>,
+        DbWriterHandle,
+        TestWriter,
+        String,
+    ) {
+        use legal_rag_rag::usage::UsageTotals;
+        let store = Arc::new(crate::billing::BillingStore::new());
+        let basic = crate::billing::plan_by_id("basic").unwrap();
+        let p1 = store.create_payment("u1", "a@b.c", &basic, "mock").unwrap();
+        store.mark_paid(&p1.id, None).unwrap().unwrap();
+        let p2 = store.create_payment("u1", "a@b.c", &basic, "mock").unwrap();
+        let (handle, rx) = DbWriterHandle::test_pair(4, 4);
+        store.attach_db(handle.clone());
+        store
+            .add_usage("u1", &UsageTotals { llm_prompt_tokens: 40_000, ..Default::default() })
+            .unwrap();
+        (store, handle, rx, p2.id)
+    }
+
+    /// Drain queued bulk jobs the way the writer does and sum the
+    /// usage-delta tokens that would land in the DB.
+    fn drain_bulk_usage_tokens(rx: &mut TestWriter, handle: &DbWriterHandle) -> u64 {
+        let mut total = 0;
+        while let Ok(job) = rx.bulk.try_recv() {
+            if let Some(DbWrite::UsageDelta { llm_prompt_tokens, .. }) =
+                resolve_bulk(job, &handle.bulk_pending)
+            {
+                total += llm_prompt_tokens;
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn renewing_mark_paid_drops_pending_usage_delta() {
+        // C5 renewal: renewing keeps period_start and resets usage
+        // via the critical lane, which drains before bulk. The
+        // pending same-period delta would land after the reset
+        // and resurrect pre-renewal tokens, and post-reset usage
+        // would merge into it. mark_paid must drop it.
+        use legal_rag_rag::usage::UsageTotals;
+        let (store, handle, mut rx, payment_id) = renewing_store_with_pending_usage();
+        let (_, sub_before) = store.current_plan("u1");
+        let s = store.clone();
+        let paid = std::thread::spawn(move || s.mark_paid(&payment_id, None));
+        let job = rx.critical.blocking_recv().expect("mark_paid critical job");
+        let CriticalJob::Write { ack, .. } = job else { panic!("write job") };
+        let _ = ack.send(Ok(()));
+        paid.join().unwrap().unwrap().unwrap();
+        let (_, sub_after) = store.current_plan("u1");
+        assert_eq!(sub_after.period_start, sub_before.period_start, "renewal keeps period_start");
+        assert!(sub_after.period_end > sub_before.period_end, "renewal extends period_end");
+        assert_eq!(store.usage_of("u1").total(), 0, "usage reset on renewal");
+        // Post-reset usage lands before the bulk lane drains.
+        store
+            .add_usage("u1", &UsageTotals { llm_prompt_tokens: 7, ..Default::default() })
+            .unwrap();
+        assert_eq!(store.usage_of("u1").total(), 7, "post-reset usage counts in memory");
+        // Drain bulk onto the reset DB row (0): only the
+        // post-reset 7 may land, not the pre-renewal 40k.
+        assert_eq!(
+            drain_bulk_usage_tokens(&mut rx, &handle),
+            7,
+            "pre-renewal pending delta must not resurrect after reset"
+        );
+    }
+
+    #[test]
+    fn failed_mark_paid_restores_pending_usage_delta() {
+        // Dropping the pending delta for the reset must not lose
+        // usage when the critical write fails: no reset happened,
+        // so the delta still has to land.
+        let (store, handle, mut rx, payment_id) = renewing_store_with_pending_usage();
+        let s = store.clone();
+        let paid = std::thread::spawn(move || s.mark_paid(&payment_id, None));
+        let job = rx.critical.blocking_recv().expect("mark_paid critical job");
+        let CriticalJob::Write { ack, .. } = job else { panic!("write job") };
+        let _ = ack.send(Err("db exploded".to_string()));
+        assert!(paid.join().unwrap().is_err(), "failed ack surfaces");
+        assert_eq!(store.usage_of("u1").total(), 40_000, "no reset on failure");
+        assert_eq!(
+            drain_bulk_usage_tokens(&mut rx, &handle),
+            40_000,
+            "pending delta restored after failed mark_paid"
+        );
     }
 
     #[test]
