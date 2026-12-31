@@ -224,7 +224,8 @@ export default function AppShell() {
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-          {NAV.map(({ id, label, icon: Icon }) => (
+          {/* Demo has no case adapter: hide Case Management plainly. */}
+          {NAV.filter((n) => !demoMode || n.id !== 'cases').map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               onClick={() => {
@@ -325,7 +326,7 @@ export default function AppShell() {
               {view === 'dashboard' && <DashboardPage go={(v) => navigate(v)} openMatter={openMatter} />}
               {view === 'apps' && <AppsPage go={navigate} />}
               {view === 'matters' && <MattersPage open={openMatter} />}
-              {view === 'cases' && <CaseManagementPage open={openMatter} />}
+              {view === 'cases' && !demoMode && <CaseManagementPage open={openMatter} />}
               {view === 'matter' && openMatterId && (
                 <MatterPage matterId={openMatterId} back={() => setView('matters')} go={navigate} />
               )}

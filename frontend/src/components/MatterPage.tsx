@@ -19,8 +19,12 @@ import {
   UPLOAD_FORMATS_HINT, MAX_BATCH_FILES, MAX_BATCH_FOLDERS, type ProgressItemView,
 } from './UploadProgress'
 
-const TABS = ['Overview', 'Hearings', 'Tasks', 'Parties', 'Documents', 'Knowledge', 'Intelligence', 'Draft', 'Research', 'History', 'Alerts', 'Notes'] as const
-type Tab = (typeof TABS)[number]
+const ALL_TABS = ['Overview', 'Hearings', 'Tasks', 'Parties', 'Documents', 'Knowledge', 'Intelligence', 'Draft', 'Research', 'History', 'Alerts', 'Notes'] as const
+// Demo has no case adapter: case tabs are hidden plainly.
+const TABS = demoMode
+  ? ALL_TABS.filter((t) => !['Hearings', 'Tasks', 'Parties'].includes(t))
+  : ALL_TABS
+type Tab = (typeof ALL_TABS)[number]
 
 const KIND_LABEL: Record<string, string> = {
   query: 'Asked', research: 'Researched', workflow: 'Workflow', interact: 'Intelligence',
@@ -163,7 +167,7 @@ function Overview({ matter }: { matter: import('../api/types').MatterDetail }) {
         />
       </div>
 
-      <CaseOverview matter={matter} />
+      {!demoMode && <CaseOverview matter={matter} />}
 
       {notes && (
         <div className="mt-5 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4">

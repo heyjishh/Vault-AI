@@ -291,7 +291,7 @@ pub struct Reminder {
     pub title: String,
     /// The hearing / due instant (UTC; displayed Asia/Kolkata).
     pub at: DateTime<Utc>,
-    /// `7d` | `1d` | `morning_of`
+    /// `7d` | `1d` | `morning_of` | `overdue`
     pub rule: String,
 }
 
@@ -301,18 +301,22 @@ fn ist() -> chrono::FixedOffset {
     chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap()
 }
 
-/// The rule due for an event at `at`, by IST calendar day: exactly
-/// 7 days before, the day before, or the morning of (the event's
-/// IST day). Each rule is due on one IST day only, so a record
-/// fires once per rule; days in between remind nobody.
+/// The rule due for an event at `at`, by IST calendar day — a
+/// window, not exact days, so missing the exact 7d/1d day (not
+/// logged in) still catches up: 2–7 days out is `7d`, tomorrow
+/// `1d`, the event's IST day `morning_of`, and 1–7 days past
+/// `overdue` (until the task is done / the hearing gets an
+/// outcome). Older overdue work stays on the dashboard/Tasks
+/// lists, which have no window.
 fn reminder_rule(at: DateTime<Utc>, now: DateTime<Utc>) -> Option<&'static str> {
     let days = (at.with_timezone(&ist()).date_naive()
         - now.with_timezone(&ist()).date_naive())
     .num_days();
     match days {
-        7 => Some("7d"),
+        2..=7 => Some("7d"),
         1 => Some("1d"),
         0 => Some("morning_of"),
+        -7..=-1 => Some("overdue"),
         _ => None,
     }
 }
@@ -320,15 +324,14 @@ fn reminder_rule(at: DateTime<Utc>, now: DateTime<Utc>) -> Option<&'static str> 
 /// Reminders due at `now` across every hearing and open dated task
 /// in the store, soonest first, deduplicated per record per rule.
 /// Callers must filter to cases the user may read (routes do).
-/// A hearing already past never reminds; an open task still
-/// reminds on its due IST day after the due instant (it is not
-/// done), but not on later days — overdue is the Tasks view's job.
+/// In-app only: there is no mail sender in this codebase, so no
+/// email reminders are sent (documented in .env.example).
 pub fn due_reminders(store: &crate::cases::CaseStore, now: DateTime<Utc>) -> Vec<Reminder> {
     let mut out: Vec<Reminder> = Vec::new();
     for h in store.all_hearings() {
         // A hearing with an outcome is history, even if its date
         // is still future (I3): it never reminds.
-        if h.hearing_at < now || h.outcome.is_some() {
+        if h.outcome.is_some() {
             continue;
         }
         if let Some(rule) = reminder_rule(h.hearing_at, now) {
@@ -482,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn reminder_fires_once_per_rule() {
+    fn reminder_window_catches_up_and_overdue_persists() {
         // Hearing and open task both at 2027-01-15 10:00 IST
         // (04:30 UTC); a done task and an undated task never remind.
         // The hearing row is duplicated in the store: still one
@@ -501,26 +504,29 @@ mod tests {
                 reminder_task("t-undated", None, "open"),
             ],
         );
-        // Walk 09:00 IST (03:30 UTC) on each day around the event:
-        // each rule is due on exactly one IST day, never twice.
+        // Window, not exact days: 8..=13 is the 7d catch-up (missed
+        // exact day still shows), 14 = 1d, 15 = morning_of, and
+        // 16..=22 overdue persists until done / outcome recorded.
+        // Day 7 (8 days out) and day 23 (8 days past) are outside.
         let mut fired: Vec<(u32, String, String)> = Vec::new();
-        for day in 7..=16 {
+        for day in 7..=23 {
             let now = utc(&format!("2027-01-{day:02}T03:30:00Z"));
             for r in due_reminders(&store, now) {
                 fired.push((day, r.record_id, r.rule));
             }
         }
-        assert_eq!(
-            fired,
+        let expect = |day: u32, rule: &str| {
             vec![
-                (8, "h-1".to_string(), "7d".to_string()),
-                (8, "t-1".to_string(), "7d".to_string()),
-                (14, "h-1".to_string(), "1d".to_string()),
-                (14, "t-1".to_string(), "1d".to_string()),
-                (15, "h-1".to_string(), "morning_of".to_string()),
-                (15, "t-1".to_string(), "morning_of".to_string()),
+                (day, "h-1".to_string(), rule.to_string()),
+                (day, "t-1".to_string(), rule.to_string()),
             ]
-        );
+        };
+        let mut want = Vec::new();
+        for day in 8..=13 { want.extend(expect(day, "7d")); }
+        want.extend(expect(14, "1d"));
+        want.extend(expect(15, "morning_of"));
+        for day in 16..=22 { want.extend(expect(day, "overdue")); }
+        assert_eq!(fired, want);
     }
 
     #[test]
@@ -541,8 +547,11 @@ mod tests {
         assert_eq!(morning.len(), 1);
         assert_eq!(morning[0].rule, "morning_of");
         assert_eq!(morning[0].kind, "hearing");
-        // After the hearing instant it no longer reminds.
-        assert!(due_reminders(&store, utc("2027-01-15T05:00:00Z")).is_empty());
+        // After the hearing instant, same IST day, no outcome yet:
+        // still shown (past hearing not yet handled).
+        let after = due_reminders(&store, utc("2027-01-15T05:00:00Z"));
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].rule, "morning_of");
     }
 
     #[test]

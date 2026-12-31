@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  addDaysKey, istDayEndIso, istDayKey, istDayStartIso, istToUtc, utcToIstInput,
+  addDaysKey, dueDayLabel, istDayEndIso, istDayKey, istDayStartIso, istToUtc, utcToIstInput,
 } from './caseDates.ts'
 
 test('istToUtc reads wall time as IST', () => {
@@ -43,4 +43,13 @@ test('addDaysKey crosses month, leap day and year', () => {
   assert.equal(addDaysKey('2026-12-31', 1), '2027-01-01')
   assert.equal(addDaysKey('2027-03-01', -1), '2027-02-28')
   assert.equal(addDaysKey('2027-06-03', 7), '2027-06-10')
+})
+
+test('dueDayLabel names catch-up and overdue days plainly', () => {
+  const today = '2027-01-15'
+  assert.equal(dueDayLabel('2027-01-12', today), 'Overdue')
+  assert.equal(dueDayLabel('2027-01-15', today), 'Today')
+  assert.equal(dueDayLabel('2027-01-16', today), 'Tomorrow')
+  assert.equal(dueDayLabel('2027-01-18', today), 'In 3 days')
+  assert.equal(dueDayLabel('2027-01-22', today), 'In 7 days')
 })

@@ -859,7 +859,9 @@ pub struct ReminderView {
     pub matter_title: String,
 }
 
-/// In-app reminders due now (7d / 1d / morning-of IST), only for
+/// In-app reminders due now (7d catch-up window / 1d /
+/// morning-of / overdue up to 7d past, IST; in-app only — no
+/// mail sender exists), only for
 /// cases the caller may case-read — no admin bypass, and a record
 /// whose Space no longer matches its matter's is invisible.
 #[derive(Deserialize)]
@@ -1076,7 +1078,6 @@ mod tests {
             case_type: None,
             stage: with_case.then(|| "Arguments".to_string()),
             filing_date: None,
-            client_id: None,
             responsible_user_id: None,
             created_by: "owner@case.test".to_string(),
             created_at: now,

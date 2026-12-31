@@ -155,7 +155,6 @@ export interface Matter {
   stage?: string | null
   /** ISO timestamp (UTC); display Asia/Kolkata. */
   filing_date?: string | null
-  client_id?: string | null
   responsible_user_id?: string | null
   created_by: string
   created_at: string
@@ -243,7 +242,7 @@ export interface CaseReminder {
   space_id: string
   title: string
   at: string
-  rule: string // 7d | 1d | morning_of
+  rule: string // 7d | 1d | morning_of | overdue
   matter_title: string
 }
 

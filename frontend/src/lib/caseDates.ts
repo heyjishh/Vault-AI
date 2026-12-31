@@ -53,3 +53,14 @@ export function utcToIstInput(iso: string, dateOnly = false): string {
   // a hearing when its edit form is saved untouched.
   return dateOnly ? date : `${date}T${p.hour}:${p.minute}${p.second === '00' ? '' : `:${p.second}`}`
 }
+
+/** Plain due-day label for a reminder, from IST day keys. */
+export function dueDayLabel(dayKey: string, todayKey: string): string {
+  const days = Math.round(
+    (Date.parse(`${dayKey}T00:00:00Z`) - Date.parse(`${todayKey}T00:00:00Z`)) / 86_400_000,
+  )
+  if (days < 0) return 'Overdue'
+  if (days === 0) return 'Today'
+  if (days === 1) return 'Tomorrow'
+  return `In ${days} days`
+}

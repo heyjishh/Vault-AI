@@ -227,16 +227,19 @@ function UsageRing({ pct }: { pct: number }) {
   )
 }
 
-/** Practice widget: today's hearings, overdue tasks, deadlines this
- *  week (Mon–Sun IST). Overdue tasks stop reminding after their due
- *  day, so this list is where they stay visible; limitation is red. */
+/** Practice widget: today's + tomorrow's hearings, overdue tasks,
+ *  deadlines this week (Mon–Sun IST). Overdue tasks stay here with
+ *  no window (reminders only cover the last 7 days); limitation
+ *  is red. */
 function CaseWidget({ go, openMatter }: { go: (v: View) => void; openMatter?: (id: string) => void }) {
   const today = istTodayKey()
+  const tomorrow = addDaysKey(today, 1)
   const sunday = addDaysKey(today, 6 - ((new Date(`${today}T00:00:00Z`).getUTCDay() + 6) % 7))
   // This week (hearings + tasks) plus every overdue open task via
   // tasks_only — past hearings never leave the server.
   const weekFrom = istDayStartIso(today)
-  const weekTo = istDayEndIso(sunday)
+  // Tomorrow can fall past Sunday; fetch through whichever is later.
+  const weekTo = istDayEndIso(sunday > tomorrow ? sunday : tomorrow)
   const cal = useQuery({
     queryKey: ['cases', 'dashboard', weekFrom, weekTo],
     queryFn: () => casesApi.calendar(weekFrom, weekTo),
@@ -255,6 +258,11 @@ function CaseWidget({ go, openMatter }: { go: (v: View) => void; openMatter?: (i
       title: "Today's hearings",
       rows: events.filter((e) => !e.isTask && istDayKey(e.at) === today),
       empty: 'No hearings today.',
+    },
+    {
+      title: "Tomorrow's hearings",
+      rows: events.filter((e) => !e.isTask && istDayKey(e.at) === tomorrow),
+      empty: 'No hearings tomorrow.',
     },
     {
       title: 'Overdue tasks',
@@ -285,7 +293,7 @@ function CaseWidget({ go, openMatter }: { go: (v: View) => void; openMatter?: (i
         ) : cal.error ? (
           <p className="text-[13px] text-[#a02c2c]">Cases unavailable — {(cal.error as Error).message}</p>
         ) : (
-          <div className="grid md:grid-cols-3 gap-6">
+          <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-6">
             {sections.map((sec) => (
               <div key={sec.title} className="min-w-0">
                 <h3 className="text-[13px] font-medium text-stone-500 dark:text-stone-400">

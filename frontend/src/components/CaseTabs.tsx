@@ -6,7 +6,7 @@ import type { CaseTask, Hearing, MatterDetail, SpaceMember } from '../api/types'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Spinner } from './ui'
-import { TASK_KIND_LABEL, taskKindDot } from './CaseManagementPage'
+import { PRIORITY_LABEL, TASK_KIND_LABEL, taskKindDot } from './CaseManagementPage'
 import { fmtIst, istDayKey, istTodayKey, istToUtc, utcToIstInput } from '../lib/caseDates'
 
 /** Case tabs inside the Workspace (Phase 1): Overview case fields,
@@ -252,11 +252,11 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
         <Field label="Responsible">
           <select value={form.responsible_user_id} onChange={set('responsible_user_id')} disabled={!canWrite} className={inputCls}>
             <option value="">No one assigned</option>
-            {members.map((m) => (
-              <option key={m.user_id} value={m.user_id} disabled={m.role === 'viewer'}>
-                {m.email}{m.role === 'viewer' ? ' (viewer — cannot be responsible)' : ''}
-              </option>
-            ))}
+            {members
+              .filter((m) => m.role === 'editor' || m.role === 'owner')
+              .map((m) => (
+                <option key={m.user_id} value={m.user_id}>{m.email}</option>
+              ))}
             {form.responsible_user_id && !members.some((m) => m.user_id === form.responsible_user_id) && (
               <option value={form.responsible_user_id}>{form.responsible_user_id}</option>
             )}
@@ -577,7 +577,7 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
                     <p className={`text-[14px] font-medium ${t.status === 'done' ? 'line-through text-stone-400 dark:text-stone-500' : ''}`}>
                       {t.title}
                       <span className={`ml-2 text-[11px] font-medium ${t.kind === 'limitation' ? 'text-[#a02c2c]' : 'text-stone-400 dark:text-stone-500'}`}>
-                        {TASK_KIND_LABEL[t.kind] ?? t.kind}{t.priority !== 'normal' ? ` · ${t.priority}` : ''}
+                        {TASK_KIND_LABEL[t.kind] ?? t.kind}{t.priority !== 'normal' ? ` · ${PRIORITY_LABEL[t.priority] ?? t.priority} priority` : ''}
                       </span>
                     </p>
                     <p className={`text-[13px] mt-0.5 ${overdue ? 'text-[#a02c2c] font-medium' : 'text-stone-500 dark:text-stone-400'}`}>
@@ -676,9 +676,9 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
             </Field>
             <Field label="Kind">
               <select value={form.kind} onChange={set('kind')} disabled={editing?.kind === 'limitation'} className={inputCls}>
-                <option value="task">Task</option>
-                <option value="deadline">Deadline</option>
-                <option value="limitation">Limitation</option>
+                {Object.entries(TASK_KIND_LABEL).map(([v, label]) => (
+                  <option key={v} value={v}>{label}</option>
+                ))}
               </select>
               {editing?.kind === 'limitation' && (
                 <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">A limitation task cannot be reclassified.</span>
@@ -690,9 +690,9 @@ export function TasksTab({ matter }: { matter: MatterDetail }) {
             </Field>
             <Field label="Priority">
               <select value={form.priority} onChange={set('priority')} className={inputCls}>
-                <option value="low">Low</option>
-                <option value="normal">Normal</option>
-                <option value="high">High</option>
+                {Object.entries(PRIORITY_LABEL).map(([v, label]) => (
+                  <option key={v} value={v}>{label}</option>
+                ))}
               </select>
             </Field>
             <Field label="Assignee">
