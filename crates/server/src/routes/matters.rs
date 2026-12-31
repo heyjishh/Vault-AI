@@ -79,13 +79,16 @@ fn require_space_edit(state: &AppState, user: &legal_rag_auth::User, space_id: &
     }
 }
 
-fn case_error(e: crate::spaces::CaseAccessError) -> ApiError {
+pub(crate) fn case_error(e: crate::spaces::CaseAccessError) -> ApiError {
     use crate::spaces::CaseAccessError::*;
     match e {
         NoSpace => forbidden(
             "assign this workspace to a Space before using case features",
         ),
         ReadOnly => forbidden("your role in this space is read-only"),
+        FeeAccessDenied => forbidden(
+            "fee access requires the Space owner or an editor granted fee access",
+        ),
         // Same 404 as require_read: a private case's existence is
         // itself confidential.
         NotMember => not_found("brief not found"),
@@ -128,6 +131,12 @@ fn visible_matter(state: &AppState, user: &legal_rag_auth::User, mut matter: Mat
         matter.stage = None;
         matter.filing_date = None;
         matter.responsible_user_id = None;
+        matter.client_id = None;
+        matter.cnr_court_level = None;
+        matter.status_source = None;
+        matter.status_checked_at = None;
+        matter.status_checked_by = None;
+        matter.last_order_date = None;
     }
     matter
 }
@@ -256,11 +265,19 @@ fn visible_activity(
     // caller who passes the legacy/admin activity rule but not the
     // case gate does not see those entries.
     let case_visible = require_case_read(state, user, matter).is_ok();
+    // Fee audit (amounts) is stricter still: owner / granted
+    // editor only, even though other case activity is member-wide.
+    let fee_visible =
+        crate::spaces::fee_access(&state.spaces, matter, &user.id).is_ok();
     state
         .activity
         .for_matter(&matter.id, 10_000)
         .into_iter()
-        .filter(|e| activity_visible(state, user, matter, e) && (case_visible || e.kind != "case"))
+        .filter(|e| {
+            activity_visible(state, user, matter, e)
+                && (case_visible || !e.kind.starts_with("case"))
+                && (fee_visible || e.kind != "case_fee")
+        })
         .collect()
 }
 
@@ -545,6 +562,14 @@ pub struct UpdateMatterRequest {
     pub filing_date: Option<Option<chrono::DateTime<chrono::Utc>>>,
     #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
     pub responsible_user_id: Option<Option<String>>,
+    /// Linked client (Phase 2): must name a client in the matter's
+    /// (target) Space; null unlinks. Case-write gated like the rest.
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub client_id: Option<Option<String>>,
+    /// Which official eCourts portal this CNR belongs to:
+    /// district | high_court (Phase 4 Task 16).
+    #[serde(default, deserialize_with = "crate::routes::cases::double_option")]
+    pub cnr_court_level: Option<Option<String>>,
 }
 
 /// Update matter fields (title, client, kind, status, notes, space).
@@ -597,7 +622,7 @@ pub async fn update_matter(
             }
         }
     }
-    let case_fields = crate::matters::CaseFieldUpdate {
+    let mut case_fields = crate::matters::CaseFieldUpdate {
         case_number: body.case_number,
         cnr: body.cnr,
         court: body.court,
@@ -606,6 +631,10 @@ pub async fn update_matter(
         stage: body.stage,
         filing_date: body.filing_date,
         responsible_user_id: body.responsible_user_id,
+        client_id: body.client_id,
+        cnr_court_level: body.cnr_court_level,
+        // The status stamp is set only by manual import.
+        ..Default::default()
     };
     let has_case_fields = !case_fields.is_empty();
     // Status of a case matter is case data: changing it requires
@@ -662,7 +691,7 @@ pub async fn update_matter(
         fn bad(msg: String) -> ApiError {
             legal_rag_common::Error::BadRequest(msg).into()
         }
-        let fields: [(&str, &Option<Option<String>>); 7] = [
+        let fields: [(&str, &Option<Option<String>>); 9] = [
             ("case_number", &case_fields.case_number),
             ("cnr", &case_fields.cnr),
             ("court", &case_fields.court),
@@ -670,6 +699,8 @@ pub async fn update_matter(
             ("case_type", &case_fields.case_type),
             ("stage", &case_fields.stage),
             ("responsible_user_id", &case_fields.responsible_user_id),
+            ("client_id", &case_fields.client_id),
+            ("cnr_court_level", &case_fields.cnr_court_level),
         ];
         for (name, value) in fields {
             if let Some(Some(v)) = value {
@@ -678,12 +709,30 @@ pub async fn update_matter(
                 }
             }
         }
+        // CNR: normalise (spaces/hyphens stripped, uppercased)
+        // and shape-validate; blank clears. Shape only — never a
+        // claim the case exists on eCourts.
         if let Some(Some(cnr)) = &case_fields.cnr {
-            let cnr = cnr.trim();
-            if !cnr.is_empty()
-                && !(cnr.len() == 16 && cnr.chars().all(|c| c.is_ascii_alphanumeric()))
-            {
-                return Err(bad("cnr must be the 16-character CNR".to_string()));
+            if cnr.trim().is_empty() {
+                case_fields.cnr = Some(None);
+            } else {
+                match crate::matters::normalise_cnr(cnr) {
+                    Some(normalised) => case_fields.cnr = Some(Some(normalised)),
+                    None => return Err(bad(
+                        "cnr must be a 16-character CNR like DLHC010012342027 \
+                         (4 letters, then 12 digits)".to_string())),
+                }
+            }
+        }
+        if let Some(Some(level)) = &case_fields.cnr_court_level {
+            let level = level.trim();
+            if level.is_empty() {
+                case_fields.cnr_court_level = Some(None);
+            } else if !["district", "high_court"].contains(&level) {
+                return Err(bad(
+                    "cnr_court_level must be district or high_court".to_string()));
+            } else {
+                case_fields.cnr_court_level = Some(Some(level.to_string()));
             }
         }
         if let Some(Some(filing)) = &case_fields.filing_date {
@@ -719,6 +768,55 @@ pub async fn update_matter(
             }
         }
     }
+    // A linked client must exist in the matter's (target) Space.
+    // Unknown and other-Space ids get the same 400, so the response
+    // never confirms a client exists in a Space the caller is not in.
+    if let Some(Some(client_id)) = &case_fields.client_id {
+        let client_id = client_id.trim();
+        if !client_id.is_empty() {
+            let effective_space = match &space {
+                Some(Some(sid)) => Some(sid.as_str()),
+                Some(None) => None,
+                None => matter.space_id.as_deref(),
+            };
+            let ok = state.cases.get_client(client_id)
+                .is_some_and(|c| Some(c.space_id.as_str()) == effective_space);
+            if !ok {
+                return Err(legal_rag_common::Error::BadRequest(
+                    "client not found in this Space".to_string(),
+                )
+                .into());
+            }
+        }
+    }
+    // Relink/unlink guard (R10): invoices billed to another
+    // client pin the link — relinking would strand them under
+    // the wrong client with nothing warning. Void+delete those
+    // invoices first (the A9 exit), then relink.
+    let mut client_text = body.client.clone();
+    if let Some(new_client) = &case_fields.client_id {
+        let new_id = new_client.as_deref().map(str::trim)
+            .filter(|v| !v.is_empty());
+        if new_id != matter.client_id.as_deref() {
+            let pinned = state.cases
+                .count_invoices_for_matter_other_client(&id, new_id);
+            if pinned > 0 {
+                return Err(legal_rag_common::Error::Conflict(format!(
+                    "this workspace has {pinned} invoice(s) billed to another client — void and delete them before changing the linked client"
+                )).into());
+            }
+        }
+        // Display text follows the link unless the caller sent
+        // its own: link shows the client's name, unlink clears
+        // it (no stale "Dear …" in client-update drafts).
+        if client_text.is_none() {
+            client_text = Some(match new_id {
+                Some(cid) => state.cases.get_client(cid)
+                    .map(|c| c.name).unwrap_or_default(),
+                None => String::new(),
+            });
+        }
+    }
     let edits_fields = body.title.is_some()
         || body.client.is_some()
         || body.kind.is_some()
@@ -729,7 +827,7 @@ pub async fn update_matter(
     }
     let updated = state
         .matters
-        .update(&id, body.title, body.client, body.kind, body.status, body.notes, space, case_fields)
+        .update(&id, body.title, client_text, body.kind, body.status, body.notes, space, case_fields)
         .map_err(crate::error::storage)?
         .ok_or_else(|| not_found("brief not found"))?;
     drop(guard);
@@ -745,7 +843,8 @@ pub async fn update_matter(
                 0,
                 0,
             )
-            .with_matter(Some(id.clone())),
+            .with_matter(Some(id.clone()))
+            .with_space(updated.space_id.clone()),
         ) {
             tracing::error!(error = %e, "case audit record not persisted");
         }
@@ -793,6 +892,26 @@ pub async fn delete_matter(
     }
     if matter.space_id.is_none() {
         require_spaceless_own(&state, &user, &matter)?;
+    }
+    // Invoices/payments are money history: deleting the workspace
+    // must not orphan or cascade-delete them (checked before any
+    // delete lands, under the same mutation lock).
+    if state.cases.has_invoices_for_matter(&id) {
+        return Err(legal_rag_common::Error::Conflict(
+            "this workspace has client invoices — it cannot be deleted while they exist (void invoices can be deleted from the Fees tab)"
+                .to_string(),
+        )
+        .into());
+    }
+    // Uninvoiced fees are billing history (A7): refuse with the
+    // count instead of cascade-deleting them and their audit.
+    let fees = state.cases.count_uninvoiced_fees(&id);
+    if fees > 0 {
+        return Err(legal_rag_common::Error::Conflict(format!(
+            "this workspace has {fees} uninvoiced fee entr{} — invoice or delete them in the Fees tab before deleting the workspace",
+            if fees == 1 { "y" } else { "ies" }
+        ))
+        .into());
     }
     let filed = matter.document_ids.clone();
     state.matters.delete(&id).map_err(crate::error::storage)?;

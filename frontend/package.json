@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "node --test src/lib/caseDates.test.ts"
+    "test": "node --test src/lib/*.test.ts"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.102.3",

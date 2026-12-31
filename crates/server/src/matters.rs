@@ -51,6 +51,26 @@ pub struct Matter {
     pub filing_date: Option<DateTime<Utc>>,
     #[serde(default)]
     pub responsible_user_id: Option<String>,
+    /// Linked client record (Phase 2, migration 004); `client`
+    /// free text above stays until a matter is linked. Case data:
+    /// stripped from responses failing the case gate.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// CNR court level (Phase 4 Task 16): district | high_court —
+    /// which official eCourts portal the CNR is checked on.
+    #[serde(default)]
+    pub cnr_court_level: Option<String>,
+    /// Manual status import stamp: source ("manual-ecourts"),
+    /// when, and by whom (email). Set only by the import route,
+    /// never by a plain case-field PATCH.
+    #[serde(default)]
+    pub status_source: Option<String>,
+    #[serde(default)]
+    pub status_checked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub status_checked_by: Option<String>,
+    #[serde(default)]
+    pub last_order_date: Option<DateTime<Utc>>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -70,6 +90,10 @@ impl Matter {
             || set(&self.stage)
             || self.filing_date.is_some()
             || set(&self.responsible_user_id)
+            || set(&self.client_id)
+            || set(&self.cnr_court_level)
+            || set(&self.status_source)
+            || self.last_order_date.is_some()
     }
 }
 
@@ -85,6 +109,26 @@ pub struct CaseFieldUpdate {
     pub stage: Option<Option<String>>,
     pub filing_date: Option<Option<DateTime<Utc>>>,
     pub responsible_user_id: Option<Option<String>>,
+    pub client_id: Option<Option<String>>,
+    pub cnr_court_level: Option<Option<String>>,
+    pub status_source: Option<Option<String>>,
+    pub status_checked_at: Option<Option<DateTime<Utc>>>,
+    pub status_checked_by: Option<Option<String>>,
+    pub last_order_date: Option<Option<DateTime<Utc>>>,
+}
+
+/// Normalise a CNR (strip spaces/hyphens, uppercase) and check
+/// its shape: 4 letters + 12 digits (state/district/establishment
+/// + serial + filing year). Shape only — this never claims the
+/// case exists; eCourts is the authority (see the CNR spike).
+pub fn normalise_cnr(raw: &str) -> Option<String> {
+    let cnr: String = raw.chars().filter(|c| !c.is_whitespace() && *c != '-')
+        .collect::<String>().to_ascii_uppercase();
+    let b = cnr.as_bytes();
+    (b.len() == 16
+        && b[..4].iter().all(|c| c.is_ascii_uppercase())
+        && b[4..].iter().all(|c| c.is_ascii_digit()))
+    .then_some(cnr)
 }
 
 impl CaseFieldUpdate {
@@ -97,6 +141,12 @@ impl CaseFieldUpdate {
             && self.stage.is_none()
             && self.filing_date.is_none()
             && self.responsible_user_id.is_none()
+            && self.client_id.is_none()
+            && self.cnr_court_level.is_none()
+            && self.status_source.is_none()
+            && self.status_checked_at.is_none()
+            && self.status_checked_by.is_none()
+            && self.last_order_date.is_none()
     }
 }
 
@@ -243,6 +293,12 @@ impl MatterStore {
             stage: None,
             filing_date: None,
             responsible_user_id: None,
+            client_id: None,
+            cnr_court_level: None,
+            status_source: None,
+            status_checked_at: None,
+            status_checked_by: None,
+            last_order_date: None,
             created_by: created_by.to_string(),
             created_at: now,
             updated_at: now,
@@ -268,6 +324,27 @@ impl MatterStore {
         notes: Option<String>,
         space: Option<Option<String>>,
         case_fields: CaseFieldUpdate,
+    ) -> Result<Option<Matter>, String> {
+        self.update_batched(id, title, client, kind, status, notes, space, case_fields, None)
+    }
+
+    /// `update` plus one extra write in the SAME acked batch
+    /// (CNR import: matter stamp + hearing land atomically in
+    /// Postgres — a failure leaves neither). In JSON fallback the
+    /// extra write is not persisted here; the caller persists the
+    /// hearing first, then stamps, so a retry converges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_batched(
+        &self,
+        id: &str,
+        title: Option<String>,
+        client: Option<String>,
+        kind: Option<String>,
+        status: Option<String>,
+        notes: Option<String>,
+        space: Option<Option<String>>,
+        case_fields: CaseFieldUpdate,
+        extra_write: Option<crate::db::DbWrite>,
     ) -> Result<Option<Matter>, String> {
         let mut matters = self.matters.write().unwrap();
         let Some(mut matter) = matters.iter().find(|m| m.id == id).cloned() else {
@@ -305,8 +382,18 @@ impl MatterStore {
         if let Some(v) = case_fields.stage { matter.stage = clean(v); }
         if let Some(v) = case_fields.filing_date { matter.filing_date = v; }
         if let Some(v) = case_fields.responsible_user_id { matter.responsible_user_id = clean(v); }
+        if let Some(v) = case_fields.client_id { matter.client_id = clean(v); }
+        if let Some(v) = case_fields.cnr_court_level { matter.cnr_court_level = clean(v); }
+        if let Some(v) = case_fields.status_source { matter.status_source = clean(v); }
+        if let Some(v) = case_fields.status_checked_at { matter.status_checked_at = v; }
+        if let Some(v) = case_fields.status_checked_by { matter.status_checked_by = clean(v); }
+        if let Some(v) = case_fields.last_order_date { matter.last_order_date = v; }
         matter.updated_at = Utc::now();
-        let write = crate::db_sql::upsert_matter(&matter);
+        let write = match extra_write {
+            Some(extra) => crate::db::DbWrite::Batch(
+                vec![crate::db_sql::upsert_matter(&matter), extra]),
+            None => crate::db_sql::upsert_matter(&matter),
+        };
         let out = matter.clone();
         self.commit(write, &mut matters, move |ms| {
             if let Some(slot) = ms.iter_mut().find(|m| m.id == matter.id) {
@@ -314,6 +401,37 @@ impl MatterStore {
             }
         })?;
         Ok(Some(out))
+    }
+
+    /// Client rename sync: every matter linked to the client
+    /// shows the new name (display text + client-update draft).
+    /// One acked batch in Postgres. Returns matters updated.
+    pub fn sync_client_name(&self, client_id: &str, name: &str) -> Result<usize, String> {
+        let mut matters = self.matters.write().unwrap();
+        let now = Utc::now();
+        let changed: Vec<Matter> = matters.iter()
+            .filter(|m| m.client_id.as_deref() == Some(client_id) && m.client != name)
+            .map(|m| {
+                let mut m = m.clone();
+                m.client = name.to_string();
+                m.updated_at = now;
+                m
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        let count = changed.len();
+        let write = crate::db::DbWrite::Batch(
+            changed.iter().map(crate::db_sql::upsert_matter).collect());
+        self.commit(write, &mut matters, move |ms| {
+            for m in changed {
+                if let Some(slot) = ms.iter_mut().find(|x| x.id == m.id) {
+                    *slot = m;
+                }
+            }
+        })?;
+        Ok(count)
     }
 
     pub fn delete(&self, id: &str) -> Result<bool, String> {
@@ -507,6 +625,12 @@ impl MatterStore {
                     stage: None,
                     filing_date: None,
                     responsible_user_id: None,
+                    client_id: None,
+                    cnr_court_level: None,
+                    status_source: None,
+                    status_checked_at: None,
+                    status_checked_by: None,
+                    last_order_date: None,
                     created_by: "system".to_string(),
                     created_at: now,
                     updated_at: now,
@@ -576,6 +700,7 @@ mod tests {
         assert_eq!(m.stage, None);
         assert_eq!(m.filing_date, None);
         assert_eq!(m.responsible_user_id, None);
+        assert_eq!(m.client_id, None);
     }
 
     #[test]
@@ -590,6 +715,7 @@ mod tests {
         m.stage = Some("Arguments".to_string());
         m.filing_date = Some("2026-01-15T00:00:00Z".parse().unwrap());
         m.responsible_user_id = Some("user-2".to_string());
+        m.client_id = Some("client-1".to_string());
 
         let json = serde_json::to_string(&m).unwrap();
         let back: Matter = serde_json::from_str(&json).unwrap();
@@ -601,6 +727,7 @@ mod tests {
         assert_eq!(back.stage.as_deref(), Some("Arguments"));
         assert_eq!(back.filing_date, m.filing_date);
         assert_eq!(back.responsible_user_id.as_deref(), Some("user-2"));
+        assert_eq!(back.client_id.as_deref(), Some("client-1"));
         let _ = std::fs::remove_file(&path);
     }
 

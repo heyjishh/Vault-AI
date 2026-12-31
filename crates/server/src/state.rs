@@ -221,7 +221,7 @@ pub async fn reload_state(
         state.agent_chats.restore(loaded.threads);
         state.annotations.restore(loaded.annotations);
         state.matters.restore(loaded.matters);
-        state.cases.restore(loaded.parties, loaded.hearings, loaded.case_tasks);
+        state.cases.restore(loaded.parties, loaded.hearings, loaded.case_tasks, loaded.clients, loaded.fee_entries, loaded.client_invoices, loaded.client_payments);
         state.spaces.restore(loaded.spaces);
         tracing::info!("promotion reload: Postgres state reloaded");
     }
@@ -405,6 +405,7 @@ pub(crate) fn test_state(phasec_enabled: bool) -> (AppState, String) {
         vector_degraded: Arc::new(std::sync::RwLock::new(None)),
         health_cache: Arc::new(HealthCache::default()),
     };
+    state.cases.attach_audit_sink(state.activity.clone());
     (state, tokens.access_token)
 }
 }

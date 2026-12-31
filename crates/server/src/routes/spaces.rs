@@ -64,10 +64,19 @@ fn owner_space(state: &AppState, user: &legal_rag_auth::User, id: &str) -> Resul
 
 /// Audit a membership change in Activity (kind `space`, protected
 /// from user/purge deletion like case audit entries).
-fn log_membership(state: &AppState, user: &legal_rag_auth::User, title: &str, detail: String) {
-    if let Err(e) = state.activity.record(crate::activity::ActivityEvent::new(
-        &user.id, &user.email, "space", title, &detail, "", 0, 0,
-    )) {
+fn log_membership(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    space_id: &str,
+    title: &str,
+    detail: String,
+) {
+    if let Err(e) = state.activity.record(
+        crate::activity::ActivityEvent::new(
+            &user.id, &user.email, "space", title, &detail, "", 0, 0,
+        )
+        .with_space(Some(space_id.to_string())),
+    ) {
         tracing::error!(error = %e, "space membership audit record not persisted");
     }
 }
@@ -154,12 +163,14 @@ pub async fn delete_space(
     ownable_space(&state, &user, &id)?;
     // Deleting the Space unfiles its briefs; a brief holding case
     // data must stay filed, so the Space cannot go while one does.
-    if state
-        .matters
-        .list()
-        .iter()
-        .any(|m| m.space_id.as_deref() == Some(id.as_str())
-            && (m.has_case_fields() || state.cases.has_records(&m.id)))
+    if state.cases.has_clients_in_space(&id)
+        || state.cases.has_invoices_in_space(&id)
+        || state
+            .matters
+            .list()
+            .iter()
+            .any(|m| m.space_id.as_deref() == Some(id.as_str())
+                && (m.has_case_fields() || state.cases.has_records(&m.id)))
     {
         return Err(forbidden(
             "this Space holds case data and cannot be deleted; delete the case Workspaces in it as their owner, or keep this Space",
@@ -217,7 +228,7 @@ pub async fn add_member(
         let title = if space.members.iter().any(|m| m.user_id == target.id) {
             "Space member role changed"
         } else { "Space member added" };
-        log_membership(&state, &user, title,
+        log_membership(&state, &user, &id, title,
             format!("{} as {role} in Space {}", target.email, space.name));
     }
     Ok(Json(updated))
@@ -247,8 +258,43 @@ pub async fn remove_member(
         .ok_or_else(|| not_found("space not found"))?;
     drop(guard);
     if space.members.iter().any(|m| m.user_id == user_id) {
-        log_membership(&state, &user, "Space member removed",
+        log_membership(&state, &user, &id, "Space member removed",
             format!("{removed_email} from Space {}", space.name));
+    }
+    Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+pub struct FeeAccessRequest {
+    pub granted: bool,
+}
+
+/// Grant or revoke an editor's fee access (Phase 3 Task 12).
+/// Space owner only, no admin exception — same rule as membership,
+/// since a grant is what unlocks fee data. Only editors can hold
+/// a grant (the owner has fee access by default).
+pub async fn set_member_fee_access(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path((id, user_id)): Path<(String, String)>,
+    Json(body): Json<FeeAccessRequest>,
+) -> Result<Json<Space>, ApiError> {
+    // Same lock as fee writes: a revoke cannot land between a fee
+    // write's grant check and its commit.
+    let guard = state.cases.mutation_guard();
+    let space = owner_space(&state, &user, &id)?;
+    let member_email = space.members.iter()
+        .find(|m| m.user_id == user_id).map(|m| m.email.clone());
+    let updated = state
+        .spaces
+        .set_fee_access(&id, &user_id, body.granted)
+        .map_err(|e| legal_rag_common::Error::BadRequest(e).into())
+        .and_then(|o| o.ok_or_else(|| not_found("member not found")))?;
+    drop(guard);
+    if let Some(email) = member_email {
+        log_membership(&state, &user, &id,
+            if body.granted { "Fee access granted" } else { "Fee access revoked" },
+            format!("{email} in Space {}", space.name));
     }
     Ok(Json(updated))
 }

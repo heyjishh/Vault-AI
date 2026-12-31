@@ -11,6 +11,7 @@ pub mod annotations;
 pub mod auth;
 pub mod billing;
 pub mod cases;
+pub mod order_proposal;
 pub mod create;
 pub mod feedback;
 pub mod golden;
@@ -183,12 +184,55 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/matters/{id}/parties", get(cases::list_parties).post(cases::create_party))
         .route("/api/v1/parties/{id}", patch(cases::update_party).delete(cases::delete_party))
         .route("/api/v1/matters/{id}/hearings", get(cases::list_hearings).post(cases::create_hearing))
+        // Phase 4: propose outcome/next date from an uploaded order.
+        // Writes nothing — human confirms via hearing create.
+        .route(
+            "/api/v1/matters/{id}/hearings/propose-from-order",
+            post(cases::propose_hearing_from_order),
+        )
         .route("/api/v1/hearings/{id}", patch(cases::update_hearing).delete(cases::delete_hearing))
         .route("/api/v1/matters/{id}/tasks", get(cases::list_tasks).post(cases::create_task))
         .route("/api/v1/tasks/{id}", patch(cases::update_task).delete(cases::delete_task))
+        // Fee entries (Phase 3): owner or editor with explicit fee
+        // grant only — viewer/ungranted editor denied read+write.
+        .route("/api/v1/matters/{id}/fees", get(cases::list_fees).post(cases::create_fee))
+        .route("/api/v1/fees/{id}", patch(cases::update_fee).delete(cases::delete_fee))
+        // Invoices + payments (Phase 3 Task 13): same fee gate;
+        // totals derived from linked fee entries + tax_bps.
+        .route(
+            "/api/v1/matters/{id}/invoices",
+            get(cases::list_invoices).post(cases::create_invoice),
+        )
+        .route(
+            "/api/v1/invoices/{id}",
+            get(cases::get_invoice).patch(cases::update_invoice).delete(cases::delete_invoice),
+        )
+        .route(
+            "/api/v1/invoices/{id}/payments",
+            get(cases::list_payments).post(cases::create_payment),
+        )
+        .route("/api/v1/payments/{id}", delete(cases::delete_payment))
+        // Invoice PDF/CSV export (Phase 3 Task 14): fee-gated,
+        // rendered through the existing text_to_pdf exports path.
+        .route("/api/v1/invoices/{id}/export", get(cases::export_invoice))
+        .route("/api/v1/cases/outstanding", get(cases::outstanding))
         .route("/api/v1/cases", get(cases::list_cases))
         .route("/api/v1/cases/calendar", get(cases::calendar))
         .route("/api/v1/cases/reminders", get(cases::reminders))
+        .route("/api/v1/cases/workload", get(cases::workload))
+        // Phase 4: CNR manual status import (no external call)
+        // and practice reports (own Spaces, fee-gated money).
+        .route("/api/v1/matters/{id}/cnr-status", post(cases::import_cnr_status))
+        .route("/api/v1/cases/reports", get(cases::reports))
+        // Clients (Phase 2): Space-scoped; viewer reads, editor
+        // writes, owner deletes. Matter linking via matter PATCH.
+        .route("/api/v1/clients", get(cases::list_clients).post(cases::create_client))
+        .route(
+            "/api/v1/clients/{id}",
+            get(cases::get_client).patch(cases::update_client).delete(cases::delete_client),
+        )
+        // Space audit (client/membership changes): members only.
+        .route("/api/v1/spaces/{id}/activity", get(cases::space_activity))
         // Spaces: multi-tenant containers above Briefs.
         .route("/api/v1/spaces", get(spaces::list_spaces).post(spaces::create_space))
         .route(
@@ -197,6 +241,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/spaces/{id}/members", post(spaces::add_member))
         .route("/api/v1/spaces/{id}/members/{user_id}", delete(spaces::remove_member))
+        .route(
+            "/api/v1/spaces/{id}/members/{user_id}/fee-access",
+            patch(spaces::set_member_fee_access),
+        )
         .route("/api/v1/settings/public", get(settings::public_settings))
         .route(
             "/api/v1/admin/settings",

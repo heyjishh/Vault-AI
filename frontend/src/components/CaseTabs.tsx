@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Pencil, Plus, Trash2 } from 'lucide-react'
-import { casesApi, mattersApi, spacesApi, type Party } from '../api/client'
-import type { CaseTask, Hearing, MatterDetail, SpaceMember } from '../api/types'
+import { casesApi, clientsApi, mattersApi, spacesApi, type Party } from '../api/client'
+import type { CaseTask, Hearing, HearingProposal, MatterDetail, SpaceMember } from '../api/types'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Spinner } from './ui'
 import { PRIORITY_LABEL, TASK_KIND_LABEL, taskKindDot } from './CaseManagementPage'
 import { fmtIst, istDayKey, istTodayKey, istToUtc, utcToIstInput } from '../lib/caseDates'
+import { clientLinkPatch } from '../lib/clients'
+import { ECOURTS_SMS_NUMBER, ecourtsUrl, normaliseCnr, smsText } from '../lib/cnr'
+import { clientUpdateDraft } from '../lib/clientUpdate'
+import { proposalConfirmBody, proposalEditOutcome } from '../lib/proposal'
 
 /** Case tabs inside the Workspace (Phase 1): Overview case fields,
  *  Hearings, Tasks, Parties. Space roles govern: viewer reads,
@@ -16,14 +20,14 @@ import { fmtIst, istDayKey, istTodayKey, istToUtc, utcToIstInput } from '../lib/
  *  authority — hiding a form here is only courtesy. Dates are
  *  entered and shown in Asia/Kolkata with the weekday, stored UTC. */
 
-const cardCls =
+export const cardCls =
   'rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4'
-const inputCls =
+export const inputCls =
   'mt-1.5 w-full rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[14px] outline-none focus:border-stone-400 bg-white dark:bg-[#0a1a12] disabled:opacity-60'
-const labelCls = 'text-[12.5px] text-stone-400 dark:text-stone-500 font-medium'
-const ghostBtn =
+export const labelCls = 'text-[12.5px] text-stone-400 dark:text-stone-500 font-medium'
+export const ghostBtn =
   'rounded-lex border border-stone-200 dark:border-white/10 px-3 py-1.5 text-[13px] font-medium hover:border-stone-300 transition-colors disabled:opacity-40'
-const iconBtn =
+export const iconBtn =
   'p-1 rounded-lex text-stone-400 dark:text-stone-500 hover:text-ink transition-colors'
 
 /** Weekday check under a date input, so a wrong day is caught
@@ -38,7 +42,7 @@ function DateHint({ value, dateOnly = false }: { value: string; dateOnly?: boole
   return <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">{text}</span>
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+export function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="block">
       <span className={labelCls}>{label}</span>
@@ -49,11 +53,12 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 
 export function useCaseAccess(matter: MatterDetail) {
   const myId = useAuth((s) => s.user?.id)
-  const { data: spaces } = useQuery({ queryKey: ['spaces'], queryFn: spacesApi.list })
+  const { data: spaces, isLoading: spacesLoading } = useQuery({ queryKey: ['spaces'], queryFn: spacesApi.list })
   const space = (spaces ?? []).find((s) => s.id === matter.space_id)
   const role = space?.members.find((m) => m.user_id === myId)?.role
   return {
     spaces: spaces ?? [],
+    spacesLoading,
     members: space?.members ?? [],
     role,
     // Closed cases are read-only until reopened (server refuses
@@ -65,7 +70,7 @@ export function useCaseAccess(matter: MatterDetail) {
 
 function invalidateCase(qc: QueryClient, matterId: string) {
   for (const key of [
-    ['matter', matterId], ['matters'], ['cases'], ['case-reminders'],
+    ['matter', matterId], ['matters'], ['cases'], ['clients'], ['case-reminders'],
     ['case-parties', matterId], ['case-hearings', matterId], ['case-tasks', matterId],
     ['matter-timeline', matterId],
   ]) qc.invalidateQueries({ queryKey: key })
@@ -76,7 +81,7 @@ const memberName = (members: SpaceMember[], id?: string | null) =>
 
 /** Legacy matter with no Space: no case forms until it is filed
  *  into one (case data is never visible to every signed-in user). */
-function AssignSpacePrompt({ matter }: { matter: MatterDetail }) {
+export function AssignSpacePrompt({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
   const { spaces } = useCaseAccess(matter)
@@ -140,7 +145,7 @@ function AssignSpacePrompt({ matter }: { matter: MatterDetail }) {
   )
 }
 
-function ClosedNote() {
+export function ClosedNote() {
   return (
     <p className="text-[13px] text-stone-500 dark:text-stone-400 mb-4">
       This case is Closed — reopen it (set its status to Active) before making changes.
@@ -162,9 +167,18 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
   const { members, role, canWrite, closed } = useCaseAccess(matter)
+  // Clients in this matter's Space feed the picker (a linked
+  // client must live in the same Space; the server refuses else).
+  const clients = useQuery({
+    queryKey: ['clients', matter.space_id],
+    queryFn: () => clientsApi.list(matter.space_id as string),
+    enabled: !!matter.space_id,
+  })
   const serverForm = (m: MatterDetail) => ({
+    client_id: m.client_id ?? '',
     case_number: m.case_number ?? '',
     cnr: m.cnr ?? '',
+    cnr_court_level: m.cnr_court_level ?? '',
     court: m.court ?? '',
     bench: m.bench ?? '',
     case_type: m.case_type ?? '',
@@ -194,12 +208,16 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
       expected_updated_at: expected,
       case_number: form.case_number.trim() || null,
       cnr: form.cnr.trim() || null,
+      cnr_court_level: form.cnr_court_level || null,
       court: form.court.trim() || null,
       bench: form.bench.trim() || null,
       case_type: form.case_type.trim() || null,
       stage: form.stage.trim() || null,
       filing_date: form.filing_date ? istToUtc(form.filing_date) : null,
       responsible_user_id: form.responsible_user_id || null,
+      // Picker replaces free-text client only on an actual pick;
+      // untouched, no client keys are sent and the old text stays.
+      ...clientLinkPatch(matter, form.client_id, clients.data ?? []),
     }),
     onSuccess: (saved) => {
       dirty.current = false
@@ -227,11 +245,67 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
       {closed && <div className="mt-2"><ClosedNote /></div>}
       {role === 'viewer' && <div className="mt-2"><ViewerNote /></div>}
       <div className="grid sm:grid-cols-2 gap-4 mt-3">
+        <Field label="Client">
+          <select
+            value={form.client_id} onChange={set('client_id')}
+            disabled={!canWrite || clients.isLoading} className={inputCls}
+          >
+            <option value="">
+              {matter.client_id
+                ? 'No client (unlink)'
+                : matter.client
+                  ? `Not linked — “${matter.client}” (text)`
+                  : 'No client'}
+            </option>
+            {[...(clients.data ?? [])]
+              .sort((a, b) => a.name.localeCompare(b.name))
+              .map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}{c.kind === 'company' ? ' (company)' : ''}
+                </option>
+              ))}
+            {/* Linked client not in the loaded list (load failed):
+                keep the current value selectable, never blank it. */}
+            {form.client_id && !(clients.data ?? []).some((c) => c.id === form.client_id) && (
+              <option value={form.client_id}>{matter.client || 'Linked client'}</option>
+            )}
+          </select>
+          {clients.error ? (
+            <span className="block mt-1 text-[12px] text-[#a02c2c]">
+              Clients unavailable — {(clients.error as Error).message}. Other details can still save.
+            </span>
+          ) : !matter.client_id && matter.client ? (
+            <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">
+              “{matter.client}” is free text from before client records. Pick a
+              client to replace it; saving other details leaves it as is.
+            </span>
+          ) : matter.client_id && !form.client_id ? (
+            <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">
+              Saving will unlink the client and clear the name shown on this workspace.
+            </span>
+          ) : canWrite && clients.data && clients.data.length === 0 ? (
+            <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">
+              No clients in this Space yet — add one in Case Management → Clients, then pick it here.
+            </span>
+          ) : null}
+        </Field>
         <Field label="Case number">
           <input value={form.case_number} onChange={set('case_number')} disabled={!canWrite} className={inputCls} placeholder="e.g. CS/123/2026" />
         </Field>
-        <Field label="CNR">
-          <input value={form.cnr} onChange={set('cnr')} disabled={!canWrite} className={inputCls} placeholder="16-character CNR" />
+        <Field label="CNR (district / High Court only)">
+          <input value={form.cnr} onChange={set('cnr')} disabled={!canWrite} className={inputCls} placeholder="e.g. DLHC010012342027" />
+          {form.cnr.trim() && !normaliseCnr(form.cnr) && (
+            <span className="block mt-1 text-[12px] text-[#a02c2c]">
+              CNR shape is 4 letters then 12 digits — check it before saving.
+            </span>
+          )}
+        </Field>
+        <Field label="CNR court level">
+          <select value={form.cnr_court_level} onChange={set('cnr_court_level')} disabled={!canWrite} className={inputCls}>
+            <option value="">Not set (district portal)</option>
+            <option value="district">District / Taluka court</option>
+            <option value="high_court">High Court</option>
+          </select>
         </Field>
         <Field label="Court">
           <input value={form.court} onChange={set('court')} disabled={!canWrite} className={inputCls} placeholder="e.g. Delhi High Court" />
@@ -271,13 +345,117 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
           {save.isPending ? 'Saving…' : 'Save case details'}
         </button>
       )}
+      <CnrPanel matter={matter} canWrite={canWrite} />
+    </div>
+  )
+}
+
+/** CNR v1: deep-link to the official eCourts portal (the human
+ *  solves the captcha there — we make no external call), copy
+ *  helpers, SMS reference text, and manual status import
+ *  stamped source/checked-at/by. Reference only, never proof. */
+function CnrPanel({ matter, canWrite }: { matter: MatterDetail; canWrite: boolean }) {
+  const toast = useSession((s) => s.toast)
+  const qc = useQueryClient()
+  const [form, setForm] = useState({ stage: '', next_hearing_at: '', last_order_date: '' })
+  const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }))
+  const copy = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      toast('success', `${label} copied`)
+    } catch {
+      toast('error', `Could not copy — ${label}: ${text}`)
+    }
+  }
+  const importStatus = useMutation({
+    mutationFn: () => casesApi.importCnrStatus(matter.id, {
+      ...(form.stage.trim() ? { stage: form.stage.trim() } : {}),
+      ...(form.next_hearing_at ? { next_hearing_at: istToUtc(form.next_hearing_at) } : {}),
+      ...(form.last_order_date ? { last_order_date: istToUtc(form.last_order_date) } : {}),
+      ...(matter.cnr_court_level ? { court_level: matter.cnr_court_level } : {}),
+    }),
+    onSuccess: () => {
+      invalidateCase(qc, matter.id)
+      setForm({ stage: '', next_hearing_at: '', last_order_date: '' })
+      toast('success', 'Status saved — stamped as a manual eCourts check')
+    },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const cnr = matter.cnr ? normaliseCnr(matter.cnr) : null
+  return (
+    <div className="mt-5 border-t border-stone-200 dark:border-white/10 pt-4">
+      <p className={labelCls}>Check on eCourts (CNR)</p>
+      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1 leading-relaxed">
+        Official eCourts portal — district/High Court cases only. Status there is
+        for reference; verify with the court record. We never fetch it for you:
+        open the portal, paste the CNR, solve the captcha there.
+      </p>
+      {cnr ? (
+        <>
+          <div className="flex flex-wrap items-center gap-2 mt-3">
+            <span className="font-mono text-[14px]">{cnr}</span>
+            <button onClick={() => copy(cnr, 'CNR')} className={ghostBtn}>Copy CNR</button>
+            <a
+              href={ecourtsUrl(matter.cnr_court_level)} target="_blank" rel="noreferrer"
+              className={`${ghostBtn} inline-block`}
+            >
+              Check on eCourts ({matter.cnr_court_level === 'high_court' ? 'High Court' : 'District'})
+            </a>
+            <button onClick={() => copy(smsText(cnr), 'SMS text')} className={ghostBtn}>
+              Copy SMS text
+            </button>
+          </div>
+          <p className="text-[12.5px] text-stone-500 dark:text-stone-400 mt-2">
+            Or SMS <span className="font-mono">{smsText(cnr)}</span> to {ECOURTS_SMS_NUMBER} (reference only).
+          </p>
+        </>
+      ) : (
+        <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-2">
+          Save a CNR above to get the portal link and copy helpers.
+        </p>
+      )}
+      {matter.status_checked_at && (
+        <p className="text-[12.5px] text-stone-500 dark:text-stone-400 mt-2">
+          Last manual check {fmtIst(matter.status_checked_at)} IST
+          {matter.status_checked_by ? ` by ${matter.status_checked_by}` : ''}
+          {matter.status_source ? ` · source: ${matter.status_source}` : ''}
+          {matter.last_order_date ? ` · last order ${fmtIst(matter.last_order_date)} IST` : ''}
+        </p>
+      )}
+      {canWrite && (
+        <div className="mt-4">
+          <p className={labelCls}>Record status from eCourts (manual import)</p>
+          <div className="grid sm:grid-cols-3 gap-4 mt-2">
+            <Field label="Stage">
+              <input value={form.stage} onChange={set('stage')} className={inputCls} placeholder="As shown on eCourts" />
+            </Field>
+            <Field label="Next hearing">
+              <input type="datetime-local" value={form.next_hearing_at} onChange={set('next_hearing_at')} className={inputCls} />
+              <DateHint value={form.next_hearing_at} />
+            </Field>
+            <Field label="Last order date">
+              <input type="date" value={form.last_order_date} onChange={set('last_order_date')} className={inputCls} />
+              <DateHint value={form.last_order_date} dateOnly />
+            </Field>
+          </div>
+          <button
+            onClick={() => importStatus.mutate()}
+            disabled={importStatus.isPending ||
+              (!form.stage.trim() && !form.next_hearing_at && !form.last_order_date)}
+            className={`${ghostBtn} mt-3 disabled:opacity-40`}
+          >
+            {importStatus.isPending ? 'Saving…' : 'Save status'}
+          </button>
+        </div>
+      )}
     </div>
   )
 }
 
 // ------------------------------------------------------------- Hearings ---
 
-const emptyHearing = { hearing_at: '', purpose: '', court: '', bench: '', outcome: '', next_date: '' }
+const emptyHearing = { hearing_at: '', purpose: '', court: '', bench: '', outcome: '', next_date: '', order_document_id: '' }
 
 export function HearingsTab({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
@@ -292,6 +470,8 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
   const [editing, setEditing] = useState<Hearing | null>(null)
   const [adding, setAdding] = useState(false)
   const [pendingDelete, setPendingDelete] = useState<Hearing | null>(null)
+  const [orderDocId, setOrderDocId] = useState('')
+  const [proposal, setProposal] = useState<HearingProposal | null>(null)
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
     setForm((f) => ({ ...f, [k]: e.target.value }))
   const closeForm = () => { setForm(emptyHearing); setEditing(null); setAdding(false) }
@@ -307,6 +487,8 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
         bench: form.bench.trim() || null,
         outcome: form.outcome.trim() || null,
         next_date: form.next_date ? istToUtc(form.next_date) : null,
+        // Only send when set: absent leaves any attached order as-is.
+        ...(form.order_document_id ? { order_document_id: form.order_document_id } : {}),
         ...(editing ? { expected_updated_at: editing.updated_at } : {}),
       }
       return editing
@@ -347,6 +529,36 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
     },
   })
 
+  // Phase 4: propose from an uploaded order. The proposal writes
+  // nothing server-side; Confirm creates the hearing through the
+  // same create path, Edit prefills that form, Discard drops it.
+  const propose = useMutation({
+    mutationFn: () => casesApi.proposeHearingFromOrder(matter.id, orderDocId),
+    onSuccess: (p) => setProposal(p),
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const confirmProposal = useMutation({
+    // Outcome stays on the proposal only: putting it on the
+    // future hearing hides it from next-hearing/calendar/reminders.
+    mutationFn: (p: HearingProposal) =>
+      casesApi.createHearing(matter.id, proposalConfirmBody(p)),
+    onSuccess: (saved) => {
+      invalidateCase(qc, matter.id)
+      setProposal(null)
+      toast('success', `Hearing saved — ${fmtIst(saved.hearing_at)} IST`)
+    },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const editProposal = (p: HearingProposal) => {
+    setEditing(null); setAdding(true); setProposal(null)
+    setForm({
+      ...emptyHearing,
+      hearing_at: p.next_date ? utcToIstInput(p.next_date) : '',
+      outcome: proposalEditOutcome(),
+      order_document_id: p.source_document_id,
+    })
+  }
+
   if (!matter.space_id) return <AssignSpacePrompt matter={matter} />
   const hearings = list.data ?? []
   const showForm = canWrite && (adding || editing !== null)
@@ -376,6 +588,21 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
                   {[h.purpose, h.court, h.bench].filter(Boolean).join(' · ') || '—'}
                 </p>
                 {h.outcome && <p className="text-[13px] mt-1">Outcome: {h.outcome}</p>}
+                {h.outcome && (
+                  <button
+                    className={`${ghostBtn} mt-2`}
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(clientUpdateDraft(matter, h))
+                        toast('success', 'Client update copied — paste it into WhatsApp or email and send it yourself')
+                      } catch {
+                        toast('error', 'Could not copy the client update')
+                      }
+                    }}
+                  >
+                    Copy client update
+                  </button>
+                )}
                 {h.next_date && (
                   <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-0.5">
                     Next date: {fmtIst(h.next_date)} IST
@@ -393,6 +620,7 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
                         purpose: h.purpose, court: h.court ?? '', bench: h.bench ?? '',
                         outcome: h.outcome ?? '',
                         next_date: h.next_date ? utcToIstInput(h.next_date) : '',
+                        order_document_id: h.order_document_id ?? '',
                       })
                     }}
                   >
@@ -412,6 +640,59 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
         <button onClick={() => { setAdding(true); setForm(emptyHearing) }} className={`${ghostBtn} mt-4 flex items-center gap-1.5`}>
           <Plus size={13} /> Add hearing
         </button>
+      )}
+      {canWrite && !showForm && matter.documents.length > 0 && (
+        <div className={`${cardCls} mt-4`}>
+          <p className={labelCls}>Propose next date from an order</p>
+          <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1">
+            Pick an uploaded order — nothing is saved until you confirm the proposal.
+          </p>
+          <div className="flex flex-wrap gap-2 mt-3">
+            <select
+              value={orderDocId} onChange={(e) => setOrderDocId(e.target.value)}
+              className={`${inputCls} mt-0 w-auto min-w-56 flex-1`}
+              aria-label="Order document"
+            >
+              <option value="">Select order document…</option>
+              {matter.documents.map((d) => (
+                <option key={d.id} value={d.id}>{d.title}</option>
+              ))}
+            </select>
+            <button
+              onClick={() => propose.mutate()} disabled={!orderDocId || propose.isPending}
+              className={ghostBtn}
+            >
+              {propose.isPending ? 'Reading order…' : 'Propose'}
+            </button>
+          </div>
+          {proposal && (
+            <div className="mt-4 border-t border-stone-200 dark:border-white/10 pt-3">
+              <p className="text-[14px] font-medium">
+                {proposal.next_date
+                  ? <>Next date: {fmtIst(proposal.next_date)} IST</>
+                  : 'No next date found in this order'}
+                <span className="ml-2 text-[12px] font-normal text-stone-400 dark:text-stone-500">
+                  {Math.round(proposal.confidence * 100)}% confidence · {proposal.method}
+                  {proposal.source_title ? ` · from ${proposal.source_title}` : ''}
+                </span>
+              </p>
+              {proposal.outcome && (
+                <p className="text-[13px] mt-1">Outcome: {proposal.outcome}</p>
+              )}
+              <div className="flex gap-2 mt-3">
+                <button
+                  onClick={() => confirmProposal.mutate(proposal)}
+                  disabled={!proposal.next_date || confirmProposal.isPending}
+                  className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40 transition-colors"
+                >
+                  {confirmProposal.isPending ? 'Saving…' : 'Confirm hearing'}
+                </button>
+                <button onClick={() => editProposal(proposal)} className={ghostBtn}>Edit</button>
+                <button onClick={() => setProposal(null)} className={ghostBtn}>Discard</button>
+              </div>
+            </div>
+          )}
+        </div>
       )}
       {showForm && (
         <div className={`${cardCls} mt-4`}>

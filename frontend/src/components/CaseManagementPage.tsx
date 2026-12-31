@@ -1,17 +1,21 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChevronLeft, ChevronRight, Plus } from 'lucide-react'
-import { casesApi, mattersApi, spacesApi } from '../api/client'
-import type { CaseCalendar, CaseReminder, Space } from '../api/types'
+import { ChevronLeft, ChevronRight, Pencil, Plus, Trash2 } from 'lucide-react'
+import { casesApi, clientsApi, mattersApi, spaceActivityApi, spacesApi } from '../api/client'
+import type { CaseCalendar, CaseReminder, Client, Space } from '../api/types'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
-import { EmptyState, Pager, Spinner, usePagination } from './ui'
+import { ConfirmDialog, EmptyState, Pager, Spinner, usePagination } from './ui'
+import { canDeleteClients, canWriteClients, linkedCases, spaceRole } from '../lib/clients'
+import { OutstandingTab } from './FeesTab'
+import { cardCls, iconBtn, inputCls, labelCls } from './CaseTabs'
+import { formatPaise } from '../lib/fees'
 import {
   addDaysKey, dueDayLabel, fmtIst, istDayEndIso, istDayKey, istDayStartIso,
   istToUtc, istTodayKey,
 } from '../lib/caseDates'
 
-const TABS = ['Cases', 'Calendar', 'Tasks'] as const
+const TABS = ['Cases', 'Calendar', 'Tasks', 'Clients', 'Workload', 'Outstanding', 'Reports'] as const
 type Tab = (typeof TABS)[number]
 
 export const TASK_KIND_LABEL: Record<string, string> = {
@@ -99,7 +103,7 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
     queryFn: () => casesApi.reminders(includeClosed || undefined),
     enabled: tab === 'Cases',
   })
-  const { data: spaces } = useQuery({
+  const { data: spaces, isLoading: spacesLoading } = useQuery({
     queryKey: ['spaces'], queryFn: spacesApi.list,
   })
 
@@ -164,7 +168,10 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
           </button>
         ))}
         {/* One Show-closed toggle governs Cases, Calendar, Tasks
-            and reminders alike (I8 consistency). */}
+            and reminders alike (I8 consistency); Clients has no
+            closed state, Workload counts open work only and
+            Outstanding is balances due, so it is not shown there. */}
+        {tab !== 'Clients' && tab !== 'Workload' && tab !== 'Outstanding' && tab !== 'Reports' && (
         <label className="ml-auto flex items-center gap-1.5 text-[13px] text-stone-500 dark:text-stone-400 pb-2">
           <input
             type="checkbox" checked={includeClosed}
@@ -172,10 +179,15 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
           />
           Show closed
         </label>
+        )}
       </div>
 
       {tab === 'Calendar' && <CalendarTab open={open} includeClosed={includeClosed} />}
       {tab === 'Tasks' && <TasksTab open={open} includeClosed={includeClosed} />}
+      {tab === 'Clients' && <ClientsTab spaces={spaces ?? []} open={open} />}
+      {tab === 'Workload' && <WorkloadTab spaces={spaces ?? []} />}
+      {tab === 'Outstanding' && <OutstandingTab spaces={spaces ?? []} spacesLoading={spacesLoading} open={open} />}
+      {tab === 'Reports' && <ReportsTab spaces={spaces ?? []} />}
 
       {tab === 'Cases' && (
         <>
@@ -314,9 +326,6 @@ function NewCaseForm({ spaces, open, close }: {
   const chosen = writable.find((s) => s.id === form.space_id)
   const responsibleOptions = (chosen?.members ?? [])
     .filter((m) => m.role === 'editor' || m.role === 'owner')
-  const inputCls =
-    'mt-1 w-full rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[14px] outline-none focus:border-stone-400 bg-white dark:bg-[#0a1a12]'
-  const labelCls = 'text-[12.5px] text-stone-400 dark:text-stone-500 font-medium'
   const field = (label: string, k: keyof typeof form, placeholder = '', type = 'text') => (
     <label className="block">
       <span className={labelCls}>{label}</span>
@@ -712,6 +721,484 @@ function Reminders({ reminders, error, isLoading, open }: {
           ))}
         </div>
       )}
+    </div>
+  )
+}
+
+const emptyClient = {
+  space_id: '', name: '', kind: 'individual',
+  email: '', phone: '', address: '', notes: '',
+}
+
+/** Clients across the caller's Spaces (Phase 2): list with linked
+ *  cases, create/edit for editors and owners, delete for the Space
+ *  owner only — viewers read. The API gate is the authority;
+ *  hiding a button here is only courtesy. A client lives in one
+ *  Space and cannot move; link cases from each case's Overview. */
+function ClientsTab({ spaces, open }: { spaces: Space[]; open: (id: string) => void }) {
+  const toast = useSession((s) => s.toast)
+  const qc = useQueryClient()
+  const myId = useAuth((s) => s.user?.id)
+  const clients = useQuery({ queryKey: ['clients'], queryFn: () => clientsApi.list() })
+  const matters = useQuery({ queryKey: ['matters'], queryFn: mattersApi.list })
+  const audit = useQuery({
+    queryKey: ['space-activity', spaces.map((s) => s.id).join(',')],
+    queryFn: async () => {
+      const all = await Promise.all(spaces.map((s) => spaceActivityApi.list(s.id)))
+      return all.flat().sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 20)
+    },
+    enabled: spaces.length > 0,
+  })
+  const [form, setForm] = useState(emptyClient)
+  const [editing, setEditing] = useState<Client | null>(null)
+  const [adding, setAdding] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState<Client | null>(null)
+  const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }))
+  const closeForm = () => { setForm(emptyClient); setEditing(null); setAdding(false) }
+
+  const roleIn = (spaceId: string) => spaceRole(spaces, spaceId, myId)
+  const writable = spaces.filter((s) => canWriteClients(roleIn(s.id)))
+  const spaceName = (id: string) => spaces.find((s) => s.id === id)?.name ?? id
+  const invalidate = () => {
+    for (const key of [['clients'], ['matters'], ['matter'], ['cases'], ['space-activity']]) {
+      qc.invalidateQueries({ queryKey: key })
+    }
+  }
+
+  const save = useMutation({
+    mutationFn: () => {
+      const body = {
+        name: form.name.trim(), kind: form.kind,
+        email: form.email.trim() || null,
+        phone: form.phone.trim() || null,
+        address: form.address.trim() || null,
+        notes: form.notes.trim() || null,
+      }
+      return editing
+        ? clientsApi.update(editing.id, { ...body, expected_updated_at: editing.updated_at })
+        : clientsApi.create({ ...body, space_id: form.space_id })
+    },
+    onSuccess: () => {
+      invalidate()
+      toast('success', editing ? 'Client saved' : 'Client added')
+      closeForm()
+    },
+    // 409: keep the typed form, refresh the editing snapshot so an
+    // informed retry can land; the server's reason is shown plainly.
+    onError: async (e) => {
+      invalidate()
+      if (editing) {
+        try {
+          const fresh = (await clientsApi.list()).find((c) => c.id === editing.id)
+          if (fresh) setEditing(fresh)
+        } catch { /* keep snapshot */ }
+      }
+      toast('error', (e as Error).message)
+    },
+  })
+  const remove = useMutation({
+    mutationFn: (c: Client) => clientsApi.remove(c.id, c.updated_at),
+    onSuccess: () => {
+      invalidate(); setPendingDelete(null); toast('success', 'Client deleted')
+    },
+    onError: async (e) => {
+      invalidate()
+      if (pendingDelete) {
+        try {
+          const fresh = (await clientsApi.list()).find((c) => c.id === pendingDelete.id)
+          if (fresh) setPendingDelete(fresh)
+        } catch { /* keep */ }
+      }
+      toast('error', (e as Error).message)
+    },
+  })
+
+  const field = (label: string, node: ReactNode) => (
+    <label className="block">
+      <span className={labelCls}>{label}</span>
+      {node}
+    </label>
+  )
+
+  const clientForm = (
+    <div className={cardCls}>
+      <p className={labelCls}>{editing ? 'Edit client' : 'Add client'}</p>
+      <div className="grid sm:grid-cols-2 gap-4 mt-3">
+        {field('Name *', (
+          <input value={form.name} onChange={set('name')} className={inputCls} placeholder="Client name" />
+        ))}
+        {field('Kind', (
+          <select value={form.kind} onChange={set('kind')} className={inputCls}>
+            <option value="individual">Individual</option>
+            <option value="company">Company</option>
+          </select>
+        ))}
+        {editing
+          ? field('Space', (
+            <input value={spaceName(editing.space_id)} disabled className={inputCls} />
+          ))
+          : field('Space *', (
+            <select value={form.space_id} onChange={set('space_id')} className={inputCls}>
+              <option value="">Choose a space…</option>
+              {writable.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          ))}
+        {field('Email', (
+          <input type="email" value={form.email} onChange={set('email')} className={inputCls} placeholder="client@example.in" />
+        ))}
+        {field('Phone', (
+          <input value={form.phone} onChange={set('phone')} className={inputCls} placeholder="+91 …" />
+        ))}
+        {field('Address', (
+          <input value={form.address} onChange={set('address')} className={inputCls} />
+        ))}
+        <label className="block sm:col-span-2">
+          <span className={labelCls}>Notes</span>
+          <textarea value={form.notes} onChange={set('notes')} rows={2} className={inputCls} />
+        </label>
+      </div>
+      {editing && (
+        <p className="mt-3 text-[12px] text-stone-500 dark:text-stone-400">
+          A client cannot move to another Space.
+        </p>
+      )}
+      <div className="flex gap-2 mt-4">
+        <button
+          onClick={() => save.mutate()}
+          disabled={save.isPending || !form.name.trim() || (!editing && !form.space_id)}
+          className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40"
+        >
+          {save.isPending ? 'Saving…' : 'Save client'}
+        </button>
+        <button onClick={closeForm} className={navBtnCls}>Cancel</button>
+      </div>
+    </div>
+  )
+
+  const rows = [...(clients.data ?? [])].sort((a, b) => a.name.localeCompare(b.name))
+  const pendingLinked = pendingDelete
+    ? linkedCases(pendingDelete.id, matters.data ?? []).length
+    : 0
+
+  return (
+    <div className="mt-6">
+      <div className="flex items-center gap-2 flex-wrap">
+        <h2 className="font-display text-xl tracking-tight mr-2">Clients</h2>
+        {writable.length > 0 && !adding && !editing && (
+          <button
+            onClick={() => {
+              setAdding(true)
+              setForm({ ...emptyClient, space_id: writable[0].id })
+            }}
+            className={`${navBtnCls} flex items-center gap-1.5`}
+          >
+            <Plus size={13} /> Add client
+          </button>
+        )}
+      </div>
+      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1">
+        One client, many cases. Link a case to its client from the case's Overview tab.
+      </p>
+      {writable.length === 0 && (
+        <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-2">
+          {spaces.length > 0
+            ? 'You have view-only access in your Spaces — an editor or the Space owner can add and edit clients, and only the owner can delete one.'
+            : 'Clients live in a Space. Create a case first (that creates its Space), then add clients here.'}
+        </p>
+      )}
+      {matters.error && (
+        <p className="mt-2 text-[13px] text-[#a02c2c]">
+          Linked cases unavailable — {(matters.error as Error).message}
+        </p>
+      )}
+
+      {adding && <div className="mt-4">{clientForm}</div>}
+
+      <div className="mt-4">
+        {clients.isLoading ? (
+          <Spinner label="Loading clients…" />
+        ) : clients.error ? (
+          <EmptyState title="Clients unavailable" hint={(clients.error as Error).message} />
+        ) : rows.length === 0 ? (
+          <EmptyState
+            title="No clients yet"
+            hint={writable.length > 0
+              ? 'Add a client, then link cases to it from each case’s Overview.'
+              : 'Clients added by an editor or the Space owner will appear here.'}
+          />
+        ) : (
+          <div className="space-y-2">
+            {rows.map((c) => {
+              if (editing?.id === c.id) return <div key={c.id}>{clientForm}</div>
+              const linked = linkedCases(c.id, matters.data ?? [])
+              const role = roleIn(c.space_id)
+              return (
+                <div key={c.id} className={`${cardCls} flex gap-3`}>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[14px] font-medium">
+                      {c.name}
+                      <span className="ml-2 text-[11px] font-medium text-stone-400 dark:text-stone-500">
+                        {c.kind === 'company' ? 'Company' : 'Individual'} · {spaceName(c.space_id)}
+                      </span>
+                    </p>
+                    {(c.email || c.phone) && (
+                      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-0.5">
+                        {[c.email, c.phone].filter(Boolean).join(' · ')}
+                      </p>
+                    )}
+                    {c.address && (
+                      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-0.5">{c.address}</p>
+                    )}
+                    {c.notes && <p className="text-[13px] mt-1">{c.notes}</p>}
+                    <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1.5">
+                      {linked.length === 0
+                        ? 'No linked cases'
+                        : <>Linked cases:{' '}
+                            {linked.map((m, i) => (
+                              <span key={m.id}>
+                                {i > 0 && ', '}
+                                <button
+                                  onClick={() => open(m.id)}
+                                  className="underline underline-offset-2 hover:text-ink"
+                                >
+                                  {m.title}
+                                </button>
+                              </span>
+                            ))}
+                          </>}
+                    </p>
+                  </div>
+                  {(canWriteClients(role) || canDeleteClients(role)) && (
+                    <span className="flex items-start gap-1 shrink-0">
+                      {canWriteClients(role) && (
+                        <button
+                          title="Edit client" className={iconBtn}
+                          onClick={() => {
+                            setEditing(c); setAdding(false)
+                            setForm({
+                              space_id: c.space_id, name: c.name, kind: c.kind,
+                              email: c.email ?? '', phone: c.phone ?? '',
+                              address: c.address ?? '', notes: c.notes ?? '',
+                            })
+                          }}
+                        >
+                          <Pencil size={14} />
+                        </button>
+                      )}
+                      {canDeleteClients(role) && (
+                        <button
+                          title="Delete client" className={`${iconBtn} hover:text-[#a02c2c]`}
+                          onClick={() => setPendingDelete(c)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </span>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {(audit.data?.length ?? 0) > 0 && (
+        <div className="mt-8">
+          <h3 className="font-display text-lg tracking-tight">Client &amp; Space activity</h3>
+          <div className="space-y-1.5 mt-3">
+            {audit.data!.map((e) => (
+              <p key={e.id} className="text-[13px] text-stone-500 dark:text-stone-400">
+                <span className="text-ink dark:text-[#f4f2ee] font-medium">{e.title}</span>
+                {e.detail ? ` — ${e.detail}` : ''} · {e.user_email} · {fmtIst(e.created_at)}
+              </p>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {pendingDelete && (
+        <ConfirmDialog
+          title="Delete this client permanently?"
+          body={pendingLinked > 0
+            ? `${pendingDelete.name} is linked to ${pendingLinked} workspace(s). The delete will be refused until they are unlinked (case Overview → Client → No client).`
+            : `${pendingDelete.name} will be removed for good.`}
+          busy={remove.isPending}
+          onConfirm={() => remove.mutate(pendingDelete)}
+          onCancel={() => setPendingDelete(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+/** Per-member workload (Phase 2): open cases responsible for,
+ *  hearings this IST week (Mon–Sun, Asia/Kolkata), overdue
+ *  assigned tasks — per Space the caller belongs to. Assignment
+ *  is editor/owner only, so viewers have no row; work with no
+ *  valid assignee/responsible shows as Unassigned. */
+function WorkloadTab({ spaces }: { spaces: Space[] }) {
+  const [spaceId, setSpaceId] = useState('')
+  const workload = useQuery({
+    queryKey: ['case-workload', spaceId],
+    queryFn: () => casesApi.workload(spaceId || undefined),
+  })
+  const rows = workload.data?.rows ?? []
+  const weekLabel = workload.data
+    ? `${fmtIst(workload.data.week_start)} – ${fmtIst(new Date(Date.parse(workload.data.week_end) - 86_400_000).toISOString())} (IST week, Mon–Sun)`
+    : ''
+  return (
+    <div className="mt-6">
+      <div className="flex items-center gap-2 flex-wrap">
+        <h2 className="font-display text-xl tracking-tight mr-2">Workload</h2>
+        {spaces.length > 1 && (
+          <select value={spaceId} onChange={(e) => setSpaceId(e.target.value)}
+            className={selectCls} aria-label="Filter workload by Space">
+            <option value="">All my Spaces</option>
+            {spaces.map((sp) => <option key={sp.id} value={sp.id}>{sp.name}</option>)}
+          </select>
+        )}
+      </div>
+      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1">
+        Open cases each member is responsible for, their hearings this
+        week, and overdue tasks assigned to them.{weekLabel ? ` ${weekLabel}.` : ''}
+      </p>
+      <div className="mt-4">
+        {workload.isLoading ? (
+          <Spinner label="Loading workload…" />
+        ) : workload.error ? (
+          <EmptyState title="Workload unavailable" hint={(workload.error as Error).message} />
+        ) : rows.length === 0 ? (
+          <EmptyState
+            title="No workload to show"
+            hint="Workload covers Spaces you belong to. Create a case first (that creates its Space), then assign a responsible person and tasks."
+          />
+        ) : (
+          <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-x-auto">
+            <table className="w-full text-[13.5px]">
+              <thead>
+                <tr className="text-left text-meta text-stone-500 dark:text-stone-400 border-b border-stone-200 dark:border-white/10">
+                  <th className="px-5 py-3 font-medium">Member</th>
+                  <th className="px-5 py-3 font-medium">Space</th>
+                  <th className="px-5 py-3 font-medium">Open cases</th>
+                  <th className="px-5 py-3 font-medium">Hearings this week</th>
+                  <th className="px-5 py-3 font-medium">Overdue tasks</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={`${r.space_id}-${r.user_id ?? 'unassigned'}`}
+                    className="border-b border-stone-100 dark:border-white/10 last:border-0">
+                    <td className="px-5 py-3">
+                      <span className="font-medium text-ink dark:text-[#f4f2ee]">
+                        {r.email ?? 'Unassigned'}
+                      </span>
+                      {r.role && (
+                        <span className="block text-[12px] text-stone-500 dark:text-stone-400 capitalize">
+                          {r.role}
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-5 py-3">{r.space_name}</td>
+                    <td className="px-5 py-3 tabular-nums">{r.open_cases}</td>
+                    <td className="px-5 py-3 tabular-nums">{r.hearings_this_week}</td>
+                    <td className={`px-5 py-3 tabular-nums${r.overdue_tasks > 0 ? ' text-[#a02c2c] font-medium' : ''}`}>
+                      {r.overdue_tasks}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** Reports (Phase 4 Task 17): cases by stage/court, hearings
+ *  by IST month, fees billed vs collected — own Spaces only;
+ *  money is null (hidden) without fee access. */
+function ReportsTab({ spaces }: { spaces: Space[] }) {
+  const [spaceId, setSpaceId] = useState('')
+  const reports = useQuery({
+    queryKey: ['case-reports', spaceId],
+    queryFn: () => casesApi.reports(spaceId || undefined),
+  })
+  const data = reports.data
+  const table = (title: string, rows: { label: string; count: number }[]) => (
+    <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-hidden">
+      <p className="px-5 py-3 text-[13px] font-medium border-b border-stone-200 dark:border-white/10">{title}</p>
+      {rows.length === 0 ? (
+        <p className="px-5 py-3 text-[13px] text-stone-500 dark:text-stone-400">Nothing yet.</p>
+      ) : (
+        <table className="w-full text-[13.5px]">
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.label} className="border-b border-stone-100 dark:border-white/10 last:border-0">
+                <td className="px-5 py-2.5">{r.label}</td>
+                <td className="px-5 py-2.5 text-right tabular-nums">{r.count}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  )
+  const monthLabel = (month: string) =>
+    new Date(`${month}-01T00:00:00+05:30`).toLocaleDateString('en-IN', {
+      timeZone: 'Asia/Kolkata', month: 'short', year: 'numeric',
+    })
+  return (
+    <div className="mt-6">
+      <div className="flex items-center gap-2 flex-wrap">
+        <h2 className="font-display text-xl tracking-tight mr-2">Reports</h2>
+        {spaces.length > 1 && (
+          <select value={spaceId} onChange={(e) => setSpaceId(e.target.value)}
+            className={selectCls} aria-label="Filter reports by Space">
+            <option value="">All my Spaces</option>
+            {spaces.map((sp) => <option key={sp.id} value={sp.id}>{sp.name}</option>)}
+          </select>
+        )}
+      </div>
+      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1">
+        Your practice in your Spaces only — closed cases included.
+        {data ? ` ${data.total_cases} case${data.total_cases === 1 ? '' : 's'} in all.` : ''}
+      </p>
+      <div className="mt-4">
+        {reports.isLoading ? (
+          <Spinner label="Loading reports…" />
+        ) : reports.error ? (
+          <EmptyState title="Reports unavailable" hint={(reports.error as Error).message} />
+        ) : !data || data.total_cases === 0 ? (
+          <EmptyState title="No cases to report on" hint="Reports cover cases in Spaces you belong to." />
+        ) : (
+          <>
+            <div className="grid sm:grid-cols-3 gap-4">
+              {table('Cases by stage',
+                data.by_stage.map((r) => ({ label: r.label ?? 'Stage not set', count: r.count })))}
+              {table('Cases by court',
+                data.by_court.map((r) => ({ label: r.label ?? 'Court not set', count: r.count })))}
+              {table('Hearings by month (IST)',
+                data.hearings_by_month.map((r) => ({ label: monthLabel(r.month), count: r.count })))}
+            </div>
+            <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] mt-4 px-5 py-4">
+              <p className="text-[13px] font-medium">Fees billed vs collected</p>
+              {data.fees ? (
+                <div className="flex flex-wrap gap-x-8 gap-y-2 mt-2 text-[14px]">
+                  <span>Billed <strong className="tabular-nums">{formatPaise(data.fees.billed_paise)}</strong></span>
+                  <span>Collected <strong className="tabular-nums">{formatPaise(data.fees.collected_paise)}</strong></span>
+                  <span>Outstanding <strong className="tabular-nums">{formatPaise(data.fees.outstanding_paise)}</strong></span>
+                </div>
+              ) : (
+                <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1">
+                  Fee figures need fee access (Space owner, or an editor granted it) — counts above are yours to see.
+                </p>
+              )}
+            </div>
+          </>
+        )}
+      </div>
     </div>
   )
 }

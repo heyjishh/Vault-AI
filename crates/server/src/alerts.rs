@@ -459,6 +459,7 @@ mod tests {
             next_date: None,
             next_hearing_id: None,
             order_document_id: None,
+            source: None,
             created_by: "user-1".to_string(),
             created_at: utc("2027-01-01T00:00:00Z"),
             updated_at: utc("2027-01-01T00:00:00Z"),
@@ -503,6 +504,10 @@ mod tests {
                 reminder_task("t-done", Some("2027-01-15T04:30:00Z"), "done"),
                 reminder_task("t-undated", None, "open"),
             ],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
         );
         // Window, not exact days: 8..=13 is the 7d catch-up (missed
         // exact day still shows), 14 = 1d, 15 = morning_of, and
@@ -537,6 +542,10 @@ mod tests {
             vec![],
             vec![reminder_hearing("h-1", "2027-01-15T04:30:00Z")],
             vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
         );
         // 2027-01-14 23:59 IST: still the day before.
         let before = due_reminders(&store, utc("2027-01-14T18:29:00Z"));
@@ -568,6 +577,10 @@ mod tests {
             vec![],
             vec![reminder_hearing("h-1", "2027-01-15T04:30:00Z")],
             vec![limitation, ordinary],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
         );
         let due = due_reminders(&store, utc("2027-01-14T03:30:00Z"));
         let kind_of = |id: &str| {

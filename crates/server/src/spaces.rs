@@ -37,6 +37,12 @@ pub struct SpaceMember {
     pub user_id: String,
     pub email: String,
     pub role: String,
+    /// Explicit fee access (Phase 3): an editor sees fees only when
+    /// the Space owner granted this. The owner has fee access by
+    /// default and needs no flag. Rides the members JSON (file +
+    /// Postgres `members` JSONB), so no new table/column.
+    #[serde(default)]
+    pub fee_access: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +150,7 @@ impl SpaceStore {
                 user_id: owner_id.to_string(),
                 email: owner_email.to_string(),
                 role: ROLE_OWNER.to_string(),
+                fee_access: false,
             }],
             created_at: now,
             updated_at: now,
@@ -233,11 +240,17 @@ impl SpaceStore {
         if let Some(m) = space.members.iter_mut().find(|m| m.user_id == user_id) {
             m.role = role.to_string();
             m.email = email.to_string();
+            // Demotion to viewer clears any fee grant: re-promotion
+            // must not silently restore fee access.
+            if role == ROLE_VIEWER {
+                m.fee_access = false;
+            }
         } else {
             space.members.push(SpaceMember {
                 user_id: user_id.to_string(),
                 email: email.to_string(),
                 role: role.to_string(),
+                fee_access: false,
             });
         }
         space.updated_at = Utc::now();
@@ -258,6 +271,34 @@ impl SpaceStore {
             return Ok(None);
         }
         space.members.retain(|m| m.user_id != user_id);
+        space.updated_at = Utc::now();
+        Ok(Some(self.replace(&mut spaces, space)?))
+    }
+
+    /// Grant or revoke a member's fee access. Owner-only is
+    /// enforced in routes; here: only editors can hold a grant
+    /// (the owner has fee access by default, a viewer never), and
+    /// a non-member is `Ok(None)`. Revoking is always allowed.
+    pub fn set_fee_access(
+        &self,
+        id: &str,
+        user_id: &str,
+        granted: bool,
+    ) -> Result<Option<Space>, String> {
+        let mut spaces = self.spaces.write().unwrap();
+        let Some(mut space) = spaces.iter().find(|s| s.id == id).cloned() else {
+            return Ok(None);
+        };
+        let Some(member) = space.members.iter_mut().find(|m| m.user_id == user_id) else {
+            return Ok(None);
+        };
+        if granted && member.role != ROLE_EDITOR {
+            return Err(
+                "fee access can be granted only to an editor — the Space owner                  already has it and viewers are read-only"
+                    .to_string(),
+            );
+        }
+        member.fee_access = granted;
         space.updated_at = Utc::now();
         Ok(Some(self.replace(&mut spaces, space)?))
     }
@@ -305,6 +346,9 @@ pub enum CaseAccessError {
     NotMember,
     /// Member, but viewer: reads case data, cannot write it.
     ReadOnly,
+    /// Member, but fees are owner / granted-editor only (Phase 3):
+    /// viewer and ungranted editor alike, read and write.
+    FeeAccessDenied,
 }
 
 /// Read gate for case data: the caller's Space role, or why not.
@@ -344,6 +388,45 @@ pub fn case_write_access(
     }
 }
 
+/// Fee gate (Phase 3 Task 12): the Space owner, or an editor the
+/// owner explicitly granted fee access. Stricter than
+/// [`case_access`]/[`case_write_access`] — a viewer or ungranted
+/// editor is denied read AND write, and there is no admin bypass.
+/// Returns the caller's role.
+pub fn fee_access(
+    spaces: &SpaceStore,
+    matter: &crate::matters::Matter,
+    user_id: &str,
+) -> Result<String, CaseAccessError> {
+    let sid = matter
+        .space_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(CaseAccessError::NoSpace)?;
+    fee_access_space(spaces, sid, user_id)
+}
+
+/// The same fee gate by Space alone (Task 13 outstanding view:
+/// invoices are filtered to Spaces the caller has fee access in).
+pub fn fee_access_space(
+    spaces: &SpaceStore,
+    space_id: &str,
+    user_id: &str,
+) -> Result<String, CaseAccessError> {
+    let space = spaces.get(space_id).ok_or(CaseAccessError::NotMember)?;
+    let member = space
+        .members
+        .iter()
+        .find(|m| m.user_id == user_id && valid_role(&m.role))
+        .ok_or(CaseAccessError::NotMember)?;
+    if member.role == ROLE_OWNER || (member.role == ROLE_EDITOR && member.fee_access) {
+        Ok(member.role.clone())
+    } else {
+        Err(CaseAccessError::FeeAccessDenied)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +451,12 @@ mod tests {
             stage: None,
             filing_date: None,
             responsible_user_id: None,
+            client_id: None,
+            cnr_court_level: None,
+            status_source: None,
+            status_checked_at: None,
+            status_checked_by: None,
+            last_order_date: None,
             created_by: "owner-1".to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -468,4 +557,55 @@ mod tests {
         assert!(store.create("Team", "u1", "u@x").is_err());
         assert!(store.list_all().is_empty(), "failed JSON save must not apply in memory");
     }
+
+    /// Phase 3 Task 12: fees need the owner, or an editor the owner
+    /// explicitly granted fee access. Viewer and ungranted editor
+    /// are denied (member denial, not 404); demotion to viewer
+    /// clears the grant.
+    #[test]
+    fn fee_access_owner_or_granted_editor_only() {
+        let (spaces, sid) = store_with_space();
+        let m = matter(Some(sid.clone()));
+        assert_eq!(fee_access(&spaces, &m, "owner-1").unwrap(), ROLE_OWNER);
+        assert_eq!(
+            fee_access(&spaces, &m, "editor-1"),
+            Err(CaseAccessError::FeeAccessDenied)
+        );
+        assert_eq!(
+            fee_access(&spaces, &m, "viewer-1"),
+            Err(CaseAccessError::FeeAccessDenied)
+        );
+        assert_eq!(
+            fee_access(&spaces, &m, "outsider-1"),
+            Err(CaseAccessError::NotMember)
+        );
+        assert_eq!(
+            fee_access(&spaces, &matter(None), "owner-1"),
+            Err(CaseAccessError::NoSpace)
+        );
+
+        // Grant -> editor passes; revoke -> denied again.
+        spaces.set_fee_access(&sid, "editor-1", true).unwrap().unwrap();
+        assert_eq!(fee_access(&spaces, &m, "editor-1").unwrap(), ROLE_EDITOR);
+        spaces.set_fee_access(&sid, "editor-1", false).unwrap().unwrap();
+        assert_eq!(
+            fee_access(&spaces, &m, "editor-1"),
+            Err(CaseAccessError::FeeAccessDenied)
+        );
+
+        // Granting a viewer is refused; granting a non-member is None.
+        assert!(spaces.set_fee_access(&sid, "viewer-1", true).is_err());
+        assert!(spaces.set_fee_access(&sid, "outsider-1", true).unwrap().is_none());
+
+        // Demoting a granted editor to viewer clears the grant, so
+        // re-promotion does not silently restore fee access.
+        spaces.set_fee_access(&sid, "editor-1", true).unwrap().unwrap();
+        spaces.upsert_member(&sid, "editor-1", "editor@example.com", ROLE_VIEWER).unwrap();
+        spaces.upsert_member(&sid, "editor-1", "editor@example.com", ROLE_EDITOR).unwrap();
+        assert_eq!(
+            fee_access(&spaces, &m, "editor-1"),
+            Err(CaseAccessError::FeeAccessDenied)
+        );
+    }
 }
+

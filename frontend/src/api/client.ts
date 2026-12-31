@@ -6,7 +6,8 @@ import type {
   WorkflowDef, WorkflowRun, AutonomousRun, PlanBranch, PlannedStep, RunRecord, RunSummary, ToolRun,
   EditRecord, VersionView,
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
-  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Hearing,
+  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
+  FeeEntry, InvoiceView, OutstandingView, SpaceActivity,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -758,6 +759,10 @@ export const mattersApi = {
     stage?: string | null
     filing_date?: string | null
     responsible_user_id?: string | null
+    /** Linked client in the matter's Space; null unlinks. */
+    client_id?: string | null
+    /** district | high_court — which eCourts portal the CNR is on. */
+    cnr_court_level?: string | null
   }): Promise<Matter> {
     try {
       const r = await api.patch<Matter>(`/matters/${id}`, patch); return r.data
@@ -822,6 +827,7 @@ export interface HearingPatch {
   purpose?: string
   outcome?: string | null
   next_date?: string | null
+  order_document_id?: string | null
 }
 
 export interface CaseTaskPatch {
@@ -844,6 +850,40 @@ export const casesApi = {
   async list(filters?: { court?: string; stage?: string; responsible?: string; due_before?: string; include_closed?: boolean }): Promise<CaseSummary[]> {
     try {
       const r = await api.get<CaseSummary[]>('/cases', { params: filters }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Per-member workload across the caller's Spaces (or one
+   *  Space): open cases responsible for, hearings this IST week,
+   *  overdue assigned tasks. Members only, no admin bypass. */
+  async workload(spaceId?: string): Promise<WorkloadView> {
+    try {
+      const r = await api.get<WorkloadView>('/cases/workload', {
+        params: spaceId ? { space_id: spaceId } : undefined,
+      }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Practice reports across the caller's Spaces (or one):
+   *  cases by stage/court, hearings by IST month, fees billed
+   *  vs collected (null without fee access). No admin bypass. */
+  async reports(spaceId?: string): Promise<ReportsView> {
+    try {
+      const r = await api.get<ReportsView>('/cases/reports', {
+        params: spaceId ? { space_id: spaceId } : undefined,
+      }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Manual eCourts status import: the user checked the
+   *  official portal themselves; this only records what they
+   *  typed, stamped source/checked-at/by server-side. */
+  async importCnrStatus(matterId: string, body: {
+    stage?: string
+    next_hearing_at?: string
+    last_order_date?: string
+    court_level?: string
+  }): Promise<Matter> {
+    try {
+      const r = await api.post<Matter>(`/matters/${matterId}/cnr-status`, body)
+      return r.data
     } catch (e) { throw new Error(err(e)) }
   },
   async reminders(include_closed?: boolean): Promise<CaseReminder[]> {
@@ -895,6 +935,15 @@ export const casesApi = {
       const r = await api.post<Hearing>(`/matters/${matterId}/hearings`, body); return r.data
     } catch (e) { throw new Error(err(e)) }
   },
+  /** Phase 4: propose outcome/next date from an uploaded order.
+   *  Writes nothing — confirm via createHearing. */
+  async proposeHearingFromOrder(matterId: string, documentId: string): Promise<HearingProposal> {
+    try {
+      const r = await api.post<HearingProposal>(
+        `/matters/${matterId}/hearings/propose-from-order`, { document_id: documentId })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
   async updateHearing(id: string, body: HearingPatch): Promise<Hearing> {
     try {
       const r = await api.patch<Hearing>(`/hearings/${id}`, body); return r.data
@@ -933,6 +982,186 @@ export const casesApi = {
   },
 }
 
+export interface ClientPatch {
+  /** Create only: the Space the client belongs to (immutable). */
+  space_id?: string
+  /** Optimistic locking: mismatch is a plain 409 from the server. */
+  expected_updated_at?: string
+  name?: string
+  kind?: string // individual | company
+  email?: string | null
+  phone?: string | null
+  address?: string | null
+  notes?: string | null
+}
+
+/** Clients (Phase 2): Space-scoped case data — viewer reads,
+ *  editor/owner writes, owner deletes; delete is refused plainly
+ *  while a matter links to the client. err(e) wrapping like
+ *  casesApi, so the server's plain reason reaches the user. */
+export const clientsApi = {
+  /** Every client in Spaces the caller belongs to, or one Space. */
+  async list(spaceId?: string): Promise<Client[]> {
+    try {
+      const r = await api.get<Client[]>('/clients', {
+        params: spaceId ? { space_id: spaceId } : undefined,
+      }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async create(body: ClientPatch): Promise<Client> {
+    try {
+      const r = await api.post<Client>('/clients', body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async update(id: string, body: ClientPatch): Promise<Client> {
+    try {
+      const r = await api.patch<Client>(`/clients/${id}`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async remove(id: string, expected_updated_at?: string): Promise<void> {
+    try {
+      await api.delete(`/clients/${id}`, {
+        params: expected_updated_at ? { expected_updated_at } : undefined,
+      })
+    }
+    catch (e) { throw new Error(err(e)) }
+  },
+}
+
+/** Space audit (client/membership): members only. */
+export const spaceActivityApi = {
+  async list(spaceId: string): Promise<SpaceActivity[]> {
+    try {
+      const r = await api.get<SpaceActivity[]>(`/spaces/${spaceId}/activity`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+}
+
+export interface FeeEntryPatch {
+  expected_updated_at?: string
+  kind?: string // fee | expense | time
+  /** Exact paise; omit for time entries (server derives it). */
+  amount_paise?: number
+  description?: string
+  entry_date?: string
+  billable?: boolean
+  minutes?: number | null
+  rate_paise_per_hour?: number | null
+}
+
+export interface InvoicePatch {
+  expected_updated_at?: string
+  client_id?: string
+  number?: string
+  fee_entry_ids?: string[]
+  tax_bps?: number
+  status?: string // draft | sent | paid | void (overdue derived)
+  issued_on?: string | null
+  due_on?: string | null
+}
+
+/** Fees/invoices (Phase 3): owner or granted editor only, read
+ *  and write — viewer/ungranted get the server's plain 403.
+ *  Money is exact paise; err(e) wrapping like casesApi. */
+export const feesApi = {
+  async list(matterId: string): Promise<FeeEntry[]> {
+    try {
+      const r = await api.get<FeeEntry[]>(`/matters/${matterId}/fees`); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async create(matterId: string, body: FeeEntryPatch): Promise<FeeEntry> {
+    try {
+      const r = await api.post<FeeEntry>(`/matters/${matterId}/fees`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async update(id: string, body: FeeEntryPatch & { expected_updated_at: string }): Promise<FeeEntry> {
+    try {
+      const r = await api.patch<FeeEntry>(`/fees/${id}`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async remove(id: string, expected_updated_at: string): Promise<void> {
+    try {
+      await api.delete(`/fees/${id}`, { params: { expected_updated_at } })
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async invoices(matterId: string): Promise<InvoiceView[]> {
+    try {
+      const r = await api.get<InvoiceView[]>(`/matters/${matterId}/invoices`); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async createInvoice(matterId: string, body: InvoicePatch): Promise<InvoiceView> {
+    try {
+      const r = await api.post<InvoiceView>(`/matters/${matterId}/invoices`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async updateInvoice(id: string, body: InvoicePatch & { expected_updated_at: string }): Promise<InvoiceView> {
+    try {
+      const r = await api.patch<InvoiceView>(`/invoices/${id}`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async removeInvoice(id: string, expected_updated_at: string): Promise<void> {
+    try {
+      await api.delete(`/invoices/${id}`, { params: { expected_updated_at } })
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async recordPayment(invoiceId: string, body: {
+    expected_updated_at: string
+    amount_paise: number
+    paid_on?: string
+    method?: string
+    reference?: string | null
+  }): Promise<InvoiceView> {
+    try {
+      const r = await api.post<InvoiceView>(`/invoices/${invoiceId}/payments`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async removePayment(id: string, expected_updated_at: string): Promise<InvoiceView> {
+    try {
+      const r = await api.delete<InvoiceView>(`/payments/${id}`, {
+        params: { expected_updated_at },
+      }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Practice-wide outstanding (sent/overdue with a balance) in
+   *  Spaces where the caller has fee access; none elsewhere. */
+  async outstanding(spaceId?: string): Promise<OutstandingView> {
+    try {
+      const r = await api.get<OutstandingView>('/cases/outstanding', {
+        params: spaceId ? { space_id: spaceId } : undefined,
+      }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Invoice PDF/CSV download — fee-gated server endpoint,
+   *  authed-blob flow like downloadExport. A refusal arrives as
+   *  a JSON blob; surface its plain reason, not axios text. */
+  async downloadInvoice(id: string, format: 'pdf' | 'csv'): Promise<void> {
+    try {
+      const r = await api.get<Blob>(`/invoices/${id}/export`, {
+        params: { format }, responseType: 'blob',
+      })
+      const disposition = (r.headers?.['content-disposition'] as string | undefined) ?? ''
+      const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? `invoice.${format}`
+      const url = URL.createObjectURL(r.data)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = name
+      a.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    } catch (e) {
+      if (axios.isAxiosError(e) && e.response?.data instanceof Blob) {
+        try {
+          const parsed = JSON.parse(await e.response.data.text()) as { error?: string }
+          if (parsed.error) throw new Error(parsed.error)
+        } catch (inner) {
+          if (inner instanceof Error && inner.message) throw inner
+        }
+      }
+      throw new Error(err(e))
+    }
+  },
+}
+
 export const spacesApi = {
   async list(): Promise<Space[]> {
     const r = await api.get<Space[]>('/spaces'); return r.data
@@ -959,6 +1188,14 @@ export const spacesApi = {
   async removeMember(id: string, user_id: string): Promise<Space> {
     try {
       const r = await api.delete<Space>(`/spaces/${id}/members/${user_id}`); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Grant/revoke an editor's fee access (Space owner only,
+   *  server-enforced; viewers cannot be granted). */
+  async setFeeAccess(id: string, user_id: string, granted: boolean): Promise<Space> {
+    try {
+      const r = await api.patch<Space>(`/spaces/${id}/members/${user_id}/fee-access`, { granted })
+      return r.data
     } catch (e) { throw new Error(err(e)) }
   },
 }

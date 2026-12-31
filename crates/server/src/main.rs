@@ -64,9 +64,9 @@ async fn main() -> anyhow::Result<()> {
     // System DB (RDS PostgreSQL): required. Fail fast when
     // DATABASE_URL is unset or the database is unreachable — the
     // server must not boot against a missing system DB. Apply
-    // migrations/001_system_db.sql + 002_case_management.sql (via
-    // the migrate-json-to-pg binary) before the first boot against
-    // a fresh database.
+    // migrations 001-009 (via the migrate-json-to-pg binary,
+    // --schema-only) before the first boot against a fresh
+    // database, and before a deploy that needs new tables.
     let database_url = legal_rag_server::db::database_url_from_env()
         .map_err(|e| anyhow::anyhow!(e))?;
     let (db_writer, _db_writer_join) = legal_rag_server::db::spawn_writer(&database_url)
@@ -81,6 +81,10 @@ async fn main() -> anyhow::Result<()> {
         parties: pg_parties,
         hearings: pg_hearings,
         case_tasks: pg_case_tasks,
+        clients: pg_clients,
+        fee_entries: pg_fee_entries,
+        client_invoices: pg_client_invoices,
+        client_payments: pg_client_payments,
         documents: pg_documents,
         doc_status: pg_doc_status,
         settings: pg_settings,
@@ -674,8 +678,9 @@ async fn main() -> anyhow::Result<()> {
     matters.restore(pg_matters);
     matters.attach_db(db_writer.clone());
     let cases = std::sync::Arc::new(legal_rag_server::cases::CaseStore::new());
-    cases.restore(pg_parties, pg_hearings, pg_case_tasks);
+    cases.restore(pg_parties, pg_hearings, pg_case_tasks, pg_clients, pg_fee_entries, pg_client_invoices, pg_client_payments);
     cases.attach_db(db_writer.clone());
+    cases.attach_audit_sink(activity.clone());
     let spaces = std::sync::Arc::new(legal_rag_server::spaces::SpaceStore::new());
     spaces.restore(pg_spaces);
     spaces.attach_db(db_writer.clone());

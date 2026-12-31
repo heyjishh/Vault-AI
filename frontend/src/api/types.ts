@@ -146,6 +146,9 @@ export interface Matter {
   is_default: boolean
   /** Owning Space id; absent/null = no space boundary. */
   space_id?: string | null
+  /** Linked client record (Phase 2); null/absent = free-text
+   *  `client` above is all there is, until a client is picked. */
+  client_id?: string | null
   /** Case fields (Phase 1); null/absent on non-case workspaces. */
   case_number?: string | null
   cnr?: string | null
@@ -156,6 +159,13 @@ export interface Matter {
   /** ISO timestamp (UTC); display Asia/Kolkata. */
   filing_date?: string | null
   responsible_user_id?: string | null
+  /** CNR v1 (Phase 4): district | high_court portal, and the
+   *  manual status import stamp (source/checked-at/by). */
+  cnr_court_level?: string | null
+  status_source?: string | null
+  status_checked_at?: string | null
+  status_checked_by?: string | null
+  last_order_date?: string | null
   created_by: string
   created_at: string
   updated_at: string
@@ -165,6 +175,7 @@ export interface SpaceMember {
   user_id: string
   email: string
   role: string // owner | editor | viewer
+  fee_access?: boolean // editor explicitly granted fee access (owner by default)
 }
 
 export interface Space {
@@ -185,6 +196,23 @@ export interface MatterDetail extends Matter {
   documents: DocumentInfo[]
 }
 
+/** A client record (Phase 2; mirrors crates/server/src/cases.rs).
+ *  Scoped to one Space: viewer reads, editor writes, owner deletes.
+ *  One client, many matters (Matter.client_id). */
+export interface Client {
+  id: string
+  space_id: string
+  name: string
+  kind: string // individual | company
+  email?: string | null
+  phone?: string | null
+  address?: string | null
+  notes?: string | null
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
 /** Case records (case management Phase 1; mirrors crates/server/src/cases.rs).
  *  Dates are UTC instants — display Asia/Kolkata with weekday. */
 export interface Hearing {
@@ -200,9 +228,23 @@ export interface Hearing {
   /** Server-maintained link to the hearing next_date created. */
   next_hearing_id?: string | null
   order_document_id?: string | null
+  /** "manual-ecourts" when a CNR import created/moved it. */
+  source?: string | null
   created_by: string
   created_at: string
   updated_at: string
+}
+
+/** Phase 4: outcome/next date proposed from an uploaded order.
+ *  Nothing is written server-side — the human confirms (creates
+ *  the hearing), edits in the hearing form, or discards. */
+export interface HearingProposal {
+  outcome: string | null
+  next_date: string | null
+  confidence: number // 0..1
+  source_document_id: string
+  source_title: string | null
+  method: string // llm | deterministic
 }
 
 export interface CaseTask {
@@ -249,6 +291,123 @@ export interface CaseReminder {
 export interface CaseCalendar {
   hearings: (Hearing & { matter_title: string })[]
   tasks: (CaseTask & { matter_title: string })[]
+}
+
+/** One member's workload row (GET /cases/workload). user_id null =
+ *  unassigned work in that Space. Viewers get no row — they cannot
+ *  be assignee/responsible. */
+export interface WorkloadRow {
+  space_id: string
+  space_name: string
+  user_id: string | null
+  email: string | null
+  role: string | null // owner | editor
+  open_cases: number
+  hearings_this_week: number
+  overdue_tasks: number
+}
+
+/** Practice reports (GET /cases/reports): own Spaces only;
+ *  fees null without fee access in any in-scope Space. */
+export interface ReportsView {
+  total_cases: number
+  by_stage: { label: string | null; count: number }[]
+  by_court: { label: string | null; count: number }[]
+  hearings_by_month: { month: string; count: number }[]
+  fees: {
+    billed_paise: number
+    collected_paise: number
+    outstanding_paise: number
+  } | null
+}
+
+export interface WorkloadView {
+  /** Current IST week (Mon 00:00 – next Mon 00:00 Asia/Kolkata)
+   *  as UTC instants, [week_start, week_end). */
+  week_start: string
+  week_end: string
+  rows: WorkloadRow[]
+}
+
+/** Fees/invoices (Phase 3; mirrors routes/cases.rs). Money is
+ *  exact integer paise; access is owner or granted editor only. */
+export interface FeeEntry {
+  id: string
+  matter_id: string
+  space_id: string
+  kind: string // fee | expense | time
+  amount_paise: number
+  description: string
+  entry_date: string
+  billable: boolean
+  invoice_id?: string | null
+  minutes?: number | null
+  rate_paise_per_hour?: number | null
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ClientPayment {
+  id: string
+  space_id: string
+  invoice_id: string
+  amount_paise: number
+  paid_on: string
+  method: string
+  reference?: string | null
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface InvoiceView {
+  id: string
+  space_id: string
+  client_id: string
+  client_name?: string | null
+  matter_id?: string | null
+  matter_title?: string | null
+  number: string
+  fee_entry_ids: string[]
+  subtotal_paise: number
+  tax_bps: number
+  tax_paise: number
+  total_paise: number
+  paid_paise: number
+  balance_paise: number
+  status: string // draft | sent | overdue (derived) | paid | void
+  issued_on?: string | null
+  due_on?: string | null
+  /** Fee lines frozen at send; void keeps them. */
+  snapshot_lines?: {
+    fee_entry_id: string
+    description: string
+    kind: string
+    entry_date: string
+    amount_paise: number
+  }[]
+  payments: ClientPayment[]
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+/** Space-level audit entry (client/membership changes). */
+export interface SpaceActivity {
+  id: string
+  user_email: string
+  kind: string
+  title: string
+  detail: string
+  created_at: string
+}
+
+export interface OutstandingView {
+  invoices: InvoiceView[]
+  total_outstanding_paise: number
+  overdue_paise: number
+  overdue_count: number
 }
 
 export interface TimelineItem {

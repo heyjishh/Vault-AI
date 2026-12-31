@@ -20,7 +20,7 @@ use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
 use crate::db::{DbParam, DbWrite};
 use crate::edits::EditRecord;
 use crate::golden::{GoldenRule, RunSummary};
-use crate::cases::{CaseTask, Hearing, Party};
+use crate::cases::{CaseTask, Client, ClientInvoice, ClientPayment, FeeEntry, Hearing, Party};
 use crate::matters::Matter;
 use crate::prompts::Prompt;
 use crate::runs::RunRecord;
@@ -179,8 +179,8 @@ pub fn delete_runs(ids: &[String]) -> DbWrite {
 
 pub fn insert_event(e: &ActivityEvent) -> DbWrite {
     DbWrite::sql(
-        "INSERT INTO activity (id, user_id, user_email, kind, title, detail, matter_id, result_excerpt, payload, citations, tokens, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO activity (id, user_id, user_email, kind, title, detail, matter_id, result_excerpt, payload, citations, tokens, created_at, space_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13) ON CONFLICT (id) DO NOTHING",
         vec![
             p_text(&e.id),
             p_text(&e.user_id),
@@ -194,6 +194,7 @@ pub fn insert_event(e: &ActivityEvent) -> DbWrite {
             DbParam::int_usize(e.citations),
             DbParam::int_u64(e.tokens),
             p_time(e.created_at),
+            p_text_opt(&e.space_id),
         ],
     )
 }
@@ -211,15 +212,19 @@ pub fn delete_events(ids: &[String]) -> DbWrite {
 pub fn upsert_matter(m: &Matter) -> DbWrite {
     DbWrite::sql(
         "INSERT INTO matters (id, title, client, kind, status, notes, document_ids, is_default, space_id, created_by, created_at, updated_at, \
-         case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
+         case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id, client_id, \
+         cnr_court_level, status_source, status_checked_at, status_checked_by, last_order_date) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) \
          ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, client = EXCLUDED.client, kind = EXCLUDED.kind, \
          status = EXCLUDED.status, notes = EXCLUDED.notes, document_ids = EXCLUDED.document_ids, \
          is_default = EXCLUDED.is_default, space_id = EXCLUDED.space_id, created_by = EXCLUDED.created_by, \
          created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, \
          case_number = EXCLUDED.case_number, cnr = EXCLUDED.cnr, court = EXCLUDED.court, bench = EXCLUDED.bench, \
          case_type = EXCLUDED.case_type, stage = EXCLUDED.stage, filing_date = EXCLUDED.filing_date, \
-         responsible_user_id = EXCLUDED.responsible_user_id",
+         responsible_user_id = EXCLUDED.responsible_user_id, client_id = EXCLUDED.client_id, \
+         cnr_court_level = EXCLUDED.cnr_court_level, status_source = EXCLUDED.status_source, \
+         status_checked_at = EXCLUDED.status_checked_at, status_checked_by = EXCLUDED.status_checked_by, \
+         last_order_date = EXCLUDED.last_order_date",
         vec![
             p_text(&m.id),
             p_text(&m.title),
@@ -241,6 +246,12 @@ pub fn upsert_matter(m: &Matter) -> DbWrite {
             p_text_opt(&m.stage),
             p_time_opt(m.filing_date),
             p_text_opt(&m.responsible_user_id),
+            p_text_opt(&m.client_id),
+            p_text_opt(&m.cnr_court_level),
+            p_text_opt(&m.status_source),
+            p_time_opt(m.status_checked_at),
+            p_text_opt(&m.status_checked_by),
+            p_time_opt(m.last_order_date),
         ],
     )
 }
@@ -276,14 +287,14 @@ pub fn upsert_party(p: &Party) -> DbWrite {
 
 pub fn upsert_hearing(h: &Hearing) -> DbWrite {
     DbWrite::sql(
-        "INSERT INTO hearings (id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, next_hearing_id, order_document_id, created_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+        "INSERT INTO hearings (id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, next_hearing_id, order_document_id, created_by, created_at, updated_at, source) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
          ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
          hearing_at = EXCLUDED.hearing_at, court = EXCLUDED.court, bench = EXCLUDED.bench, \
          purpose = EXCLUDED.purpose, outcome = EXCLUDED.outcome, next_date = EXCLUDED.next_date, \
          next_hearing_id = EXCLUDED.next_hearing_id, \
          order_document_id = EXCLUDED.order_document_id, created_by = EXCLUDED.created_by, \
-         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, source = EXCLUDED.source",
         vec![
             p_text(&h.id),
             p_text(&h.matter_id),
@@ -299,6 +310,7 @@ pub fn upsert_hearing(h: &Hearing) -> DbWrite {
             p_text(&h.created_by),
             p_time(h.created_at),
             p_time(h.updated_at),
+            p_text_opt(&h.source),
         ],
     )
 }
@@ -331,6 +343,138 @@ pub fn upsert_case_task(t: &CaseTask) -> DbWrite {
     )
 }
 
+pub fn upsert_client(c: &Client) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO clients (id, space_id, name, kind, email, phone, address, notes, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+         ON CONFLICT (id) DO UPDATE SET space_id = EXCLUDED.space_id, \
+         name = EXCLUDED.name, kind = EXCLUDED.kind, email = EXCLUDED.email, \
+         phone = EXCLUDED.phone, address = EXCLUDED.address, notes = EXCLUDED.notes, \
+         created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&c.id),
+            p_text(&c.space_id),
+            p_text(&c.name),
+            p_text(&c.kind),
+            p_text_opt(&c.email),
+            p_text_opt(&c.phone),
+            p_text_opt(&c.address),
+            p_text_opt(&c.notes),
+            p_text(&c.created_by),
+            p_time(c.created_at),
+            p_time(c.updated_at),
+        ],
+    )
+}
+
+pub fn upsert_fee_entry(f: &FeeEntry) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO fee_entries (id, matter_id, space_id, kind, amount_paise, description, entry_date, billable, invoice_id, minutes, rate_paise_per_hour, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+         ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
+         kind = EXCLUDED.kind, amount_paise = EXCLUDED.amount_paise, \
+         description = EXCLUDED.description, entry_date = EXCLUDED.entry_date, \
+         billable = EXCLUDED.billable, invoice_id = EXCLUDED.invoice_id, \
+         minutes = EXCLUDED.minutes, rate_paise_per_hour = EXCLUDED.rate_paise_per_hour, \
+         created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&f.id),
+            p_text(&f.matter_id),
+            p_text(&f.space_id),
+            p_text(&f.kind),
+            DbParam::int(f.amount_paise),
+            p_text(&f.description),
+            p_time(f.entry_date),
+            DbParam::bool(f.billable),
+            p_text_opt(&f.invoice_id),
+            DbParam::IntOpt(f.minutes),
+            DbParam::IntOpt(f.rate_paise_per_hour),
+            p_text(&f.created_by),
+            p_time(f.created_at),
+            p_time(f.updated_at),
+        ],
+    )
+}
+
+pub fn upsert_client_invoice(i: &ClientInvoice) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO client_invoices (id, space_id, client_id, matter_id, number, amount_paise, tax_bps, tax_paise, status, issued_on, due_on, created_by, created_at, updated_at, snapshot_client_name, snapshot_matter_title, snapshot_lines) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb) \
+         ON CONFLICT (id) DO UPDATE SET space_id = EXCLUDED.space_id, \
+         client_id = EXCLUDED.client_id, matter_id = EXCLUDED.matter_id, \
+         number = EXCLUDED.number, amount_paise = EXCLUDED.amount_paise, \
+         tax_bps = EXCLUDED.tax_bps, tax_paise = EXCLUDED.tax_paise, \
+         status = EXCLUDED.status, issued_on = EXCLUDED.issued_on, \
+         due_on = EXCLUDED.due_on, \
+         created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, \
+         snapshot_client_name = EXCLUDED.snapshot_client_name, \
+         snapshot_matter_title = EXCLUDED.snapshot_matter_title, \
+         snapshot_lines = EXCLUDED.snapshot_lines",
+        vec![
+            p_text(&i.id),
+            p_text(&i.space_id),
+            p_text(&i.client_id),
+            p_text_opt(&i.matter_id),
+            p_text(&i.number),
+            DbParam::int(i.amount_paise),
+            DbParam::int(i.tax_bps),
+            DbParam::int(i.tax_paise),
+            p_text(&i.status),
+            p_time_opt(i.issued_on),
+            p_time_opt(i.due_on),
+            p_text(&i.created_by),
+            p_time(i.created_at),
+            p_time(i.updated_at),
+            p_text_opt(&i.snapshot_client_name),
+            p_text_opt(&i.snapshot_matter_title),
+            p_json(&i.snapshot_lines),
+        ],
+    )
+}
+
+pub fn delete_client_invoice(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM client_invoices WHERE id = $1", vec![p_text(id)])
+}
+
+pub fn upsert_client_payment(p: &ClientPayment) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO client_payments (id, space_id, invoice_id, amount_paise, paid_on, method, reference, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         ON CONFLICT (id) DO UPDATE SET space_id = EXCLUDED.space_id, \
+         invoice_id = EXCLUDED.invoice_id, amount_paise = EXCLUDED.amount_paise, \
+         paid_on = EXCLUDED.paid_on, method = EXCLUDED.method, \
+         reference = EXCLUDED.reference, created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&p.id),
+            p_text(&p.space_id),
+            p_text(&p.invoice_id),
+            DbParam::int(p.amount_paise),
+            p_time(p.paid_on),
+            p_text(&p.method),
+            p_text_opt(&p.reference),
+            p_text(&p.created_by),
+            p_time(p.created_at),
+            p_time(p.updated_at),
+        ],
+    )
+}
+
+pub fn delete_client_payment(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM client_payments WHERE id = $1", vec![p_text(id)])
+}
+
+pub fn delete_fee_entry(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM fee_entries WHERE id = $1", vec![p_text(id)])
+}
+
+pub fn delete_client(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM clients WHERE id = $1", vec![p_text(id)])
+}
+
 pub fn delete_party(id: &str) -> DbWrite {
     DbWrite::sql("DELETE FROM case_parties WHERE id = $1", vec![p_text(id)])
 }
@@ -343,12 +487,13 @@ pub fn delete_case_task(id: &str) -> DbWrite {
     DbWrite::sql("DELETE FROM case_tasks WHERE id = $1", vec![p_text(id)])
 }
 
-/// Matter deletion cascade: the three child tables, one acked batch.
+/// Matter deletion cascade: the child tables, one acked batch.
 pub fn delete_case_records_for_matter(matter_id: &str) -> DbWrite {
     DbWrite::Batch(vec![
         DbWrite::sql("DELETE FROM case_tasks WHERE matter_id = $1", vec![p_text(matter_id)]),
         DbWrite::sql("DELETE FROM hearings WHERE matter_id = $1", vec![p_text(matter_id)]),
         DbWrite::sql("DELETE FROM case_parties WHERE matter_id = $1", vec![p_text(matter_id)]),
+        DbWrite::sql("DELETE FROM fee_entries WHERE matter_id = $1", vec![p_text(matter_id)]),
     ])
 }
 
