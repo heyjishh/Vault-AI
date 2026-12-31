@@ -3,7 +3,11 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight, ArrowUp, Bot, Briefcase, Check, FileSearch, FlaskConical, ListChecks, Lock, MessageSquare, PenLine, Search, Sparkles, Trash2, Upload, X,
 } from 'lucide-react'
-import { dashboardApi, mattersApi, type ActivityEvent } from '../api/client'
+import { casesApi, dashboardApi, mattersApi, type ActivityEvent } from '../api/client'
+import {
+  addDaysKey, calendarEvents, fmtIst, istDayEndIso, istDayKey, istDayStartIso, istTodayKey,
+  type CaseEvent,
+} from './CaseManagementPage'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import type { View } from './AppShell'
@@ -196,6 +200,106 @@ function UsageRing({ pct }: { pct: number }) {
   )
 }
 
+/** Practice widget: today's hearings, overdue tasks, deadlines this
+ *  week (Mon–Sun IST). Overdue tasks stop reminding after their due
+ *  day, so this list is where they stay visible; limitation is red. */
+function CaseWidget({ go, openMatter }: { go: (v: View) => void; openMatter?: (id: string) => void }) {
+  const today = istTodayKey()
+  const sunday = addDaysKey(today, 6 - ((new Date(`${today}T00:00:00Z`).getUTCDay() + 6) % 7))
+  // shortcut: one calendar range from the epoch catches every overdue
+  // task; past hearings in it are filtered out below. Split into a
+  // tasks-only endpoint if a long practice history makes it heavy.
+  const from = istDayStartIso('1970-01-01')
+  const to = istDayEndIso(sunday)
+  const cal = useQuery({
+    queryKey: ['cases', 'dashboard', from, to],
+    queryFn: () => casesApi.calendar(from, to),
+  })
+  const events = cal.data ? calendarEvents(cal.data) : []
+  const sections: { title: string; rows: CaseEvent[]; empty: string; tag?: string }[] = [
+    {
+      title: "Today's hearings",
+      rows: events.filter((e) => !e.isTask && istDayKey(e.at) === today),
+      empty: 'No hearings today.',
+    },
+    {
+      title: 'Overdue tasks',
+      rows: events.filter((e) => e.isTask && istDayKey(e.at) < today),
+      empty: 'Nothing overdue.',
+      tag: 'Overdue',
+    },
+    {
+      title: 'Deadlines this week',
+      rows: events.filter(
+        (e) => e.isTask && e.taskKind !== 'task' && istDayKey(e.at) >= today && istDayKey(e.at) <= sunday,
+      ),
+      empty: 'No deadlines this week.',
+    },
+  ]
+  const open = (id: string) => (openMatter ? openMatter(id) : go('cases'))
+  return (
+    <div className="mt-9">
+      <div className="flex items-baseline justify-between mb-3">
+        <h2 className="font-display text-xl">Today in your practice</h2>
+        <button onClick={() => go('cases')} className="text-[13px] text-stone-500 dark:text-stone-400 hover:text-ink inline-flex items-center gap-1">
+          Case Management <ArrowRight size={13} />
+        </button>
+      </div>
+      <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4">
+        {cal.isLoading ? (
+          <Spinner label="Loading your cases…" />
+        ) : cal.error ? (
+          <p className="text-[13px] text-[#a02c2c]">Cases unavailable — {(cal.error as Error).message}</p>
+        ) : (
+          <div className="grid md:grid-cols-3 gap-6">
+            {sections.map((sec) => (
+              <div key={sec.title} className="min-w-0">
+                <h3 className="text-[13px] font-medium text-stone-500 dark:text-stone-400">
+                  {sec.title}{' '}
+                  <span className="tabular-nums text-stone-400 dark:text-stone-500">{sec.rows.length}</span>
+                </h3>
+                {sec.rows.length === 0 ? (
+                  <p className="mt-2 text-[13px] text-stone-400 dark:text-stone-500">{sec.empty}</p>
+                ) : (
+                  <div className="mt-1">
+                    {sec.rows.slice(0, 5).map((e) => (
+                      <button
+                        key={e.id}
+                        onClick={() => open(e.matterId)}
+                        className="w-full flex items-start gap-2.5 py-2 text-left border-b border-stone-100 dark:border-white/10 last:border-0 hover:bg-stone-50 dark:hover:bg-white/5 transition-colors rounded-lex px-1 -mx-1"
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full shrink-0 mt-1.5" style={{ background: e.dot }} />
+                        <span className="min-w-0 flex-1">
+                          <span className={`block text-[13.5px] font-medium truncate ${e.taskKind === 'limitation' ? 'text-[#a02c2c]' : ''}`}>
+                            {e.label} — {e.title}
+                          </span>
+                          <span className="block text-[12px] text-stone-500 dark:text-stone-400 truncate">{e.matterTitle}</span>
+                          <span className="block text-[12px] text-stone-500 dark:text-stone-400">
+                            {sec.tag && <span className="text-[#a02c2c] font-medium">Overdue — </span>}
+                            {fmtIst(e.at)} IST
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                    {sec.rows.length > 5 && (
+                      <button
+                        onClick={() => go('cases')}
+                        className="mt-1.5 text-[12.5px] text-stone-500 dark:text-stone-400 hover:text-ink underline underline-offset-2"
+                      >
+                        +{sec.rows.length - 5} more in Case Management
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export default function DashboardPage({ go, openMatter }: { go: (v: View) => void; openMatter?: (id: string) => void }) {
   const user = useAuth((s) => s.user)
   const askBridge = useSession((s) => s.ask)
@@ -380,6 +484,8 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   </div>
 </div>
 </div>
+      <CaseWidget go={go} openMatter={openMatter} />
+
     {/* ——— What would you like to do? ——— */}
       <h2 className="font-display text-xl mt-9 mb-3">What would you like to do?</h2>
       <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
