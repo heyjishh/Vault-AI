@@ -113,18 +113,39 @@ fn sessions_root() -> PathBuf {
     std::env::temp_dir().join("legal-rag-chunked-uploads")
 }
 
-/// Boot sweep: sessions live in memory, so every staged part dir
-/// found at startup is an orphan from a previous process — remove
-/// them all instead of leaking up to sessions×cap per user forever.
-/// shortcut: assumes one server process per host temp dir.
+/// Boot-sweep age gate: far beyond SESSION_TTL (2 h), so a
+/// session a live process is still staging into (blue-green: two
+/// processes share the temp root) can never be swept from under
+/// it. Orphans are reclaimed on a later boot instead.
+const ORPHAN_SWEEP_MIN_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Boot sweep: sessions live in memory, so staged part dirs from
+/// a previous process are orphans — remove the ones older than
+/// ORPHAN_SWEEP_MIN_AGE instead of leaking up to sessions×cap per
+/// user forever. Younger dirs may belong to a live process and
+/// are left alone.
 pub fn sweep_orphans() {
-    sweep_orphans_in(&sessions_root());
+    sweep_orphans_in(&sessions_root(), std::time::SystemTime::now());
 }
 
-fn sweep_orphans_in(root: &std::path::Path) {
+fn sweep_orphans_in(root: &std::path::Path, now: std::time::SystemTime) {
     if let Ok(entries) = std::fs::read_dir(root) {
         for entry in entries.flatten() {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let old_enough = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > ORPHAN_SWEEP_MIN_AGE);
+            if !old_enough {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -581,17 +602,27 @@ mod tests {
     }
 
     #[test]
-    fn boot_sweep_removes_orphaned_session_dirs() {
+    fn boot_sweep_is_age_gated_so_live_sessions_survive() {
         let root = std::env::temp_dir().join(format!(
             "legal-rag-sweep-test-{}",
             uuid::Uuid::new_v4()
         ));
-        std::fs::create_dir_all(root.join("orphan-a")).unwrap();
-        std::fs::write(root.join("orphan-a").join("0.part"), b"12345").unwrap();
-        std::fs::create_dir_all(root.join("orphan-b")).unwrap();
-        sweep_orphans_in(&root);
-        assert!(!root.join("orphan-a").exists());
-        assert!(!root.join("orphan-b").exists());
+        std::fs::create_dir_all(root.join("live-a")).unwrap();
+        std::fs::write(root.join("live-a").join("0.part"), b"12345").unwrap();
+        std::fs::create_dir_all(root.join("live-b")).unwrap();
+        // A second process booting now (blue-green) must not wipe
+        // this process's live staged sessions from the shared
+        // temp root.
+        sweep_orphans_in(&root, std::time::SystemTime::now());
+        assert!(root.join("live-a").exists());
+        assert!(root.join("live-b").exists());
+        // Once older than the sweep age they are orphans: removed.
+        sweep_orphans_in(
+            &root,
+            std::time::SystemTime::now() + ORPHAN_SWEEP_MIN_AGE + Duration::from_secs(60),
+        );
+        assert!(!root.join("live-a").exists());
+        assert!(!root.join("live-b").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
