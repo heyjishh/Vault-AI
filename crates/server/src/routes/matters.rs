@@ -207,8 +207,9 @@ fn require_spaceless_own(
 
 /// Space-move guard (audit C1): moving a matter re-shares every
 /// document filed in it, so the source side needs Space owner, or
-/// for a spaceless matter admin / creator-or-doc-owner with nobody
-/// else's content. The default matter never moves except by admin.
+/// for a spaceless/tombstoned matter admin / creator-or-doc-owner
+/// with nobody else's content. The default matter never moves
+/// except by admin.
 /// Target-side editor+ is checked separately.
 fn require_space_move(
     state: &AppState,
@@ -219,8 +220,13 @@ fn require_space_move(
         return Ok(());
     }
     let ok = match &matter.space_id {
-        // Recovery: the creator may reassign their tombstoned brief.
-        Some(_) if matter.is_tombstoned() => matter.created_by == user.email,
+        // Recovery: the creator may reassign their tombstoned brief
+        // only while it holds nobody else's content — otherwise the
+        // move re-shares others' documents (or, to spaceless, exposes
+        // the matter metadata); admin-only then, as for spaceless.
+        Some(_) if matter.is_tombstoned() => {
+            matter.created_by == user.email && !holds_others_content(state, user, matter)
+        }
         Some(_) => matter_role(state, user, matter).as_deref() == Some(crate::spaces::ROLE_OWNER),
         None => {
             !matter.is_default
@@ -1081,6 +1087,54 @@ mod access_tests {
             .send().await.unwrap();
         assert_eq!(resp.status(), 200, "creator reassigns tombstoned matter");
         assert_eq!(f.state.matters.get(&matter.id).unwrap().space_id.as_deref(), Some(new_space.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn tombstoned_recovery_creator_only_without_others_content() {
+        let f = fixture().await;
+        let client = reqwest::Client::new();
+        let (c, _c_tokens) = f.state.auth.register("c@access.test", "access-test-password").unwrap();
+        // A's matter in a Space, holding B's document; Space deleted.
+        let space = f.state.spaces.create("A team", &f.a.id, &f.a.email);
+        let matter = f.state.matters.create("MixedDeal", "", "General", "", &f.a.email, Some(space.id.clone()));
+        f.state.matters.add_document(&matter.id, &f.doc_b);
+        let resp = client.delete(format!("{}/api/v1/spaces/{}", f.base, space.id))
+            .bearer_auth(&f.a_token).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "space owner deletes space");
+        assert!(f.state.matters.get(&matter.id).unwrap().is_tombstoned());
+        // Creator reassigning to a Space they edit (C a member) would
+        // re-share B's doc to C; spaceless would expose its metadata.
+        // Both denied while it holds B's content; admin-only.
+        let new_space = f.state.spaces.create("A team 2", &f.a.id, &f.a.email);
+        f.state.spaces.upsert_member(&new_space.id, &c.id, &c.email, "viewer");
+        for target in [new_space.id.clone(), String::new()] {
+            let resp = client.patch(format!("{}/api/v1/matters/{}", f.base, matter.id))
+                .bearer_auth(&f.a_token)
+                .json(&serde_json::json!({"space_id": target}))
+                .send().await.unwrap();
+            assert_ne!(resp.status(), 200, "creator recovered tombstoned matter holding B's doc to {target:?}");
+            assert!(f.state.matters.get(&matter.id).unwrap().is_tombstoned(), "matter left tombstone");
+        }
+        assert!(!doc_visible(&f.state, &c, &f.doc_b), "B's doc re-shared to new Space member");
+        // Admin may still recover it.
+        let resp = client.patch(format!("{}/api/v1/matters/{}", f.base, matter.id))
+            .bearer_auth(&f.admin_token)
+            .json(&serde_json::json!({"space_id": new_space.id}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200, "admin recovers tombstoned matter holding others' content");
+        // Creator with only their own documents still recovers.
+        let space2 = f.state.spaces.create("A solo", &f.a.id, &f.a.email);
+        let own = f.state.matters.create("OwnDeal", "", "General", "", &f.a.email, Some(space2.id.clone()));
+        f.state.matters.add_document(&own.id, &f.doc_a);
+        let resp = client.delete(format!("{}/api/v1/spaces/{}", f.base, space2.id))
+            .bearer_auth(&f.a_token).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "space owner deletes second space");
+        let resp = client.patch(format!("{}/api/v1/matters/{}", f.base, own.id))
+            .bearer_auth(&f.a_token)
+            .json(&serde_json::json!({"space_id": new_space.id}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200, "creator recovers own-docs tombstoned matter");
+        assert_eq!(f.state.matters.get(&own.id).unwrap().space_id.as_deref(), Some(new_space.id.as_str()));
     }
 
     #[tokio::test]
