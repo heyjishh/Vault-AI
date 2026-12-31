@@ -599,6 +599,37 @@ mod tests {
     }
 
     #[test]
+    fn cap_drops_oldest_when_seeded_newest_first_as_pg_loads() {
+        // I9: PG restore is ORDER BY created_at DESC (newest
+        // first, the in-memory invariant). Seeded that way, the
+        // cap must drop the OLDEST normal events, never the newest.
+        let (store, path) = temp_store();
+        let mut seed: Vec<ActivityEvent> = (0..MAX_EVENTS)
+            .rev()
+            .map(|i| {
+                let mut e = ev("user-a", "query");
+                e.title = format!("t{i}");
+                e
+            })
+            .collect();
+        let mut audit = ev("admin-1", "case_created");
+        audit.title = "audit-oldest".to_string();
+        seed.push(audit);
+        store.restore(seed);
+        let mut fresh = ev("user-a", "query");
+        fresh.title = "fresh".to_string();
+        store.record(fresh).unwrap();
+        let all = store.all();
+        assert_eq!(all[0].title, "fresh");
+        assert!(!all.iter().any(|e| e.title == "t0"), "oldest normal dropped");
+        assert!(all.iter().any(|e| e.title == "t1"), "second-oldest kept");
+        assert!(all.iter().any(|e| e.title == format!("t{}", MAX_EVENTS - 1)), "newest kept");
+        assert!(all.iter().any(|e| e.title == "audit-oldest"), "audit exempt");
+        assert_eq!(all.iter().filter(|e| e.kind == "query").count(), MAX_EVENTS);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn cap_exempts_audit_kinds_and_still_caps_normal_activity() {
         let (store, path) = temp_store();
         // Oldest entries are audit records; then a full cap of normal

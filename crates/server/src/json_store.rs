@@ -83,6 +83,11 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
     }
 }
 
+fn next_counter() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn quarantine_path(path: &Path) -> PathBuf {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -92,11 +97,28 @@ fn quarantine_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "store.json".to_string());
-    path.with_file_name(format!("{name}.corrupt-{secs}"))
+    // Unique per call: two quarantines in one second (or two
+    // processes) must never overwrite each other's bytes.
+    path.with_file_name(format!(
+        "{name}.corrupt-{secs}-{}-{}",
+        std::process::id(),
+        next_counter()
+    ))
 }
 
-/// Atomic write: tmp (pid-unique, so two processes never share a
-/// tmp name) + fsync + rename + parent-dir fsync.
+/// Tmp name unique per call (pid + counter, I6): concurrent
+/// writes to the same file in one process, and blue-green
+/// processes sharing a data dir, never share a tmp file.
+fn tmp_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "store.json".to_string());
+    path.with_file_name(format!("{name}.tmp-{}-{}", std::process::id(), next_counter()))
+}
+
+/// Atomic write: tmp (unique per call, pid+counter) + fsync +
+/// rename + parent-dir fsync.
 pub fn write(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
     if standby_refuses(path) {
         return Err(format!(
@@ -107,11 +129,7 @@ pub fn write(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "store.json".to_string());
-    let tmp = path.with_file_name(format!("{name}.tmp-{}", std::process::id()));
+    let tmp = tmp_path_for(path);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -220,6 +238,38 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["store.json".to_string()], "no quarantine file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmp_names_are_unique_per_call() {
+        // I6: pid-only tmp names collide for concurrent writes to
+        // the same file inside one process.
+        let path = tmp_path("unique");
+        let a = tmp_path_for(&path);
+        let b = tmp_path_for(&path);
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().contains(&std::process::id().to_string()));
+        // Quarantine names are unique per call too.
+        assert_ne!(quarantine_path(&path), quarantine_path(&path));
+    }
+
+    #[test]
+    fn concurrent_writes_to_same_file_all_succeed() {
+        let path = tmp_path("concurrent");
+        let _ = std::fs::remove_file(&path);
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                write(&path, format!("[{i}]").as_bytes(), false)
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let v: Vec<i64> = load(&path);
+        assert_eq!(v.len(), 1, "final file is one complete write: {v:?}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[cfg(unix)]

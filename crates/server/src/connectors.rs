@@ -147,11 +147,20 @@ pub fn redirect_uri(provider_id: &str) -> String {
 const ENC_PREFIX: &str = "enc:v1:";
 
 fn token_key() -> Option<[u8; 32]> {
-    let raw = std::env::var("LEGAL_RAG_CONNECTOR_TOKEN_KEY").ok()?;
+    token_key_from(&std::env::var("LEGAL_RAG_CONNECTOR_TOKEN_KEY").unwrap_or_default())
+}
+
+fn token_key_from(raw: &str) -> Option<[u8; 32]> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
+    // Hashing a short passphrase to 32 bytes does not make it a
+    // 32-byte key. Refuse weak keys at boot, plainly.
+    assert!(
+        raw.chars().count() >= 32,
+        "LEGAL_RAG_CONNECTOR_TOKEN_KEY must be at least 32 characters"
+    );
     use sha2::{Digest, Sha256};
     Some(Sha256::digest(raw.as_bytes()).into())
 }
@@ -237,9 +246,9 @@ impl ConnectorStore {
             {
                 use std::os::unix::fs::PermissionsExt;
                 if let Ok(meta) = std::fs::metadata(&path) {
-                    if meta.permissions().mode() & 0o004 != 0 {
+                    if meta.permissions().mode() & 0o044 != 0 {
                         panic!(
-                            "connectors store {} holds plaintext OAuth tokens and is world-readable; chmod 600 it and set LEGAL_RAG_CONNECTOR_TOKEN_KEY",
+                            "connectors store {} holds plaintext OAuth tokens and is group/world-readable; chmod 600 it and set LEGAL_RAG_CONNECTOR_TOKEN_KEY",
                             path.display()
                         );
                     }
@@ -915,6 +924,33 @@ mod tests {
             ConnectorStore::load_with_key(path2, None)
         })
         .is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn short_token_key_is_refused() {
+        // A short passphrase hashed to 32 bytes is still a short
+        // passphrase: refuse keys under 32 chars at boot.
+        assert!(std::panic::catch_unwind(|| token_key_from("short")).is_err());
+        assert!(token_key_from("").is_none());
+        assert!(token_key_from(&"x".repeat(32)).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_plaintext_tokens_fail_boot() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_s, path) = store();
+        let legacy = serde_json::json!({"connections": {"a@test.io": {"google": {
+            "access_token": "access-secret-123", "refresh_token": null,
+            "account_email": null, "expires_at": null}}}});
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let path2 = path.clone();
+        assert!(
+            std::panic::catch_unwind(move || ConnectorStore::load_with_key(path2, None)).is_err(),
+            "group-readable plaintext tokens must fail boot"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

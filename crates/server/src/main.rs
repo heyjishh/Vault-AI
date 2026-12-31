@@ -1039,7 +1039,9 @@ impl SnapshotHandles {
         if self.mem_store.is_none() && !skip_chunk_snapshot {
             match self.store.all_chunks().await {
                 Ok(chunks) => {
-                    let merged = self.merge_with_disk(chunks);
+                    // Corrupt on-disk snapshot aborts the whole
+                    // save (I8) — never overwrite it active-only.
+                    let merged = self.merge_with_disk(chunks)?;
                     legal_rag_rag::persist::save_json(&self.data_dir, "chunks.json", &merged)?;
                 }
                 Err(e) => tracing::warn!(error = %e, "chunk dump from vector store failed"),
@@ -1057,24 +1059,12 @@ impl SnapshotHandles {
     fn merge_with_disk(
         &self,
         active: Vec<legal_rag_rag::ChunkRecord>,
-    ) -> Vec<legal_rag_rag::ChunkRecord> {
-        use legal_rag_rag::persist;
-        let on_disk: Vec<legal_rag_rag::ChunkRecord> =
-            match persist::load_json(&self.data_dir, "chunks.json") {
-                Ok(Some(chunks)) => chunks,
-                Ok(None) => Vec::new(),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "existing chunk snapshot unreadable; writing the active set only"
-                    );
-                    Vec::new()
-                }
-            };
+    ) -> legal_rag_common::Result<Vec<legal_rag_rag::ChunkRecord>> {
         let (documents, _status) = self.rag.snapshot_documents();
         let registered: std::collections::HashSet<String> =
             documents.keys().cloned().collect();
-        durability::merge_chunk_snapshot(active, on_disk, &registered)
+        durability::merge_with_disk(&self.data_dir, active, &registered)
+            .map_err(legal_rag_common::Error::Storage)
     }
 
     /// Recompute hollow documents against the active store and log them.
@@ -1090,7 +1080,7 @@ impl SnapshotHandles {
     fn save(&self) -> legal_rag_common::Result<()> {
         use legal_rag_rag::persist;
         if let Some(store) = &self.mem_store {
-            let merged = self.merge_with_disk(store.snapshot());
+            let merged = self.merge_with_disk(store.snapshot())?;
             persist::save_json(&self.data_dir, "chunks.json", &merged)?;
         }
         if let Some(db) = &self.db_writer {

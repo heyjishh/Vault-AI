@@ -405,7 +405,10 @@ impl HnswVectorStore {
         let file = PersistFile { records: inner.records.values().cloned().collect() };
         let bytes = serde_json::to_vec(&file)
             .map_err(|e| Error::Other(anyhow::anyhow!("hnsw: serialize: {e}")))?;
-        let tmp = path.with_extension("json.tmp");
+        // Tmp unique per call (pid + counter, I6).
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp-{}-{n}", std::process::id()));
         std::fs::write(&tmp, &bytes)
             .map_err(|e| Error::Other(anyhow::anyhow!("hnsw: write {}: {e}", tmp.display())))?;
         std::fs::rename(&tmp, path)

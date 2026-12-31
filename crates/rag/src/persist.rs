@@ -28,8 +28,11 @@ pub fn data_dir() -> PathBuf {
 pub fn save_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
     std::fs::create_dir_all(dir)
         .map_err(|e| Error::Storage(format!("create data dir: {e}")))?;
-    // Pid-unique tmp: two processes (blue-green) never share a tmp name.
-    let tmp = dir.join(format!("{name}.tmp-{}", std::process::id()));
+    // Tmp unique per call (pid + counter, I6): concurrent saves
+    // in one process and blue-green processes never share a tmp.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.tmp-{}-{n}", std::process::id()));
     let final_path = dir.join(name);
     let bytes =
         serde_json::to_vec(value).map_err(|e| Error::Storage(format!("encode {name}: {e}")))?;
@@ -82,7 +85,11 @@ fn load_json_inner<T: DeserializeOwned>(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let quarantine = dir.join(format!("{name}.corrupt-{secs}"));
+            static COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let quarantine =
+                dir.join(format!("{name}.corrupt-{secs}-{}-{n}", std::process::id()));
             let _ = std::fs::rename(&path, &quarantine);
             Err(Error::Storage(format!(
                 "decode {name}: {e}; quarantined to {}",

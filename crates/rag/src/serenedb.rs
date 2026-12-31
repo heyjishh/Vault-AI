@@ -180,6 +180,18 @@ impl SereneDbVectorStore {
             dims,
             version: std::sync::atomic::AtomicU64::new(0),
         };
+        // Transaction probe (I10): a store that answers SELECTs
+        // but cannot BEGIN (read-only replica, broken session)
+        // would fail every upsert later. Probe at connect so the
+        // failure lands in the boot degraded path instead.
+        store
+            .batch_execute("BEGIN; ROLLBACK")
+            .await
+            .map_err(|e| {
+                legal_rag_common::Error::Config(format!(
+                    "serenedb transaction probe (BEGIN; ROLLBACK) failed: {e}"
+                ))
+            })?;
         store.ensure_schema(dims).await?;
         // Warm the IVF index: the first ANN query after a restart
         // loads inverted-index segments and took 86.6s live

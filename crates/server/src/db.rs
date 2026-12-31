@@ -1135,6 +1135,11 @@ pub struct LoadedState {
     pub citator_v2: Vec<StoredV2Edge>,
 }
 
+/// Activity restore order (I9): newest first, matching the
+/// in-memory invariant (record inserts at 0, cap drops the tail).
+/// ASC here made the cap drop the NEWEST events after a restart.
+pub const ACTIVITY_LOAD_SQL: &str = "SELECT id, user_id, user_email, kind, title, detail, matter_id, result_excerpt, payload::text, citations, tokens, created_at FROM activity ORDER BY created_at DESC";
+
 /// Load every moved table. Missing tables (schema not applied yet)
 /// surface as an error naming the migration step.
 pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
@@ -1238,8 +1243,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
 
     for row in handle
         .query(
-            "SELECT id, user_id, user_email, kind, title, detail, matter_id, result_excerpt, payload::text, citations, tokens, created_at \
-             FROM activity ORDER BY created_at",
+            ACTIVITY_LOAD_SQL,
             vec![],
         )
         .await?
@@ -1703,6 +1707,16 @@ mod tests {
 
     /// The password must never survive redaction: the migrate
     /// binary's connect error used to print the full DATABASE_URL.
+    #[test]
+    fn activity_loads_newest_first() {
+        // I9: in-memory activity is newest-first; PG restore must
+        // match or the cap drops the newest events.
+        assert!(
+            ACTIVITY_LOAD_SQL.contains("ORDER BY created_at DESC"),
+            "{ACTIVITY_LOAD_SQL}"
+        );
+    }
+
     #[test]
     fn redact_database_url_hides_password_keeps_hint() {
         let url = "postgres://jv_admin:s3cret-pw@jurisvault-db.example.ap-south-1.rds.amazonaws.com:5432/jurisvault";

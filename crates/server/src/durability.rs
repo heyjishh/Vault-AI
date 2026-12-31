@@ -96,6 +96,25 @@ pub fn hollow_from_presence(
         .collect()
 }
 
+/// Merge the active chunk set with the on-disk snapshot for a
+/// snapshot save. A corrupt/unreadable chunks.json is an ERROR
+/// (I8): the save must abort rather than treat the disk copy as
+/// empty and overwrite the only backup with the active set.
+/// (load_json quarantines the corrupt bytes first.)
+pub fn merge_with_disk(
+    data_dir: &std::path::Path,
+    active: Vec<ChunkRecord>,
+    registered: &HashSet<String>,
+) -> std::result::Result<Vec<ChunkRecord>, String> {
+    let on_disk: Vec<ChunkRecord> =
+        match legal_rag_rag::persist::load_json(data_dir, "chunks.json") {
+            Ok(Some(chunks)) => chunks,
+            Ok(None) => Vec::new(),
+            Err(e) => return Err(format!("existing chunk snapshot unreadable: {e}")),
+        };
+    Ok(merge_chunk_snapshot(active, on_disk, registered))
+}
+
 /// Live hollow check against the store: fetch each registered document's
 /// chunks and compare ids with the registry. A store read error is
 /// treated as "holds nothing" (and logged) so the document is flagged
@@ -231,6 +250,33 @@ mod tests {
     /// (a) The merge unions store + disk: active records win on shared
     /// ids, and snapshot-only chunks of still-registered documents are
     /// preserved (the heal-the-backup direction).
+    #[test]
+    fn corrupt_chunk_snapshot_aborts_merge_instead_of_overwriting() {
+        // I8: a corrupt chunks.json must abort the snapshot save,
+        // never merge as "empty disk" and overwrite the only copy
+        // with the active set.
+        let dir = std::env::temp_dir().join(format!(
+            "durability-corrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chunks.json"), b"{corrupt").unwrap();
+        let registered: HashSet<String> = ["doc-a".to_string()].into_iter().collect();
+        let result = merge_with_disk(&dir, vec![rec("c1", "doc-a", 0, "live")], &registered);
+        assert!(result.is_err(), "corrupt snapshot must abort the save");
+        assert!(!dir.join("chunks.json").exists(), "corrupt file quarantined, not overwritten");
+        let quarantined = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(quarantined, "corrupt bytes preserved in quarantine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn merge_unions_and_preserves_registered_snapshot_only_chunks() {
         let active = vec![
