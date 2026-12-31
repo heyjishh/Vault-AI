@@ -389,7 +389,7 @@ async fn approve_create(
             .matters
             .get(mid)
             .ok_or_else(|| not_found("workspace no longer exists"))?;
-        crate::routes::matters::require_edit(state, user, &matter)?;
+        crate::routes::matters::require_filing_change(state, user, &matter, None)?;
     }
     let content = rec.edited_text.clone();
     if content.trim().is_empty() {
@@ -967,7 +967,8 @@ pub(crate) async fn approve_proposal(
             .matters_of_document(&rec.doc_id)
             .into_iter()
             .filter(|m| {
-                owner || crate::routes::matters::require_edit(state, user, m).is_ok()
+                owner
+                    || crate::routes::matters::require_filing_change(state, user, m, Some(&rec.doc_id)).is_ok()
             })
             .collect();
         for matter in &matters {

@@ -309,17 +309,24 @@ pub(crate) async fn run_upload(
     }
     crate::routes::uploads::check_file_size(&body.file_name, bytes.len() as u64)?;
     // Resolve the filing matter up front (unknown id → 404). Filing
-    // into a space brief requires an editor+ role there.
-    let target_matter = match &body.matter_id {
+    // into a space brief requires an editor+ role there; into a
+    // spaceless brief, its creator/admin (default brief excepted) —
+    // uploading into someone else's spaceless brief locks them out
+    // of rename/delete just like attaching there does.
+    let (target_matter, target) = match &body.matter_id {
         Some(mid) if !mid.trim().is_empty() => {
             let matter = state
                 .matters
                 .get(mid)
                 .ok_or_else(|| legal_rag_common::Error::NotFound("workspace not found".to_string()))?;
-            crate::routes::matters::require_edit(state, user, &matter)?;
-            Some(mid.clone())
+            crate::routes::matters::require_filing_change(state, user, &matter, None)?;
+            (Some(mid.clone()), Some(matter))
         }
-        _ => state.matters.default_id(),
+        _ => {
+            let id = state.matters.default_id();
+            let matter = id.as_deref().and_then(|id| state.matters.get(id));
+            (id, matter)
+        }
     };
     // Validate legal-validity metadata before doing any ingest work.
     let meta = meta_from_fields(
@@ -356,6 +363,55 @@ pub(crate) async fn run_upload(
     }
     drop(file_password);
     let report = report_result?;
+    // Dedup gate (audit round 2): document ids are content-derived,
+    // so a byte-identical re-upload lands on the existing document
+    // (ingest skips it: 0 chunks) whose owner stays the first
+    // uploader. Filing that document into a Space matter would
+    // re-share someone else's document to every member (editors
+    // could edit/delete it) — mirror attach: only the owner or an
+    // admin may grant. Unowned pre-existing documents (legacy /
+    // corpus) are admin-only here too. A non-owner dedup into a
+    // spaceless/default matter is a no-op success: no filing, no
+    // original overwrite, no metadata merge, and the doc_id is
+    // returned only when the caller can already see the document
+    // (no own copy is made — ownership is single-stamp by design).
+    let dedup = report.chunks == 0;
+    let owner = state
+        .rag
+        .doc_info(&report.doc_id)
+        .and_then(|d| d.uploaded_by);
+    let may_grant = !dedup || owner.as_deref() == Some(user.id.as_str()) || user.role == "admin";
+    if !may_grant {
+        if target.as_ref().map(|m| m.space_id.is_some()).unwrap_or(false) {
+            return Err(legal_rag_common::Error::Forbidden(
+                "this exact document already exists and belongs to another user; only its owner can file it into a Space workspace".to_string(),
+            )
+            .into());
+        }
+        crate::routes::billing::settle_matter(
+            state,
+            user,
+            &scope,
+            "upload",
+            &body.file_name,
+            "direct upload (duplicate of an existing document; nothing filed)",
+            "0 chunks · duplicate",
+            0,
+            None,
+        );
+        return Ok(IngestReport {
+            documents: 1,
+            chunks: 0,
+            entities: 0,
+            relations: 0,
+            modal_processed: 0,
+            doc_id: crate::routes::matters::doc_visible(state, user, &report.doc_id)
+                .then(|| report.doc_id.clone()),
+            matter_id: None,
+            skipped_encrypted: Vec::new(),
+            failed: Vec::new(),
+        });
+    }
     // Piece 29: retain the ORIGINAL upload alongside the indexed
     // document, so a source can later open the file the user actually
     // sent — not just its extracted text. A failed save only logs:
@@ -392,9 +448,13 @@ pub(crate) async fn run_upload(
     if let Some(meta) = meta {
         state.rag.merge_document_meta(&report.doc_id, meta);
     }
-    // Attribute the document to its uploader (first uploader wins on
-    // deduped re-uploads) — the admin user-data purge keys off this.
-    state.rag.set_document_owner(&report.doc_id, &user.id);
+    // Attribute a NEW document to its uploader — the admin
+    // user-data purge keys off this. Never stamp a dedup hit: an
+    // admin re-uploading corpus/legacy content must not turn it
+    // into that admin's purgeable user data.
+    if !dedup {
+        state.rag.set_document_owner(&report.doc_id, &user.id);
+    }
     crate::routes::billing::settle_matter(
         state,
         user,

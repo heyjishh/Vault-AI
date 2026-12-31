@@ -42,6 +42,22 @@ fn default_status() -> String {
     "Active".to_string()
 }
 
+impl Matter {
+    /// Tombstoned by Space deletion: `space_id` holds a
+    /// `deleted:<space-id>` sentinel (real Space ids are UUIDs, so
+    /// it cannot collide; no schema change — the TEXT column and
+    /// JSON store carry it as-is). A tombstoned matter is NOT
+    /// spaceless-open: only its creator or an admin may read it,
+    /// until the creator/admin reassigns it to a live Space or
+    /// moves it out explicitly.
+    pub fn is_tombstoned(&self) -> bool {
+        self.space_id
+            .as_deref()
+            .map(|s| s.starts_with("deleted:"))
+            .unwrap_or(false)
+    }
+}
+
 pub struct MatterStore {
     matters: RwLock<Vec<Matter>>,
     path: PathBuf,
@@ -280,14 +296,16 @@ impl MatterStore {
             .map(|m| m.id.clone())
     }
 
-    /// Move every brief out of a space (used when the space is deleted):
-    /// the briefs survive as legacy, spaceless briefs.
+    /// Tombstone every brief in a space (used when the space is
+    /// deleted): the briefs survive for creator/admin recovery but
+    /// must NOT downgrade to spaceless, which every authenticated
+    /// user can read (title/client/notes/created_by included).
     pub fn clear_space(&self, space_id: &str) {
         let mut matters = self.matters.write().unwrap();
         let mut touched = false;
         for m in matters.iter_mut() {
             if m.space_id.as_deref() == Some(space_id) {
-                m.space_id = None;
+                m.space_id = Some(format!("deleted:{space_id}"));
                 m.updated_at = Utc::now();
                 touched = true;
             }

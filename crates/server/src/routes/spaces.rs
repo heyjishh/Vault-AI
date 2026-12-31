@@ -108,8 +108,10 @@ pub async fn update_space(
         .ok_or_else(|| not_found("space not found"))
 }
 
-/// Delete a space (owner/admin). Its briefs are NOT deleted — they move
-/// out of the space and become legacy (spaceless) briefs.
+/// Delete a space (owner/admin). Its briefs are NOT deleted — they
+/// are tombstoned (`deleted:<space-id>`), readable only by their
+/// creator or an admin until reassigned; they never downgrade to
+/// spaceless-open briefs.
 pub async fn delete_space(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,

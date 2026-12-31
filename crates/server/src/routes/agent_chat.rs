@@ -324,12 +324,12 @@ impl legal_rag_rag::DocAdmin for ChatDocAdmin {
         let matters = self.state.matters.list();
         let target = matters.iter().find(|m| {
             (m.id == needle || m.title.eq_ignore_ascii_case(needle))
-                && crate::routes::matters::require_edit(&self.state, &self.user, m).is_ok()
+                && crate::routes::matters::require_filing_change(&self.state, &self.user, m, Some(doc_id)).is_ok()
         });
         let Some(target) = target else {
             let available: Vec<String> = matters
                 .iter()
-                .filter(|m| crate::routes::matters::require_edit(&self.state, &self.user, m).is_ok())
+                .filter(|m| crate::routes::matters::require_filing_change(&self.state, &self.user, m, Some(doc_id)).is_ok())
                 .map(|m| m.title.clone())
                 .collect();
             return Err(format!(
@@ -360,9 +360,10 @@ impl legal_rag_rag::DocAdmin for ChatDocAdmin {
         let mut moved_from = 0usize;
         if move_doc {
             for m in self.state.matters.matters_of_document(doc_id) {
-                // Never remove a filing the caller cannot edit.
+                // Never remove a filing the caller may not change
+                // (spaceless: creator/admin, or own doc in default).
                 if m.id != target.id
-                    && crate::routes::matters::require_edit(&self.state, &self.user, &m).is_ok()
+                    && crate::routes::matters::require_filing_change(&self.state, &self.user, &m, Some(doc_id)).is_ok()
                 {
                     self.state.matters.remove_document(&m.id, doc_id);
                     moved_from += 1;
