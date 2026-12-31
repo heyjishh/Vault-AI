@@ -57,7 +57,13 @@ use crate::settings::Settings;
 use crate::spaces::Space;
 
 /// Schema migration SQL (applied by the migrate-json-to-pg binary).
-pub const SCHEMA_SQL: &str = include_str!("../../../migrations/001_system_db.sql");
+/// Both migrations are idempotent (`IF NOT EXISTS` throughout), so
+/// applying the concatenation to an existing database is additive.
+pub const SCHEMA_SQL: &str = concat!(
+    include_str!("../../../migrations/001_system_db.sql"),
+    "\n",
+    include_str!("../../../migrations/002_case_management.sql")
+);
 
 // ---------------------------------------------------------------------------
 // Parameters and writes
@@ -632,7 +638,8 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
 
     for row in handle
         .query(
-            "SELECT id, title, client, kind, status, notes, document_ids::text, is_default, space_id, created_by, created_at, updated_at \
+            "SELECT id, title, client, kind, status, notes, document_ids::text, is_default, space_id, created_by, created_at, updated_at, \
+             case_number, cnr, court, bench, case_type, stage, filing_date, client_id, responsible_user_id \
              FROM matters ORDER BY created_at",
             vec![],
         )
@@ -651,6 +658,15 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             created_by: row.try_get(9).map_err(|e| e.to_string())?,
             created_at: row_time(&row, 10)?,
             updated_at: row_time(&row, 11)?,
+            case_number: row_opt_text(&row, 12)?,
+            cnr: row_opt_text(&row, 13)?,
+            court: row_opt_text(&row, 14)?,
+            bench: row_opt_text(&row, 15)?,
+            case_type: row_opt_text(&row, 16)?,
+            stage: row_opt_text(&row, 17)?,
+            filing_date: row_opt_time(&row, 18)?,
+            client_id: row_opt_text(&row, 19)?,
+            responsible_user_id: row_opt_text(&row, 20)?,
         });
     }
 

@@ -146,6 +146,17 @@ export interface Matter {
   is_default: boolean
   /** Owning Space id; absent/null = no space boundary. */
   space_id?: string | null
+  /** Case fields (Phase 1); null/absent on non-case workspaces. */
+  case_number?: string | null
+  cnr?: string | null
+  court?: string | null
+  bench?: string | null
+  case_type?: string | null
+  stage?: string | null
+  /** ISO timestamp (UTC); display Asia/Kolkata. */
+  filing_date?: string | null
+  client_id?: string | null
+  responsible_user_id?: string | null
   created_by: string
   created_at: string
   updated_at: string

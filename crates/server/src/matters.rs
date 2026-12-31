@@ -33,6 +33,26 @@ pub struct Matter {
     /// no space boundary — visible to every authenticated user.
     #[serde(default)]
     pub space_id: Option<String>,
+    /// Case fields (case management Phase 1). All nullable: non-case
+    /// workspaces and pre-change JSON/rows load with `None`.
+    #[serde(default)]
+    pub case_number: Option<String>,
+    #[serde(default)]
+    pub cnr: Option<String>,
+    #[serde(default)]
+    pub court: Option<String>,
+    #[serde(default)]
+    pub bench: Option<String>,
+    #[serde(default)]
+    pub case_type: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub filing_date: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub responsible_user_id: Option<String>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -160,6 +180,15 @@ impl MatterStore {
             document_ids: Vec::new(),
             is_default: false,
             space_id,
+            case_number: None,
+            cnr: None,
+            court: None,
+            bench: None,
+            case_type: None,
+            stage: None,
+            filing_date: None,
+            client_id: None,
+            responsible_user_id: None,
             created_by: created_by.to_string(),
             created_at: now,
             updated_at: now,
@@ -351,6 +380,15 @@ impl MatterStore {
                     document_ids: Vec::new(),
                     is_default: true,
                     space_id: None,
+                    case_number: None,
+                    cnr: None,
+                    court: None,
+                    bench: None,
+                    case_type: None,
+                    stage: None,
+                    filing_date: None,
+                    client_id: None,
+                    responsible_user_id: None,
                     created_by: "system".to_string(),
                     created_at: now,
                     updated_at: now,
@@ -376,6 +414,64 @@ impl MatterStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pre-case-management JSON (no case fields) loads unchanged:
+    /// every case field defaults to `None`.
+    #[test]
+    fn matter_without_case_fields_loads() {
+        let old = r#"{
+            "id": "m-old",
+            "title": "Legacy workspace",
+            "client": "Acme",
+            "kind": "Litigation",
+            "status": "Active",
+            "notes": "",
+            "document_ids": [],
+            "is_default": false,
+            "space_id": null,
+            "created_by": "user-1",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }"#;
+        let m: Matter = serde_json::from_str(old).expect("old JSON loads");
+        assert_eq!(m.case_number, None);
+        assert_eq!(m.cnr, None);
+        assert_eq!(m.court, None);
+        assert_eq!(m.bench, None);
+        assert_eq!(m.case_type, None);
+        assert_eq!(m.stage, None);
+        assert_eq!(m.filing_date, None);
+        assert_eq!(m.client_id, None);
+        assert_eq!(m.responsible_user_id, None);
+    }
+
+    #[test]
+    fn matter_case_fields_round_trip() {
+        let (store, path) = temp_store();
+        let mut m = store.create("Case", "", "", "", "user-1", None);
+        m.case_number = Some("CS/123/2026".to_string());
+        m.cnr = Some("DLHC010012342026".to_string());
+        m.court = Some("Delhi High Court".to_string());
+        m.bench = Some("Court 5".to_string());
+        m.case_type = Some("Civil Suit".to_string());
+        m.stage = Some("Arguments".to_string());
+        m.filing_date = Some("2026-01-15T00:00:00Z".parse().unwrap());
+        m.client_id = Some("client-1".to_string());
+        m.responsible_user_id = Some("user-2".to_string());
+
+        let json = serde_json::to_string(&m).unwrap();
+        let back: Matter = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.case_number.as_deref(), Some("CS/123/2026"));
+        assert_eq!(back.cnr.as_deref(), Some("DLHC010012342026"));
+        assert_eq!(back.court.as_deref(), Some("Delhi High Court"));
+        assert_eq!(back.bench.as_deref(), Some("Court 5"));
+        assert_eq!(back.case_type.as_deref(), Some("Civil Suit"));
+        assert_eq!(back.stage.as_deref(), Some("Arguments"));
+        assert_eq!(back.filing_date, m.filing_date);
+        assert_eq!(back.client_id.as_deref(), Some("client-1"));
+        assert_eq!(back.responsible_user_id.as_deref(), Some("user-2"));
+        let _ = std::fs::remove_file(&path);
+    }
 
     fn temp_store() -> (MatterStore, PathBuf) {
         // Unique file per call: tests in this module run in parallel
