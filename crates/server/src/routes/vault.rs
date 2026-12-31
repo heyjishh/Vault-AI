@@ -5,7 +5,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
-use legal_rag_auth::AuthUser;
+use legal_rag_auth::{AdminUser, AuthUser};
 use legal_rag_rag::filter_supported_files;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -309,17 +309,24 @@ pub(crate) async fn run_upload(
     }
     crate::routes::uploads::check_file_size(&body.file_name, bytes.len() as u64)?;
     // Resolve the filing matter up front (unknown id → 404). Filing
-    // into a space brief requires an editor+ role there.
-    let target_matter = match &body.matter_id {
+    // into a space brief requires an editor+ role there; into a
+    // spaceless brief, its creator/admin (default brief excepted) —
+    // uploading into someone else's spaceless brief locks them out
+    // of rename/delete just like attaching there does.
+    let (target_matter, target) = match &body.matter_id {
         Some(mid) if !mid.trim().is_empty() => {
             let matter = state
                 .matters
                 .get(mid)
                 .ok_or_else(|| legal_rag_common::Error::NotFound("workspace not found".to_string()))?;
-            crate::routes::matters::require_edit(state, user, &matter)?;
-            Some(mid.clone())
+            crate::routes::matters::require_filing_change(state, user, &matter, None)?;
+            (Some(mid.clone()), Some(matter))
         }
-        _ => state.matters.default_id(),
+        _ => {
+            let id = state.matters.default_id();
+            let matter = id.as_deref().and_then(|id| state.matters.get(id));
+            (id, matter)
+        }
     };
     // Validate legal-validity metadata before doing any ingest work.
     let meta = meta_from_fields(
@@ -356,6 +363,55 @@ pub(crate) async fn run_upload(
     }
     drop(file_password);
     let report = report_result?;
+    // Dedup gate (audit round 2): document ids are content-derived,
+    // so a byte-identical re-upload lands on the existing document
+    // (ingest skips it: 0 chunks) whose owner stays the first
+    // uploader. Filing that document into a Space matter would
+    // re-share someone else's document to every member (editors
+    // could edit/delete it) — mirror attach: only the owner or an
+    // admin may grant. Unowned pre-existing documents (legacy /
+    // corpus) are admin-only here too. A non-owner dedup into a
+    // spaceless/default matter is a no-op success: no filing, no
+    // original overwrite, no metadata merge, and the doc_id is
+    // returned only when the caller can already see the document
+    // (no own copy is made — ownership is single-stamp by design).
+    let dedup = report.chunks == 0;
+    let owner = state
+        .rag
+        .doc_info(&report.doc_id)
+        .and_then(|d| d.uploaded_by);
+    let may_grant = !dedup || owner.as_deref() == Some(user.id.as_str()) || user.role == "admin";
+    if !may_grant {
+        if target.as_ref().map(|m| m.space_id.is_some()).unwrap_or(false) {
+            return Err(legal_rag_common::Error::Forbidden(
+                "this exact document already exists and belongs to another user; only its owner can file it into a Space workspace".to_string(),
+            )
+            .into());
+        }
+        crate::routes::billing::settle_matter(
+            state,
+            user,
+            &scope,
+            "upload",
+            &body.file_name,
+            "direct upload (duplicate of an existing document; nothing filed)",
+            "0 chunks · duplicate",
+            0,
+            None,
+        );
+        return Ok(IngestReport {
+            documents: 1,
+            chunks: 0,
+            entities: 0,
+            relations: 0,
+            modal_processed: 0,
+            doc_id: crate::routes::matters::doc_visible(state, user, &report.doc_id)
+                .then(|| report.doc_id.clone()),
+            matter_id: None,
+            skipped_encrypted: Vec::new(),
+            failed: Vec::new(),
+        });
+    }
     // Piece 29: retain the ORIGINAL upload alongside the indexed
     // document, so a source can later open the file the user actually
     // sent — not just its extracted text. A failed save only logs:
@@ -383,7 +439,9 @@ pub(crate) async fn run_upload(
         }
     }
     if let Some(mid) = &target_matter {
-        state.matters.add_document(mid, &report.doc_id);
+        if let Err(e) = state.matters.add_document(mid, &report.doc_id) {
+            tracing::error!(error = %e, "uploaded document filing not persisted");
+        }
     }
     // Legal-validity metadata supplied with the upload, if any (already
     // validated before ingest, above). Merged, not replaced: an
@@ -392,9 +450,13 @@ pub(crate) async fn run_upload(
     if let Some(meta) = meta {
         state.rag.merge_document_meta(&report.doc_id, meta);
     }
-    // Attribute the document to its uploader (first uploader wins on
-    // deduped re-uploads) — the admin user-data purge keys off this.
-    state.rag.set_document_owner(&report.doc_id, &user.id);
+    // Attribute a NEW document to its uploader — the admin
+    // user-data purge keys off this. Never stamp a dedup hit: an
+    // admin re-uploading corpus/legacy content must not turn it
+    // into that admin's purgeable user data.
+    if !dedup {
+        state.rag.set_document_owner(&report.doc_id, &user.id);
+    }
     crate::routes::billing::settle_matter(
         state,
         user,
@@ -439,7 +501,7 @@ pub struct UpdateMetaRequest {
 /// An all-empty body clears the metadata.
 pub async fn update_document_meta(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<UpdateMetaRequest>,
 ) -> Result<Json<legal_rag_rag::DocumentInfo>, ApiError> {
@@ -454,6 +516,9 @@ pub async fn update_document_meta(
         &body.applicant,
     )?
     .unwrap_or_default();
+    if !crate::routes::matters::doc_editable(&state, &user, &id) {
+        return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
+    }
     if !state.rag.set_document_meta(&id, meta) {
         return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
     }
@@ -477,12 +542,14 @@ pub struct IngestQuery {
 }
 
 /// Trigger an S3 ingestion run over the configured bucket/prefix.
+/// Admin-only: corpus ingest (with a caller-chosen bucket) is an
+/// operator action, never a regular user's.
 ///
 /// Mirrors RAG-Anything's batch folder processing: extension filter +
 /// concurrency-capped batch through the full document pipeline.
 pub async fn ingest_s3(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AdminUser(user): AdminUser,
     Query(q): Query<IngestQuery>,
 ) -> Result<Json<IngestReport>, ApiError> {
     crate::routes::billing::ensure_quota(&state, &user.id)?;
@@ -590,15 +657,13 @@ pub async fn list_documents(
     AuthUser(user): AuthUser,
     Query(q): Query<ListDocsQuery>,
 ) -> Result<Json<Vec<legal_rag_rag::DocumentInfo>>, ApiError> {
-    let docs = state.rag.list_documents();
     // Corpus documents (S3 batch ingest) are never Vault documents:
     // they power retrieval/citations but stay out of every Vault
     // listing, including matter-filtered ones (legacy filings of
     // corpus docs under the default matter are backfilled away at
-    // boot, and filtered here regardless).
-    let visible = |d: &legal_rag_rag::DocumentInfo| {
-        !d.is_corpus() && crate::routes::matters::doc_visible(&state, &user, &d.id)
-    };
+    // boot, and filtered here regardless). One registry pass
+    // cloning only visible matches (audit finding 12).
+    let vis = crate::routes::matters::Visibility::of(&state, &user);
     match q.matter_id {
         Some(mid) if !mid.trim().is_empty() => {
             let matter = state
@@ -608,13 +673,13 @@ pub async fn list_documents(
             crate::routes::matters::require_read(&state, &user, &matter)?;
             let filed: std::collections::HashSet<String> =
                 matter.document_ids.into_iter().collect();
-            Ok(Json(
-                docs.into_iter()
-                    .filter(|d| filed.contains(&d.id) && visible(d))
-                    .collect(),
-            ))
+            Ok(Json(state.rag.documents_where(|d| {
+                filed.contains(&d.id) && !d.is_corpus() && vis.visible_info(d)
+            })))
         }
-        _ => Ok(Json(docs.into_iter().filter(visible).collect())),
+        _ => Ok(Json(
+            state.rag.documents_where(|d| !d.is_corpus() && vis.visible_info(d)),
+        )),
     }
 }
 
@@ -656,6 +721,9 @@ pub async fn document_chunks(
     if doc.is_corpus() {
         return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
     }
+    // Degraded store (B2-4): chunk text comes from the store; an
+    // empty list would read as "not indexed", not "index down".
+    crate::routes::knowledge::ensure_vector_store(&state)?;
     // Per-doc fetch: dumping the whole corpus (all_chunks) to
     // filter one document db-errored at corpus scale.
     let all = state.store.chunks_of_doc(&id).await?;
@@ -760,12 +828,13 @@ fn match_document(terms: &[String], title_l: &str, text_l: &str) -> Option<DocMa
 /// belong to Ask; this is "find the document that mentions X".)
 pub async fn search_documents(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     Query(q): Query<SearchDocsQuery>,
-) -> Json<Vec<DocSearchHit>> {
+) -> Result<Json<Vec<DocSearchHit>>, ApiError> {
+    crate::routes::knowledge::ensure_vector_store(&state)?;
     let terms = search_terms(&q.q);
     if terms.is_empty() {
-        return Json(Vec::new());
+        return Ok(Json(Vec::new()));
     }
     let snap = |text: &str, mut i: usize, back: bool| -> usize {
         // Snap a byte index to a char boundary.
@@ -781,19 +850,21 @@ pub async fn search_documents(
         i
     };
     let mut hits: Vec<DocSearchHit> = Vec::new();
-    for doc in state.rag.list_documents() {
-        // Vault search covers the user's documents only; corpus
-        // documents are found through Knowledge, not the Vault.
-        if doc.is_corpus() {
-            continue;
-        }
-        let text = state
+    // Vault search covers documents the caller may touch only;
+    // corpus documents are found through Knowledge, not the Vault.
+    // Summaries only — no corpus registry/chunk_ids clone per search.
+    let vis = crate::routes::matters::Visibility::of(&state, &user);
+    for (doc_id, doc_title) in state
+        .rag
+        .doc_summaries_where(|d| !d.is_corpus() && vis.visible_info(d))
+    {
+                let text = state
             .rag
-            .document_text(&doc.id, 200_000)
+            .document_text(&doc_id, 200_000)
             .await
             .unwrap_or_default();
         let lower = text.to_lowercase();
-        let title_l = doc.title.to_lowercase();
+        let title_l = doc_title.to_lowercase();
         let Some(m) = match_document(&terms, &title_l, &lower) else {
             continue;
         };
@@ -814,8 +885,8 @@ pub async fn search_documents(
             snippets.push(snippet);
         }
         hits.push(DocSearchHit {
-            doc_id: doc.id,
-            title: doc.title,
+            doc_id,
+            title: doc_title,
             matches: m.count,
             title_match: m.title_match,
             snippets,
@@ -827,13 +898,13 @@ pub async fn search_documents(
             .then_with(|| a.title.cmp(&b.title))
     });
     hits.truncate(20);
-    Json(hits)
+    Ok(Json(hits))
 }
 
 /// Remove a document from the index.
 pub async fn delete_document(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<HashMap<String, usize>>, ApiError> {
     // Corpus documents are not Vault documents: the Vault delete
@@ -845,13 +916,17 @@ pub async fn delete_document(
         .doc_info(&id)
         .map(|d| d.is_corpus())
         .unwrap_or(false)
+        || !crate::routes::matters::doc_editable(&state, &user, &id)
     {
         return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
     }
     let removed = state.rag.remove_document(&id).await?;
     // Unfile it from every matter holding it (a document can be filed
     // in several briefs; the old code unfiled only the first).
-    state.matters.unfile_document_everywhere(&id);
+    state
+        .matters
+        .unfile_document_everywhere(&id)
+        .map_err(crate::error::storage)?;
     // Its retained original (Piece 29) goes with it.
     crate::originals::delete_original(&id);
     Ok(Json(HashMap::from([("removed_chunks".to_string(), removed)])))

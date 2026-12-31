@@ -25,6 +25,16 @@ fn bad_request(msg: String) -> ApiError {
     legal_rag_common::Error::BadRequest(msg).into()
 }
 
+/// Case-store errors: validation is a 400; a critical-write ack
+/// failure (prefixed `storage: ` by the store) is a 500, never a
+/// silent success or a client-blaming 400.
+fn case_store_error(msg: String) -> ApiError {
+    match msg.strip_prefix("storage: ") {
+        Some(rest) => crate::error::storage(rest.to_string()),
+        None => bad_request(msg),
+    }
+}
+
 /// Load a matter and run the case gate; returns it with its Space id
 /// (the gate guarantees one exists).
 fn gate(
@@ -70,7 +80,7 @@ fn record_activity(
     title: &str,
     detail: String,
 ) {
-    state.activity.record(
+    if let Err(e) = state.activity.record(
         crate::activity::ActivityEvent::new(
             &user.id,
             &user.email,
@@ -82,7 +92,9 @@ fn record_activity(
             0,
         )
         .with_matter(Some(matter.id.clone())),
-    );
+    ) {
+        tracing::error!(error = %e, "case audit record not persisted");
+    }
 }
 
 fn fmt_opt_date(d: Option<DateTime<Utc>>) -> String {
@@ -120,8 +132,11 @@ pub async fn list_parties(
     AuthUser(user): AuthUser,
     Path(matter_id): Path<String>,
 ) -> Result<Json<Vec<Party>>, ApiError> {
-    gate(&state, &user, &matter_id, false)?;
-    Ok(Json(state.cases.list_parties(&matter_id)))
+    let (_, space_id) = gate(&state, &user, &matter_id, false)?;
+    Ok(Json(
+        state.cases.list_parties(&matter_id).into_iter()
+            .filter(|x| x.space_id == space_id).collect(),
+    ))
 }
 
 pub async fn create_party(
@@ -146,7 +161,7 @@ pub async fn create_party(
             created_at: now,
             updated_at: now,
         })
-        .map_err(bad_request)?;
+        .map_err(case_store_error)?;
     record_activity(
         &state,
         &user,
@@ -180,7 +195,7 @@ pub async fn update_party(
     if let Some(v) = body.contact {
         party.contact = clean(v);
     }
-    let party = state.cases.upsert_party(party).map_err(bad_request)?;
+    let party = state.cases.upsert_party(party).map_err(case_store_error)?;
     record_activity(
         &state,
         &user,
@@ -201,7 +216,7 @@ pub async fn delete_party(
         .get_party(&id)
         .ok_or_else(|| not_found("party not found"))?;
     let matter = gate_record(&state, &user, &party.matter_id, &party.space_id, true)?;
-    state.cases.delete_party(&id).map_err(bad_request)?;
+    state.cases.delete_party(&id).map_err(case_store_error)?;
     record_activity(&state, &user, &matter, "Party removed", party.name);
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
@@ -229,8 +244,29 @@ pub async fn list_hearings(
     AuthUser(user): AuthUser,
     Path(matter_id): Path<String>,
 ) -> Result<Json<Vec<Hearing>>, ApiError> {
-    gate(&state, &user, &matter_id, false)?;
-    Ok(Json(state.cases.list_hearings(&matter_id)))
+    let (_, space_id) = gate(&state, &user, &matter_id, false)?;
+    Ok(Json(
+        state.cases.list_hearings(&matter_id).into_iter()
+            .filter(|x| x.space_id == space_id).collect(),
+    ))
+}
+
+/// A hearing's order document is a Vault upload the caller may
+/// touch (doc_visible, never corpus): attaching someone else's
+/// document id would hand it to every Space member.
+fn check_order_document(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    doc_id: &Option<String>,
+) -> Result<(), ApiError> {
+    if let Some(id) = doc_id {
+        let ok = state.rag.doc_info(id).map(|d| !d.is_corpus()).unwrap_or(false)
+            && crate::routes::matters::doc_visible(state, user, id);
+        if !ok {
+            return Err(not_found("document not found"));
+        }
+    }
+    Ok(())
 }
 
 pub async fn create_hearing(
@@ -243,6 +279,7 @@ pub async fn create_hearing(
     let hearing_at = body
         .hearing_at
         .ok_or_else(|| bad_request("hearing_at is required".to_string()))?;
+    check_order_document(&state, &user, &clean(body.order_document_id.clone().flatten()))?;
     let now = Utc::now();
     let hearing = state
         .cases
@@ -261,7 +298,7 @@ pub async fn create_hearing(
             created_at: now,
             updated_at: now,
         })
-        .map_err(bad_request)?;
+        .map_err(case_store_error)?;
     record_activity(
         &state,
         &user,
@@ -307,8 +344,9 @@ pub async fn update_hearing(
     }
     if let Some(v) = body.order_document_id {
         hearing.order_document_id = clean(v);
+        check_order_document(&state, &user, &hearing.order_document_id)?;
     }
-    let hearing = state.cases.upsert_hearing(hearing).map_err(bad_request)?;
+    let hearing = state.cases.upsert_hearing(hearing).map_err(case_store_error)?;
     // A moved hearing date is logged with old and new value: a wrong
     // date is the worst failure, so the change must be auditable.
     let mut detail = if hearing.hearing_at != old_at {
@@ -341,7 +379,7 @@ pub async fn delete_hearing(
         .get_hearing(&id)
         .ok_or_else(|| not_found("hearing not found"))?;
     let matter = gate_record(&state, &user, &hearing.matter_id, &hearing.space_id, true)?;
-    state.cases.delete_hearing(&id).map_err(bad_request)?;
+    state.cases.delete_hearing(&id).map_err(case_store_error)?;
     record_activity(
         &state,
         &user,
@@ -373,8 +411,11 @@ pub async fn list_tasks(
     AuthUser(user): AuthUser,
     Path(matter_id): Path<String>,
 ) -> Result<Json<Vec<CaseTask>>, ApiError> {
-    gate(&state, &user, &matter_id, false)?;
-    Ok(Json(state.cases.list_tasks(&matter_id)))
+    let (_, space_id) = gate(&state, &user, &matter_id, false)?;
+    Ok(Json(
+        state.cases.list_tasks(&matter_id).into_iter()
+            .filter(|x| x.space_id == space_id).collect(),
+    ))
 }
 
 pub async fn create_task(
@@ -403,7 +444,7 @@ pub async fn create_task(
             created_at: now,
             updated_at: now,
         })
-        .map_err(bad_request)?;
+        .map_err(case_store_error)?;
     record_activity(&state, &user, &matter, "Task added", task.title.clone());
     Ok(Json(task))
 }
@@ -444,7 +485,7 @@ pub async fn update_task(
     if let Some(v) = body.completion_note {
         task.completion_note = clean(v);
     }
-    let task = state.cases.upsert_task(task).map_err(bad_request)?;
+    let task = state.cases.upsert_task(task).map_err(case_store_error)?;
     let mut detail = format!("{} ({})", task.title, task.status);
     if task.due_at != old_due {
         detail = format!(
@@ -468,7 +509,7 @@ pub async fn delete_task(
         .ok_or_else(|| not_found("task not found"))?;
     let matter = gate_record(&state, &user, &task.matter_id, &task.space_id, true)?;
     // Limitation tasks refuse here (store rule) with a plain reason.
-    state.cases.delete_task(&id).map_err(bad_request)?;
+    state.cases.delete_task(&id).map_err(case_store_error)?;
     record_activity(&state, &user, &matter, "Task removed", task.title);
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
@@ -856,6 +897,11 @@ mod tests {
             default_llm_model: "mock".to_string(),
             boot_embedding_model: "mock".to_string(),
             phasec_apply_enabled: false,
+            translate: crate::translate::TranslateStore::new(),
+            db_writer: None,
+            standby: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            vector_degraded: Arc::new(std::sync::RwLock::new(None)),
+            health_cache: Arc::new(crate::state::HealthCache::default()),
         };
         (state, users)
     }
@@ -891,16 +937,18 @@ mod tests {
         let (state, users) = test_state();
         let (owner_id, owner) = users[0].clone();
         let (viewer_id, viewer) = users[1].clone();
-        let space = state.spaces.create("Chamber", &owner_id, "owner@case.test");
+        let space = state.spaces.create("Chamber", &owner_id, "owner@case.test").unwrap();
         state
             .spaces
-            .upsert_member(&space.id, &viewer_id, "viewer@case.test", "viewer");
+            .upsert_member(&space.id, &viewer_id, "viewer@case.test", "viewer")
+            .unwrap();
         state.spaces.upsert_member(
             &space.id,
             &users[4].0,
             "editor@case.test",
             "editor",
-        );
+        )
+        .unwrap();
         let mut case_matter = seeded_matter("m-case", "Rao v State", Some(space.id.clone()), true);
         case_matter.responsible_user_id = Some(owner_id.clone());
         state.matters.restore(vec![
@@ -1098,7 +1146,8 @@ mod tests {
             "",
             "owner@case.test",
             Some(f.space_id.clone()),
-        );
+        )
+        .unwrap();
         let (status, body) = call(
             &f,
             "PATCH",
@@ -1525,7 +1574,8 @@ mod tests {
         // A non-case entry still shows in the admin feeds.
         f.state.activity.record(crate::activity::ActivityEvent::new(
             &f.owner_id, "owner@case.test", "query", "ordinary question", "", "", 0, 0,
-        ));
+        ))
+        .unwrap();
         let (status, body) = call(&f, "GET", "/api/v1/admin/insights", &f.admin, None).await;
         assert_eq!(status, 200, "{body}");
         assert!(!body.to_string().contains("Secret Party Name"), "{body}");

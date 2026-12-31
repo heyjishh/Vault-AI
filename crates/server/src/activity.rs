@@ -12,6 +12,16 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_EVENTS: usize = 5000;
 
+/// Audit kinds are exempt from the activity cap: case/space/admin
+/// history must not be truncated by ordinary user activity volume
+/// (audit finding 8). Normal activity keeps the newest MAX_EVENTS.
+pub fn is_audit_kind(kind: &str) -> bool {
+    kind == "admin_purge"
+        || kind.starts_with("case")
+        || kind.starts_with("space")
+        || kind.starts_with("audit")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityEvent {
     pub id: String,
@@ -101,10 +111,7 @@ pub struct ActivityStore {
 
 impl ActivityStore {
     pub fn load(path: PathBuf) -> Self {
-        let events: Vec<ActivityEvent> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let events: Vec<ActivityEvent> = crate::json_store::load(&path);
         Self {
             events: RwLock::new(events),
             path,
@@ -133,43 +140,63 @@ impl ActivityStore {
         let _ = self.db.set(handle);
     }
 
-    fn persist(&self, write: crate::db::DbWrite) {
+    /// Critical commit under the store lock (C1/C2): with
+    /// Postgres, persist FIRST (acked — Err leaves memory
+    /// untouched); JSON fallback saves the would-be state first
+    /// and applies only after the file write succeeds (I10).
+    /// Callers hold the events write lock across the ack, so
+    /// record/remove cannot interleave.
+    fn commit(
+        &self,
+        events: &mut Vec<ActivityEvent>,
+        write: crate::db::DbWrite,
+        apply: impl FnOnce(&mut Vec<ActivityEvent>),
+    ) -> Result<(), String> {
         if let Some(h) = self.db.get() {
-            h.enqueue(write);
+            h.write_critical_sync(write)?;
+            apply(events);
+            Ok(())
+        } else {
+            let mut next = events.clone();
+            apply(&mut next);
+            self.save_json(&next)?;
+            *events = next;
+            Ok(())
         }
     }
 
-    fn save(&self) {
-        if self.db.get().is_some() || self.path.as_os_str().is_empty() {
-            return;
+    fn save_json(&self, events: &[ActivityEvent]) -> Result<(), String> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
         }
-        if let Ok(events) = self.events.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*events) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
-        }
+        let bytes = serde_json::to_vec(events).map_err(|e| e.to_string())?;        crate::json_store::write(&self.path, &bytes, false)
     }
 
-    pub fn record(&self, event: ActivityEvent) {
-        let dropped: Vec<String>;
-        {
-            let mut events = self.events.write().unwrap();
-            events.insert(0, event.clone());
-            dropped = events
-                .iter()
-                .skip(MAX_EVENTS)
-                .map(|e| e.id.clone())
-                .collect();
-            events.truncate(MAX_EVENTS);
-        }
-        self.persist(crate::db_sql::insert_event(&event));
+    pub fn record(&self, event: ActivityEvent) -> Result<(), String> {
+        let mut events = self.events.write().unwrap();
+        // Cap counts NORMAL activity only; audit kinds are never
+        // dropped here, in memory or in Postgres.
+        let keep_normal = MAX_EVENTS - usize::from(!is_audit_kind(&event.kind));
+        let mut seen_normal = 0usize;
+        let dropped: Vec<String> = events
+            .iter()
+            .filter(|e| !is_audit_kind(&e.kind))
+            .filter(|_| {
+                seen_normal += 1;
+                seen_normal > keep_normal
+            })
+            .map(|e| e.id.clone())
+            .collect();
+        let dropped_set: std::collections::HashSet<String> =
+            dropped.iter().cloned().collect();
+        let mut writes = vec![crate::db_sql::insert_event(&event)];
         if !dropped.is_empty() {
-            self.persist(crate::db_sql::delete_events(&dropped));
+            writes.push(crate::db_sql::delete_events(&dropped));
         }
-        self.save();
+        self.commit(&mut events, crate::db::DbWrite::Batch(writes), move |evs| {
+            evs.insert(0, event);
+            evs.retain(|e| !dropped_set.contains(&e.id));
+        })
     }
 
     /// Events belonging to one matter, newest first (its living history).
@@ -221,7 +248,7 @@ impl ActivityStore {
     /// `remove_for_matter` still takes a deleted matter's case
     /// entries with it, protecting only purge records.
     fn is_audit_kind(kind: &str) -> bool {
-        matches!(kind, Self::PURGE_KIND | "case" | "space")
+        crate::activity::is_audit_kind(kind)
     }
 
     /// How many of a user's entries a purge would remove (their
@@ -239,23 +266,22 @@ impl ActivityStore {
     /// many entries were removed. System purge records and every
     /// other user's entries are preserved. Idempotent: a second call
     /// removes nothing.
-    pub fn remove_for_user(&self, user_id: &str) -> usize {
-        let removed_ids: Vec<String> = {
-            let mut events = self.events.write().unwrap();
-            let ids: Vec<String> = events
-                .iter()
-                .filter(|e| e.user_id == user_id && !Self::is_audit_kind(&e.kind))
-                .map(|e| e.id.clone())
-                .collect();
-            events.retain(|e| e.user_id != user_id || Self::is_audit_kind(&e.kind));
-            ids
-        };
+    pub fn remove_for_user(&self, user_id: &str) -> Result<usize, String> {
+        let mut events = self.events.write().unwrap();
+        let removed_ids: Vec<String> = events
+            .iter()
+            .filter(|e| e.user_id == user_id && !Self::is_audit_kind(&e.kind))
+            .map(|e| e.id.clone())
+            .collect();
         let removed = removed_ids.len();
-        if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&removed_ids));
-            self.save();
+        if removed == 0 {
+            return Ok(0);
         }
-        removed
+        let user_id = user_id.to_string();
+        self.commit(&mut events, crate::db_sql::delete_events(&removed_ids), move |evs| {
+            evs.retain(|e| e.user_id != user_id || Self::is_audit_kind(&e.kind));
+        })?;
+        Ok(removed)
     }
 
     /// Remove ALL history entries belonging to one matter (Brief) —
@@ -269,27 +295,27 @@ impl ActivityStore {
     /// payment records live in other stores and are NOT touched here —
     /// only this history store. Returns how many entries were removed.
     /// Idempotent: a second call removes nothing.
-    pub fn remove_for_matter(&self, matter_id: &str) -> usize {
-        let removed_ids: Vec<String> = {
-            let mut events = self.events.write().unwrap();
-            let ids: Vec<String> = events
-                .iter()
-                .filter(|e| {
-                    e.matter_id.as_deref() == Some(matter_id) && e.kind != Self::PURGE_KIND
-                })
-                .map(|e| e.id.clone())
-                .collect();
-            events.retain(|e| {
-                e.matter_id.as_deref() != Some(matter_id) || e.kind == Self::PURGE_KIND
-            });
-            ids
-        };
+    pub fn remove_for_matter(&self, matter_id: &str) -> Result<usize, String> {
+        let mut events = self.events.write().unwrap();
+        let removed_ids: Vec<String> = events
+            .iter()
+            .filter(|e| {
+                e.matter_id.as_deref() == Some(matter_id) && e.kind != Self::PURGE_KIND
+            })
+            .map(|e| e.id.clone())
+            .collect();
         let removed = removed_ids.len();
-        if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&removed_ids));
-            self.save();
+        if removed == 0 {
+            return Ok(0);
         }
-        removed
+        let matter_id = matter_id.to_string();
+        self.commit(&mut events, crate::db_sql::delete_events(&removed_ids), move |evs| {
+            evs.retain(|e| {
+                e.matter_id.as_deref() != Some(matter_id.as_str())
+                    || e.kind == Self::PURGE_KIND
+            });
+        })?;
+        Ok(removed)
     }
 
     /// Remove SEVERAL of a user's history entries in one pass
@@ -298,36 +324,30 @@ impl ActivityStore {
     /// caller's own entries go, system purge records never, and
     /// unknown or foreign ids are silently skipped. Returns how many
     /// entries were removed; persisted once.
-    pub fn remove_entries_for_user(&self, user_id: &str, event_ids: &[String]) -> usize {
+    pub fn remove_entries_for_user(&self, user_id: &str, event_ids: &[String]) -> Result<usize, String> {
         if event_ids.is_empty() {
-            return 0;
+            return Ok(0);
         }
-        let ids: std::collections::HashSet<&str> =
-            event_ids.iter().map(String::as_str).collect();
-        let removed_ids: Vec<String> = {
-            let mut events = self.events.write().unwrap();
-            let gone: Vec<String> = events
-                .iter()
-                .filter(|e| {
-                    ids.contains(e.id.as_str())
-                        && e.user_id == user_id
-                        && !Self::is_audit_kind(&e.kind)
-                })
-                .map(|e| e.id.clone())
-                .collect();
-            events.retain(|e| {
-                !(ids.contains(e.id.as_str())
-                    && e.user_id == user_id
-                    && !Self::is_audit_kind(&e.kind))
-            });
-            gone
-        };
+        let ids: std::collections::HashSet<String> = event_ids.iter().cloned().collect();
+        let mut events = self.events.write().unwrap();
+        let removed_ids: Vec<String> = events
+            .iter()
+            .filter(|e| {
+                ids.contains(&e.id) && e.user_id == user_id && !Self::is_audit_kind(&e.kind)
+            })
+            .map(|e| e.id.clone())
+            .collect();
         let removed = removed_ids.len();
-        if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&removed_ids));
-            self.save();
+        if removed == 0 {
+            return Ok(0);
         }
-        removed
+        let user_id = user_id.to_string();
+        self.commit(&mut events, crate::db_sql::delete_events(&removed_ids), move |evs| {
+            evs.retain(|e| {
+                !(ids.contains(&e.id) && e.user_id == user_id && !Self::is_audit_kind(&e.kind))
+            });
+        })?;
+        Ok(removed)
     }
 
     /// Remove ONE history entry, only when it belongs to `user_id`
@@ -335,22 +355,28 @@ impl ActivityStore {
     /// Another user's entry is never removed through here, and system
     /// purge records are untouchable as everywhere else in this store.
     /// Returns true when an entry was removed (and persisted).
-    pub fn remove_entry_for_user(&self, user_id: &str, event_id: &str) -> bool {
-        let removed = {
-            let mut events = self.events.write().unwrap();
-            let before = events.len();
-            events.retain(|e| {
-                !(e.id == event_id && e.user_id == user_id && !Self::is_audit_kind(&e.kind))
-            });
-            before - events.len()
-        };
-        if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&[event_id.to_string()]));
-            self.save();
-            true
-        } else {
-            false
+    pub fn remove_entry_for_user(&self, user_id: &str, event_id: &str) -> Result<bool, String> {
+        let mut events = self.events.write().unwrap();
+        let exists = events
+            .iter()
+            .any(|e| e.id == event_id && e.user_id == user_id && !Self::is_audit_kind(&e.kind));
+        if !exists {
+            return Ok(false);
         }
+        let user_id = user_id.to_string();
+        let event_id_owned = event_id.to_string();
+        self.commit(
+            &mut events,
+            crate::db_sql::delete_events(&[event_id.to_string()]),
+            move |evs| {
+                evs.retain(|e| {
+                    !(e.id == event_id_owned
+                        && e.user_id == user_id
+                        && !Self::is_audit_kind(&e.kind))
+                });
+            },
+        )?;
+        Ok(true)
     }
 }
 
@@ -384,14 +410,14 @@ mod tests {
     #[test]
     fn remove_for_user_keeps_system_records_and_other_users() {
         let (store, path) = temp_store();
-        store.record(ev("user-b", "query"));
-        store.record(ev("user-b", "upload"));
-        store.record(ev("user-b", ActivityStore::PURGE_KIND));
-        store.record(ev("admin-1", "query"));
-        store.record(ev("admin-1", ActivityStore::PURGE_KIND));
+        store.record(ev("user-b", "query")).unwrap();
+        store.record(ev("user-b", "upload")).unwrap();
+        store.record(ev("user-b", ActivityStore::PURGE_KIND)).unwrap();
+        store.record(ev("admin-1", "query")).unwrap();
+        store.record(ev("admin-1", ActivityStore::PURGE_KIND)).unwrap();
 
         assert_eq!(store.count_for_user("user-b"), 2);
-        assert_eq!(store.remove_for_user("user-b"), 2);
+        assert_eq!(store.remove_for_user("user-b").unwrap(), 2);
 
         let remaining = store.all();
         // user-b's purge record (system data) + both admin entries.
@@ -408,7 +434,7 @@ mod tests {
         );
 
         // Idempotent, and persisted to disk.
-        assert_eq!(store.remove_for_user("user-b"), 0);
+        assert_eq!(store.remove_for_user("user-b").unwrap(), 0);
         let reloaded = ActivityStore::load(path.clone());
         assert_eq!(reloaded.all().len(), 3);
         let _ = std::fs::remove_file(&path);
@@ -421,14 +447,15 @@ mod tests {
     #[test]
     fn remove_for_matter_takes_only_that_matters_history() {
         let (store, path) = temp_store();
-        store.record(ev("user-a", "query").with_matter(Some("matter-1".into())));
-        store.record(ev("user-b", "interact").with_matter(Some("matter-1".into())));
-        store.record(ev("user-a", "research").with_matter(Some("matter-2".into())));
-        store.record(ev("user-a", "query")); // unscoped
+        store.record(ev("user-a", "query").with_matter(Some("matter-1".into()))).unwrap();
+        store.record(ev("user-b", "interact").with_matter(Some("matter-1".into()))).unwrap();
+        store.record(ev("user-a", "research").with_matter(Some("matter-2".into()))).unwrap();
+        store.record(ev("user-a", "query")).unwrap(); // unscoped
         store
-            .record(ev("admin-1", ActivityStore::PURGE_KIND).with_matter(Some("matter-1".into())));
+            .record(ev("admin-1", ActivityStore::PURGE_KIND).with_matter(Some("matter-1".into())))
+            .unwrap();
 
-        assert_eq!(store.remove_for_matter("matter-1"), 2);
+        assert_eq!(store.remove_for_matter("matter-1").unwrap(), 2);
 
         let remaining = store.all();
         assert_eq!(remaining.len(), 3);
@@ -446,7 +473,7 @@ mod tests {
         assert_eq!(remaining.iter().filter(|e| e.matter_id.is_none()).count(), 1);
 
         // Idempotent, and persisted to disk.
-        assert_eq!(store.remove_for_matter("matter-1"), 0);
+        assert_eq!(store.remove_for_matter("matter-1").unwrap(), 0);
         let reloaded = ActivityStore::load(path.clone());
         assert_eq!(reloaded.all().len(), 3);
         let _ = std::fs::remove_file(&path);
@@ -464,20 +491,20 @@ mod tests {
         let other_id = other.id.clone();
         let purge = ev("user-a", ActivityStore::PURGE_KIND);
         let purge_id = purge.id.clone();
-        store.record(mine);
-        store.record(other);
-        store.record(purge);
+        store.record(mine).unwrap();
+        store.record(other).unwrap();
+        store.record(purge).unwrap();
 
         // Another user's entry: not removable by user-a.
-        assert!(!store.remove_entry_for_user("user-a", &other_id));
+        assert!(!store.remove_entry_for_user("user-a", &other_id).unwrap());
         // A system purge record: not removable even by its author.
-        assert!(!store.remove_entry_for_user("user-a", &purge_id));
+        assert!(!store.remove_entry_for_user("user-a", &purge_id).unwrap());
         // Unknown id: nothing removed.
-        assert!(!store.remove_entry_for_user("user-a", "no-such-id"));
+        assert!(!store.remove_entry_for_user("user-a", "no-such-id").unwrap());
         assert_eq!(store.all().len(), 3);
 
         // The owner's own entry: removed and persisted.
-        assert!(store.remove_entry_for_user("user-a", &mine_id));
+        assert!(store.remove_entry_for_user("user-a", &mine_id).unwrap());
         let remaining = store.all();
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().all(|e| e.id != mine_id));
@@ -500,10 +527,10 @@ mod tests {
         let other_id = other.id.clone();
         let purge = ev("user-a", ActivityStore::PURGE_KIND);
         let purge_id = purge.id.clone();
-        store.record(a);
-        store.record(b);
-        store.record(other);
-        store.record(purge);
+        store.record(a).unwrap();
+        store.record(b).unwrap();
+        store.record(other).unwrap();
+        store.record(purge).unwrap();
 
         let removed = store.remove_entries_for_user(
             "user-a",
@@ -514,14 +541,14 @@ mod tests {
                 purge_id.clone(),
                 "no-such-id".to_string(),
             ],
-        );
+        ).unwrap();
         assert_eq!(removed, 2);
         let remaining = store.all();
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().any(|e| e.id == other_id));
         assert!(remaining.iter().any(|e| e.id == purge_id));
         // Idempotent.
-        assert_eq!(store.remove_entries_for_user("user-a", &[a_id]), 0);
+        assert_eq!(store.remove_entries_for_user("user-a", &[a_id]).unwrap(), 0);
         let reloaded = ActivityStore::load(path.clone());
         assert_eq!(reloaded.all().len(), 2);
         let _ = std::fs::remove_file(&path);
@@ -539,22 +566,130 @@ mod tests {
         let space_id = space.id.clone();
         let plain = ev("user-a", "query");
         let plain_id = plain.id.clone();
-        store.record(case);
-        store.record(space);
-        store.record(plain);
+        store.record(case).unwrap();
+        store.record(space).unwrap();
+        store.record(plain).unwrap();
 
-        assert!(!store.remove_entry_for_user("user-a", &case_id));
+        assert!(!store.remove_entry_for_user("user-a", &case_id).unwrap());
         assert_eq!(
-            store.remove_entries_for_user("user-a", &[case_id.clone(), space_id.clone()]),
+            store.remove_entries_for_user("user-a", &[case_id.clone(), space_id.clone()]).unwrap(),
             0
         );
         assert_eq!(store.count_for_user("user-a"), 1);
-        assert_eq!(store.remove_for_user("user-a"), 1);
+        assert_eq!(store.remove_for_user("user-a").unwrap(), 1);
         let remaining = store.all();
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().all(|e| e.id != plain_id));
         let reloaded = ActivityStore::load(path.clone());
         assert_eq!(reloaded.all().len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remove_ack_failure_leaves_events_in_memory() {
+        let store = std::sync::Arc::new(ActivityStore::new());
+        store.record(ev("user-a", "query")).unwrap();
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let t = std::thread::spawn(move || s2.remove_for_user("user-a"));
+        let job = rx.critical.blocking_recv().expect("critical job");
+        let crate::db::CriticalJob::Write { ack, .. } = job else { panic!("write job") };
+        let _ = ack.send(Err("db exploded".to_string()));
+        assert!(t.join().unwrap().is_err());
+        assert_eq!(store.all().len(), 1, "failed ack must not remove from memory");
+    }
+
+    #[test]
+    fn record_and_remove_are_serialized_across_ack() {
+        let store = std::sync::Arc::new(ActivityStore::new());
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let rec = std::thread::spawn(move || s2.record(ev("user-a", "query")));
+        let job = rx.critical.blocking_recv().expect("record job");
+        let crate::db::CriticalJob::Write { ack, .. } = job else { panic!("write job") };
+        let s3 = store.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = done_tx.send(s3.remove_for_user("user-a")); });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(rx.critical.try_recv().is_err(), "remove must wait for record ack (store lock held)");
+        let _ = ack.send(Ok(()));
+        rec.join().unwrap().unwrap();
+        // Ack the remove job when it arrives; collect its result.
+        let removed = loop {
+            if let Ok(job) = rx.critical.try_recv() {
+                let crate::db::CriticalJob::Write { ack, .. } = job else { panic!("write job") };
+                let _ = ack.send(Ok(()));
+            }
+            match done_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(r) => break r.unwrap(),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(e) => panic!("remove thread died: {e}"),
+            }
+        };
+        assert_eq!(removed, 1, "remove serialized after record must see the new event");
+        assert!(store.all().is_empty());
+    }
+
+    #[test]
+    fn json_save_failure_surfaces_and_leaves_memory_untouched() {
+        let path = std::env::temp_dir().join("no-such-dir-b1b/activity.json");
+        let store = ActivityStore::load(path);
+        assert!(store.record(ev("user-a", "query")).is_err());
+        assert!(store.all().is_empty());
+    }
+
+    #[test]
+    fn cap_drops_oldest_when_seeded_newest_first_as_pg_loads() {
+        // I9: PG restore is ORDER BY created_at DESC (newest
+        // first, the in-memory invariant). Seeded that way, the
+        // cap must drop the OLDEST normal events, never the newest.
+        let (store, path) = temp_store();
+        let mut seed: Vec<ActivityEvent> = (0..MAX_EVENTS)
+            .rev()
+            .map(|i| {
+                let mut e = ev("user-a", "query");
+                e.title = format!("t{i}");
+                e
+            })
+            .collect();
+        let mut audit = ev("admin-1", "case_created");
+        audit.title = "audit-oldest".to_string();
+        seed.push(audit);
+        store.restore(seed);
+        let mut fresh = ev("user-a", "query");
+        fresh.title = "fresh".to_string();
+        store.record(fresh).unwrap();
+        let all = store.all();
+        assert_eq!(all[0].title, "fresh");
+        assert!(!all.iter().any(|e| e.title == "t0"), "oldest normal dropped");
+        assert!(all.iter().any(|e| e.title == "t1"), "second-oldest kept");
+        assert!(all.iter().any(|e| e.title == format!("t{}", MAX_EVENTS - 1)), "newest kept");
+        assert!(all.iter().any(|e| e.title == "audit-oldest"), "audit exempt");
+        assert_eq!(all.iter().filter(|e| e.kind == "query").count(), MAX_EVENTS);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cap_exempts_audit_kinds_and_still_caps_normal_activity() {
+        let (store, path) = temp_store();
+        // Oldest entries are audit records; then a full cap of normal
+        // activity on top (newest first, as restore/load provides).
+        let mut seed: Vec<ActivityEvent> = (0..MAX_EVENTS).map(|_| ev("user-a", "query")).collect();
+        for kind in ["admin_purge", "case_created", "space_member_added", "audit_export"] {
+            seed.push(ev("admin-1", kind));
+        }
+        let audit_ids: Vec<String> = seed[MAX_EVENTS..].iter().map(|e| e.id.clone()).collect();
+        store.restore(seed);
+        store.record(ev("user-a", "query")).unwrap();
+        let all = store.all();
+        assert_eq!(all.iter().filter(|e| e.kind == "query").count(), MAX_EVENTS);
+        for id in &audit_ids {
+            assert!(all.iter().any(|e| &e.id == id), "audit event {id} truncated by cap");
+        }
+        let reloaded = ActivityStore::load(path.clone());
+        assert_eq!(reloaded.all().len(), MAX_EVENTS + audit_ids.len());
         let _ = std::fs::remove_file(&path);
     }
 }

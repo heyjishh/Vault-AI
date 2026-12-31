@@ -109,10 +109,7 @@ fn cap_chars(s: &str, cap: usize) -> String {
 
 impl RunStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: RunData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: RunData = crate::json_store::load(&path);
         Self {
             data: RwLock::new(data),
             path,
@@ -141,9 +138,11 @@ impl RunStore {
         let _ = self.db.set(handle);
     }
 
+    /// Enqueue a targeted bulk write. Callers hold the store
+    /// lock (I7) so enqueue order matches mutation order.
     fn persist(&self, write: crate::db::DbWrite) {
         if let Some(h) = self.db.get() {
-            h.enqueue(write);
+            h.enqueue_bulk(write);
         }
     }
 
@@ -152,12 +151,7 @@ impl RunStore {
             return;
         }
         if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
+            crate::json_store::save(&self.path, &*data, false);
         }
     }
 
@@ -218,10 +212,10 @@ impl RunStore {
             } else {
                 drained = Vec::new();
             }
-        }
-        self.persist(crate::db_sql::upsert_run(&record));
-        if !drained.is_empty() {
-            self.persist(crate::db_sql::delete_runs(&drained));
+            self.persist(crate::db_sql::upsert_run(&record));
+            if !drained.is_empty() {
+                self.persist(crate::db_sql::delete_runs(&drained));
+            }
         }
         self.save();
         record

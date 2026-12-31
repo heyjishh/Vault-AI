@@ -91,16 +91,9 @@ async fn shared_source_text(state: &AppState, doc_id: &str) -> Result<String, Ap
 /// Can this user edit this shared document? The uploader can; so can
 /// an editor of any Workspace the document is filed in.
 pub(crate) fn can_edit_shared(state: &AppState, user: &legal_rag_auth::User, doc_id: &str) -> bool {
-    if let Some(info) = state.rag.doc_info(doc_id) {
-        if info.uploaded_by.as_deref() == Some(user.id.as_str()) {
-            return true;
-        }
-    }
-    state
-        .matters
-        .matters_of_document(doc_id)
-        .into_iter()
-        .any(|m| crate::routes::matters::require_edit(state, user, &m).is_ok())
+    // Owner / admin / Space-editor only. A spaceless (default)
+    // matter filing grants nothing — it holds every user's uploads.
+    crate::routes::matters::doc_editable(state, user, doc_id)
 }
 
 /// POST /api/v1/knowledge/agents/edits/propose — run the edit pass
@@ -388,6 +381,16 @@ async fn approve_create(
     user: &legal_rag_auth::User,
     rec: &EditRecord,
 ) -> Result<Json<EditRecord>, ApiError> {
+    // Re-check access at approval (audit I5, mirroring
+    // approve_delete): a target Workspace the caller has since
+    // lost edit access to must not receive the new document.
+    if let Some(mid) = &rec.matter_id {
+        let matter = state
+            .matters
+            .get(mid)
+            .ok_or_else(|| not_found("workspace no longer exists"))?;
+        crate::routes::matters::require_filing_change(state, user, &matter, None)?;
+    }
     let content = rec.edited_text.clone();
     if content.trim().is_empty() {
         return Err(bad_request("the proposal holds no content".to_string()));
@@ -455,14 +458,23 @@ async fn approve_create(
         );
     }
     state.rag.set_document_owner(&report.doc_id, &user.id);
-    let mut filed_note = String::new();
+    let mut note = String::new();
     if let Some(mid) = &rec.matter_id {
-        if state.matters.add_document(mid, &report.doc_id).is_some() {
-            filed_note = " Filed into the chat's Workspace.".to_string();
-        }
+        // Surface filing failure in the receipt (I9) instead of
+        // silently claiming nothing: Err is logged + noted, a
+        // vanished matter is noted as not filed.
+        let filed = match state.matters.add_document(mid, &report.doc_id) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(e) => {
+                tracing::error!(error = %e, matter_id = %mid, "created document filing not persisted");
+                Err(e)
+            }
+        };
+        note = filed_note(filed);
     }
     let receipt = format!(
-        "Created “{}” as a new document in the vault ({} chunks) and made it searchable.{filed_note}",
+        "Created “{}” as a new document in the vault ({} chunks) and made it searchable.{note}",
         rec.doc_title, report.chunks
     );
     crate::routes::billing::settle_with_payload(
@@ -524,7 +536,10 @@ async fn approve_delete(
         ));
     }
     let removed = state.rag.remove_document(&rec.doc_id).await?;
-    let unfiled = state.matters.unfile_document_everywhere(&rec.doc_id);
+    let unfiled = state
+        .matters
+        .unfile_document_everywhere(&rec.doc_id)
+        .map_err(crate::error::storage)?;
     crate::originals::delete_original(&rec.doc_id);
     let receipt = format!(
         "Deleted “{}” from the vault: {removed} chunk(s) removed and the document unfiled from {unfiled} workspace filing(s); its retained original file was removed too. Your account, billing, other documents, and the Confidential Vault are untouched.",
@@ -798,6 +813,15 @@ pub(crate) async fn approve_proposal(
     if rec.kind == "delete" {
         return approve_delete(state, user, &rec).await.map(|j| j.0);
     }
+    // Re-check access at approval (audit I5): edit rights revoked
+    // since the proposal (removed from the Space, document
+    // unshared) must stop the write-back. Private proposals are
+    // owner-sealed and re-checked by the vault unlock on write.
+    if rec.source != "private" && !can_edit_shared(state, user, &rec.doc_id) {
+        return Err(bad_request(
+            "you no longer have edit access to this document".to_string(),
+        ));
+    }
     let edited = rec.edited_text.clone();
     if edited.trim().is_empty() {
         return Err(bad_request("the proposal holds no edited text".to_string()));
@@ -949,10 +973,23 @@ pub(crate) async fn approve_proposal(
         // unfile the source there: Workspace retrieval now serves the
         // new version, while the source stays in the vault (and in
         // the version list) untouched.
-        let matters = state.matters.matters_of_document(&rec.doc_id);
+        let owner = crate::routes::matters::doc_owner_or_admin(state, user, &rec.doc_id);
+        let matters: Vec<_> = state
+            .matters
+            .matters_of_document(&rec.doc_id)
+            .into_iter()
+            .filter(|m| {
+                owner
+                    || crate::routes::matters::require_filing_change(state, user, m, Some(&rec.doc_id)).is_ok()
+            })
+            .collect();
         for matter in &matters {
-            state.matters.remove_document(&matter.id, &rec.doc_id);
-            state.matters.add_document(&matter.id, &report.doc_id);
+            if let Err(e) = state.matters.remove_document(&matter.id, &rec.doc_id) {
+                tracing::error!(error = %e, "version filing removal not persisted");
+            }
+            if let Err(e) = state.matters.add_document(&matter.id, &report.doc_id) {
+                tracing::error!(error = %e, "version filing not persisted");
+            }
         }
         // Carry the source's legal-validity metadata over — it is the
         // same document, a new version of it.
@@ -1133,4 +1170,27 @@ pub async fn document_versions(
         });
     }
     Ok(Json(views))
+}
+
+/// Receipt note for filing a created document into a Workspace:
+/// failure is surfaced, never silently omitted (I9).
+fn filed_note(filed: Result<bool, String>) -> String {
+    match filed {
+        Ok(true) => " Filed into the chat's Workspace.".to_string(),
+        Ok(false) => " It was not filed into a Workspace (the Workspace no longer exists).".to_string(),
+        Err(_) => " It could not be filed into the chat's Workspace (filing failed; the document is in the vault).".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod filed_note_tests {
+    use super::filed_note;
+
+    #[test]
+    fn filing_failure_is_surfaced_in_receipt_note() {
+        assert!(filed_note(Ok(true)).contains("Filed into"));
+        assert!(filed_note(Ok(false)).contains("not filed"));
+        let note = filed_note(Err("db exploded".to_string()));
+        assert!(note.contains("could not be filed"), "{note}");
+    }
 }

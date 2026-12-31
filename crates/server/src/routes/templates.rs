@@ -227,7 +227,9 @@ pub async fn from_document(
     })
     .await;
     let totals = scope.lock().map(|t| *t).unwrap_or_default();
-    state.billing.add_usage(&user.id, &totals);
+    if let Err(e) = state.billing.add_usage(&user.id, &totals) {
+        tracing::error!(error = %e, "usage not persisted");
+    }
     let (tpl_body, skeletonized) = match converted {
         Ok(s) => (s, true),
         Err(e) => {

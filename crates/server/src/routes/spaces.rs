@@ -65,9 +65,11 @@ fn owner_space(state: &AppState, user: &legal_rag_auth::User, id: &str) -> Resul
 /// Audit a membership change in Activity (kind `space`, protected
 /// from user/purge deletion like case audit entries).
 fn log_membership(state: &AppState, user: &legal_rag_auth::User, title: &str, detail: String) {
-    state.activity.record(crate::activity::ActivityEvent::new(
+    if let Err(e) = state.activity.record(crate::activity::ActivityEvent::new(
         &user.id, &user.email, "space", title, &detail, "", 0, 0,
-    ));
+    )) {
+        tracing::error!(error = %e, "space membership audit record not persisted");
+    }
 }
 
 /// List the spaces the caller belongs to (admins see all).
@@ -96,7 +98,12 @@ pub async fn create_space(
     if body.name.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("space name is empty".to_string()).into());
     }
-    Ok(Json(state.spaces.create(body.name.trim(), &user.id, &user.email)))
+    Ok(Json(
+        state
+            .spaces
+            .create(body.name.trim(), &user.id, &user.email)
+            .map_err(crate::error::storage)?,
+    ))
 }
 
 /// One space with its members.
@@ -127,12 +134,15 @@ pub async fn update_space(
     state
         .spaces
         .rename(&id, body.name.trim())
+        .map_err(crate::error::storage)?
         .map(Json)
         .ok_or_else(|| not_found("space not found"))
 }
 
-/// Delete a space (owner/admin). Its briefs are NOT deleted — they move
-/// out of the space and become legacy (spaceless) briefs.
+/// Delete a space (owner/admin). Its briefs are NOT deleted — they
+/// are tombstoned (`deleted:<space-id>`), readable only by their
+/// creator or an admin until reassigned; they never downgrade to
+/// spaceless-open briefs.
 pub async fn delete_space(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -152,8 +162,11 @@ pub async fn delete_space(
             "this Space holds case data and cannot be deleted; delete the case Workspaces in it as their owner, or keep this Space",
         ));
     }
-    state.matters.clear_space(&id);
-    state.spaces.delete(&id);
+    state
+        .matters
+        .clear_space(&id)
+        .map_err(crate::error::storage)?;
+    state.spaces.delete(&id).map_err(crate::error::storage)?;
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
@@ -191,6 +204,7 @@ pub async fn add_member(
     let updated = state
         .spaces
         .upsert_member(&id, &target.id, &target.email, &role)
+        .map_err(crate::error::storage)?
         .ok_or_else(|| not_found("space not found"))?;
     if target.id != space.owner_id {
         let title = if space.members.iter().any(|m| m.user_id == target.id) {
@@ -221,6 +235,7 @@ pub async fn remove_member(
     let updated = state
         .spaces
         .remove_member(&id, &user_id)
+        .map_err(crate::error::storage)?
         .ok_or_else(|| not_found("space not found"))?;
     if space.members.iter().any(|m| m.user_id == user_id) {
         log_membership(&state, &user, "Space member removed",

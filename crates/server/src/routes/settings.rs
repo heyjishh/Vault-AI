@@ -85,10 +85,12 @@ pub async fn admin_put(
     AdminUser(_admin): AdminUser,
     Json(new_settings): Json<Settings>,
 ) -> Result<Json<Value>, ApiError> {
-    let saved = state
-        .settings
-        .update(new_settings)
-        .map_err(|e| ApiError(DomainError::BadRequest(e)))?;
+    let saved = state.settings.update(new_settings).map_err(|e| match e {
+        // Validation is the caller's fault (400); a storage
+        // failure is ours (500), never a bad request (I10).
+        crate::settings::UpdateError::Invalid(m) => ApiError(DomainError::BadRequest(m)),
+        crate::settings::UpdateError::Storage(m) => crate::error::storage(m),
+    })?;
     apply_prompts(&state, &saved);
     if let Some(dyn_llm) = &state.dyn_llm {
         let target = saved.llm_model.clone().unwrap_or_else(|| state.default_llm_model.clone());

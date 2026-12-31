@@ -99,7 +99,7 @@ fn default_task_kind() -> String {
     "task".to_string()
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CaseData {
     #[serde(default)]
     parties: Vec<Party>,
@@ -113,17 +113,14 @@ pub struct CaseStore {
     data: RwLock<CaseData>,
     path: PathBuf,
     /// Postgres writer (RDS), attached by main.rs; when present,
-    /// `save()` replaces the three case tables instead of writing
-    /// the JSON file, mirroring MatterStore.
+    /// mutations are targeted single-row critical writes (acked),
+    /// mirroring MatterStore — never whole-table replaces.
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 impl CaseStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: CaseData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: CaseData = crate::json_store::load(&path);
         Self {
             data: RwLock::new(data),
             path,
@@ -156,36 +153,33 @@ impl CaseStore {
         let _ = self.db.set(handle);
     }
 
-    /// Whole-table replace (one transaction): DELETE + INSERTs.
-    fn persist_all(&self) -> crate::db::DbWrite {
-        let data = self.data.read().unwrap();
-        let mut writes = vec![
-            crate::db::DbWrite::sql("DELETE FROM case_tasks", vec![]),
-            crate::db::DbWrite::sql("DELETE FROM hearings", vec![]),
-            crate::db::DbWrite::sql("DELETE FROM case_parties", vec![]),
-        ];
-        writes.extend(data.parties.iter().map(crate::db_sql::upsert_party));
-        writes.extend(data.hearings.iter().map(crate::db_sql::upsert_hearing));
-        writes.extend(data.tasks.iter().map(crate::db_sql::upsert_case_task));
-        crate::db::DbWrite::Batch(writes)
+    /// Critical commit: with Postgres, persist the targeted write
+    /// FIRST (acked — Err leaves memory untouched, caller surfaces
+    /// it); JSON fallback saves the would-be state, then applies.
+    /// Storage failures are prefixed `storage: ` so routes can map
+    /// them to 500 instead of the validation errors' 400.
+    fn commit(
+        &self,
+        write: crate::db::DbWrite,
+        data: &mut CaseData,
+        apply: impl FnOnce(&mut CaseData),
+    ) -> Result<(), String> {
+        let result: Result<(), String> = if let Some(h) = self.db.get() {
+            h.write_critical_sync(write).map(|()| apply(data))
+        } else {
+            let mut next = data.clone();
+            apply(&mut next);
+            self.save_json(&next).map(|()| *data = next)
+        };
+        result.map_err(|e| format!("storage: {e}"))
     }
 
-    fn save(&self) {
-        if let Some(h) = self.db.get() {
-            h.enqueue(self.persist_all());
-            return;
-        }
+    fn save_json(&self, data: &CaseData) -> Result<(), String> {
         if self.path.as_os_str().is_empty() {
-            return;
+            return Ok(());
         }
-        if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
-        }
+        let bytes = serde_json::to_vec(data).map_err(|e| e.to_string())?;
+        crate::json_store::write(&self.path, &bytes, false)
     }
 
     // ------------------------------------------------------------ parties ---
@@ -219,25 +213,26 @@ impl CaseStore {
             party.id = legal_rag_common::new_id();
         }
         party.updated_at = Utc::now();
-        {
-            let mut data = self.data.write().unwrap();
-            match data.parties.iter_mut().find(|p| p.id == party.id) {
-                Some(existing) => {
-                    check_same_scope(
-                        &existing.matter_id,
-                        &existing.space_id,
-                        &party.matter_id,
-                        &party.space_id,
-                    )?;
-                    party.created_by = existing.created_by.clone();
-                    party.created_at = existing.created_at;
-                    *existing = party.clone();
-                }
-                None => data.parties.push(party.clone()),
-            }
+        let mut data = self.data.write().unwrap();
+        if let Some(existing) = data.parties.iter().find(|p| p.id == party.id) {
+            check_same_scope(
+                &existing.matter_id,
+                &existing.space_id,
+                &party.matter_id,
+                &party.space_id,
+            )?;
+            party.created_by = existing.created_by.clone();
+            party.created_at = existing.created_at;
         }
-        self.save();
-        Ok(party)
+        let write = crate::db_sql::upsert_party(&party);
+        let out = party.clone();
+        self.commit(write, &mut data, move |d| {
+            match d.parties.iter_mut().find(|p| p.id == party.id) {
+                Some(slot) => *slot = party,
+                None => d.parties.push(party),
+            }
+        })?;
+        Ok(out)
     }
 
     pub fn get_party(&self, id: &str) -> Option<Party> {
@@ -245,7 +240,12 @@ impl CaseStore {
     }
 
     pub fn delete_party(&self, id: &str) -> Result<bool, String> {
-        Ok(self.delete_from(|d| &mut d.parties, |p: &Party| &p.id, id))
+        self.delete_from(
+            crate::db_sql::delete_party(id),
+            |d| &mut d.parties,
+            |p: &Party| &p.id,
+            id,
+        )
     }
 
     // ----------------------------------------------------------- hearings ---
@@ -270,25 +270,26 @@ impl CaseStore {
             hearing.id = legal_rag_common::new_id();
         }
         hearing.updated_at = Utc::now();
-        {
-            let mut data = self.data.write().unwrap();
-            match data.hearings.iter_mut().find(|h| h.id == hearing.id) {
-                Some(existing) => {
-                    check_same_scope(
-                        &existing.matter_id,
-                        &existing.space_id,
-                        &hearing.matter_id,
-                        &hearing.space_id,
-                    )?;
-                    hearing.created_by = existing.created_by.clone();
-                    hearing.created_at = existing.created_at;
-                    *existing = hearing.clone();
-                }
-                None => data.hearings.push(hearing.clone()),
-            }
+        let mut data = self.data.write().unwrap();
+        if let Some(existing) = data.hearings.iter().find(|h| h.id == hearing.id) {
+            check_same_scope(
+                &existing.matter_id,
+                &existing.space_id,
+                &hearing.matter_id,
+                &hearing.space_id,
+            )?;
+            hearing.created_by = existing.created_by.clone();
+            hearing.created_at = existing.created_at;
         }
-        self.save();
-        Ok(hearing)
+        let write = crate::db_sql::upsert_hearing(&hearing);
+        let out = hearing.clone();
+        self.commit(write, &mut data, move |d| {
+            match d.hearings.iter_mut().find(|h| h.id == hearing.id) {
+                Some(slot) => *slot = hearing,
+                None => d.hearings.push(hearing),
+            }
+        })?;
+        Ok(out)
     }
 
     pub fn get_hearing(&self, id: &str) -> Option<Hearing> {
@@ -302,7 +303,12 @@ impl CaseStore {
     }
 
     pub fn delete_hearing(&self, id: &str) -> Result<bool, String> {
-        Ok(self.delete_from(|d| &mut d.hearings, |h: &Hearing| &h.id, id))
+        self.delete_from(
+            crate::db_sql::delete_hearing(id),
+            |d| &mut d.hearings,
+            |h: &Hearing| &h.id,
+            id,
+        )
     }
 
     /// Earliest hearing at or after `now` — the derived
@@ -374,32 +380,31 @@ impl CaseStore {
         if task.status == "done" && task.completed_at.is_none() {
             task.completed_at = Some(task.updated_at);
         }
-        {
-            let mut data = self.data.write().unwrap();
-            match data.tasks.iter_mut().find(|t| t.id == task.id) {
-                Some(existing) => {
-                    check_same_scope(
-                        &existing.matter_id,
-                        &existing.space_id,
-                        &task.matter_id,
-                        &task.space_id,
-                    )?;
-                    // Reclassifying a limitation task would dodge the
-                    // delete/note rules; refuse it.
-                    if existing.kind == "limitation" && task.kind != "limitation" {
-                        return Err(
-                            "a limitation task cannot be reclassified".to_string()
-                        );
-                    }
-                    task.created_by = existing.created_by.clone();
-                    task.created_at = existing.created_at;
-                    *existing = task.clone();
-                }
-                None => data.tasks.push(task.clone()),
+        let mut data = self.data.write().unwrap();
+        if let Some(existing) = data.tasks.iter().find(|t| t.id == task.id) {
+            check_same_scope(
+                &existing.matter_id,
+                &existing.space_id,
+                &task.matter_id,
+                &task.space_id,
+            )?;
+            // Reclassifying a limitation task would dodge the
+            // delete/note rules; refuse it.
+            if existing.kind == "limitation" && task.kind != "limitation" {
+                return Err("a limitation task cannot be reclassified".to_string());
             }
+            task.created_by = existing.created_by.clone();
+            task.created_at = existing.created_at;
         }
-        self.save();
-        Ok(task)
+        let write = crate::db_sql::upsert_case_task(&task);
+        let out = task.clone();
+        self.commit(write, &mut data, move |d| {
+            match d.tasks.iter_mut().find(|t| t.id == task.id) {
+                Some(slot) => *slot = task,
+                None => d.tasks.push(task),
+            }
+        })?;
+        Ok(out)
     }
 
     pub fn get_task(&self, id: &str) -> Option<CaseTask> {
@@ -421,64 +426,63 @@ impl CaseStore {
     }
 
     pub fn delete_task(&self, id: &str) -> Result<bool, String> {
-        // Check and remove under one write lock: a concurrent upsert
-        // reclassifying the task to limitation must not slip between
-        // the check and the delete.
-        let removed = {
-            let mut data = self.data.write().unwrap();
-            match data.tasks.iter().position(|t| t.id == id) {
-                Some(i) if data.tasks[i].kind == "limitation" => {
-                    return Err(
-                        "a limitation task cannot be deleted; complete it with a note instead"
-                            .to_string(),
-                    );
-                }
-                Some(i) => {
-                    data.tasks.remove(i);
-                    true
-                }
-                None => false,
+        // Check and remove under one write lock (held across the
+        // ack): a concurrent upsert reclassifying the task to
+        // limitation must not slip between check and delete.
+        let mut data = self.data.write().unwrap();
+        match data.tasks.iter().find(|t| t.id == id) {
+            Some(t) if t.kind == "limitation" => {
+                return Err(
+                    "a limitation task cannot be deleted; complete it with a note instead"
+                        .to_string(),
+                );
             }
-        };
-        if removed {
-            self.save();
+            Some(_) => {}
+            None => return Ok(false),
         }
-        Ok(removed)
+        let write = crate::db_sql::delete_case_task(id);
+        let id = id.to_string();
+        self.commit(write, &mut data, move |d| {
+            d.tasks.retain(|t| t.id != id)
+        })?;
+        Ok(true)
     }
 
     /// Remove every case record of a matter (matter deletion must
     /// not orphan parties/hearings/tasks in the store).
-    pub fn delete_for_matter(&self, matter_id: &str) {
-        let removed = {
-            let mut data = self.data.write().unwrap();
-            let before = data.parties.len() + data.hearings.len() + data.tasks.len();
-            data.parties.retain(|p| p.matter_id != matter_id);
-            data.hearings.retain(|h| h.matter_id != matter_id);
-            data.tasks.retain(|t| t.matter_id != matter_id);
-            before != data.parties.len() + data.hearings.len() + data.tasks.len()
-        };
-        if removed {
-            self.save();
+    pub fn delete_for_matter(&self, matter_id: &str) -> Result<(), String> {
+        let mut data = self.data.write().unwrap();
+        let any = data.parties.iter().any(|p| p.matter_id == matter_id)
+            || data.hearings.iter().any(|h| h.matter_id == matter_id)
+            || data.tasks.iter().any(|t| t.matter_id == matter_id);
+        if !any {
+            return Ok(());
         }
+        let write = crate::db_sql::delete_case_records_for_matter(matter_id);
+        let matter_id = matter_id.to_string();
+        self.commit(write, &mut data, move |d| {
+            d.parties.retain(|p| p.matter_id != matter_id);
+            d.hearings.retain(|h| h.matter_id != matter_id);
+            d.tasks.retain(|t| t.matter_id != matter_id);
+        })
     }
 
     fn delete_from<T>(
         &self,
+        write: crate::db::DbWrite,
         pick: impl Fn(&mut CaseData) -> &mut Vec<T>,
         id_of: impl Fn(&T) -> &String,
         id: &str,
-    ) -> bool {
-        let removed = {
-            let mut data = self.data.write().unwrap();
-            let rows = pick(&mut data);
-            let before = rows.len();
-            rows.retain(|r| id_of(r) != id);
-            rows.len() != before
-        };
-        if removed {
-            self.save();
+    ) -> Result<bool, String> {
+        let mut data = self.data.write().unwrap();
+        if !pick(&mut data).iter().any(|r| id_of(r) == id) {
+            return Ok(false);
         }
-        removed
+        let id = id.to_string();
+        self.commit(write, &mut data, move |d| {
+            pick(d).retain(|r| id_of(r) != &id)
+        })?;
+        Ok(true)
     }
 }
 
@@ -728,5 +732,40 @@ mod tests {
         assert!(reloaded.list_parties("m-1").is_empty());
         assert!(reloaded.list_hearings("m-1").is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// One edit = one targeted row write on the critical lane;
+    /// a failed ack leaves memory untouched.
+    #[test]
+    fn single_edit_writes_one_row_and_ack_failure_keeps_memory() {
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        let store = std::sync::Arc::new(CaseStore::new());
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let t = std::thread::spawn(move || s2.upsert_task(task("t-1", "task")));
+        let job = rx.critical.blocking_recv().expect("critical job");
+        let crate::db::CriticalJob::Write { write, ack } = job else {
+            panic!("expected write job");
+        };
+        match &write {
+            crate::db::DbWrite::Sql { sql, .. } => {
+                assert!(sql.contains("INSERT INTO case_tasks"), "{sql}");
+                assert!(!sql.contains("DELETE"), "no whole-table replace: {sql}");
+            }
+            other => panic!("expected single-row sql, got {other:?}"),
+        }
+        assert!(rx.critical.try_recv().is_err(), "exactly one write");
+        let _ = ack.send(Err("db exploded".to_string()));
+        let err = t.join().unwrap().unwrap_err();
+        assert!(err.starts_with("storage: "), "{err}");
+        assert!(store.list_tasks("m-1").is_empty(), "failed ack must not apply in memory");
+    }
+
+    #[test]
+    fn json_save_failure_leaves_memory_untouched() {
+        let path = std::env::temp_dir().join("no-such-dir-b1b/cases.json");
+        let store = CaseStore::load(path);
+        assert!(store.upsert_task(task("t-1", "task")).is_err());
+        assert!(store.list_tasks("m-1").is_empty());
     }
 }

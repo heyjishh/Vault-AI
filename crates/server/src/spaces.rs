@@ -64,17 +64,13 @@ pub struct SpaceStore {
     spaces: RwLock<Vec<Space>>,
     path: PathBuf,
     /// Postgres writer (RDS). Attached by main.rs; when present,
-    /// `save()` replaces the whole table in Postgres instead of
-    /// writing the JSON file (the store is tiny).
+    /// mutations are targeted single-row critical writes (acked).
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 impl SpaceStore {
     pub fn load(path: PathBuf) -> Self {
-        let spaces: Vec<Space> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let spaces: Vec<Space> = crate::json_store::load(&path);
         Self {
             spaces: RwLock::new(spaces),
             path,
@@ -103,38 +99,42 @@ impl SpaceStore {
         let _ = self.db.set(handle);
     }
 
-    /// Whole-table replace (one transaction): DELETE + INSERTs.
-    fn persist_all(&self) -> crate::db::DbWrite {
-        let mut writes = vec![crate::db::DbWrite::sql("DELETE FROM spaces", vec![])];
-        writes.extend(
-            self.spaces
-                .read()
-                .unwrap()
-                .iter()
-                .map(crate::db_sql::upsert_space),
-        );
-        crate::db::DbWrite::Batch(writes)
-    }
-
-    fn save(&self) {
+    /// Critical commit: persist-then-apply with Postgres (acked);
+    /// JSON fallback saves the would-be state, then applies.
+    fn commit(
+        &self,
+        write: crate::db::DbWrite,
+        spaces: &mut Vec<Space>,
+        apply: impl FnOnce(&mut Vec<Space>),
+    ) -> Result<(), String> {
         if let Some(h) = self.db.get() {
-            h.enqueue(self.persist_all());
-            return;
-        }
-        if self.path.as_os_str().is_empty() {
-            return;
-        }
-        if let Ok(spaces) = self.spaces.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*spaces) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
+            h.write_critical_sync(write)?;
+            apply(spaces);
+            Ok(())
+        } else {
+            // JSON persist-then-apply (I10): save the would-be
+            // state first; a failed save leaves memory untouched.
+            let mut next = spaces.clone();
+            apply(&mut next);
+            self.save_json(&next)?;
+            *spaces = next;
+            Ok(())
         }
     }
 
-    pub fn create(&self, name: &str, owner_id: &str, owner_email: &str) -> Space {
+    fn save_json(&self, spaces: &[Space]) -> Result<(), String> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(spaces).map_err(|e| e.to_string())?;        crate::json_store::write(&self.path, &bytes, false)
+    }
+
+    pub fn create(
+        &self,
+        name: &str,
+        owner_id: &str,
+        owner_email: &str,
+    ) -> Result<Space, String> {
         let now = Utc::now();
         let space = Space {
             id: legal_rag_common::new_id(),
@@ -148,9 +148,11 @@ impl SpaceStore {
             created_at: now,
             updated_at: now,
         };
-        self.spaces.write().unwrap().push(space.clone());
-        self.save();
-        space
+        let mut spaces = self.spaces.write().unwrap();
+        let write = crate::db_sql::upsert_space(&space);
+        let out = space.clone();
+        self.commit(write, &mut spaces, move |ss| ss.push(space))?;
+        Ok(out)
     }
 
     pub fn get(&self, id: &str) -> Option<Space> {
@@ -180,36 +182,53 @@ impl SpaceStore {
         self.spaces.read().unwrap().clone()
     }
 
-    pub fn rename(&self, id: &str, name: &str) -> Option<Space> {
-        let mut spaces = self.spaces.write().unwrap();
-        let space = spaces.iter_mut().find(|s| s.id == id)?;
-        space.name = name.to_string();
-        space.updated_at = Utc::now();
+    fn replace(&self, spaces: &mut Vec<Space>, space: Space) -> Result<Space, String> {
+        let write = crate::db_sql::upsert_space(&space);
         let out = space.clone();
-        drop(spaces);
-        self.save();
-        Some(out)
+        self.commit(write, spaces, move |ss| {
+            if let Some(slot) = ss.iter_mut().find(|s| s.id == space.id) {
+                *slot = space;
+            }
+        })?;
+        Ok(out)
     }
 
-    pub fn delete(&self, id: &str) -> bool {
+    pub fn rename(&self, id: &str, name: &str) -> Result<Option<Space>, String> {
         let mut spaces = self.spaces.write().unwrap();
-        let before = spaces.len();
-        spaces.retain(|s| s.id != id);
-        let removed = spaces.len() != before;
-        drop(spaces);
-        if removed {
-            self.save();
+        let Some(mut space) = spaces.iter().find(|s| s.id == id).cloned() else {
+            return Ok(None);
+        };
+        space.name = name.to_string();
+        space.updated_at = Utc::now();
+        Ok(Some(self.replace(&mut spaces, space)?))
+    }
+
+    pub fn delete(&self, id: &str) -> Result<bool, String> {
+        let mut spaces = self.spaces.write().unwrap();
+        if !spaces.iter().any(|s| s.id == id) {
+            return Ok(false);
         }
-        removed
+        let write = crate::db_sql::delete_space(id);
+        let id = id.to_string();
+        self.commit(write, &mut spaces, move |ss| ss.retain(|s| s.id != id))?;
+        Ok(true)
     }
 
     /// Add a member or change their role. The space owner can never be
     /// demoted or displaced through this path.
-    pub fn upsert_member(&self, id: &str, user_id: &str, email: &str, role: &str) -> Option<Space> {
+    pub fn upsert_member(
+        &self,
+        id: &str,
+        user_id: &str,
+        email: &str,
+        role: &str,
+    ) -> Result<Option<Space>, String> {
         let mut spaces = self.spaces.write().unwrap();
-        let space = spaces.iter_mut().find(|s| s.id == id)?;
+        let Some(mut space) = spaces.iter().find(|s| s.id == id).cloned() else {
+            return Ok(None);
+        };
         if space.owner_id == user_id && role != ROLE_OWNER {
-            return Some(space.clone()); // owner keeps the owner role
+            return Ok(Some(space)); // owner keeps the owner role
         }
         if let Some(m) = space.members.iter_mut().find(|m| m.user_id == user_id) {
             m.role = role.to_string();
@@ -222,25 +241,25 @@ impl SpaceStore {
             });
         }
         space.updated_at = Utc::now();
-        let out = space.clone();
-        drop(spaces);
-        self.save();
-        Some(out)
+        Ok(Some(self.replace(&mut spaces, space)?))
     }
 
     /// Remove a member. The owner cannot be removed.
-    pub fn remove_member(&self, id: &str, user_id: &str) -> Option<Space> {
+    pub fn remove_member(
+        &self,
+        id: &str,
+        user_id: &str,
+    ) -> Result<Option<Space>, String> {
         let mut spaces = self.spaces.write().unwrap();
-        let space = spaces.iter_mut().find(|s| s.id == id)?;
+        let Some(mut space) = spaces.iter().find(|s| s.id == id).cloned() else {
+            return Ok(None);
+        };
         if space.owner_id == user_id {
-            return None;
+            return Ok(None);
         }
         space.members.retain(|m| m.user_id != user_id);
         space.updated_at = Utc::now();
-        let out = space.clone();
-        drop(spaces);
-        self.save();
-        Some(out)
+        Ok(Some(self.replace(&mut spaces, space)?))
     }
 
     /// Map of space id → the user's role, for every space they belong to.
@@ -359,9 +378,9 @@ mod tests {
     /// Store with one space: owner-1 owns, editor-1 edits, viewer-1 views.
     fn store_with_space() -> (SpaceStore, String) {
         let spaces = SpaceStore::new();
-        let space = spaces.create("Firm", "owner-1", "owner@example.com");
-        spaces.upsert_member(&space.id, "editor-1", "editor@example.com", ROLE_EDITOR);
-        spaces.upsert_member(&space.id, "viewer-1", "viewer@example.com", ROLE_VIEWER);
+        let space = spaces.create("Firm", "owner-1", "owner@example.com").unwrap();
+        spaces.upsert_member(&space.id, "editor-1", "editor@example.com", ROLE_EDITOR).unwrap();
+        spaces.upsert_member(&space.id, "viewer-1", "viewer@example.com", ROLE_VIEWER).unwrap();
         (spaces, space.id)
     }
 
@@ -416,5 +435,38 @@ mod tests {
             case_access(&spaces, &matter(Some("gone".to_string())), "owner-1"),
             Err(CaseAccessError::NotMember)
         );
+    }
+
+    /// One edit = one targeted row write on the critical lane.
+    #[test]
+    fn single_edit_writes_one_row() {
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        let store = std::sync::Arc::new(SpaceStore::new());
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let t = std::thread::spawn(move || s2.create("Team", "u1", "u@x"));
+        let job = rx.critical.blocking_recv().expect("critical job");
+        let crate::db::CriticalJob::Write { write, ack } = job else {
+            panic!("expected write job");
+        };
+        match &write {
+            crate::db::DbWrite::Sql { sql, .. } => {
+                assert!(sql.contains("INSERT INTO spaces"), "{sql}");
+                assert!(!sql.contains("DELETE"), "no whole-table replace: {sql}");
+            }
+            other => panic!("expected single-row sql, got {other:?}"),
+        }
+        assert!(rx.critical.try_recv().is_err(), "exactly one write");
+        let _ = ack.send(Ok(()));
+        t.join().unwrap().unwrap();
+        assert_eq!(store.list_all().len(), 1);
+    }
+
+    #[test]
+    fn json_save_failure_leaves_memory_untouched() {
+        let path = std::env::temp_dir().join("no-such-dir-b1b/spaces.json");
+        let store = SpaceStore::load(path);
+        assert!(store.create("Team", "u1", "u@x").is_err());
+        assert!(store.list_all().is_empty(), "failed JSON save must not apply in memory");
     }
 }

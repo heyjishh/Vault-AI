@@ -47,9 +47,13 @@ pub async fn list_alerts(
     AuthUser(user): AuthUser,
     Path(matter_id): Path<String>,
 ) -> Result<Json<AlertListView>, ApiError> {
-    if state.matters.get(&matter_id).is_none() {
-        return Err(legal_rag_common::Error::BadRequest("workspace not found".into()).into());
-    }
+    // Existence oracle guard (audit I9b): a Space workspace the
+    // caller cannot read answers exactly like a missing one.
+    let matter = state
+        .matters
+        .get(&matter_id)
+        .ok_or_else(|| legal_rag_common::Error::NotFound("brief not found".into()))?;
+    crate::routes::matters::require_read(&state, &user, &matter)?;
     let watches = state
         .alerts
         .list_for(&user.email, Some(&matter_id))
@@ -72,9 +76,13 @@ pub async fn create_alert(
     Path(matter_id): Path<String>,
     Json(body): Json<CreateAlertRequest>,
 ) -> Result<Json<WatchView>, ApiError> {
-    if state.matters.get(&matter_id).is_none() {
-        return Err(legal_rag_common::Error::BadRequest("workspace not found".into()).into());
-    }
+    // Existence oracle guard (audit I9b): a Space workspace the
+    // caller cannot read answers exactly like a missing one.
+    let matter = state
+        .matters
+        .get(&matter_id)
+        .ok_or_else(|| legal_rag_common::Error::NotFound("brief not found".into()))?;
+    crate::routes::matters::require_read(&state, &user, &matter)?;
     if body.text.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("watch text is empty".into()).into());
     }
@@ -125,9 +133,32 @@ pub async fn run_watch_check(state: &AppState, watch: &AlertWatch) -> CheckView 
     let opts = AskOptions {
         brief_vault: None,
         refine_terms: Vec::new(),
+        fallback_scope: None,
     };
+    // Scope to the watch owner's visible universe (corpus + own +
+    // Space-shared) so their documents can alert too; an owner
+    // that no longer resolves falls back to corpus-only.
+    let scope = state
+        .auth
+        .find_by_email(&watch.owner_email)
+        .ok()
+        .flatten()
+        .map(|owner| crate::routes::matters::visible_doc_ids(state, &owner))
+        .unwrap_or_else(|| crate::routes::matters::corpus_doc_ids(state));
     let mut legs_failed: Vec<String> = Vec::new();
     let mut citations: Vec<legal_rag_rag::Citation> = Vec::new();
+    if state.degraded_reason().is_some() {
+        // Degraded store (I4): an empty corpus leg must not stamp
+        // the baseline or record "no new material". Both legs
+        // report failed and nothing is recorded.
+        let view = view(state, watch.clone());
+        return CheckView {
+            baseline: watch.last_checked_at.is_none(),
+            new_hits: 0,
+            legs_failed: vec!["corpus".to_string(), "web".to_string()],
+            watch: view,
+        };
+    }
 
     match state
         .query
@@ -135,8 +166,8 @@ pub async fn run_watch_check(state: &AppState, watch: &AlertWatch) -> CheckView 
             &question,
             QueryMode::Mix,
             5,
-            None,
-            false,
+            Some(scope.clone()),
+            true,
             &opts,
             CitatorContext::default(),
         )
@@ -152,8 +183,8 @@ pub async fn run_watch_check(state: &AppState, watch: &AlertWatch) -> CheckView 
             QueryMode::Naive,
             3,
             2,
-            None,
-            false,
+            Some(scope),
+            true,
             CitatorContext::default(),
             &opts,
         )

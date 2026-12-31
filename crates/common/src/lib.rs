@@ -21,8 +21,12 @@ pub enum Error {
     Conflict(String),
     #[error("quota exceeded: {0}")]
     Quota(String),
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
     #[error("upstream error: {0}")]
     Upstream(String),
+    #[error("service unavailable: {0}")]
+    Unavailable(String),
     #[error("storage error: {0}")]
     Storage(String),
     #[error(transparent)]
@@ -46,6 +50,49 @@ fn env_or(key: &str, default: &str) -> String {
 
 fn env_opt(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Boolean env flag, same spellings as `LEGAL_RAG_USE_MOCK_PROVIDERS`.
+pub fn env_flag(key: &str) -> bool {
+    matches!(env::var(key).as_deref(), Ok("1") | Ok("true") | Ok("yes"))
+}
+
+const DEV_JWT_SECRET: &str = "dev-only-change-me";
+
+/// Resolve the JWT signing secret. Fail fast (like `DATABASE_URL`)
+/// when `LEGAL_RAG_JWT_SECRET` is unset/blank or still the public
+/// dev default; that default is usable only with the explicit
+/// dev/test opt-in `LEGAL_RAG_ALLOW_DEV_JWT_SECRET=1`.
+fn jwt_secret_from(secret: Option<String>, allow_dev: bool) -> Result<String> {
+    // Trim before comparing (and use the trimmed value): whitespace
+    // from a copy-pasted env value must not disguise the dev default
+    // or silently change the signing key.
+    match secret
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) if v != DEV_JWT_SECRET => Ok(v),
+        _ if allow_dev => Ok(DEV_JWT_SECRET.to_string()),
+        _ => Err(Error::Config(
+            "LEGAL_RAG_JWT_SECRET is not set (or is the public dev default) — \
+             set a real secret; for local dev/test only, set \
+             LEGAL_RAG_ALLOW_DEV_JWT_SECRET=1"
+                .into(),
+        )),
+    }
+}
+
+/// Loud boot warning for a short JWT secret. Warn, never refuse:
+/// rotating a live secret logs everyone out, so that stays an
+/// operator decision — but it must not pass unnoticed.
+fn jwt_secret_warning(secret: &str) -> Option<String> {
+    (secret.chars().count() < 32).then(|| {
+        format!(
+            "WARNING: LEGAL_RAG_JWT_SECRET is only {} characters — use at least 32 \
+             random characters; a short secret can be brute-forced offline from any token",
+            secret.chars().count()
+        )
+    })
 }
 
 /// S3 / Vault configuration.
@@ -230,10 +277,17 @@ impl Config {
             .as_ref()
             .map(|s| s.bucket.clone())
             .unwrap_or_default();
+        let jwt_secret = jwt_secret_from(
+            env_opt("LEGAL_RAG_JWT_SECRET"),
+            env_flag("LEGAL_RAG_ALLOW_DEV_JWT_SECRET"),
+        )?;
+        if let Some(warning) = jwt_secret_warning(&jwt_secret) {
+            eprintln!("{warning}");
+        }
         Ok(Self {
             server_addr: env_or("LEGAL_RAG_ADDR", "127.0.0.1:3000"),
             jwt: JwtConfig {
-                secret: env_or("LEGAL_RAG_JWT_SECRET", "dev-only-change-me"),
+                secret: jwt_secret,
                 access_ttl_secs: env_or("LEGAL_RAG_JWT_ACCESS_TTL", "900").parse().unwrap_or(900),
                 refresh_ttl_secs: env_or("LEGAL_RAG_JWT_REFRESH_TTL", "2592000")
                     .parse()
@@ -362,6 +416,8 @@ mod tests {
         std::env::remove_var("LEGAL_RAG_BATCH_MODEL");
         std::env::remove_var("LEGAL_RAG_BATCH_INPUT_BUCKET");
         std::env::remove_var("LEGAL_RAG_BATCH_OUTPUT_BUCKET");
+        std::env::set_var("LEGAL_RAG_JWT_SECRET", "test-secret-not-for-prod");
+        std::env::remove_var("LEGAL_RAG_ALLOW_DEV_JWT_SECRET");
     }
 
     #[test]
@@ -431,5 +487,24 @@ mod tests {
         let cfg = Config::from_env().unwrap();
         assert_eq!(cfg.batch.role_arn, None);
         assert_eq!(cfg.batch.reasoning_effort, "low");
+    }
+
+    #[test]
+    fn jwt_secret_missing_or_dev_default_is_refused() {
+        assert!(jwt_secret_from(None, false).is_err());
+        assert!(jwt_secret_from(Some("  ".into()), false).is_err());
+        assert!(jwt_secret_from(Some("dev-only-change-me".into()), false).is_err());
+        // Whitespace around the dev default does not disguise it.
+        assert!(jwt_secret_from(Some("  dev-only-change-me \n".into()), false).is_err());
+        // Explicit dev/test opt-in only.
+        assert_eq!(jwt_secret_from(None, true).unwrap(), "dev-only-change-me");
+        assert_eq!(
+            jwt_secret_from(Some("real-secret".into()), false).unwrap(),
+            "real-secret"
+        );
+        // Short secrets warn (boot continues); 32+ chars do not.
+        assert!(jwt_secret_warning("real-secret").is_some());
+        assert!(jwt_secret_warning(&"x".repeat(31)).is_some());
+        assert!(jwt_secret_warning(&"x".repeat(32)).is_none());
     }
 }

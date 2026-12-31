@@ -91,7 +91,10 @@ interface ITurn {
 
 let turnSeq = 0
 
-export default function InteractPage({ matterId, go }: { matterId?: string; go?: (view: string) => void } = {}) {
+export default function InteractPage({ matterId, go }: {
+  matterId?: string
+  go?: (view: string) => void
+} = {}) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
   // History restore: reopen the exact analysis on its document set.
@@ -630,10 +633,10 @@ export default function InteractPage({ matterId, go }: { matterId?: string; go?:
             </div>
           )}
 
-          <div className="flex-1 min-h-[180px] mt-3 overflow-y-auto">
+          <div className={`mt-3 ${turns.length > 0 ? 'flex-1 min-h-[180px] overflow-y-auto' : ''}`}>
             {turns.length === 0 ? (
-              <div className="h-full min-h-[220px] flex flex-col items-center justify-center text-center px-4 py-8">
-                <div className="relative mb-5 flex items-center justify-center">
+              <div className="flex flex-col items-center text-center px-3 pt-1 pb-1">
+                <div className="relative mb-3 flex items-center justify-center">
                   <div className="absolute h-20 w-52 rounded-full border border-[#21c063]/25 rotate-[-8deg]" />
                   <div className="absolute h-16 w-44 rounded-full border border-[#21c063]/30 rotate-[8deg]" />
                   <div className="relative flex items-center gap-0 text-[#6ee7a4]">
@@ -696,8 +699,8 @@ export default function InteractPage({ matterId, go }: { matterId?: string; go?:
                   ? 'Ask your Confidential Vault… e.g. What was the escrow amount?'
                   : 'Ask a question or describe a task across your documents…'
               }
-              rows={2}
-              style={{ minHeight: '64px', maxHeight: '600px', overflowY: 'auto' }}
+              rows={5}
+              style={{ minHeight: '156px', maxHeight: '600px', overflowY: 'auto' }}
               className="w-full resize-none px-4 pt-3 pb-2 text-[14px] outline-none placeholder:text-stone-400 bg-transparent rounded-t-lex-lg"
             />
             <div className="flex items-center justify-between gap-2 px-3 pb-3">

@@ -40,6 +40,8 @@ pub trait UserStore: Send + Sync {
     fn delete_user(&self, id: &str) -> Result<bool>;
     /// Set a user's role (`user` | `admin`).
     fn set_role(&self, id: &str, role: &str) -> Result<Option<User>>;
+    /// Replace a user's password hash (password change).
+    fn set_password_hash(&self, id: &str, password_hash: &str) -> Result<Option<User>>;
 }
 
 /// What the server persists to Postgres when a user changes.
@@ -56,7 +58,7 @@ pub enum UserPersistEvent {
 pub struct InMemoryUserStore {
     by_id: RwLock<HashMap<String, User>>,
     by_email: RwLock<HashMap<String, String>>,
-    persist_hook: RwLock<Option<std::sync::Arc<dyn Fn(UserPersistEvent) + Send + Sync>>>,
+    persist_hook: RwLock<Option<std::sync::Arc<dyn Fn(UserPersistEvent) -> Result<()> + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for InMemoryUserStore {
@@ -89,14 +91,17 @@ impl InMemoryUserStore {
     /// its event to the hook.
     pub fn set_persist_hook(
         &self,
-        hook: std::sync::Arc<dyn Fn(UserPersistEvent) + Send + Sync>,
+        hook: std::sync::Arc<dyn Fn(UserPersistEvent) -> Result<()> + Send + Sync>,
     ) {
         *self.persist_hook.write().expect("lock poisoned") = Some(hook);
     }
 
-    fn emit(&self, event: UserPersistEvent) {
-        if let Some(hook) = self.persist_hook.read().expect("lock poisoned").as_ref() {
-            hook(event);
+    /// Critical persist: the hook is acked by the DB writer; an
+    /// Err aborts the mutation before memory changes.
+    fn emit(&self, event: UserPersistEvent) -> Result<()> {
+        match self.persist_hook.read().expect("lock poisoned").as_ref() {
+            Some(hook) => hook(event),
+            None => Ok(()),
         }
     }
 
@@ -127,10 +132,15 @@ impl InMemoryUserStore {
             .collect()
     }
 
-    /// Restore users from a disk snapshot.
+    /// Restore users from a disk snapshot. REPLACES current
+    /// state: standby promotion reload (C1) must not resurrect
+    /// users the writer deleted during warm-up.
     pub fn restore(&self, users: Vec<UserSnapshot>) {
-        let mut by_id = self.by_id.write().expect("lock poisoned");
+        // Same lock order as create/delete: by_email, then by_id.
         let mut by_email = self.by_email.write().expect("lock poisoned");
+        let mut by_id = self.by_id.write().expect("lock poisoned");
+        by_email.clear();
+        by_id.clear();
         for u in users {
             by_email.insert(u.email.clone(), u.id.clone());
             by_id.insert(
@@ -177,9 +187,9 @@ impl UserStore for InMemoryUserStore {
             created_at: now_utc(),
             role: ROLE_USER.to_string(),
         };
+        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&user)))?;
         by_email.insert(email, user.id.clone());
         self.by_id.write().expect("lock poisoned").insert(user.id.clone(), user.clone());
-        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&user)));
         Ok(user)
     }
 
@@ -207,16 +217,19 @@ impl UserStore for InMemoryUserStore {
     }
 
     fn delete_user(&self, id: &str) -> Result<bool> {
+        // Both locks held across the persist ack (C2): a concurrent
+        // set_role/set_password either lands first (its upsert
+        // precedes this delete) or waits and then finds no user —
+        // never an upsert persisted after the delete resurrecting
+        // the user in the DB.
+        let mut by_email = self.by_email.write().expect("lock poisoned");
         let mut by_id = self.by_id.write().expect("lock poisoned");
-        let user = match by_id.remove(id) {
-            Some(u) => u,
-            None => return Ok(false),
+        let Some(user) = by_id.get(id).cloned() else {
+            return Ok(false);
         };
-        self.by_email
-            .write()
-            .expect("lock poisoned")
-            .remove(&user.email);
-        self.emit(UserPersistEvent::Delete(id.to_string()));
+        self.emit(UserPersistEvent::Delete(id.to_string()))?;
+        by_id.remove(id);
+        by_email.remove(&user.email);
         Ok(true)
     }
 
@@ -225,14 +238,27 @@ impl UserStore for InMemoryUserStore {
             return Err(Error::BadRequest(format!("unknown role '{role}'")));
         }
         let mut by_id = self.by_id.write().expect("lock poisoned");
-        let user = match by_id.get_mut(id) {
-            Some(u) => u,
-            None => return Ok(None),
+        let Some(mut out) = by_id.get(id).cloned() else {
+            return Ok(None);
         };
-        user.role = role.to_string();
-        let out = user.clone();
-        drop(by_id);
-        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&out)));
+        out.role = role.to_string();
+        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&out)))?;
+        if let Some(u) = by_id.get_mut(id) {
+            u.role = role.to_string();
+        }
+        Ok(Some(out))
+    }
+
+    fn set_password_hash(&self, id: &str, password_hash: &str) -> Result<Option<User>> {
+        let mut by_id = self.by_id.write().expect("lock poisoned");
+        let Some(mut out) = by_id.get(id).cloned() else {
+            return Ok(None);
+        };
+        out.password_hash = password_hash.to_string();
+        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&out)))?;
+        if let Some(u) = by_id.get_mut(id) {
+            u.password_hash = password_hash.to_string();
+        }
         Ok(Some(out))
     }
 }
@@ -247,5 +273,42 @@ mod tests {
         let user = store.create_user("jishan@example.com", "hash").unwrap();
         assert_eq!(store.find_by_email("JISHAN@example.com").unwrap().unwrap().id, user.id);
         assert!(store.create_user("jishan@example.com", "other").is_err());
+    }
+
+    #[test]
+    fn delete_cannot_interleave_with_set_role_persist() {
+        let store = std::sync::Arc::new(InMemoryUserStore::new());
+        let user = store.create_user("race@example.com", "hash").unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let ev = events.clone();
+        store.set_persist_hook(std::sync::Arc::new(move |event| {
+            let label = match &event {
+                UserPersistEvent::Upsert(_) => "upsert",
+                UserPersistEvent::Delete(_) => "delete",
+            };
+            if label == "upsert" {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            ev.lock().unwrap().push(label);
+            Ok(())
+        }));
+        let s1 = store.clone();
+        let id = user.id.clone();
+        let role = std::thread::spawn(move || s1.set_role(&id, ROLE_ADMIN));
+        entered_rx.recv().unwrap();
+        let s2 = store.clone();
+        let id2 = user.id.clone();
+        let del = std::thread::spawn(move || s2.delete_user(&id2));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(events.lock().unwrap().is_empty(), "delete must not persist while role persist is in flight");
+        let _ = release_tx.send(());
+        role.join().unwrap().unwrap().unwrap();
+        assert!(del.join().unwrap().unwrap());
+        assert_eq!(*events.lock().unwrap(), vec!["upsert", "delete"]);
+        assert!(store.find_by_id(&user.id).unwrap().is_none());
     }
 }

@@ -243,6 +243,12 @@ pub struct AskOptions {
     /// pooled query built from these terms joins the same expansion
     /// pool HyDE / multi-query uses — there is no second path.
     pub refine_terms: Vec<String>,
+    /// Soft-scope fallback universe: when a scoped ask finds
+    /// nothing in scope, retrieval widens ONLY to these documents
+    /// (the caller's visible set: corpus + own + Space-shared).
+    /// `None` = no widening at all. There is deliberately no
+    /// whole-index fallback: that served other users' documents.
+    pub fallback_scope: Option<Vec<String>>,
 }
 
 impl AskOptions {
@@ -624,6 +630,10 @@ pub struct QueryService {
     /// True while a background BM25 rebuild is running (stale-while-
     /// revalidate: queries never wait for a rebuild).
     bm25_rebuilding: std::sync::atomic::AtomicBool,
+    /// Bumped by warm_bm25 (promotion re-warm, B2-2): a build that
+    /// started before the bump must not store its older snapshot
+    /// over the re-warmed index.
+    bm25_generation: std::sync::atomic::AtomicU64,
     /// Retrieval-tier results cache (Spice pattern): replays a
     /// `retrieve()` result under stale-while-revalidate semantics.
     retrieval_cache: Arc<crate::retrieval_cache::RetrievalCache>,
@@ -682,6 +692,7 @@ impl QueryService {
                 .clamp(0.85, 0.999),
             bm25: std::sync::RwLock::new(None),
             bm25_rebuilding: std::sync::atomic::AtomicBool::new(false),
+            bm25_generation: std::sync::atomic::AtomicU64::new(0),
             source_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -951,6 +962,7 @@ impl QueryService {
         corpus_fp: &str,
         ctx: &CitatorContext,
         hard_scope: bool,
+        fallback_scope: Option<&[String]>,
     ) -> String {
         let scope_part = match scope {
             Some(docs) => {
@@ -971,6 +983,16 @@ impl QueryService {
             ctx.state.as_deref().unwrap_or(""),
             ctx.applicant.as_deref().unwrap_or(""),
             if hard_scope { "brief-vault" } else { "soft" },
+            // A fallback answer cites the first caller's visible
+            // documents; another caller with the same matter scope
+            // but a different visible set must never replay it.
+            &fallback_scope
+                .map(|docs| {
+                    let mut v: Vec<&str> = docs.iter().map(|s| s.as_str()).collect();
+                    v.sort_unstable();
+                    v.join(",")
+                })
+                .unwrap_or_default(),
         ])
     }
 
@@ -1014,6 +1036,7 @@ impl QueryService {
     /// the fetch correctly leaves the index stale for one more
     /// rebuild rather than mislabelled fresh).
     async fn build_bm25(&self, version: u64) -> Option<Arc<Bm25Engine>> {
+        let generation = self.bm25_generation.load(std::sync::atomic::Ordering::SeqCst);
         let chunks = self.store.all_chunks_text().await.ok()?;
         // Keyword search runs over the same match units as vector search:
         // child chunks + un-split parents, never context-only parents.
@@ -1031,7 +1054,11 @@ impl QueryService {
             })
             .collect();
         let idx = Arc::new(Bm25Engine::build(&searchable));
-        *self.bm25.write().unwrap() = Some((version, idx.clone()));
+        // Store only if no re-warm superseded this build while it
+        // fetched (B2-2); the caller may still use the index.
+        if self.bm25_generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            *self.bm25.write().unwrap() = Some((version, idx.clone()));
+        }
         Some(idx)
     }
 
@@ -1075,15 +1102,26 @@ impl QueryService {
     }
 
     /// Build the BM25 index ahead of the first query (server boot
-    /// warm-up), so no user query pays the cold build.
+    /// warm-up), so no user query pays the cold build. Always a
+    /// fresh build, never the cached index: at standby promotion
+    /// (B2-2) the writer has been mutating the shared external
+    /// store during warm-up while this process's store version —
+    /// a process-local counter — never moved, so the boot index
+    /// looks fresh by version and would serve stale forever. The
+    /// generation bump invalidates any in-flight older build; the
+    /// cached index is replaced only on a successful build, so a
+    /// failed re-warm keeps serving the stale index rather than
+    /// none (and read traffic never stampedes a cold build).
     pub async fn warm_bm25(&self) {
-        // Bulk-apply mode: skip the boot warm build (it dumps every
-        // chunk into RAM); the first query pays the cold build, or
-        // the post-apply restart warms against the final store.
+        // Bulk-apply mode: skip the warm build (it dumps every
+        // chunk into RAM) and keep serving the stale index; the
+        // post-apply restart warms against the final store.
         if std::env::var("LEGAL_RAG_BM25_REBUILD").map(|v| v == "0").unwrap_or(false) {
             return;
         }
-        let _ = self.bm25_index().await;
+        self.bm25_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.build_bm25(self.store.version()).await;
     }
 
     /// Replace the research prompts at runtime (admin customization):
@@ -1240,12 +1278,14 @@ impl QueryService {
     /// fresh resolution's (or removed when nothing governs now).
     /// Citation ORDER never moves — the cached text's [doc:N]
     /// markers already fixed it.
-    async fn refresh_treatments(&self, answer: &mut QueryAnswer, scope: Option<&DocScope>, ctx: &CitatorContext) {
+    async fn refresh_treatments(&self, answer: &mut QueryAnswer, scope: Option<&DocScope>, ctx: &CitatorContext, fallback_scope: Option<&[String]>) {
         if answer.verified {
             return;
         }
         let effective: Option<DocScope> = match &answer.scope_note {
-            Some(note) if note.contains("answered from the full vault") => None,
+            Some(note) if note.contains("answered from the full vault") => {
+                fallback_scope.map(|docs| docs.iter().cloned().collect())
+            }
             _ => scope.cloned(),
         };
         let edges = self.treatments.read().expect("lock poisoned").all();
@@ -1471,8 +1511,8 @@ impl QueryService {
     }
 
     /// Query scoped to a set of documents (a matter). Retrieval and graph
-    /// context are limited to those documents; if nothing in scope matches,
-    /// the query falls back to the full vault and says so in `scope_note`.
+    /// context are limited to those documents; no fallback universe is
+    /// supplied, so nothing outside the scope is ever served.
     pub async fn query_scoped(
         &self,
         question: &str,
@@ -1908,15 +1948,25 @@ impl QueryService {
                     "No documents in force for the requested date and jurisdiction matched — nothing outside that scope was used."
                         .to_string(),
                 );
-            } else {
-                // Nothing inside the matter matched: widen to the full vault,
-                // but never silently — the answer carries the note.
-                let (h2, g2) = self.retrieve(question, mode, fetch_k, None).await?;
+            } else if let Some(fallback) = &opts.fallback_scope {
+                // Nothing inside the matter matched: widen to the
+                // caller's visible universe (corpus + own documents),
+                // never the whole index, and never silently.
+                let fallback: DocScope = fallback.iter().cloned().collect();
+                let (h2, g2) = self.retrieve(question, mode, fetch_k, Some(&fallback)).await?;
                 hits = h2;
                 graph_context = g2;
                 fell_back = true;
                 scope_note =
                     Some("No documents in this workspace matched — answered from the full vault.".to_string());
+            } else {
+                // No fallback universe supplied: the scope is the
+                // boundary. Widening to the whole index would serve
+                // documents the caller may not touch.
+                scope_note = Some(
+                    "No documents in this workspace matched — nothing outside that scope was used."
+                        .to_string(),
+                );
             }
         }
         // Brief-vault mode declares itself on EVERY answer, not just
@@ -2067,7 +2117,11 @@ impl QueryService {
         // scope; web / private citations are always Unknown, and a
         // citation is never dropped for its status.
         {
-            let effective_scope: Option<DocScope> = if fell_back { None } else { scope.clone() };
+            let effective_scope: Option<DocScope> = if fell_back {
+                opts.fallback_scope.as_ref().map(|v| v.iter().cloned().collect())
+            } else {
+                scope.clone()
+            };
             let edges = self.treatments.read().expect("lock poisoned").all();
             for c in citations.iter_mut() {
                 c.treatment = Some(if c.doc_id.starts_with("doc:") {
@@ -2089,7 +2143,11 @@ impl QueryService {
         let mut governing_line: Option<String> = None;
         let mut system_hint: Option<String> = None;
         if crate::citator_v2::citator_v2_enabled() {
-            let effective_scope: Option<DocScope> = if fell_back { None } else { scope.clone() };
+            let effective_scope: Option<DocScope> = if fell_back {
+                opts.fallback_scope.as_ref().map(|v| v.iter().cloned().collect())
+            } else {
+                scope.clone()
+            };
             let edges = self.treatments.read().expect("lock poisoned").all();
             // Stored V2 edges (full-text ingest detection) outrank
             // snippet detection; the adapter dedups against them.
@@ -2307,12 +2365,12 @@ impl QueryService {
                     return Ok(hit);
                 }
                 if self.answer_cache_enabled {
-                    let key = self.answer_scope_key(mode, top_k, scope.as_ref(), &fp, ctx, opts.brief_vault_on());
+                    let key = self.answer_scope_key(mode, top_k, scope.as_ref(), &fp, ctx, opts.brief_vault_on(), opts.fallback_scope.as_deref());
                     if let Some(mut hit) = self.answer_cache.lookup(&qvec, &key) {
                         info!("semantic answer cache hit (zero LLM cost)");
                         // Edges may have landed since this answer was
                         // cached (ingest / backfill): refresh statuses.
-                        self.refresh_treatments(&mut hit, scope.as_ref(), ctx).await;
+                        self.refresh_treatments(&mut hit, scope.as_ref(), ctx, opts.fallback_scope.as_deref()).await;
                         return Ok(hit);
                     }
                     cache_slot = Some((qvec, key));
@@ -2502,7 +2560,7 @@ impl QueryService {
                     return Ok(());
                 }
                 if self.answer_cache_enabled {
-                    let key = self.answer_scope_key(mode, top_k, scope.as_ref(), &fp, &ctx, opts.brief_vault_on());
+                    let key = self.answer_scope_key(mode, top_k, scope.as_ref(), &fp, &ctx, opts.brief_vault_on(), opts.fallback_scope.as_deref());
                     if let Some(mut hit) = self.answer_cache.lookup(&qvec, &key) {
                         let _ = tx.send(QueryEvent::Status {
                             message: "Matched an earlier answer — serving it instantly.".to_string(),
@@ -2517,7 +2575,7 @@ impl QueryService {
                         }
                         // Same refresh as the blocking path: statuses
                         // track the current edge set, not cache time.
-                        self.refresh_treatments(&mut hit, scope.as_ref(), &ctx).await;
+                        self.refresh_treatments(&mut hit, scope.as_ref(), &ctx, opts.fallback_scope.as_deref()).await;
                         let _ = tx.send(QueryEvent::Sources {
                             citations: hit.citations.clone(),
                             mode,
@@ -4051,6 +4109,65 @@ mod tests {
         (svc, rag)
     }
 
+    /// B2-2: promotion re-warm. The writer mutates the EXTERNAL
+    /// store during standby warm-up; this process's store version
+    /// never moves (it is a process-local counter), so the cached
+    /// BM25 index looks fresh forever. warm_bm25 must therefore
+    /// force a rebuild — a second warm after an external mutation
+    /// at an unchanged version must see the new chunk.
+    #[tokio::test]
+    async fn warm_bm25_rebuilds_after_external_mutation_at_same_version() {
+        struct ExternalStore {
+            inner: InMemoryVectorStore,
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for ExternalStore {
+            async fn upsert(&self, r: Vec<ChunkRecord>) -> Result<()> { self.inner.upsert(r).await }
+            async fn search(&self, q: &[f32], k: usize) -> Result<Vec<ScoredChunk>> { self.inner.search(q, k).await }
+            async fn get_by_ids(&self, ids: &[String]) -> Result<Vec<ChunkRecord>> { self.inner.get_by_ids(ids).await }
+            async fn len(&self) -> usize { self.inner.len().await }
+            async fn remove_doc(&self, id: &str) -> Result<usize> { self.inner.remove_doc(id).await }
+            async fn chunks_of_doc(&self, id: &str) -> Result<Vec<ChunkRecord>> { self.inner.chunks_of_doc(id).await }
+            async fn chunk_ids(&self) -> Result<Vec<String>> { self.inner.chunk_ids().await }
+            async fn all_chunks(&self) -> Result<Vec<ChunkRecord>> { self.inner.all_chunks().await }
+            // version() stays the trait default 0: another process
+            // writing the shared store never moves this counter.
+        }
+        let rec = |id: &str, text: &str| ChunkRecord {
+            id: id.into(),
+            doc_id: "d".into(),
+            ordinal: 0,
+            text: text.into(),
+            embedding: vec![1.0, 0.0],
+            metadata: Default::default(),
+        };
+        let store = Arc::new(ExternalStore { inner: InMemoryVectorStore::new() });
+        store.inner.upsert(vec![rec("c1", "alpha confidentiality clause")]).await.unwrap();
+        let svc = QueryService::new(
+            Arc::new(MockEmbeddings::new(2)),
+            store.clone(),
+            Arc::new(InMemoryGraphStore::new()),
+            Arc::new(MockLlm::new("x")),
+            Arc::new(|_: &str| None),
+            Arc::new(crate::web::NoopWebSearch),
+            None,
+        );
+        svc.warm_bm25().await;
+        let idx = svc.bm25_index().await.expect("warmed index");
+        assert!(idx.search("zqxbeta", 5).is_empty(), "not indexed yet");
+
+        // The writer ingests during warm-up; version still 0.
+        store.inner.upsert(vec![rec("c2", "zqxbeta arbitration clause")]).await.unwrap();
+        assert_eq!(store.version(), 0);
+
+        // Promotion re-warm must invalidate + rebuild, not serve
+        // the boot index as fresh.
+        svc.warm_bm25().await;
+        let idx = svc.bm25_index().await.expect("re-warmed index");
+        let hits = idx.search("zqxbeta", 5);
+        assert_eq!(hits.first().map(|(id, _)| id.as_str()), Some("c2"), "re-warm sees writer's chunk: {hits:?}");
+    }
+
     /// An LLM whose ANSWER call first returns a provider failure page
     /// — as an `Ok` completion, exactly how a web-backed bridge
     /// delivers it — and then recovers. Every non-answer call gets
@@ -4345,6 +4462,7 @@ mod tests {
         AskOptions {
             brief_vault: Some("Brief A".to_string()),
             refine_terms: Vec::new(),
+            fallback_scope: None,
         }
     }
 
@@ -4358,7 +4476,7 @@ mod tests {
         // EMPTY brief — zero in-scope evidence — the mode refuses
         // outright instead of widening, while the same question with
         // the mode OFF falls back to the full vault as today.
-        let (svc, a_id, _b_id) = seeded_two_briefs().await;
+        let (svc, a_id, b_id) = seeded_two_briefs().await;
         let q = "What notice did Beta Properties serve for rent arrears?";
         let on = svc
             .query_opts(q, QueryMode::Mix, 3, Some(vec![a_id.clone()]), true, &brief_vault_opts(), CitatorContext::default())
@@ -4387,9 +4505,21 @@ mod tests {
             refused.scope_note.as_deref(),
             Some(brief_vault_note_empty("Brief A").as_str())
         );
-        // Control — mode OFF (today's soft scoping): widened + noted.
-        let off = svc
+        // Control — mode OFF (soft scoping with the caller's visible
+        // universe as fallback): widened within it + noted. Without a
+        // fallback universe there is no widening at all (audit fix:
+        // the old whole-index fallback served other users' docs).
+        let no_fallback = svc
             .query_scoped(q, QueryMode::Mix, 3, Vec::new(), CitatorContext::default())
+            .await
+            .unwrap();
+        assert!(no_fallback.citations.is_empty(), "no fallback universe = no widening");
+        let soft_opts = AskOptions {
+            fallback_scope: Some(vec![a_id.clone(), b_id.clone()]),
+            ..Default::default()
+        };
+        let off = svc
+            .query_opts(q, QueryMode::Mix, 3, Some(Vec::new()), false, &soft_opts, CitatorContext::default())
             .await
             .unwrap();
         assert!(!off.citations.is_empty(), "soft mode falls back to the full vault");
@@ -4438,15 +4568,19 @@ mod tests {
     async fn brief_vault_cache_never_cross_serves() {
         // Piece 12: the semantic cache is partitioned by mode. Over
         // an empty brief, run the cross-brief question with the mode
-        // OFF first — the full-vault fallback answer is cached under
-        // the soft key — then ON: the cached fallback must NOT be
-        // served; the hard mode refuses instead. And the reverse
-        // order on a fresh service: ON first (refusal), OFF still
-        // falls back.
+        // OFF first — the fallback answer (widened only to the
+        // caller's visible universe) is cached under the soft key —
+        // then ON: the cached fallback must NOT be served; the hard
+        // mode refuses instead. And the reverse order on a fresh
+        // service: ON first (refusal), OFF still falls back.
         let q = "What notice did Beta Properties serve for rent arrears?";
-        let (svc, _a_id, _b_id) = seeded_two_briefs().await;
+        let (svc, a_id, b_id) = seeded_two_briefs().await;
+        let soft_opts = AskOptions {
+            fallback_scope: Some(vec![a_id.clone(), b_id.clone()]),
+            ..Default::default()
+        };
         let off = svc
-            .query_scoped(q, QueryMode::Mix, 3, Vec::new(), CitatorContext::default())
+            .query_opts(q, QueryMode::Mix, 3, Some(Vec::new()), false, &soft_opts, CitatorContext::default())
             .await
             .unwrap();
         assert!(!off.citations.is_empty(), "soft ask populates the cache");
@@ -4456,7 +4590,7 @@ mod tests {
             .unwrap();
         assert!(
             on.citations.is_empty(),
-            "the cached full-vault answer must never serve a brief-vault ask"
+            "the cached fallback answer must never serve a brief-vault ask"
         );
         assert_eq!(
             on.scope_note.as_deref(),
@@ -4464,19 +4598,23 @@ mod tests {
         );
         // The soft answer is still intact for soft asks.
         let off2 = svc
-            .query_scoped(q, QueryMode::Mix, 3, Vec::new(), CitatorContext::default())
+            .query_opts(q, QueryMode::Mix, 3, Some(Vec::new()), false, &soft_opts, CitatorContext::default())
             .await
             .unwrap();
         assert!(!off2.citations.is_empty());
 
-        let (svc2, _a2, _b2) = seeded_two_briefs().await;
+        let (svc2, a2, b2) = seeded_two_briefs().await;
+        let soft_opts2 = AskOptions {
+            fallback_scope: Some(vec![a2, b2]),
+            ..Default::default()
+        };
         let on_first = svc2
             .query_opts(q, QueryMode::Mix, 3, Some(Vec::new()), true, &brief_vault_opts(), CitatorContext::default())
             .await
             .unwrap();
         assert!(on_first.citations.is_empty());
         let off_after = svc2
-            .query_scoped(q, QueryMode::Mix, 3, Vec::new(), CitatorContext::default())
+            .query_opts(q, QueryMode::Mix, 3, Some(Vec::new()), false, &soft_opts2, CitatorContext::default())
             .await
             .unwrap();
         assert!(
@@ -4678,15 +4816,20 @@ mod tests {
         // keeps its fallback note when the answer cache serves it
         // again; a brief-vault answer keeps the mode's note (also
         // pinned on the generated path in the cross-serve test).
-        let (svc, a_id, _b_id, llm) = seeded_two_briefs_handler_path(vec![
+        let (svc, a_id, b_id, llm) = seeded_two_briefs_handler_path(vec![
             "Fallback answer [doc:0].",
             "Hard mode answer [doc:0].",
         ])
         .await;
-        // Soft ask over an EMPTY brief scope widens (today's behavior).
+        // Soft ask over an EMPTY brief scope widens to the caller's
+        // visible universe (the fallback scope), disclosed.
         let q_rent = "What notice did Beta Properties serve for rent arrears?";
+        let soft_opts = AskOptions {
+            fallback_scope: Some(vec![a_id.clone(), b_id.clone()]),
+            ..Default::default()
+        };
         let off = svc
-            .query_opts(q_rent, QueryMode::Mix, 3, Some(Vec::new()), false, &AskOptions::default(), CitatorContext::default())
+            .query_opts(q_rent, QueryMode::Mix, 3, Some(Vec::new()), false, &soft_opts, CitatorContext::default())
             .await
             .unwrap();
         assert!(off.answer.contains("Fallback answer"), "{}", off.answer);
@@ -4700,7 +4843,7 @@ mod tests {
         assert_eq!(llm.answer_calls(), 1);
         // The cached repeat carries the same disclosure verbatim.
         let off2 = svc
-            .query_opts(q_rent, QueryMode::Mix, 3, Some(Vec::new()), false, &AskOptions::default(), CitatorContext::default())
+            .query_opts(q_rent, QueryMode::Mix, 3, Some(Vec::new()), false, &soft_opts, CitatorContext::default())
             .await
             .unwrap();
         assert!(off2.answer.contains("Fallback answer"), "{}", off2.answer);
@@ -4893,6 +5036,7 @@ mod tests {
         let opts = AskOptions {
             brief_vault: None,
             refine_terms: terms.clone(),
+            fallback_scope: None,
         };
         let ans = svc
             .query_opts(
@@ -4959,8 +5103,8 @@ mod tests {
         // so state/applicant must partition the cache — same context
         // replays, different context never does.
         let (svc, _) = seeded().await;
-        let base = svc.answer_scope_key(QueryMode::Mix, 3, None, "fp", &CitatorContext::default(), false);
-        let same = svc.answer_scope_key(QueryMode::Mix, 3, None, "fp", &CitatorContext::default(), false);
+        let base = svc.answer_scope_key(QueryMode::Mix, 3, None, "fp", &CitatorContext::default(), false, None);
+        let same = svc.answer_scope_key(QueryMode::Mix, 3, None, "fp", &CitatorContext::default(), false, None);
         assert_eq!(base, same);
         let mh = svc.answer_scope_key(
             QueryMode::Mix,
@@ -4969,6 +5113,7 @@ mod tests {
             "fp",
             &CitatorContext { state: Some("MH".to_string()), applicant: None },
             false,
+            None,
         );
         assert_ne!(base, mh);
         let app = svc.answer_scope_key(
@@ -4981,12 +5126,13 @@ mod tests {
                 applicant: Some("Nexa Traders Pvt Ltd".to_string()),
             },
             false,
+            None,
         );
         assert_ne!(base, app);
         assert_ne!(mh, app);
         // Piece 12: brief-vault mode partitions the cache from the soft
         // mode over the identical scope — the two must never cross-serve.
-        let hard = svc.answer_scope_key(QueryMode::Mix, 3, None, "fp", &CitatorContext::default(), true);
+        let hard = svc.answer_scope_key(QueryMode::Mix, 3, None, "fp", &CitatorContext::default(), true, None);
         assert_ne!(base, hard);
     }
 

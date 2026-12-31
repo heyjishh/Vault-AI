@@ -244,7 +244,7 @@ pub async fn import_file(
         size: None,
         modified: None,
     };
-    let (bytes, file_name) = conn::download_file(&def, &token, &remote)
+    let (bytes, file_name) = conn::download_file(&def, &token, &remote, crate::routes::uploads::max_file_bytes())
         .await
         .map_err(|e| legal_rag_common::Error::BadRequest(e))?;
     let title = file_name

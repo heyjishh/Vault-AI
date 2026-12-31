@@ -29,6 +29,7 @@ pub mod uploads;
 pub mod settings;
 pub mod vault;
 pub mod phasec;
+pub mod translate;
 
 /// Shared citator context normalization for the Ask-family routes
 /// (Ask, research, draft, autonomous): state through the shared
@@ -62,6 +63,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/vault/documents", post(vault::upload_document))
         .route("/api/v1/private-vault/documents", post(private_vault::upload_document))
         .layer(DefaultBodyLimit::max(145 * 1024 * 1024));
+    // Translate upload: whole PDF as multipart, handler caps at 500 MB.
+    let translate_upload = Router::new()
+        .route("/api/v1/translate/jobs", post(translate::create_job))
+        .layer(DefaultBodyLimit::max(510 * 1024 * 1024));
     let chunked_uploads = Router::new()
         .route("/api/v1/vault/uploads", post(uploads::vault_init))
         .route("/api/v1/vault/uploads/{id}/parts/{index}", post(uploads::vault_part))
@@ -91,6 +96,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/register", post(auth::register))
         .route("/api/v1/auth/login", post(auth::login))
         .route("/api/v1/auth/refresh", post(auth::refresh))
+        .route("/api/v1/auth/logout", post(auth::logout))
+        .route("/api/v1/auth/password", post(auth::change_password))
         .route("/api/v1/auth/me", get(auth::me))
         .route("/api/v1/auth/oidc/login", get(auth::oidc_login))
         .route("/api/v1/auth/oidc/callback", get(auth::oidc_callback))
@@ -152,6 +159,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/knowledge/interact", post(create::interact))
         .route("/api/v1/knowledge/interact/stream", post(create::interact_stream))
         .route("/api/v1/knowledge/draft", post(create::draft))
+        .route("/api/v1/translate/status", get(translate::status))
+        .route("/api/v1/translate/sources", get(translate::sources))
+        .route("/api/v1/translate/jobs/from-vault", post(translate::create_job_from_vault))
+        .route("/api/v1/translate/jobs", get(translate::list_jobs))
+        .route("/api/v1/translate/jobs/{id}", get(translate::get_job).delete(translate::delete_job))
+        .route("/api/v1/translate/jobs/{id}/rerun", post(translate::rerun_job))
+        .route("/api/v1/translate/jobs/{id}/download", get(translate::download))
+        .route("/api/v1/translate/jobs/{id}/view", get(translate::view))
         // Matters: workspaces with living memory.
         .route("/api/v1/matters", get(matters::list_matters).post(matters::create_matter))
         .route(
@@ -277,8 +292,38 @@ pub fn router(state: AppState) -> Router {
         .merge(big_uploads)
         .merge(chunked_uploads)
         .merge(phasec_apply)
-        .with_state(state)
+        .merge(translate_upload)
+        .with_state(state.clone())
         .fallback(crate::frontend::fallback)
+        .layer(axum::middleware::from_fn_with_state(state, standby_gate))
+}
+
+/// Standby mutation gate (I3): while this process is standby
+/// (blue-green warm-up, or promotion reload in flight) every
+/// mutation answers a plain 503 — its in-memory state is stale
+/// by definition and must not write. Reads serve normally.
+/// GET callbacks (OIDC / connector OAuth) mutate too, so they
+/// are gated despite being GETs.
+async fn standby_gate(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let read_only = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) && !req.uri().path().ends_with("/callback");
+    if state.is_standby() && !read_only {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "server is in standby (deploy in progress); retry in a few seconds"
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Liveness + corpus-durability surface. `documents_total` counts the
@@ -286,12 +331,460 @@ pub fn router(state: AppState) -> Router {
 /// the vector store holds no chunks for (Piece 20) — the health watch
 /// alerts on hollowness but never restarts for it, since a restart
 /// cannot heal it.
-async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let documents = state.rag.list_documents();
-    let hollow = crate::durability::hollow_documents(state.store.as_ref(), &documents).await;
-    Json(serde_json::json!({
-        "status": "ok",
-        "documents_total": documents.len(),
-        "documents_hollow": hollow.len(),
-    }))
+/// /health counts cache (audit finding 12): the hollow check is a
+/// GROUP BY over ~10M chunks in SereneDB; it must not run per
+/// request. Cached 15s, recompute single-flight (I5); `?fresh=1`
+/// bypasses the cache and requires an admin token, since an
+/// unauthenticated fresh recompute is a free GROUP BY per request.
+/// Status: 503 when degraded (store down / empty fallback) so
+/// monitors see it — except while standby, where warm-up health
+/// must pass for the deploy flip; merely hollow stays 200.
+/// Unauthenticated callers get a plain reason; the internal
+/// detail rides only on admin fresh responses (and logs).
+const HEALTH_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(serde::Deserialize)]
+struct HealthQuery {
+    fresh: Option<String>,
+}
+
+async fn health(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<HealthQuery>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let fresh = q.fresh.as_deref() == Some("1");
+    let mut admin = false;
+    if fresh {
+        let token = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        match token.and_then(|t| state.auth.authenticate(t).ok()) {
+            Some(user) if user.role == legal_rag_auth::ROLE_ADMIN => admin = true,
+            Some(_) => {
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "admin role required" })),
+                )
+                    .into_response();
+            }
+            None => {
+                return (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "admin authentication required" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    let counts = health_counts(&state, fresh).await;
+    let degraded = state.degraded_reason();
+    let is_degraded = counts.store_error.is_some() || degraded.is_some();
+    let detail = counts.store_error.clone().or_else(|| degraded.clone());
+    let value = serde_json::json!({
+        "status": if is_degraded { "degraded" } else { "ok" },
+        "documents_total": counts.documents_total,
+        "documents_hollow": counts.documents_hollow,
+        "vector_store_error": if admin {
+            detail
+        } else if is_degraded {
+            Some("corpus index unavailable".to_string())
+        } else {
+            None
+        },
+        "standby": state.is_standby(),
+        // Writer lane counters: bulk drops/coalescing and critical
+        // failures must be visible, never only in logs.
+        "db": state.db_writer.as_ref().map(|h| h.health_json()),
+        "billing": {
+            "webhook_unknown_payment_success": state.billing.unknown_webhook_successes(),
+        },
+    });
+    let status = if is_degraded && !state.is_standby() {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        axum::http::StatusCode::OK
+    };
+    (status, Json(value)).into_response()
+}
+
+/// Cached counts with single-flight recompute: concurrent
+/// cache misses (or concurrent admin fresh requests) share one
+/// hollow check instead of stampeding the store.
+async fn health_counts(state: &AppState, fresh: bool) -> crate::state::HealthCounts {
+    let started = std::time::Instant::now();
+    if !fresh {
+        if let Ok(cache) = state.health_cache.counts.lock() {
+            if let Some((at, counts)) = &*cache {
+                if at.elapsed() < HEALTH_TTL {
+                    return counts.clone();
+                }
+            }
+        }
+    }
+    let _guard = state.health_cache.recompute.lock().await;
+    // Another request recomputed while we waited: share it.
+    if let Ok(cache) = state.health_cache.counts.lock() {
+        if let Some((at, counts)) = &*cache {
+            if *at >= started || (!fresh && at.elapsed() < HEALTH_TTL) {
+                return counts.clone();
+            }
+        }
+    }
+    let documents = state.rag.doc_chunk_counts();
+    let hollow =
+        crate::durability::hollow_documents_checked(state.store.as_ref(), &documents).await;
+    let counts = match hollow {
+        Ok(h) => {
+            // Runtime recovery: a store that died after boot and
+            // answers again clears its runtime degraded flag.
+            // Boot-fallback degraded clears only via snapshot
+            // heal in main, never by an empty-registry health.
+            if state
+                .degraded_reason()
+                .is_some_and(|r| r.starts_with("vector store read failed"))
+            {
+                state.clear_degraded();
+                tracing::info!("vector store recovered; degraded cleared");
+            }
+            crate::state::HealthCounts {
+                documents_total: documents.len(),
+                documents_hollow: h.len(),
+                store_error: None,
+            }
+        }
+        Err(e) => {
+            // Runtime death (I4): gate retrieval until it recovers.
+            tracing::error!(error = %e, "vector store read failed in health check; marking degraded");
+            state.set_degraded(format!("vector store read failed: {e}"));
+            crate::state::HealthCounts {
+                documents_total: documents.len(),
+                documents_hollow: documents.len(),
+                store_error: Some(e),
+            }
+        }
+    };
+    if let Ok(mut cache) = state.health_cache.counts.lock() {
+        *cache = Some((std::time::Instant::now(), counts.clone()));
+    }
+    counts
+}
+
+#[cfg(test)]
+pub(crate) async fn spawn_test_server(state: AppState) -> String {
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    format!("http://{addr}")
+}
+
+#[cfg(test)]
+mod standby_tests {
+    use super::*;
+
+    /// I3: while standby (warming up / reloading after promotion),
+    /// mutations answer a plain 503; reads still serve. Once
+    /// promoted+reloaded, mutations flow again.
+    #[tokio::test]
+    async fn standby_blocks_mutations_with_plain_503_until_promoted() {
+        let (state, _token) = crate::state::test_support::test_state(false);
+        state.set_standby(true);
+        let base = spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .json(&serde_json::json!({"email": "a@test.io", "password": "whatever-123"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let msg = body["error"].as_str().unwrap_or("");
+        assert!(msg.contains("standby"), "plain standby reason: {msg}");
+
+        // Reads serve while standby; health says so.
+        let resp = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["standby"], true);
+
+        // Promoted + reloaded: mutations reach the handler again.
+        state.set_standby(false);
+        let resp = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .json(&serde_json::json!({"email": "a@test.io", "password": "whatever-123"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[cfg(test)]
+mod degraded_tests {
+    use super::*;
+
+    /// I4: a degraded vector store gates EVERY retrieval surface
+    /// with a plain 503 (no internal detail), not just Ask. The
+    /// only exception is an actual private-only scope (Interact
+    /// source=private, Draft corpus-off) — Ask private=true still
+    /// searches the corpus, so it is gated too.
+    #[tokio::test]
+    async fn degraded_store_gates_all_retrieval_surfaces() {
+        let (state, token) = crate::state::test_support::test_state(false);
+        state.set_degraded("SereneDB unavailable at boot: connection refused to 10.0.0.9:7890");
+        let base = spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let post = |path: &'static str, body: serde_json::Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let token = token.clone();
+            async move {
+                client
+                    .post(format!("{base}{path}"))
+                    .bearer_auth(token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let gated: Vec<(&str, serde_json::Value)> = vec![
+            ("/api/v1/knowledge/query", serde_json::json!({"query": "q"})),
+            ("/api/v1/knowledge/query", serde_json::json!({"query": "q", "private": true})),
+            ("/api/v1/knowledge/query/stream", serde_json::json!({"query": "q"})),
+            ("/api/v1/knowledge/research", serde_json::json!({"query": "q"})),
+            ("/api/v1/knowledge/workflows/run", serde_json::json!({"workflow_id": "x", "input": "q"})),
+            ("/api/v1/knowledge/agents/autonomous", serde_json::json!({"goal": "q"})),
+            ("/api/v1/knowledge/agents/autonomous/plan", serde_json::json!({"goal": "q"})),
+            ("/api/v1/knowledge/agents/tools/plan", serde_json::json!({"goal": "q"})),
+            ("/api/v1/knowledge/agents/tools/run", serde_json::json!({"goal": "q"})),
+            ("/api/v1/agent/chat", serde_json::json!({"message": "q"})),
+            ("/api/v1/agent/chat/stream", serde_json::json!({"message": "q"})),
+            ("/api/v1/knowledge/interact", serde_json::json!({"action": "chat", "question": "q", "document_id": "d1"})),
+            ("/api/v1/knowledge/interact", serde_json::json!({"action": "chat", "question": "q", "document_id": "d1", "source": "both"})),
+            ("/api/v1/knowledge/draft", serde_json::json!({"kind": "custom", "instructions": "draft it"})),
+            ("/api/v1/knowledge/draft", serde_json::json!({"kind": "custom", "instructions": "draft it", "private": true})),
+            ("/mcp", serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "vault_search", "arguments": {"query": "q"}}})),
+        ];
+        for (path, body) in gated {
+            let resp = post(path, body).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "{path} must 503 while degraded"
+            );
+            let text = resp.text().await.unwrap();
+            assert!(!text.contains("10.0.0.9"), "{path} leaks internal detail: {text}");
+            assert!(!text.contains("SereneDB"), "{path} leaks internal detail: {text}");
+        }
+        // MCP initialize/list are not retrieval: still serve.
+        let resp = post("/mcp", serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        // Actual private-only scope: Interact source=private reads
+        // only the confidential vault (locked here -> 400, not 503).
+        let resp = post(
+            "/api/v1/knowledge/interact",
+            serde_json::json!({"action": "chat", "question": "q", "source": "private"}),
+        )
+        .await;
+        assert_ne!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE, "private-only interact must not be gated");
+        // Draft with corpus off is template+private only: serves.
+        let resp = post(
+            "/api/v1/knowledge/draft",
+            serde_json::json!({"kind": "custom", "instructions": "draft it", "use_corpus": false}),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "corpus-off draft must not be gated");
+    }
+
+    /// B2-4: document_chunks and the export text-render download
+    /// read chunk text from the store — while degraded they must
+    /// 503 plain, not serve an empty chunk list / blank document.
+    /// An `original` export serves retained bytes, not the store,
+    /// so it is not gated (404 here: nothing retained).
+    #[tokio::test]
+    async fn degraded_store_gates_document_chunks_and_export_render() {
+        let (state, token) = crate::state::test_support::test_state(false);
+        let mut docs = std::collections::HashMap::new();
+        docs.insert(
+            "doc-1".to_string(),
+            legal_rag_rag::DocumentInfo {
+                id: "doc-1".to_string(),
+                title: "Note".to_string(),
+                source_uri: "note.pdf".to_string(),
+                chars: 10,
+                chunks: 1,
+                chunk_ids: vec!["c1".to_string()],
+                ingested_at: chrono::Utc::now(),
+                meta: Default::default(),
+                uploaded_by: None,
+            },
+        );
+        state.rag.restore_documents(docs, std::collections::HashMap::new());
+        let pdf = state.exports.record("admin@phasec.test", "doc-1", "Note", "pdf", "Note.pdf");
+        let original = state.exports.record("admin@phasec.test", "doc-1", "Note", "original", "note.pdf");
+        state.set_degraded("SereneDB unavailable at boot: refused 10.0.0.9");
+        let base = spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        for path in [
+            "/api/v1/vault/documents/doc-1/chunks".to_string(),
+            format!("/api/v1/agent/exports/{}/download", pdf.id),
+        ] {
+            let resp = client.get(format!("{base}{path}")).bearer_auth(&token).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE, "{path} must 503 while degraded");
+            let text = resp.text().await.unwrap();
+            assert!(!text.contains("10.0.0.9") && !text.contains("SereneDB"), "{path} leaks detail: {text}");
+        }
+        let resp = client
+            .get(format!("{base}/api/v1/agent/exports/{}/download", original.id))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "original export is not store-backed");
+        state.clear_degraded();
+        let resp = client
+            .get(format!("{base}/api/v1/vault/documents/doc-1/chunks"))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "healed store serves chunks again");
+    }
+
+    /// I5: /health is 503 when degraded (plain reason), 200 while
+    /// standby (deploy warm-up must pass) and 200 when merely
+    /// hollow (alert, never restart). ?fresh=1 needs admin.
+    #[tokio::test]
+    async fn health_status_codes_and_fresh_auth() {
+        let (state, token) = crate::state::test_support::test_state(false);
+        let base = spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+
+        let resp = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        state.set_degraded("SereneDB unavailable at boot: refused 10.0.0.9");
+        let resp = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE, "degraded health must 503");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "degraded");
+        assert!(
+            !body.to_string().contains("10.0.0.9"),
+            "unauthenticated health must not leak detail: {body}"
+        );
+
+        // Standby + degraded: warm-up health still passes.
+        state.set_standby(true);
+        let resp = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "standby health must pass");
+        state.set_standby(false);
+
+        // ?fresh=1 without admin auth is refused; with admin it
+        // recomputes (and still reports degraded 503 + detail).
+        let resp = client.get(format!("{base}/health?fresh=1")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let resp = client
+            .get(format!("{base}/health?fresh=1"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            body.to_string().contains("10.0.0.9"),
+            "admin fresh health carries the detail: {body}"
+        );
+
+        // Healed: degraded cleared, health 200 again.
+        state.clear_degraded();
+        let resp = client.get(format!("{base}/health?fresh=1")).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    /// I5: concurrent health requests share ONE recompute
+    /// (single-flight) instead of stampeding the store with
+    /// GROUP BY scans on every cache miss.
+    #[tokio::test]
+    async fn health_recompute_is_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingStore {
+            inner: legal_rag_rag::InMemoryVectorStore,
+            calls: std::sync::Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl legal_rag_rag::VectorStore for CountingStore {
+            async fn upsert(&self, r: Vec<legal_rag_rag::ChunkRecord>) -> legal_rag_common::Result<()> { self.inner.upsert(r).await }
+            async fn search(&self, q: &[f32], k: usize) -> legal_rag_common::Result<Vec<legal_rag_rag::ScoredChunk>> { self.inner.search(q, k).await }
+            async fn get_by_ids(&self, ids: &[String]) -> legal_rag_common::Result<Vec<legal_rag_rag::ChunkRecord>> { self.inner.get_by_ids(ids).await }
+            async fn len(&self) -> usize { self.inner.len().await }
+            async fn remove_doc(&self, id: &str) -> legal_rag_common::Result<usize> { self.inner.remove_doc(id).await }
+            async fn chunks_of_doc(&self, id: &str) -> legal_rag_common::Result<Vec<legal_rag_rag::ChunkRecord>> { self.inner.chunks_of_doc(id).await }
+            async fn chunk_ids(&self) -> legal_rag_common::Result<Vec<String>> { self.inner.chunk_ids().await }
+            async fn all_chunks(&self) -> legal_rag_common::Result<Vec<legal_rag_rag::ChunkRecord>> { self.inner.all_chunks().await }
+            async fn chunk_counts_by_doc(&self) -> legal_rag_common::Result<std::collections::HashMap<String, usize>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                self.inner.chunk_counts_by_doc().await
+            }
+        }
+        let (mut state, _token) = crate::state::test_support::test_state(false);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        state.store = std::sync::Arc::new(CountingStore {
+            inner: legal_rag_rag::InMemoryVectorStore::new(),
+            calls: calls.clone(),
+        });
+        let base = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let client = client.clone();
+            let url = format!("{base}/health");
+            handles.push(tokio::spawn(async move { client.get(url).send().await.unwrap().status() }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap(), reqwest::StatusCode::OK);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one recompute for 8 concurrent health checks");
+    }
+
+    /// I5: merely hollow (registered doc, no chunks, store alive)
+    /// is 200 with the count — alerting, not a restart signal.
+    #[tokio::test]
+    async fn health_hollow_only_is_200() {
+        let (state, _token) = crate::state::test_support::test_state(false);
+        let mut docs = std::collections::HashMap::new();
+        docs.insert(
+            "doc-1".to_string(),
+            legal_rag_rag::DocumentInfo {
+                id: "doc-1".to_string(),
+                title: "Hollow".to_string(),
+                source_uri: "doc-1.pdf".to_string(),
+                chars: 10,
+                chunks: 1,
+                chunk_ids: vec!["c1".to_string()],
+                ingested_at: chrono::Utc::now(),
+                meta: Default::default(),
+                uploaded_by: None,
+            },
+        );
+        state.rag.restore_documents(docs, std::collections::HashMap::new());
+        let base = spawn_test_server(state.clone()).await;
+        let resp = reqwest::Client::new()
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["documents_hollow"], 1);
+        assert_eq!(body["status"], "ok");
+    }
 }

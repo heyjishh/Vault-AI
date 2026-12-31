@@ -54,9 +54,7 @@ struct PromptData {
 pub struct PromptStore {
     data: RwLock<PromptData>,
     path: PathBuf,
-    /// Postgres writer (RDS). Attached by main.rs; when present,
-    /// `save()` replaces the whole prompts/stars state in Postgres
-    /// instead of writing the JSON file (the store is small).
+    /// Postgres writer; targeted bulk writes when present.
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
@@ -108,10 +106,7 @@ pub fn curated() -> Vec<Prompt> {
 
 impl PromptStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: PromptData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: PromptData = crate::json_store::load(&path);
         Self {
             data: RwLock::new(data),
             path,
@@ -146,39 +141,20 @@ impl PromptStore {
         let _ = self.db.set(handle);
     }
 
-    /// Whole-state replace (one transaction): DELETE + INSERTs for
-    /// both the prompts table and the stars table.
-    fn persist_all(&self) -> crate::db::DbWrite {
-        let mut writes = vec![
-            crate::db::DbWrite::sql("DELETE FROM prompt_stars", vec![]),
-            crate::db::DbWrite::sql("DELETE FROM prompts", vec![]),
-        ];
-        let data = self.data.read().unwrap();
-        writes.extend(data.prompts.iter().map(crate::db_sql::upsert_prompt));
-        for (user, ids) in &data.stars {
-            for id in ids {
-                writes.push(crate::db_sql::insert_star(user, id));
-            }
-        }
-        crate::db::DbWrite::Batch(writes)
-    }
-
-    fn save(&self) {
+    /// Targeted bulk write (one row); JSON fallback writes file.
+    /// Called with the store lock held (I7) so enqueue order
+    /// matches mutation order — a delete can never be overtaken
+    /// by the upsert it superseded. `data` is the locked state,
+    /// used for the JSON branch (reading it here would deadlock).
+    fn persist<T: serde::Serialize>(&self, write: crate::db::DbWrite, data: &T) {
         if let Some(h) = self.db.get() {
-            h.enqueue(self.persist_all());
+            h.enqueue_bulk(write);
             return;
         }
         if self.path.as_os_str().is_empty() {
             return;
         }
-        if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
-        }
+        crate::json_store::save(&self.path, data, false);
     }
 
     /// Everything one user may see: curated + their own + prompts
@@ -237,11 +213,9 @@ impl PromptStore {
             created_at: now,
             updated_at: now,
         };
-        {
-            let mut data = self.data.write().unwrap();
-            data.prompts.push(fresh.clone());
-        }
-        self.save();
+        let mut data = self.data.write().unwrap();
+        data.prompts.push(fresh.clone());
+        self.persist(crate::db_sql::upsert_prompt(&fresh), &*data);
         fresh
     }
 
@@ -255,8 +229,8 @@ impl PromptStore {
         body: Option<&str>,
         category: Option<&str>,
     ) -> Option<Prompt> {
+        let mut data = self.data.write().unwrap();
         let updated = {
-            let mut data = self.data.write().unwrap();
             let p = data.prompts.iter_mut().find(|p| {
                 p.id == id && p.owner_email.as_deref() == Some(user_email)
             })?;
@@ -272,21 +246,20 @@ impl PromptStore {
             p.updated_at = Utc::now();
             p.clone()
         };
-        self.save();
+        self.persist(crate::db_sql::upsert_prompt(&updated), &*data);
         Some(updated)
     }
 
     pub fn delete(&self, user_email: &str, id: &str) -> bool {
-        let removed = {
-            let mut data = self.data.write().unwrap();
-            let before = data.prompts.len();
-            data.prompts.retain(|p| {
-                !(p.id == id && p.owner_email.as_deref() == Some(user_email))
-            });
-            data.prompts.len() != before
-        };
+        let mut data = self.data.write().unwrap();
+        let before = data.prompts.len();
+        data.prompts.retain(|p| {
+            !(p.id == id && p.owner_email.as_deref() == Some(user_email))
+        });
+        let removed = data.prompts.len() != before;
         if removed {
-            self.save();
+            // delete_prompt also removes its stars (one batch).
+            self.persist(crate::db_sql::delete_prompt(id), &*data);
         }
         removed
     }
@@ -294,8 +267,8 @@ impl PromptStore {
     /// Toggle a star for any prompt the user can see (curated ids
     /// work too). Returns the new starred state.
     pub fn toggle_star(&self, user_email: &str, id: &str) -> bool {
+        let mut data = self.data.write().unwrap();
         let now_starred = {
-            let mut data = self.data.write().unwrap();
             let set = data.stars.entry(user_email.to_string()).or_default();
             if set.iter().any(|s| s == id) {
                 set.retain(|s| s != id);
@@ -305,21 +278,26 @@ impl PromptStore {
                 true
             }
         };
-        self.save();
+        if now_starred {
+            self.persist(crate::db_sql::insert_star(user_email, id), &*data);
+        } else {
+            self.persist(crate::db_sql::delete_star(user_email, id), &*data);
+        }
         now_starred
     }
 
     /// Toggle sharing on one of the user's own prompts.
     pub fn toggle_share(&self, user_email: &str, id: &str) -> Option<bool> {
-        let state = {
-            let mut data = self.data.write().unwrap();
+        let mut data = self.data.write().unwrap();
+        let updated = {
             let p = data.prompts.iter_mut().find(|p| {
                 p.id == id && p.owner_email.as_deref() == Some(user_email)
             })?;
             p.shared = !p.shared;
-            p.shared
+            p.clone()
         };
-        self.save();
+        let state = updated.shared;
+        self.persist(crate::db_sql::upsert_prompt(&updated), &*data);
         Some(state)
     }
 }
