@@ -223,6 +223,13 @@ impl CaseStore {
             let mut data = self.data.write().unwrap();
             match data.parties.iter_mut().find(|p| p.id == party.id) {
                 Some(existing) => {
+                    check_same_scope(
+                        &existing.matter_id,
+                        &existing.space_id,
+                        &party.matter_id,
+                        &party.space_id,
+                    )?;
+                    party.created_by = existing.created_by.clone();
                     party.created_at = existing.created_at;
                     *existing = party.clone();
                 }
@@ -263,6 +270,13 @@ impl CaseStore {
             let mut data = self.data.write().unwrap();
             match data.hearings.iter_mut().find(|h| h.id == hearing.id) {
                 Some(existing) => {
+                    check_same_scope(
+                        &existing.matter_id,
+                        &existing.space_id,
+                        &hearing.matter_id,
+                        &hearing.space_id,
+                    )?;
+                    hearing.created_by = existing.created_by.clone();
                     hearing.created_at = existing.created_at;
                     *existing = hearing.clone();
                 }
@@ -350,6 +364,12 @@ impl CaseStore {
             let mut data = self.data.write().unwrap();
             match data.tasks.iter_mut().find(|t| t.id == task.id) {
                 Some(existing) => {
+                    check_same_scope(
+                        &existing.matter_id,
+                        &existing.space_id,
+                        &task.matter_id,
+                        &task.space_id,
+                    )?;
                     // Reclassifying a limitation task would dodge the
                     // delete/note rules; refuse it.
                     if existing.kind == "limitation" && task.kind != "limitation" {
@@ -357,6 +377,7 @@ impl CaseStore {
                             "a limitation task cannot be reclassified".to_string()
                         );
                     }
+                    task.created_by = existing.created_by.clone();
                     task.created_at = existing.created_at;
                     *existing = task.clone();
                 }
@@ -368,20 +389,29 @@ impl CaseStore {
     }
 
     pub fn delete_task(&self, id: &str) -> Result<bool, String> {
-        {
-            let data = self.data.read().unwrap();
-            if data
-                .tasks
-                .iter()
-                .any(|t| t.id == id && t.kind == "limitation")
-            {
-                return Err(
-                    "a limitation task cannot be deleted; complete it with a note instead"
-                        .to_string(),
-                );
+        // Check and remove under one write lock: a concurrent upsert
+        // reclassifying the task to limitation must not slip between
+        // the check and the delete.
+        let removed = {
+            let mut data = self.data.write().unwrap();
+            match data.tasks.iter().position(|t| t.id == id) {
+                Some(i) if data.tasks[i].kind == "limitation" => {
+                    return Err(
+                        "a limitation task cannot be deleted; complete it with a note instead"
+                            .to_string(),
+                    );
+                }
+                Some(i) => {
+                    data.tasks.remove(i);
+                    true
+                }
+                None => false,
             }
+        };
+        if removed {
+            self.save();
         }
-        Ok(self.delete_from(|d| &mut d.tasks, |t: &CaseTask| &t.id, id))
+        Ok(removed)
     }
 
     fn delete_from<T>(
@@ -402,6 +432,21 @@ impl CaseStore {
         }
         removed
     }
+}
+
+/// An existing record's matter and Space are immutable: matching by
+/// id alone must never move a record across matters/Spaces (which
+/// would also cross the Space-role boundary governing it).
+fn check_same_scope(
+    existing_matter_id: &str,
+    existing_space_id: &str,
+    matter_id: &str,
+    space_id: &str,
+) -> Result<(), String> {
+    if existing_matter_id != matter_id || existing_space_id != space_id {
+        return Err("a case record cannot be moved to another matter or Space".to_string());
+    }
+    Ok(())
 }
 
 /// Case data requires a Space: a record with no matter or no space
@@ -486,6 +531,83 @@ mod tests {
         // All hearings in the past: no next hearing, never a stale one.
         assert!(store.next_hearing("m-1", ts(16)).is_none());
         assert!(store.next_hearing("m-none", ts(3)).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn next_hearing_includes_hearing_exactly_now() {
+        let (store, path) = temp_store();
+        store.upsert_hearing(hearing("h-now", "m-1", ts(9))).unwrap();
+        store.upsert_hearing(hearing("h-later", "m-1", ts(15))).unwrap();
+
+        // At exactly `now` the hearing is still the next one (>=).
+        let next = store.next_hearing("m-1", ts(9)).expect("hearing at now");
+        assert_eq!(next.id, "h-now");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn upsert_cannot_move_records_or_rewrite_creator() {
+        let (store, path) = temp_store();
+        let party = Party {
+            id: "p-1".to_string(),
+            matter_id: "m-1".to_string(),
+            space_id: "space-1".to_string(),
+            name: "Rao".to_string(),
+            role: "petitioner".to_string(),
+            advocate: None,
+            contact: None,
+            created_by: "user-1".to_string(),
+            created_at: ts(1),
+            updated_at: ts(1),
+        };
+        store.upsert_party(party.clone()).unwrap();
+        store.upsert_hearing(hearing("h-1", "m-1", ts(9))).unwrap();
+        store.upsert_task(task("t-1", "task")).unwrap();
+
+        // Moving any record to another matter or Space is refused.
+        let mut moved = party.clone();
+        moved.matter_id = "m-2".to_string();
+        assert!(store.upsert_party(moved).is_err());
+        let mut moved = party.clone();
+        moved.space_id = "space-2".to_string();
+        assert!(store.upsert_party(moved).is_err());
+
+        let mut moved = hearing("h-1", "m-2", ts(9));
+        assert!(store.upsert_hearing(moved.clone()).is_err());
+        moved.matter_id = "m-1".to_string();
+        moved.space_id = "space-2".to_string();
+        assert!(store.upsert_hearing(moved).is_err());
+
+        let mut moved = task("t-1", "task");
+        moved.matter_id = "m-2".to_string();
+        assert!(store.upsert_task(moved.clone()).is_err());
+        moved.matter_id = "m-1".to_string();
+        moved.space_id = "space-2".to_string();
+        assert!(store.upsert_task(moved).is_err());
+
+        // Nothing moved.
+        assert_eq!(store.list_parties("m-1").len(), 1);
+        assert_eq!(store.list_hearings("m-1").len(), 1);
+        assert_eq!(store.list_tasks("m-1").len(), 1);
+        assert!(store.list_parties("m-2").is_empty());
+        assert!(store.list_hearings("m-2").is_empty());
+        assert!(store.list_tasks("m-2").is_empty());
+
+        // A same-scope update by someone else keeps the original creator.
+        let mut edit = party;
+        edit.name = "Rao (amended)".to_string();
+        edit.created_by = "user-2".to_string();
+        assert_eq!(store.upsert_party(edit).unwrap().created_by, "user-1");
+
+        let mut edit = hearing("h-1", "m-1", ts(10));
+        edit.created_by = "user-2".to_string();
+        assert_eq!(store.upsert_hearing(edit).unwrap().created_by, "user-1");
+
+        let mut edit = task("t-1", "task");
+        edit.title = "File amended reply".to_string();
+        edit.created_by = "user-2".to_string();
+        assert_eq!(store.upsert_task(edit).unwrap().created_by, "user-1");
         let _ = std::fs::remove_file(&path);
     }
 
