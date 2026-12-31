@@ -204,6 +204,7 @@ pub async fn run_rules(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
 ) -> Result<Json<RunResponse>, ApiError> {
+    crate::routes::knowledge::ensure_vector_store(&state)?;
     let scope = new_scope();
     let run = run_ruleset(&state, &scope).await;
     if let Ok(totals) = scope.lock() {

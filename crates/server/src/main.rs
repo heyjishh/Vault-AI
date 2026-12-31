@@ -385,8 +385,20 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        _ => {
+        "memory" => {
             info!("using in-memory vector index");
+            let m = Arc::new(InMemoryVectorStore::new());
+            mem_store = Some(m.clone());
+            m
+        }
+        other => {
+            // Unknown LEGAL_RAG_VECTOR_STORE (typo): degrade
+            // loudly instead of silently serving an empty
+            // in-memory index as if memory was chosen.
+            tracing::error!(choice = %other, "unknown LEGAL_RAG_VECTOR_STORE; DEGRADED: empty in-memory index, Ask will 503");
+            vector_degraded = Some(format!(
+                "unknown LEGAL_RAG_VECTOR_STORE '{other}' (expected hnsw|s3vectors|serenedb|memory)"
+            ));
             let m = Arc::new(InMemoryVectorStore::new());
             mem_store = Some(m.clone());
             m
@@ -565,7 +577,23 @@ async fn main() -> anyhow::Result<()> {
         rag.v2_treatments().restore(pg_citator_v2);
         info!(entities = n_entities, relations = n_relations, documents = n_docs, citator = n_citator, citator_v2 = n_v2, "restored rag state from Postgres");
     }
-    restore_snapshots(&data_dir, mem_store.as_ref(), &store, &rag, is_standby()).await;
+    let (restored_chunks, hollow_docs, snapshot_error) =
+        restore_snapshots(&data_dir, mem_store.as_ref(), &store, &rag, is_standby()).await;
+    if mem_store.is_some() {
+        if let Some(e) = &snapshot_error {
+            // Corrupt chunk snapshot + in-memory index = empty
+            // corpus serving. Degrade plainly instead (I4/I8).
+            if vector_degraded.is_none() {
+                vector_degraded = Some(format!("chunk snapshot unreadable: {e}"));
+            }
+        } else if vector_degraded.is_some() && restored_chunks > 0 && hollow_docs == 0 {
+            // Healed fallback: the snapshot restored the full
+            // registered corpus into the in-memory index, so
+            // retrieval can serve from it (I4).
+            info!(restored_chunks, "chunk snapshot healed the fallback index; degraded cleared");
+            vector_degraded = None;
+        }
+    }
 
     let snapshot_handles = SnapshotHandles {
         standby: standby.clone(),
@@ -720,7 +748,8 @@ async fn main() -> anyhow::Result<()> {
         translate: legal_rag_server::translate::TranslateStore::new(),
         db_writer: Some(db_writer.clone()),
         standby: standby.clone(),
-        vector_degraded,
+        vector_degraded: std::sync::Arc::new(std::sync::RwLock::new(vector_degraded)),
+        health_cache: std::sync::Arc::new(legal_rag_server::state::HealthCache::default()),
     };
     if state.phasec_apply_enabled {
         info!("phasec apply endpoint enabled (LEGAL_RAG_PHASEC_APPLY=1)");
@@ -773,7 +802,7 @@ async fn main() -> anyhow::Result<()> {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1800));
             loop {
                 interval.tick().await;
-                if golden_state.is_standby() {
+                if golden_state.is_standby() || golden_state.degraded_reason().is_some() {
                     continue;
                 }
                 if golden_state.golden.list().is_empty() {
@@ -846,7 +875,7 @@ async fn main() -> anyhow::Result<()> {
                     .await;
                     match reloaded {
                         Ok(()) => {
-                            restore_snapshots(
+                            let (restored, hollow, snapshot_error) = restore_snapshots(
                                 &promo_data_dir,
                                 promo_mem.as_ref(),
                                 &promo_store,
@@ -854,6 +883,17 @@ async fn main() -> anyhow::Result<()> {
                                 false,
                             )
                             .await;
+                            if promo_mem.is_some() {
+                                if let Some(e) = &snapshot_error {
+                                    if promo_state.degraded_reason().is_none() {
+                                        promo_state.set_degraded(format!(
+                                            "chunk snapshot unreadable: {e}"
+                                        ));
+                                    }
+                                } else if restored > 0 && hollow == 0 {
+                                    promo_state.clear_degraded();
+                                }
+                            }
                             legal_rag_server::routes::annotations::sync(&promo_state);
                             let settings = promo_state.settings.get();
                             legal_rag_server::routes::settings::apply_prompts(
@@ -1118,8 +1158,12 @@ async fn restore_snapshots(
     store: &Arc<dyn VectorStore>,
     rag: &Arc<RagAnything>,
     read_only: bool,
-) {
+) -> (usize, usize, Option<String>) {
+    // (chunks restored, hollow documents, snapshot load error) —
+    // the caller heals/clears degraded from these (I4).
     use legal_rag_rag::persist;
+    let mut restored = 0usize;
+    let mut load_error: Option<String> = None;
     // Bulk-apply mode (LEGAL_RAG_SKIP_CHUNK_SNAPSHOT=1): the external
     // store (SereneDB) already holds the vectors durably and the S3
     // shard artifacts are the apply source of truth, so skip loading
@@ -1133,8 +1177,14 @@ async fn restore_snapshots(
     if skip_chunk_snapshot && mem_store.is_none() {
         info!("chunk snapshot restore skipped (bulk-apply mode); external store is authoritative");
     } else {
-        match persist::load_json::<Vec<legal_rag_rag::ChunkRecord>>(data_dir, "chunks.json") {
+        let loaded = if read_only {
+            persist::load_json_readonly::<Vec<legal_rag_rag::ChunkRecord>>(data_dir, "chunks.json")
+        } else {
+            persist::load_json::<Vec<legal_rag_rag::ChunkRecord>>(data_dir, "chunks.json")
+        };
+        match loaded {
         Ok(Some(chunks)) => {
+            restored = chunks.len();
             info!(chunks = chunks.len(), "restored chunk snapshot");
             if let Some(mem) = mem_store {
                 mem.restore(chunks);
@@ -1157,7 +1207,10 @@ async fn restore_snapshots(
             }
         }
         Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "chunk snapshot load failed"),
+        Err(e) => {
+            tracing::warn!(error = %e, "chunk snapshot load failed");
+            load_error = Some(e.to_string());
+        }
         }
     }
     // Piece 75: no ingest is running yet in this process, so any
@@ -1174,8 +1227,11 @@ async fn restore_snapshots(
     // chunks for — loudly, at boot, instead of letting Interact/Ask
     // discover it per-request.
     let documents = rag.list_documents();
+    let mut hollow_count = 0usize;
     if !documents.is_empty() {
         let hollow = durability::hollow_documents(store.as_ref(), &documents).await;
+        hollow_count = hollow.len();
         durability::report_hollow(&hollow, "boot restore");
     }
+    (restored, hollow_count, load_error)
 }

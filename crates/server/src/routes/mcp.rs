@@ -110,6 +110,9 @@ pub async fn handle(
         "ping" => Ok(rpc_ok(&id, json!({}))),
         "tools/list" => Ok(rpc_ok(&id, json!({ "tools": tool_defs() }))),
         "tools/call" => {
+            // Degraded gate (I4): MCP tools retrieve from the
+            // corpus store; initialize/list/ping still serve.
+            crate::routes::knowledge::ensure_vector_store(&state)?;
             let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = req.params.get("arguments").cloned().unwrap_or(json!({}));
             match call_tool(&state, &user, name, &args).await {

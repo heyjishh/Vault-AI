@@ -87,10 +87,15 @@ pub struct AppState {
     pub standby: Arc<std::sync::atomic::AtomicBool>,
     /// Set when the configured vector store (SereneDB/HNSW/S3
     /// Vectors) failed at boot and an EMPTY in-memory index is
-    /// serving instead (audit finding 13). /health reports
-    /// degraded and Ask/research answer 503 rather than empty
-    /// success. None = configured store healthy (or memory chosen).
-    pub vector_degraded: Option<String>,
+    /// serving instead (audit finding 13), or when the store
+    /// dies at runtime (health recompute sets it). /health
+    /// reports degraded and every retrieval surface answers a
+    /// plain 503 rather than empty success; the detail here is
+    /// for logs/admin health only. Cleared when the fallback is
+    /// healed from the chunk snapshot or the store recovers.
+    pub vector_degraded: Arc<std::sync::RwLock<Option<String>>>,
+    /// /health counts cache + single-flight recompute lock (I5).
+    pub health_cache: Arc<HealthCache>,
 }
 
 impl AppState {
@@ -102,6 +107,37 @@ impl AppState {
         self.standby
             .store(standby, std::sync::atomic::Ordering::SeqCst);
     }
+
+    /// Internal degraded detail (logs/admin only; users get a
+    /// plain message from the gate).
+    pub fn degraded_reason(&self) -> Option<String> {
+        self.vector_degraded.read().unwrap().clone()
+    }
+
+    pub fn set_degraded(&self, reason: impl Into<String>) {
+        *self.vector_degraded.write().unwrap() = Some(reason.into());
+    }
+
+    pub fn clear_degraded(&self) {
+        *self.vector_degraded.write().unwrap() = None;
+    }
+}
+
+/// Cached /health counts. The hollow check is a GROUP BY over
+/// the whole chunk store; it recomputes at most once per TTL
+/// window and concurrent requests share one recompute (I5).
+#[derive(Default)]
+pub struct HealthCache {
+    pub counts: std::sync::Mutex<Option<(std::time::Instant, HealthCounts)>>,
+    pub recompute: tokio::sync::Mutex<()>,
+}
+
+#[derive(Clone)]
+pub struct HealthCounts {
+    pub documents_total: usize,
+    pub documents_hollow: usize,
+    /// Store read failure detail (admin/logs only).
+    pub store_error: Option<String>,
 }
 
 /// Re-read every JSON-backed store from disk (C1 promotion
@@ -333,7 +369,8 @@ pub(crate) fn test_state(phasec_enabled: bool) -> (AppState, String) {
         phasec_apply_enabled: phasec_enabled,
         db_writer: None,
         standby: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        vector_degraded: None,
+        vector_degraded: Arc::new(std::sync::RwLock::new(None)),
+        health_cache: Arc::new(HealthCache::default()),
     };
     (state, tokens.access_token)
 }

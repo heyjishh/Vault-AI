@@ -1604,6 +1604,7 @@ pub async fn chat_blocking(
     AuthUser(user): AuthUser,
     Json(body): Json<ChatRequest>,
 ) -> Result<Json<ChatTurnResponse>, ApiError> {
+    crate::routes::knowledge::ensure_vector_store(&state)?;
     let prep = prepare_turn(&state, &user, &body)?;
     let response = execute_turn(&state, &user, prep, None).await?;
     Ok(Json(response))
@@ -1624,6 +1625,7 @@ pub async fn chat_stream(
 > {
     use axum::response::sse::{Event, KeepAlive, Sse};
 
+    crate::routes::knowledge::ensure_vector_store(&state)?;
     let prep = prepare_turn(&state, &user, &body)?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AgentChatEvent>();
     let sink_tx = tx.clone();

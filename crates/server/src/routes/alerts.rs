@@ -147,6 +147,18 @@ pub async fn run_watch_check(state: &AppState, watch: &AlertWatch) -> CheckView 
         .unwrap_or_else(|| crate::routes::matters::corpus_doc_ids(state));
     let mut legs_failed: Vec<String> = Vec::new();
     let mut citations: Vec<legal_rag_rag::Citation> = Vec::new();
+    if state.degraded_reason().is_some() {
+        // Degraded store (I4): an empty corpus leg must not stamp
+        // the baseline or record "no new material". Both legs
+        // report failed and nothing is recorded.
+        let view = view(state, watch.clone());
+        return CheckView {
+            baseline: watch.last_checked_at.is_none(),
+            new_hits: 0,
+            legs_failed: vec!["corpus".to_string(), "web".to_string()],
+            watch: view,
+        };
+    }
 
     match state
         .query

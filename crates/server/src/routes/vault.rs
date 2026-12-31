@@ -827,10 +827,11 @@ pub async fn search_documents(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Query(q): Query<SearchDocsQuery>,
-) -> Json<Vec<DocSearchHit>> {
+) -> Result<Json<Vec<DocSearchHit>>, ApiError> {
+    crate::routes::knowledge::ensure_vector_store(&state)?;
     let terms = search_terms(&q.q);
     if terms.is_empty() {
-        return Json(Vec::new());
+        return Ok(Json(Vec::new()));
     }
     let snap = |text: &str, mut i: usize, back: bool| -> usize {
         // Snap a byte index to a char boundary.
@@ -894,7 +895,7 @@ pub async fn search_documents(
             .then_with(|| a.title.cmp(&b.title))
     });
     hits.truncate(20);
-    Json(hits)
+    Ok(Json(hits))
 }
 
 /// Remove a document from the index.

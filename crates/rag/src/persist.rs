@@ -50,6 +50,20 @@ pub fn save_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> 
 
 /// Load `dir/name` if it exists; `Ok(None)` when there's no snapshot yet.
 pub fn load_json<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T>> {
+    load_json_inner(dir, name, true)
+}
+
+/// Read-only load for a standby process (I7): corrupt bytes are
+/// reported, never quarantined — the writer owns the file.
+pub fn load_json_readonly<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T>> {
+    load_json_inner(dir, name, false)
+}
+
+fn load_json_inner<T: DeserializeOwned>(
+    dir: &Path,
+    name: &str,
+    quarantine: bool,
+) -> Result<Option<T>> {
     let path = dir.join(name);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
@@ -58,6 +72,9 @@ pub fn load_json<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T
     };
     match serde_json::from_slice(&bytes) {
         Ok(v) => Ok(Some(v)),
+        Err(e) if !quarantine => Err(Error::Storage(format!(
+            "decode {name}: {e}; standby read-only load left the writer's file untouched"
+        ))),
         Err(e) => {
             // Quarantine, never leave corrupt bytes where the next
             // snapshot save would overwrite them (audit finding 11).

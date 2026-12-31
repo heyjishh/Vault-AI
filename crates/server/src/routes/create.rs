@@ -463,9 +463,14 @@ async fn prepare_interact(
     user: &legal_rag_auth::User,
     body: &InteractRequest,
 ) -> Result<PreparedInteract, ApiError> {
-    crate::routes::billing::ensure_quota(state, &user.id)?;
     let source = parse_source(body.source.as_deref())?;
     ensure_action_allowed(source, &body.action)?;
+    // Degraded gate (I4): only an actual private-only scope
+    // (source=private) bypasses; vault/both read the corpus store.
+    if source != InteractSource::Private {
+        crate::routes::knowledge::ensure_vector_store(state)?;
+    }
+    crate::routes::billing::ensure_quota(state, &user.id)?;
     let mut instruction = interact_instruction(&body.action, body.question.as_deref())?;
     // Refinement terms fold (Piece 13): no retrieval leg exists here
     // to expand, so for the chat action the terms become an explicit
@@ -960,6 +965,11 @@ pub(crate) async fn generate_draft(
     want_private: bool,
     ctx: legal_rag_rag::CitatorContext,
 ) -> Result<(String, Vec<Citation>), ApiError> {
+    // Degraded gate (I4): corpus-grounded drafts pause; a
+    // corpus-off draft (template + private only) still serves.
+    if use_corpus {
+        crate::routes::knowledge::ensure_vector_store(state)?;
+    }
     let template = draft_template(kind)?;
     let mut grounding = String::new();
     let mut citations: Vec<Citation> = Vec::new();

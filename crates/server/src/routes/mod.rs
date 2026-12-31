@@ -320,15 +320,15 @@ async fn standby_gate(
 /// cannot heal it.
 /// /health counts cache (audit finding 12): the hollow check is a
 /// GROUP BY over ~10M chunks in SereneDB; it must not run per
-/// request. Cached 15s; `?fresh=1` bypasses.
+/// request. Cached 15s, recompute single-flight (I5); `?fresh=1`
+/// bypasses the cache and requires an admin token, since an
+/// unauthenticated fresh recompute is a free GROUP BY per request.
+/// Status: 503 when degraded (store down / empty fallback) so
+/// monitors see it — except while standby, where warm-up health
+/// must pass for the deploy flip; merely hollow stays 200.
+/// Unauthenticated callers get a plain reason; the internal
+/// detail rides only on admin fresh responses (and logs).
 const HEALTH_TTL: std::time::Duration = std::time::Duration::from_secs(15);
-
-fn health_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(None))
-}
 
 #[derive(serde::Deserialize)]
 struct HealthQuery {
@@ -338,28 +338,49 @@ struct HealthQuery {
 async fn health(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<HealthQuery>,
-) -> Json<serde_json::Value> {
-    if q.fresh.as_deref() != Some("1") {
-        if let Ok(cache) = health_cache().lock() {
-            if let Some((at, value)) = &*cache {
-                if at.elapsed() < HEALTH_TTL {
-                    return Json(value.clone());
-                }
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let fresh = q.fresh.as_deref() == Some("1");
+    let mut admin = false;
+    if fresh {
+        let token = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        match token.and_then(|t| state.auth.authenticate(t).ok()) {
+            Some(user) if user.role == legal_rag_auth::ROLE_ADMIN => admin = true,
+            Some(_) => {
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "admin role required" })),
+                )
+                    .into_response();
+            }
+            None => {
+                return (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "admin authentication required" })),
+                )
+                    .into_response();
             }
         }
     }
-    let documents = state.rag.doc_chunk_counts();
-    let hollow = crate::durability::hollow_documents_checked(state.store.as_ref(), &documents).await;
-    let (status, documents_hollow, vector_error) = match (&hollow, &state.vector_degraded) {
-        (Ok(h), None) => ("ok", h.len(), None),
-        (Ok(h), Some(d)) => ("degraded", h.len(), Some(d.clone())),
-        (Err(e), _) => ("degraded", documents.len(), Some(e.clone())),
-    };
+    let counts = health_counts(&state, fresh).await;
+    let degraded = state.degraded_reason();
+    let is_degraded = counts.store_error.is_some() || degraded.is_some();
+    let detail = counts.store_error.clone().or_else(|| degraded.clone());
     let value = serde_json::json!({
-        "status": status,
-        "documents_total": documents.len(),
-        "documents_hollow": documents_hollow,
-        "vector_store_error": vector_error,
+        "status": if is_degraded { "degraded" } else { "ok" },
+        "documents_total": counts.documents_total,
+        "documents_hollow": counts.documents_hollow,
+        "vector_store_error": if admin {
+            detail
+        } else if is_degraded {
+            Some("corpus index unavailable".to_string())
+        } else {
+            None
+        },
         "standby": state.is_standby(),
         // Writer lane counters: bulk drops/coalescing and critical
         // failures must be visible, never only in logs.
@@ -368,30 +389,95 @@ async fn health(
             "webhook_unknown_payment_success": state.billing.unknown_webhook_successes(),
         },
     });
-    if let Ok(mut cache) = health_cache().lock() {
-        *cache = Some((std::time::Instant::now(), value.clone()));
+    let status = if is_degraded && !state.is_standby() {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        axum::http::StatusCode::OK
+    };
+    (status, Json(value)).into_response()
+}
+
+/// Cached counts with single-flight recompute: concurrent
+/// cache misses (or concurrent admin fresh requests) share one
+/// hollow check instead of stampeding the store.
+async fn health_counts(state: &AppState, fresh: bool) -> crate::state::HealthCounts {
+    let started = std::time::Instant::now();
+    if !fresh {
+        if let Ok(cache) = state.health_cache.counts.lock() {
+            if let Some((at, counts)) = &*cache {
+                if at.elapsed() < HEALTH_TTL {
+                    return counts.clone();
+                }
+            }
+        }
     }
-    Json(value)
+    let _guard = state.health_cache.recompute.lock().await;
+    // Another request recomputed while we waited: share it.
+    if let Ok(cache) = state.health_cache.counts.lock() {
+        if let Some((at, counts)) = &*cache {
+            if *at >= started || (!fresh && at.elapsed() < HEALTH_TTL) {
+                return counts.clone();
+            }
+        }
+    }
+    let documents = state.rag.doc_chunk_counts();
+    let hollow =
+        crate::durability::hollow_documents_checked(state.store.as_ref(), &documents).await;
+    let counts = match hollow {
+        Ok(h) => {
+            // Runtime recovery: a store that died after boot and
+            // answers again clears its runtime degraded flag.
+            // Boot-fallback degraded clears only via snapshot
+            // heal in main, never by an empty-registry health.
+            if state
+                .degraded_reason()
+                .is_some_and(|r| r.starts_with("vector store read failed"))
+            {
+                state.clear_degraded();
+                tracing::info!("vector store recovered; degraded cleared");
+            }
+            crate::state::HealthCounts {
+                documents_total: documents.len(),
+                documents_hollow: h.len(),
+                store_error: None,
+            }
+        }
+        Err(e) => {
+            // Runtime death (I4): gate retrieval until it recovers.
+            tracing::error!(error = %e, "vector store read failed in health check; marking degraded");
+            state.set_degraded(format!("vector store read failed: {e}"));
+            crate::state::HealthCounts {
+                documents_total: documents.len(),
+                documents_hollow: documents.len(),
+                store_error: Some(e),
+            }
+        }
+    };
+    if let Ok(mut cache) = state.health_cache.counts.lock() {
+        *cache = Some((std::time::Instant::now(), counts.clone()));
+    }
+    counts
+}
+
+#[cfg(test)]
+pub(crate) async fn spawn_test_server(state: AppState) -> String {
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    format!("http://{addr}")
 }
 
 #[cfg(test)]
 mod standby_tests {
     use super::*;
-
-    async fn spawn(state: AppState) -> String {
-        let app = router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap()
-        });
-        format!("http://{addr}")
-    }
 
     /// I3: while standby (warming up / reloading after promotion),
     /// mutations answer a plain 503; reads still serve. Once
@@ -400,7 +486,7 @@ mod standby_tests {
     async fn standby_blocks_mutations_with_plain_503_until_promoted() {
         let (state, _token) = crate::state::test_support::test_state(false);
         state.set_standby(true);
-        let base = spawn(state.clone()).await;
+        let base = spawn_test_server(state.clone()).await;
         let client = reqwest::Client::new();
 
         let resp = client
@@ -429,5 +515,214 @@ mod standby_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[cfg(test)]
+mod degraded_tests {
+    use super::*;
+
+    /// I4: a degraded vector store gates EVERY retrieval surface
+    /// with a plain 503 (no internal detail), not just Ask. The
+    /// only exception is an actual private-only scope (Interact
+    /// source=private, Draft corpus-off) — Ask private=true still
+    /// searches the corpus, so it is gated too.
+    #[tokio::test]
+    async fn degraded_store_gates_all_retrieval_surfaces() {
+        let (state, token) = crate::state::test_support::test_state(false);
+        state.set_degraded("SereneDB unavailable at boot: connection refused to 10.0.0.9:7890");
+        let base = spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let post = |path: &'static str, body: serde_json::Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let token = token.clone();
+            async move {
+                client
+                    .post(format!("{base}{path}"))
+                    .bearer_auth(token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let gated: Vec<(&str, serde_json::Value)> = vec![
+            ("/api/v1/knowledge/query", serde_json::json!({"query": "q"})),
+            ("/api/v1/knowledge/query", serde_json::json!({"query": "q", "private": true})),
+            ("/api/v1/knowledge/query/stream", serde_json::json!({"query": "q"})),
+            ("/api/v1/knowledge/research", serde_json::json!({"query": "q"})),
+            ("/api/v1/knowledge/workflows/run", serde_json::json!({"workflow_id": "x", "input": "q"})),
+            ("/api/v1/knowledge/agents/autonomous", serde_json::json!({"goal": "q"})),
+            ("/api/v1/knowledge/agents/autonomous/plan", serde_json::json!({"goal": "q"})),
+            ("/api/v1/knowledge/agents/tools/plan", serde_json::json!({"goal": "q"})),
+            ("/api/v1/knowledge/agents/tools/run", serde_json::json!({"goal": "q"})),
+            ("/api/v1/agent/chat", serde_json::json!({"message": "q"})),
+            ("/api/v1/agent/chat/stream", serde_json::json!({"message": "q"})),
+            ("/api/v1/knowledge/interact", serde_json::json!({"action": "chat", "question": "q", "document_id": "d1"})),
+            ("/api/v1/knowledge/interact", serde_json::json!({"action": "chat", "question": "q", "document_id": "d1", "source": "both"})),
+            ("/api/v1/knowledge/draft", serde_json::json!({"kind": "custom", "instructions": "draft it"})),
+            ("/api/v1/knowledge/draft", serde_json::json!({"kind": "custom", "instructions": "draft it", "private": true})),
+            ("/mcp", serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "vault_search", "arguments": {"query": "q"}}})),
+        ];
+        for (path, body) in gated {
+            let resp = post(path, body).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "{path} must 503 while degraded"
+            );
+            let text = resp.text().await.unwrap();
+            assert!(!text.contains("10.0.0.9"), "{path} leaks internal detail: {text}");
+            assert!(!text.contains("SereneDB"), "{path} leaks internal detail: {text}");
+        }
+        // MCP initialize/list are not retrieval: still serve.
+        let resp = post("/mcp", serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        // Actual private-only scope: Interact source=private reads
+        // only the confidential vault (locked here -> 400, not 503).
+        let resp = post(
+            "/api/v1/knowledge/interact",
+            serde_json::json!({"action": "chat", "question": "q", "source": "private"}),
+        )
+        .await;
+        assert_ne!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE, "private-only interact must not be gated");
+        // Draft with corpus off is template+private only: serves.
+        let resp = post(
+            "/api/v1/knowledge/draft",
+            serde_json::json!({"kind": "custom", "instructions": "draft it", "use_corpus": false}),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "corpus-off draft must not be gated");
+    }
+
+    /// I5: /health is 503 when degraded (plain reason), 200 while
+    /// standby (deploy warm-up must pass) and 200 when merely
+    /// hollow (alert, never restart). ?fresh=1 needs admin.
+    #[tokio::test]
+    async fn health_status_codes_and_fresh_auth() {
+        let (state, token) = crate::state::test_support::test_state(false);
+        let base = spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+
+        let resp = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        state.set_degraded("SereneDB unavailable at boot: refused 10.0.0.9");
+        let resp = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE, "degraded health must 503");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "degraded");
+        assert!(
+            !body.to_string().contains("10.0.0.9"),
+            "unauthenticated health must not leak detail: {body}"
+        );
+
+        // Standby + degraded: warm-up health still passes.
+        state.set_standby(true);
+        let resp = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "standby health must pass");
+        state.set_standby(false);
+
+        // ?fresh=1 without admin auth is refused; with admin it
+        // recomputes (and still reports degraded 503 + detail).
+        let resp = client.get(format!("{base}/health?fresh=1")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let resp = client
+            .get(format!("{base}/health?fresh=1"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            body.to_string().contains("10.0.0.9"),
+            "admin fresh health carries the detail: {body}"
+        );
+
+        // Healed: degraded cleared, health 200 again.
+        state.clear_degraded();
+        let resp = client.get(format!("{base}/health?fresh=1")).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    /// I5: concurrent health requests share ONE recompute
+    /// (single-flight) instead of stampeding the store with
+    /// GROUP BY scans on every cache miss.
+    #[tokio::test]
+    async fn health_recompute_is_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingStore {
+            inner: legal_rag_rag::InMemoryVectorStore,
+            calls: std::sync::Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl legal_rag_rag::VectorStore for CountingStore {
+            async fn upsert(&self, r: Vec<legal_rag_rag::ChunkRecord>) -> legal_rag_common::Result<()> { self.inner.upsert(r).await }
+            async fn search(&self, q: &[f32], k: usize) -> legal_rag_common::Result<Vec<legal_rag_rag::ScoredChunk>> { self.inner.search(q, k).await }
+            async fn get_by_ids(&self, ids: &[String]) -> legal_rag_common::Result<Vec<legal_rag_rag::ChunkRecord>> { self.inner.get_by_ids(ids).await }
+            async fn len(&self) -> usize { self.inner.len().await }
+            async fn remove_doc(&self, id: &str) -> legal_rag_common::Result<usize> { self.inner.remove_doc(id).await }
+            async fn chunks_of_doc(&self, id: &str) -> legal_rag_common::Result<Vec<legal_rag_rag::ChunkRecord>> { self.inner.chunks_of_doc(id).await }
+            async fn chunk_ids(&self) -> legal_rag_common::Result<Vec<String>> { self.inner.chunk_ids().await }
+            async fn all_chunks(&self) -> legal_rag_common::Result<Vec<legal_rag_rag::ChunkRecord>> { self.inner.all_chunks().await }
+            async fn chunk_counts_by_doc(&self) -> legal_rag_common::Result<std::collections::HashMap<String, usize>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                self.inner.chunk_counts_by_doc().await
+            }
+        }
+        let (mut state, _token) = crate::state::test_support::test_state(false);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        state.store = std::sync::Arc::new(CountingStore {
+            inner: legal_rag_rag::InMemoryVectorStore::new(),
+            calls: calls.clone(),
+        });
+        let base = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let client = client.clone();
+            let url = format!("{base}/health");
+            handles.push(tokio::spawn(async move { client.get(url).send().await.unwrap().status() }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap(), reqwest::StatusCode::OK);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one recompute for 8 concurrent health checks");
+    }
+
+    /// I5: merely hollow (registered doc, no chunks, store alive)
+    /// is 200 with the count — alerting, not a restart signal.
+    #[tokio::test]
+    async fn health_hollow_only_is_200() {
+        let (state, _token) = crate::state::test_support::test_state(false);
+        let mut docs = std::collections::HashMap::new();
+        docs.insert(
+            "doc-1".to_string(),
+            legal_rag_rag::DocumentInfo {
+                id: "doc-1".to_string(),
+                title: "Hollow".to_string(),
+                source_uri: "doc-1.pdf".to_string(),
+                chars: 10,
+                chunks: 1,
+                chunk_ids: vec!["c1".to_string()],
+                ingested_at: chrono::Utc::now(),
+                meta: Default::default(),
+                uploaded_by: None,
+            },
+        );
+        state.rag.restore_documents(docs, std::collections::HashMap::new());
+        let base = spawn_test_server(state.clone()).await;
+        let resp = reqwest::Client::new()
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["documents_hollow"], 1);
+        assert_eq!(body["status"], "ok");
     }
 }

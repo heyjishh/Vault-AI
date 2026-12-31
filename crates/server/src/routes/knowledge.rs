@@ -289,11 +289,13 @@ fn brief_vault_scope(
 /// configured store died at boot and an empty in-memory index is
 /// serving, Ask/research must fail plainly (503) instead of
 /// answering from nothing with a 200.
-fn ensure_vector_store(state: &AppState) -> Result<(), ApiError> {
-    match &state.vector_degraded {
-        Some(reason) => Err(legal_rag_common::Error::Unavailable(format!(
-            "corpus index unavailable ({reason}); answers are paused until the vector store is restored"
-        ))
+pub(crate) fn ensure_vector_store(state: &AppState) -> Result<(), ApiError> {
+    // Plain reason to users; the internal detail is in logs and
+    // admin health only.
+    match state.degraded_reason() {
+        Some(_) => Err(legal_rag_common::Error::Unavailable(
+            "corpus index unavailable; answers are paused until it is restored".to_string(),
+        )
         .into()),
         None => Ok(()),
     }
@@ -307,9 +309,9 @@ pub async fn query(
     if body.query.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("query is empty".to_string()).into());
     }
-    if body.private != Some(true) {
-        ensure_vector_store(&state)?;
-    }
+    // private=true still searches the corpus (blended), so it is
+    // not a private-only scope and does not bypass the gate (I4).
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let mode = body.mode.unwrap_or_else(|| settings_mode(&state));
     let top_k = body.top_k.unwrap_or(state.config.default_top_k);
@@ -423,6 +425,7 @@ pub async fn source_document(
             document_id: None,
         }));
     }
+    ensure_vector_store(&state)?;
     if let Some(chunk_id) = body.chunk_id.filter(|d| !d.trim().is_empty()) {
         let (document_id, text) =
             state.rag.document_text_of_chunk(&chunk_id, 200_000).await?;
@@ -469,9 +472,9 @@ pub async fn query_stream(
     if body.query.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("query is empty".to_string()).into());
     }
-    if body.private != Some(true) {
-        ensure_vector_store(&state)?;
-    }
+    // private=true still searches the corpus (blended), so it is
+    // not a private-only scope and does not bypass the gate (I4).
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let mode = body.mode.unwrap_or_else(|| settings_mode(&state));
     let top_k = body.top_k.unwrap_or(state.config.default_top_k);
@@ -812,6 +815,7 @@ pub async fn workflow_run(
     if body.input.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("input is empty".to_string()).into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let scope = legal_rag_rag::usage::new_scope();
     let result = legal_rag_rag::usage::scope_usage(scope.clone(), async {
@@ -930,6 +934,7 @@ pub async fn autonomous_run(
         )
         .into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let docs = doc_scope(&state, &body.matter_id, &user)?;
     let ctx = crate::routes::citator_context(body.state.as_deref(), body.applicant.as_deref());
@@ -1089,6 +1094,7 @@ pub async fn autonomous_plan(
     if body.goal.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("goal is empty".to_string()).into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let docs = doc_scope(&state, &body.matter_id, &user)?;
     let cfg = orchestration_config(&state);
@@ -1151,6 +1157,7 @@ pub async fn tool_plan(
     if body.goal.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("goal is empty".to_string()).into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let docs = doc_scope(&state, &body.matter_id, &user)?;
     let steps = state.agent.plan_upfront(body.goal.trim(), docs, &[]).await;
@@ -1191,6 +1198,7 @@ pub async fn tool_agent_run(
     if body.goal.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("goal is empty".to_string()).into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let docs = workspace_scope(&state, &body.matter_id, &user)?;
     // Piece 97 — name the single Workspace in the scope note.
@@ -1513,10 +1521,15 @@ mod refine_validation_tests {
 
     #[test]
     fn degraded_vector_store_gates_ask() {
-        let (mut state, _token) = crate::state::test_support::test_state(false);
+        let (state, _token) = crate::state::test_support::test_state(false);
         assert!(ensure_vector_store(&state).is_ok());
-        state.vector_degraded = Some("SereneDB unavailable at boot: refused".into());
-        assert!(ensure_vector_store(&state).is_err());
+        state.set_degraded("SereneDB unavailable at boot: refused 10.0.0.9");
+        let err = ensure_vector_store(&state).unwrap_err();
+        // Plain reason to users; detail stays in logs/admin health.
+        assert!(!err.0.to_string().contains("10.0.0.9"), "{}", err.0);
+        assert!(!err.0.to_string().contains("SereneDB"), "{}", err.0);
+        state.clear_degraded();
+        assert!(ensure_vector_store(&state).is_ok(), "healed store clears the gate");
     }
 
     #[test]
