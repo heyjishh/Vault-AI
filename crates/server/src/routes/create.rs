@@ -386,6 +386,7 @@ pub struct InteractResponse {
 /// shares the caption, so a document cannot self-affirm here.
 fn doc_treatment(
     state: &AppState,
+    user: &legal_rag_auth::User,
     document_id: &str,
     title: &str,
     text: &str,
@@ -413,11 +414,15 @@ fn doc_treatment(
     }
     let mut real_to_positional = std::collections::HashMap::new();
     real_to_positional.insert(document_id.to_string(), "doc:0".to_string());
+    // Evidence may only come from documents this caller can see
+    // (audit I6): scope to their visible universe, never None.
+    let scope: std::collections::HashSet<String> =
+        crate::routes::matters::visible_doc_ids(state, user).into_iter().collect();
     let res = legal_rag_rag::citator_v2::resolve_v2(
         std::slice::from_ref(&citation),
         &state.rag.treatments().all(),
         &state.rag.v2_treatments().all(),
-        None,
+        Some(&scope),
         &meta_map,
         &legal_rag_rag::CitatorContext::default(),
         &real_to_positional,
@@ -533,7 +538,7 @@ async fn prepare_interact(
             document_id: id.clone(),
             document_title: title.clone(),
             truncated: *truncated,
-            treatment: doc_treatment(&state, id, title, text),
+            treatment: doc_treatment(state, user, id, title, text),
         })
         .collect();
     let prompt_docs: Vec<(String, String)> = docs

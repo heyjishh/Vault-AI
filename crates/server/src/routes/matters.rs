@@ -116,6 +116,115 @@ pub(crate) fn doc_editable(state: &AppState, user: &legal_rag_auth::User, doc_id
             })
 }
 
+/// Owner-or-admin: the only callers who may grant a document to a
+/// Space (attach/file/move). Mere visibility or Space-editor rights
+/// must never re-share someone else's document (audit C3).
+pub(crate) fn doc_owner_or_admin(state: &AppState, user: &legal_rag_auth::User, doc_id: &str) -> bool {
+    is_admin(user)
+        || state
+            .rag
+            .doc_info(doc_id)
+            .map(|d| d.uploaded_by.as_deref() == Some(user.id.as_str()))
+            .unwrap_or(false)
+}
+
+/// A matter as this caller may see it: document_ids filtered to
+/// visible documents (audit I4 — raw ids enumerate others' uploads).
+fn filtered_matter(state: &AppState, user: &legal_rag_auth::User, mut matter: Matter) -> Matter {
+    matter.document_ids.retain(|id| doc_visible(state, user, id));
+    matter
+}
+
+/// Activity visibility (audit C2): Space members and admins see the
+/// matter's whole history; on a spaceless/default matter a caller
+/// sees only their own events — it holds every user's work.
+fn activity_visible(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    matter: &Matter,
+    e: &crate::activity::ActivityEvent,
+) -> bool {
+    is_admin(user)
+        || (matter.space_id.is_some() && matter_role(state, user, matter).is_some())
+        || e.user_id == user.id
+        || e.user_email == user.email
+}
+
+fn visible_activity(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    matter: &Matter,
+) -> Vec<crate::activity::ActivityEvent> {
+    state
+        .activity
+        .for_matter(&matter.id, 10_000)
+        .into_iter()
+        .filter(|e| activity_visible(state, user, matter, e))
+        .collect()
+}
+
+/// Does this matter hold documents or activity belonging to someone
+/// else? Corpus filings belong to nobody. Unknown ids fail closed.
+fn holds_others_content(state: &AppState, user: &legal_rag_auth::User, matter: &Matter) -> bool {
+    matter.document_ids.iter().any(|id| match state.rag.doc_info(id) {
+        Some(d) => !d.is_corpus() && d.uploaded_by.as_deref() != Some(user.id.as_str()),
+        None => true,
+    }) || state
+        .activity
+        .for_matter(&matter.id, 10_000)
+        .iter()
+        .any(|e| e.user_id != user.id && e.user_email != user.email)
+}
+
+/// Rename/delete/edit guard for spaceless matters (audit I16):
+/// creator only, and only while it holds nobody else's documents
+/// or history; otherwise admin-only.
+fn require_spaceless_own(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    matter: &Matter,
+) -> Result<(), ApiError> {
+    if is_admin(user)
+        || (matter.created_by == user.email && !holds_others_content(state, user, matter))
+    {
+        Ok(())
+    } else {
+        Err(forbidden(
+            "only the workspace creator (while it holds no one else's documents or history) or an admin can change a spaceless workspace",
+        ))
+    }
+}
+
+/// Space-move guard (audit C1): moving a matter re-shares every
+/// document filed in it, so the source side needs Space owner, or
+/// for a spaceless matter admin / creator-or-doc-owner with nobody
+/// else's content. The default matter never moves except by admin.
+/// Target-side editor+ is checked separately.
+fn require_space_move(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    matter: &Matter,
+) -> Result<(), ApiError> {
+    if is_admin(user) {
+        return Ok(());
+    }
+    let ok = match &matter.space_id {
+        Some(_) => matter_role(state, user, matter).as_deref() == Some(crate::spaces::ROLE_OWNER),
+        None => {
+            !matter.is_default
+                && !holds_others_content(state, user, matter)
+                && (matter.created_by == user.email || !matter.document_ids.is_empty())
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(forbidden(
+            "moving a workspace between Spaces requires the Space owner (or, for a spaceless workspace holding only your documents, its creator/doc owner, or an admin)",
+        ))
+    }
+}
+
 /// Every document id this caller may touch: corpus + theirs +
 /// Space-shared. This is the unscoped-Ask universe — retrieval is
 /// never handed `None` (the whole index, all users) for a user.
@@ -158,13 +267,10 @@ pub struct MatterSummary {
 }
 
 fn summarize(state: &AppState, user: &legal_rag_auth::User, matter: Matter) -> MatterSummary {
-    let activity_count = state.activity.for_matter(&matter.id, 10_000).len();
+    let activity_count = visible_activity(state, user, &matter).len();
+    let matter = filtered_matter(state, user, matter);
     MatterSummary {
-        document_count: matter
-            .document_ids
-            .iter()
-            .filter(|id| doc_visible(state, user, id))
-            .count(),
+        document_count: matter.document_ids.len(),
         activity_count,
         matter,
     }
@@ -252,8 +358,7 @@ pub async fn get_matter(
         .filter(|doc_id| doc_visible(&state, &user, doc_id))
         .filter_map(|doc_id| state.rag.doc_info(doc_id))
         .collect();
-    let mut matter = matter;
-    matter.document_ids.retain(|id| doc_visible(&state, &user, id));
+    let matter = filtered_matter(&state, &user, matter);
     Ok(Json(MatterDetail { matter, documents }))
 }
 
@@ -289,16 +394,28 @@ pub async fn update_matter(
     let space: Option<Option<String>> = match &body.space_id {
         None => None,
         Some(s) if s.trim().is_empty() => Some(None),
-        Some(s) => {
-            let sid = s.trim().to_string();
-            require_space_edit(&state, &user, &sid)?;
-            Some(Some(sid))
-        }
+        Some(s) => Some(Some(s.trim().to_string())),
     };
+    if let Some(target) = &space {
+        if *target != matter.space_id {
+            require_space_move(&state, &user, &matter)?;
+            if let Some(sid) = target {
+                require_space_edit(&state, &user, sid)?;
+            }
+        }
+    }
+    let edits_fields = body.title.is_some()
+        || body.client.is_some()
+        || body.kind.is_some()
+        || body.status.is_some()
+        || body.notes.is_some();
+    if edits_fields && matter.space_id.is_none() {
+        require_spaceless_own(&state, &user, &matter)?;
+    }
     state
         .matters
         .update(&id, body.title, body.client, body.kind, body.status, body.notes, space)
-        .map(Json)
+        .map(|m| Json(filtered_matter(&state, &user, m)))
         .ok_or_else(|| not_found("brief not found"))
 }
 
@@ -323,6 +440,9 @@ pub async fn delete_matter(
             "the default brief cannot be deleted".to_string(),
         )
         .into());
+    }
+    if matter.space_id.is_none() {
+        require_spaceless_own(&state, &user, &matter)?;
     }
     let filed = matter.document_ids.clone();
     state.matters.delete(&id);
@@ -358,10 +478,17 @@ pub async fn attach_document(
     if !doc_visible(&state, &user, &body.doc_id) {
         return Err(not_found("document not found"));
     }
+    // Filing into a Space matter grants every member read (editors
+    // edit/delete): only the document owner or an admin may grant.
+    if matter.space_id.is_some() && !doc_owner_or_admin(&state, &user, &body.doc_id) {
+        return Err(forbidden(
+            "only the document owner can file it into a Space workspace",
+        ));
+    }
     state
         .matters
         .add_document(&id, &body.doc_id)
-        .map(Json)
+        .map(|m| Json(filtered_matter(&state, &user, m)))
         .ok_or_else(|| not_found("brief not found"))
 }
 
@@ -391,7 +518,7 @@ pub async fn detach_document(
     state
         .matters
         .get(&id)
-        .map(Json)
+        .map(|m| Json(filtered_matter(&state, &user, m)))
         .ok_or_else(|| not_found("brief not found"))
 }
 
@@ -423,10 +550,9 @@ pub async fn matter_timeline(
 ) -> Result<Json<Vec<TimelineItem>>, ApiError> {
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
     require_read(&state, &user, &matter)?;
-    let mut items: Vec<TimelineItem> = state
-        .activity
-        .for_matter(&id, 200)
+    let mut items: Vec<TimelineItem> = visible_activity(&state, &user, &matter)
         .into_iter()
+        .take(200)
         .map(|e| TimelineItem {
             at: e.created_at,
             kind: e.kind,
@@ -465,7 +591,14 @@ pub async fn matter_timeline(
         excerpt: String::new(),
         citations: 0,
         tokens: 0,
-        user_email: matter.created_by.clone(),
+        user_email: if is_admin(&user)
+            || matter.created_by == user.email
+            || (matter.space_id.is_some() && matter_role(&state, &user, &matter).is_some())
+        {
+            matter.created_by.clone()
+        } else {
+            String::new()
+        },
         id: None,
     });
     items.sort_by(|a, b| b.at.cmp(&a.at));
@@ -530,7 +663,7 @@ pub async fn matter_memory(
         entities.sort_by(|a, b| b.mentions.cmp(&a.mentions));
         entities.truncate(30);
     }
-    let activity = state.activity.for_matter(&id, 10_000);
+    let activity = visible_activity(&state, &user, &matter);
     Ok(Json(MatterMemory {
         document_count,
         chunk_count,
@@ -702,5 +835,120 @@ mod access_tests {
         let resp = client.post(format!("{}/api/v1/vault/ingest", f.base))
             .bearer_auth(&f.admin_token).send().await.unwrap();
         assert_ne!(resp.status(), 403, "admin must pass the gate (S3 unconfigured in tests)");
+    }
+
+    #[tokio::test]
+    async fn space_move_attacker_denied() {
+        let f = fixture().await;
+        let client = reqwest::Client::new();
+        let b_space = f.state.spaces.create("B team", &f.b.id, &f.b.email);
+        // C1: B moves the default matter (everyone's uploads) into B's Space.
+        let resp = client.patch(format!("{}/api/v1/matters/{}", f.base, f.default_matter))
+            .bearer_auth(&f.b_token)
+            .json(&serde_json::json!({"space_id": b_space.id}))
+            .send().await.unwrap();
+        assert_ne!(resp.status(), 200, "attacker moved default matter into own Space");
+        assert!(f.state.matters.get(&f.default_matter).unwrap().space_id.is_none());
+        assert!(!doc_visible(&f.state, &f.b, &f.doc_a), "attacker inherited A's doc");
+        // C1b: Space editor (not owner) moves a Space matter to own Space.
+        let a_space = f.state.spaces.create("A team", &f.a.id, &f.a.email);
+        f.state.spaces.upsert_member(&a_space.id, &f.b.id, &f.b.email, "editor");
+        let shared = f.state.matters.create("Shared", "", "General", "", &f.a.email, Some(a_space.id.clone()));
+        f.state.matters.add_document(&shared.id, &f.doc_a);
+        let resp = client.patch(format!("{}/api/v1/matters/{}", f.base, shared.id))
+            .bearer_auth(&f.b_token)
+            .json(&serde_json::json!({"space_id": b_space.id}))
+            .send().await.unwrap();
+        assert_ne!(resp.status(), 200, "editor re-shared Space matter");
+        assert_eq!(f.state.matters.get(&shared.id).unwrap().space_id.as_deref(), Some(a_space.id.as_str()));
+        // Owner on both sides may move; own-docs spaceless matter may move.
+        let a_space2 = f.state.spaces.create("A team 2", &f.a.id, &f.a.email);
+        let resp = client.patch(format!("{}/api/v1/matters/{}", f.base, shared.id))
+            .bearer_auth(&f.a_token)
+            .json(&serde_json::json!({"space_id": a_space2.id}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200, "space owner move");
+        let own = f.state.matters.create("B own", "", "General", "", &f.b.email, None);
+        f.state.matters.add_document(&own.id, &f.doc_b);
+        let resp = client.patch(format!("{}/api/v1/matters/{}", f.base, own.id))
+            .bearer_auth(&f.b_token)
+            .json(&serde_json::json!({"space_id": b_space.id}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200, "own-docs spaceless move");
+    }
+
+    #[tokio::test]
+    async fn timeline_and_list_activity_own_only_on_spaceless() {
+        let f = fixture().await;
+        f.state.activity.record(
+            crate::activity::ActivityEvent::new(&f.a.id, &f.a.email, "upload", "a-secret.txt", "", "Zqxalpha excerpt", 0, 0)
+                .with_matter(Some(f.default_matter.clone())),
+        );
+        f.state.activity.record(
+            crate::activity::ActivityEvent::new(&f.b.id, &f.b.email, "query", "b question", "", "b excerpt", 0, 0)
+                .with_matter(Some(f.default_matter.clone())),
+        );
+        let client = reqwest::Client::new();
+        let body = client.get(format!("{}/api/v1/matters/{}/timeline", f.base, f.default_matter))
+            .bearer_auth(&f.b_token).send().await.unwrap().text().await.unwrap();
+        assert!(!body.contains("a-secret") && !body.contains("Zqxalpha") && !body.contains(&f.a.email), "timeline leaked: {body}");
+        assert!(body.contains("b question"), "own activity missing: {body}");
+        let list: serde_json::Value = client.get(format!("{}/api/v1/matters", f.base))
+            .bearer_auth(&f.b_token).send().await.unwrap().json().await.unwrap();
+        let def = list.as_array().unwrap().iter().find(|m| m["id"] == f.default_matter).unwrap();
+        assert_eq!(def["activity_count"], 1, "activity_count leaked others: {def}");
+        let ids = def["document_ids"].as_array().unwrap();
+        assert!(!ids.iter().any(|i| i == &f.doc_a), "list leaked doc ids: {def}");
+        let mem: serde_json::Value = client.get(format!("{}/api/v1/matters/{}/memory", f.base, f.default_matter))
+            .bearer_auth(&f.b_token).send().await.unwrap().json().await.unwrap();
+        assert_eq!(mem["activity_count"], 1, "memory activity_count leaked: {mem}");
+    }
+
+    #[tokio::test]
+    async fn viewer_cannot_reshare_via_attach() {
+        let f = fixture().await;
+        let a_space = f.state.spaces.create("A team", &f.a.id, &f.a.email);
+        f.state.spaces.upsert_member(&a_space.id, &f.b.id, &f.b.email, "viewer");
+        let shared = f.state.matters.create("Shared", "", "General", "", &f.a.email, Some(a_space.id));
+        f.state.matters.add_document(&shared.id, &f.doc_a);
+        let b_space = f.state.spaces.create("B team", &f.b.id, &f.b.email);
+        let b_matter = f.state.matters.create("B matter", "", "General", "", &f.b.email, Some(b_space.id));
+        let client = reqwest::Client::new();
+        // C3: viewer attaches A's doc into B's Space matter.
+        let resp = client.post(format!("{}/api/v1/matters/{}/documents", f.base, b_matter.id))
+            .bearer_auth(&f.b_token)
+            .json(&serde_json::json!({"doc_id": f.doc_a}))
+            .send().await.unwrap();
+        assert_ne!(resp.status(), 200, "viewer re-shared A's doc");
+        assert!(!f.state.matters.get(&b_matter.id).unwrap().document_ids.contains(&f.doc_a));
+        // Owner attaching own doc into own Space matter still works,
+        // and the response carries only visible ids.
+        let resp = client.post(format!("{}/api/v1/matters/{}/documents", f.base, b_matter.id))
+            .bearer_auth(&f.b_token)
+            .json(&serde_json::json!({"doc_id": f.doc_b}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200, "owner attach own doc");
+    }
+
+    #[tokio::test]
+    async fn spaceless_rename_delete_restricted() {
+        let f = fixture().await;
+        let a_matter = f.state.matters.create("A brief", "", "General", "", &f.a.email, None);
+        f.state.matters.add_document(&a_matter.id, &f.doc_a);
+        let client = reqwest::Client::new();
+        let resp = client.patch(format!("{}/api/v1/matters/{}", f.base, a_matter.id))
+            .bearer_auth(&f.b_token)
+            .json(&serde_json::json!({"title": "hijacked"}))
+            .send().await.unwrap();
+        assert_ne!(resp.status(), 200, "B renamed A's spaceless matter");
+        let resp = client.delete(format!("{}/api/v1/matters/{}", f.base, a_matter.id))
+            .bearer_auth(&f.b_token).send().await.unwrap();
+        assert_ne!(resp.status(), 200, "B deleted A's spaceless matter");
+        assert!(f.state.matters.get(&a_matter.id).is_some());
+        // Creator deleting own empty spaceless matter still works.
+        let own = f.state.matters.create("B empty", "", "General", "", &f.b.email, None);
+        let resp = client.delete(format!("{}/api/v1/matters/{}", f.base, own.id))
+            .bearer_auth(&f.b_token).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "creator deletes own empty matter");
     }
 }

@@ -91,6 +91,12 @@ impl AuthService {
 
     // --- Command Center (admin) operations ---------------------------------
 
+    /// Resolve a user by email (background legs keyed by owner
+    /// email, e.g. alert watches, need the owner's identity).
+    pub fn find_by_email(&self, email: &str) -> Result<Option<User>> {
+        self.store.find_by_email(email)
+    }
+
     /// All users, oldest first.
     pub fn list_users(&self) -> Result<Vec<User>> {
         self.store.list_users()

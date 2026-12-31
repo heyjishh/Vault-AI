@@ -347,10 +347,23 @@ impl legal_rag_rag::DocAdmin for ChatDocAdmin {
                 );
             }
         }
+        // Filing into a Space workspace grants its members the
+        // document: owner/admin only, never a viewer/editor
+        // re-sharing someone else's document (audit C3).
+        if target.space_id.is_some()
+            && !crate::routes::matters::doc_owner_or_admin(&self.state, &self.user, doc_id)
+        {
+            return Err(
+                "only the document owner can file it into a Space Workspace".to_string(),
+            );
+        }
         let mut moved_from = 0usize;
         if move_doc {
             for m in self.state.matters.matters_of_document(doc_id) {
-                if m.id != target.id {
+                // Never remove a filing the caller cannot edit.
+                if m.id != target.id
+                    && crate::routes::matters::require_edit(&self.state, &self.user, &m).is_ok()
+                {
                     self.state.matters.remove_document(&m.id, doc_id);
                     moved_from += 1;
                 }

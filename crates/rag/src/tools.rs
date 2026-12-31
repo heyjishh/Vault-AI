@@ -437,6 +437,10 @@ pub struct DocListEntry {
     pub id: String,
     pub title: String,
     pub chunks: usize,
+    /// Corpus (shared retrieval material) vs own / Space-shared:
+    /// listing puts non-corpus first so take(100) cannot starve
+    /// own documents at prod corpus scale.
+    pub corpus: bool,
 }
 
 #[async_trait]
@@ -456,7 +460,7 @@ impl DocCatalog for RagAnything {
     fn list_documents(&self) -> Vec<DocListEntry> {
         RagAnything::list_documents(self)
             .into_iter()
-            .map(|d| DocListEntry { id: d.id, title: d.title, chunks: d.chunks })
+            .map(|d| DocListEntry { corpus: d.is_corpus(), id: d.id, title: d.title, chunks: d.chunks })
             .collect()
     }
     fn doc_title(&self, doc_id: &str) -> Option<String> {
@@ -2374,8 +2378,15 @@ impl ToolAgent {
                     Some(scope) => {
                         let by_id: std::collections::HashMap<&str, &DocListEntry> =
                             entries.iter().map(|e| (e.id.as_str(), e)).collect();
-                        scope
-                            .iter()
+                        // Own/Space documents before corpus, so
+                        // the 100 cap lists discoverable user
+                        // documents even against a 36k corpus.
+                        let mut ordered: Vec<&String> = scope.iter().collect();
+                        ordered.sort_by_key(|id| {
+                            by_id.get(id.as_str()).map(|e| e.corpus).unwrap_or(true)
+                        });
+                        ordered
+                            .into_iter()
                             .take(100)
                             .map(|id| match by_id.get(id.as_str()) {
                                 Some(e) => format!("- {} · {} ({} chunks)", e.id, e.title, e.chunks),
@@ -2383,11 +2394,15 @@ impl ToolAgent {
                             })
                             .collect()
                     }
-                    None => entries
-                        .iter()
-                        .take(100)
-                        .map(|e| format!("- {} · {} ({} chunks)", e.id, e.title, e.chunks))
-                        .collect(),
+                    None => {
+                        let mut ordered: Vec<&DocListEntry> = entries.iter().collect();
+                        ordered.sort_by_key(|e| e.corpus);
+                        ordered
+                            .into_iter()
+                            .take(100)
+                            .map(|e| format!("- {} · {} ({} chunks)", e.id, e.title, e.chunks))
+                            .collect()
+                    }
                 };
                 out.result_text = if lines.is_empty() {
                     "(no documents available to this run)".to_string()
@@ -2919,7 +2934,7 @@ mod tests {
         fn list_documents(&self) -> Vec<DocListEntry> {
             self.docs
                 .iter()
-                .map(|(id, (title, _))| DocListEntry { id: id.clone(), title: title.clone(), chunks: 1 })
+                .map(|(id, (title, _))| DocListEntry { id: id.clone(), title: title.clone(), chunks: 1, corpus: false })
                 .collect()
         }
         fn doc_title(&self, doc_id: &str) -> Option<String> {

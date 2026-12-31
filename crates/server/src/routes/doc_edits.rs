@@ -381,6 +381,16 @@ async fn approve_create(
     user: &legal_rag_auth::User,
     rec: &EditRecord,
 ) -> Result<Json<EditRecord>, ApiError> {
+    // Re-check access at approval (audit I5, mirroring
+    // approve_delete): a target Workspace the caller has since
+    // lost edit access to must not receive the new document.
+    if let Some(mid) = &rec.matter_id {
+        let matter = state
+            .matters
+            .get(mid)
+            .ok_or_else(|| not_found("workspace no longer exists"))?;
+        crate::routes::matters::require_edit(state, user, &matter)?;
+    }
     let content = rec.edited_text.clone();
     if content.trim().is_empty() {
         return Err(bad_request("the proposal holds no content".to_string()));
@@ -791,6 +801,15 @@ pub(crate) async fn approve_proposal(
     if rec.kind == "delete" {
         return approve_delete(state, user, &rec).await.map(|j| j.0);
     }
+    // Re-check access at approval (audit I5): edit rights revoked
+    // since the proposal (removed from the Space, document
+    // unshared) must stop the write-back. Private proposals are
+    // owner-sealed and re-checked by the vault unlock on write.
+    if rec.source != "private" && !can_edit_shared(state, user, &rec.doc_id) {
+        return Err(bad_request(
+            "you no longer have edit access to this document".to_string(),
+        ));
+    }
     let edited = rec.edited_text.clone();
     if edited.trim().is_empty() {
         return Err(bad_request("the proposal holds no edited text".to_string()));
@@ -942,7 +961,15 @@ pub(crate) async fn approve_proposal(
         // unfile the source there: Workspace retrieval now serves the
         // new version, while the source stays in the vault (and in
         // the version list) untouched.
-        let matters = state.matters.matters_of_document(&rec.doc_id);
+        let owner = crate::routes::matters::doc_owner_or_admin(state, user, &rec.doc_id);
+        let matters: Vec<_> = state
+            .matters
+            .matters_of_document(&rec.doc_id)
+            .into_iter()
+            .filter(|m| {
+                owner || crate::routes::matters::require_edit(state, user, m).is_ok()
+            })
+            .collect();
         for matter in &matters {
             state.matters.remove_document(&matter.id, &rec.doc_id);
             state.matters.add_document(&matter.id, &report.doc_id);
