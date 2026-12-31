@@ -21,6 +21,8 @@ pub enum Error {
     Conflict(String),
     #[error("quota exceeded: {0}")]
     Quota(String),
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
     #[error("upstream error: {0}")]
     Upstream(String),
     #[error("service unavailable: {0}")]
@@ -62,7 +64,13 @@ const DEV_JWT_SECRET: &str = "dev-only-change-me";
 /// dev default; that default is usable only with the explicit
 /// dev/test opt-in `LEGAL_RAG_ALLOW_DEV_JWT_SECRET=1`.
 fn jwt_secret_from(secret: Option<String>, allow_dev: bool) -> Result<String> {
-    match secret.filter(|v| !v.trim().is_empty()) {
+    // Trim before comparing (and use the trimmed value): whitespace
+    // from a copy-pasted env value must not disguise the dev default
+    // or silently change the signing key.
+    match secret
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
         Some(v) if v != DEV_JWT_SECRET => Ok(v),
         _ if allow_dev => Ok(DEV_JWT_SECRET.to_string()),
         _ => Err(Error::Config(
@@ -72,6 +80,19 @@ fn jwt_secret_from(secret: Option<String>, allow_dev: bool) -> Result<String> {
                 .into(),
         )),
     }
+}
+
+/// Loud boot warning for a short JWT secret. Warn, never refuse:
+/// rotating a live secret logs everyone out, so that stays an
+/// operator decision — but it must not pass unnoticed.
+fn jwt_secret_warning(secret: &str) -> Option<String> {
+    (secret.chars().count() < 32).then(|| {
+        format!(
+            "WARNING: LEGAL_RAG_JWT_SECRET is only {} characters — use at least 32 \
+             random characters; a short secret can be brute-forced offline from any token",
+            secret.chars().count()
+        )
+    })
 }
 
 /// S3 / Vault configuration.
@@ -260,6 +281,9 @@ impl Config {
             env_opt("LEGAL_RAG_JWT_SECRET"),
             env_flag("LEGAL_RAG_ALLOW_DEV_JWT_SECRET"),
         )?;
+        if let Some(warning) = jwt_secret_warning(&jwt_secret) {
+            eprintln!("{warning}");
+        }
         Ok(Self {
             server_addr: env_or("LEGAL_RAG_ADDR", "127.0.0.1:3000"),
             jwt: JwtConfig {
@@ -470,11 +494,17 @@ mod tests {
         assert!(jwt_secret_from(None, false).is_err());
         assert!(jwt_secret_from(Some("  ".into()), false).is_err());
         assert!(jwt_secret_from(Some("dev-only-change-me".into()), false).is_err());
+        // Whitespace around the dev default does not disguise it.
+        assert!(jwt_secret_from(Some("  dev-only-change-me \n".into()), false).is_err());
         // Explicit dev/test opt-in only.
         assert_eq!(jwt_secret_from(None, true).unwrap(), "dev-only-change-me");
         assert_eq!(
             jwt_secret_from(Some("real-secret".into()), false).unwrap(),
             "real-secret"
         );
+        // Short secrets warn (boot continues); 32+ chars do not.
+        assert!(jwt_secret_warning("real-secret").is_some());
+        assert!(jwt_secret_warning(&"x".repeat(31)).is_some());
+        assert!(jwt_secret_warning(&"x".repeat(32)).is_none());
     }
 }

@@ -276,8 +276,10 @@ impl BillingStore {
                     std::env::var("LEGAL_RAG_YOUPI_URL").unwrap_or_default();
                 data.settings.youpi_merchant_id =
                     std::env::var("LEGAL_RAG_YOUPI_MERCHANT_ID").unwrap_or_default();
-                data.settings.youpi_webhook_secret =
-                    std::env::var("LEGAL_RAG_YOUPI_WEBHOOK_SECRET").unwrap_or_default();
+                data.settings.youpi_webhook_secret = std::env::var("LEGAL_RAG_YOUPI_WEBHOOK_SECRET")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 true
             } else {
                 false
@@ -532,7 +534,8 @@ impl BillingStore {
     }
 
     pub fn update_settings(&self, settings: PaymentSettings) {
-        let settings = settings.clone();
+        let mut settings = settings.clone();
+        settings.youpi_webhook_secret = settings.youpi_webhook_secret.trim().to_string();
         {
             let mut data = self.data.write().unwrap();
             data.settings = settings.clone();
@@ -710,6 +713,9 @@ pub async fn youpi_get_status(settings: &PaymentSettings, provider_payment_id: &
 /// the hex is HMAC-SHA256(webhook_secret, raw_body). Compared in constant
 /// time-ish fashion (length check + XOR fold).
 pub fn verify_youpi_webhook(secret: &str, raw_body: &[u8], signature_header: &str) -> bool {
+    // Trim on check as on save: copy-paste whitespace must not change
+    // the HMAC key, and a whitespace-only secret is unset.
+    let secret = secret.trim();
     if secret.is_empty() {
         return false; // fail closed: no secret configured, nothing is trusted
     }
@@ -819,6 +825,12 @@ mod tests {
     #[test]
     fn webhook_rejects_empty_secret_and_bad_signature() {
         assert!(!verify_youpi_webhook("", b"{}", "sha256=abc"));
+        // Whitespace-only is unset, even with a signature made from it.
+        let sig = format!("sha256={}", hmac_sha256_hex(b"   ", b"{}"));
+        assert!(!verify_youpi_webhook("   ", b"{}", &sig));
+        // Surrounding whitespace on a real secret is ignored on check.
+        let sig = format!("sha256={}", hmac_sha256_hex(b"s3cret", b"{}"));
+        assert!(verify_youpi_webhook("  s3cret \n", b"{}", &sig));
         assert!(!verify_youpi_webhook("s3cret", b"{}", ""));
         assert!(!verify_youpi_webhook("s3cret", b"{}", "sha256=deadbeef"));
     }

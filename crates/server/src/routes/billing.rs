@@ -292,7 +292,7 @@ pub async fn youpi_webhook(
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let settings = state.billing.settings();
-    if settings.youpi_webhook_secret.is_empty() {
+    if settings.youpi_webhook_secret.trim().is_empty() {
         tracing::warn!("YouPI webhook rejected: LEGAL_RAG_YOUPI_WEBHOOK_SECRET / webhook secret is not configured");
         return Err(legal_rag_common::Error::Unavailable(
             "webhook secret is not configured".into(),
@@ -367,7 +367,7 @@ impl From<PaymentSettings> for SettingsView {
             provider: s.provider,
             youpi_base_url: s.youpi_base_url,
             youpi_merchant_id: s.youpi_merchant_id,
-            webhook_secret_set: !s.youpi_webhook_secret.is_empty(),
+            webhook_secret_set: !s.youpi_webhook_secret.trim().is_empty(),
         }
     }
 }
@@ -404,8 +404,11 @@ pub async fn admin_update_settings(
     settings.youpi_base_url = body.youpi_base_url.trim().to_string();
     settings.youpi_merchant_id = body.youpi_merchant_id.trim().to_string();
     if let Some(secret) = body.youpi_webhook_secret {
+        // Blank (incl. whitespace-only) keeps the stored secret;
+        // a real value is trimmed on save.
+        let secret = secret.trim();
         if !secret.is_empty() {
-            settings.youpi_webhook_secret = secret;
+            settings.youpi_webhook_secret = secret.to_string();
         }
     }
     state.billing.update_settings(settings.clone());
