@@ -282,6 +282,11 @@ pub struct Reminder {
     pub id: String,
     /// `hearing` | `task`
     pub kind: String,
+    /// The task's kind (`task` | `deadline` | `limitation`) so the
+    /// frontend can render limitation reminders distinct; `None`
+    /// for hearings.
+    #[serde(default)]
+    pub task_kind: Option<String>,
     pub record_id: String,
     pub matter_id: String,
     pub space_id: String,
@@ -331,6 +336,7 @@ pub fn due_reminders(store: &crate::cases::CaseStore, now: DateTime<Utc>) -> Vec
             out.push(Reminder {
                 id: format!("hearing:{}:{rule}", h.id),
                 kind: "hearing".to_string(),
+                task_kind: None,
                 record_id: h.id,
                 matter_id: h.matter_id,
                 space_id: h.space_id,
@@ -353,6 +359,7 @@ pub fn due_reminders(store: &crate::cases::CaseStore, now: DateTime<Utc>) -> Vec
             out.push(Reminder {
                 id: format!("task:{}:{rule}", t.id),
                 kind: "task".to_string(),
+                task_kind: Some(t.kind),
                 record_id: t.id,
                 matter_id: t.matter_id,
                 space_id: t.space_id,
@@ -533,6 +540,47 @@ mod tests {
         assert_eq!(morning[0].kind, "hearing");
         // After the hearing instant it no longer reminds.
         assert!(due_reminders(&store, utc("2027-01-15T05:00:00Z")).is_empty());
+    }
+
+    #[test]
+    fn reminder_task_kind_distinguishes_limitation() {
+        // Limitation vs ordinary task vs hearing, all due the same
+        // IST day: only the task's own kind rides along, hearings
+        // carry null — the frontend keys its rendering off this.
+        let mut limitation = reminder_task("t-lim", Some("2027-01-15T04:30:00Z"), "open");
+        limitation.kind = "limitation".to_string();
+        let mut ordinary = reminder_task("t-plain", Some("2027-01-15T04:30:00Z"), "open");
+        ordinary.kind = "task".to_string();
+        let store = crate::cases::CaseStore::new();
+        store.restore(
+            vec![],
+            vec![reminder_hearing("h-1", "2027-01-15T04:30:00Z")],
+            vec![limitation, ordinary],
+        );
+        let due = due_reminders(&store, utc("2027-01-14T03:30:00Z"));
+        let kind_of = |id: &str| {
+            due.iter()
+                .find(|r| r.record_id == id)
+                .unwrap()
+                .task_kind
+                .clone()
+        };
+        assert_eq!(kind_of("h-1"), None);
+        assert_eq!(kind_of("t-lim").as_deref(), Some("limitation"));
+        assert_eq!(kind_of("t-plain").as_deref(), Some("task"));
+        // Serialized payload: null for the hearing, string for tasks.
+        let json = serde_json::to_value(&due).unwrap();
+        let field = |id: &str| {
+            json.as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["record_id"] == id)
+                .unwrap()["task_kind"]
+                .clone()
+        };
+        assert!(field("h-1").is_null());
+        assert_eq!(field("t-lim"), "limitation");
+        assert_eq!(field("t-plain"), "task");
     }
 
     #[test]
