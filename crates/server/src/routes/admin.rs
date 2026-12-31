@@ -122,7 +122,10 @@ pub async fn delete_corpus_document(
     let source_uri = doc.source_uri.clone();
     let title = doc.title.clone();
     let chunks_removed = state.rag.remove_document(&id).await?;
-    let filings_removed = state.matters.unfile_document_everywhere(&id);
+    let filings_removed = state
+        .matters
+        .unfile_document_everywhere(&id)
+        .map_err(crate::error::storage)?;
     let receipt = serde_json::json!({
         "document_id": id,
         "title": title,
@@ -132,7 +135,9 @@ pub async fn delete_corpus_document(
         "chunks_removed": chunks_removed,
         "brief_filings_removed": filings_removed,
     });
-    state.activity.record(crate::activity::ActivityEvent::new(
+    state
+        .activity
+        .record(crate::activity::ActivityEvent::new(
         &admin.id,
         &admin.email,
         crate::activity::ActivityStore::PURGE_KIND,
@@ -146,7 +151,8 @@ pub async fn delete_corpus_document(
         ),
         0,
         0,
-    ));
+    ))
+    .map_err(crate::error::storage)?;
     Ok(Json(receipt))
 }
 
@@ -200,12 +206,18 @@ pub async fn delete_user_data(
     let mut filings_removed = 0usize;
     for doc in &docs {
         chunks_removed += state.rag.remove_document(&doc.id).await?;
-        filings_removed += state.matters.unfile_document_everywhere(&doc.id);
+        filings_removed += state
+            .matters
+            .unfile_document_everywhere(&doc.id)
+            .map_err(crate::error::storage)?;
         // The retained original upload (Piece 29) is part of the
         // document — the purge removes it too.
         crate::originals::delete_original(&doc.id);
     }
-    let history_removed = state.activity.remove_for_user(&user.id);
+    let history_removed = state
+        .activity
+        .remove_for_user(&user.id)
+        .map_err(crate::error::storage)?;
     let receipt = serde_json::json!({
         "user_id": user.id,
         "email": user.email,
@@ -214,7 +226,9 @@ pub async fn delete_user_data(
         "brief_filings_removed": filings_removed,
         "history_entries_removed": history_removed,
     });
-    state.activity.record(crate::activity::ActivityEvent::new(
+    state
+        .activity
+        .record(crate::activity::ActivityEvent::new(
         &admin.id,
         &admin.email,
         crate::activity::ActivityStore::PURGE_KIND,
@@ -229,7 +243,8 @@ pub async fn delete_user_data(
         ),
         0,
         0,
-    ));
+    ))
+    .map_err(crate::error::storage)?;
     Ok(Json(receipt))
 }
 

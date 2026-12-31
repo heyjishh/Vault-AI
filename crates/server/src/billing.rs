@@ -254,9 +254,19 @@ impl BillingStore {
         let _ = self.db.set(handle);
     }
 
-    fn persist(&self, write: crate::db::DbWrite) {
+    /// Critical persist (payments/subscriptions/settings): acked,
+    /// Err surfaces to the caller. JSON mode: caller applies first
+    /// and `save()` writes the file, so this is a no-op there.
+    fn persist(&self, write: crate::db::DbWrite) -> Result<(), String> {
+        match self.db.get() {
+            Some(h) => h.write_critical_sync(write),
+            None => Ok(()),
+        }
+    }
+
+    fn persist_bulk(&self, write: crate::db::DbWrite) {
         if let Some(h) = self.db.get() {
-            h.enqueue(write);
+            h.enqueue_bulk(write);
         }
     }
 
@@ -287,7 +297,9 @@ impl BillingStore {
         };
         if changed {
             let settings = self.settings();
-            self.persist(crate::db_sql::upsert_billing_settings(&settings));
+            if let Err(e) = self.persist(crate::db_sql::upsert_billing_settings(&settings)) {
+                tracing::error!(error = %e, "billing settings seed not persisted");
+            }
             self.save();
         }
     }
@@ -369,13 +381,21 @@ impl BillingStore {
             entry.add(totals);
             entry.clone()
         };
-        self.persist(crate::db_sql::upsert_usage(user_id, &updated));
+        // Usage counters ride the bulk lane (drops counted in
+        // /health); payments/subscriptions below are critical.
+        self.persist_bulk(crate::db_sql::upsert_usage(user_id, &updated));
         self.save();
     }
 
     // ----- payments -----
 
-    pub fn create_payment(&self, user_id: &str, email: &str, plan: &Plan, provider: &str) -> Payment {
+    pub fn create_payment(
+        &self,
+        user_id: &str,
+        email: &str,
+        plan: &Plan,
+        provider: &str,
+    ) -> Result<Payment, String> {
         let id = legal_rag_common::new_id();
         let payment = Payment {
             order_id: format!("JV-{}", &id[..8]),
@@ -392,13 +412,14 @@ impl BillingStore {
             created_at: Utc::now(),
             completed_at: None,
         };
+        // Persist-then-apply: a failed ack leaves no ghost payment.
+        self.persist(crate::db_sql::upsert_payment(&payment))?;
         {
             let mut data = self.data.write().unwrap();
             data.payments.push(payment.clone());
         }
-        self.persist(crate::db_sql::upsert_payment(&payment));
         self.save();
-        payment
+        Ok(payment)
     }
 
     pub fn payment_by_id(&self, id: &str) -> Option<Payment> {
@@ -415,102 +436,129 @@ impl BillingStore {
             .map(|p| p.id.clone())
     }
 
-    pub fn set_provider_session(&self, id: &str, provider_payment_id: &str, checkout_url: &str) {
+    pub fn set_provider_session(
+        &self,
+        id: &str,
+        provider_payment_id: &str,
+        checkout_url: &str,
+    ) -> Result<(), String> {
         let updated = {
-            let mut data = self.data.write().unwrap();
-            match data.payments.iter_mut().find(|p| p.id == id) {
-                Some(p) => {
-                    p.provider_payment_id = Some(provider_payment_id.to_string());
-                    p.checkout_url = Some(checkout_url.to_string());
-                    Some(p.clone())
-                }
-                None => None,
-            }
+            let data = self.data.read().unwrap();
+            data.payments.iter().find(|p| p.id == id).map(|p| {
+                let mut p = p.clone();
+                p.provider_payment_id = Some(provider_payment_id.to_string());
+                p.checkout_url = Some(checkout_url.to_string());
+                p
+            })
         };
         if let Some(p) = updated {
-            self.persist(crate::db_sql::upsert_payment(&p));
+            self.persist(crate::db_sql::upsert_payment(&p))?;
+            let mut data = self.data.write().unwrap();
+            if let Some(slot) = data.payments.iter_mut().find(|x| x.id == p.id) {
+                *slot = p;
+            }
         }
         self.save();
+        Ok(())
     }
 
-    pub fn set_payment_status(&self, id: &str, status: &str) {
+    pub fn set_payment_status(&self, id: &str, status: &str) -> Result<(), String> {
         let updated = {
-            let mut data = self.data.write().unwrap();
-            match data.payments.iter_mut().find(|p| p.id == id) {
-                Some(p) => {
-                    if p.status != "success" {
-                        p.status = status.to_string();
-                    }
-                    Some(p.clone())
+            let data = self.data.read().unwrap();
+            data.payments.iter().find(|p| p.id == id).map(|p| {
+                let mut p = p.clone();
+                if p.status != "success" {
+                    p.status = status.to_string();
                 }
-                None => None,
-            }
+                p
+            })
         };
         if let Some(p) = updated {
-            self.persist(crate::db_sql::upsert_payment(&p));
+            self.persist(crate::db_sql::upsert_payment(&p))?;
+            let mut data = self.data.write().unwrap();
+            if let Some(slot) = data.payments.iter_mut().find(|x| x.id == p.id) {
+                *slot = p;
+            }
         }
         self.save();
+        Ok(())
     }
 
     /// Mark a payment successful and activate/extend the buyer's
     /// subscription for one period. Idempotent; returns the payment.
-    pub fn mark_paid(&self, payment_id: &str, utr: Option<String>) -> Option<Payment> {
-        let updated = {
-            let mut data = self.data.write().unwrap();
-            let payment = data.payments.iter_mut().find(|p| p.id == payment_id)?;
-            if payment.status == "success" {
-                return Some(payment.clone());
+    /// Payment + subscription + usage reset persist as ONE acked
+    /// critical batch before memory changes — a webhook retry after
+    /// an Err re-runs cleanly instead of double-extending.
+    pub fn mark_paid(
+        &self,
+        payment_id: &str,
+        utr: Option<String>,
+    ) -> Result<Option<Payment>, String> {
+        let (payment, subscription, usage) = {
+            let data = self.data.read().unwrap();
+            let Some(existing_payment) =
+                data.payments.iter().find(|p| p.id == payment_id)
+            else {
+                return Ok(None);
+            };
+            if existing_payment.status == "success" {
+                return Ok(Some(existing_payment.clone()));
             }
+            let mut payment = existing_payment.clone();
             payment.status = "success".into();
             payment.completed_at = Some(Utc::now());
             if utr.is_some() {
                 payment.utr = utr;
             }
-            let payment = payment.clone();
             let now = Utc::now();
             // Extend from the current period end when renewing the same
             // plan early; otherwise start a fresh period today.
             let existing = data.subscriptions.get(&payment.user_id);
-            let start = match existing {
-                Some(s) if s.plan_id == payment.plan_id && s.period_end > now => s.period_start,
-                _ => now,
+            let renewing = matches!(existing, Some(s) if s.plan_id == payment.plan_id && s.period_end > now);
+            let (start, end) = if renewing {
+                let s = existing.unwrap();
+                (s.period_start, s.period_end + Duration::days(PERIOD_DAYS))
+            } else {
+                (now, now + Duration::days(PERIOD_DAYS))
             };
-            let end = match existing {
-                Some(s) if s.plan_id == payment.plan_id && s.period_end > now => {
-                    s.period_end + Duration::days(PERIOD_DAYS)
-                }
-                _ => now + Duration::days(PERIOD_DAYS),
+            let subscription = Subscription {
+                user_id: payment.user_id.clone(),
+                plan_id: payment.plan_id.clone(),
+                status: "active".into(),
+                period_start: start,
+                period_end: end,
+                updated_at: now,
             };
-            data.subscriptions.insert(
-                payment.user_id.clone(),
-                Subscription {
-                    user_id: payment.user_id.clone(),
-                    plan_id: payment.plan_id.clone(),
-                    status: "active".into(),
-                    period_start: start,
-                    period_end: end,
-                    updated_at: now,
-                },
-            );
             // New paid period: reset the usage window.
-            data.usage.insert(
-                payment.user_id.clone(),
-                UsagePeriod { period_start: start, ..Default::default() },
-            );
-            Some(payment)
+            let usage = UsagePeriod {
+                period_start: start,
+                ..Default::default()
+            };
+            (payment, subscription, usage)
         };
-        if let Some(p) = &updated {
-            self.persist(crate::db_sql::upsert_payment(p));
-            let data = self.data.read().unwrap();
-            if let Some(s) = data.subscriptions.get(&p.user_id) {
-                self.persist(crate::db_sql::upsert_subscription(s));
-            }
-            if let Some(u) = data.usage.get(&p.user_id) {
-                self.persist(crate::db_sql::upsert_usage(&p.user_id, u));
+        self.persist(crate::db::DbWrite::Batch(vec![
+            crate::db_sql::upsert_payment(&payment),
+            crate::db_sql::upsert_subscription(&subscription),
+            crate::db_sql::upsert_usage(&payment.user_id, &usage),
+        ]))?;
+        {
+            let mut data = self.data.write().unwrap();
+            // Re-check under the write lock: a concurrent mark_paid
+            // may have landed while we waited for the ack. The batch
+            // above already persisted the same extension, so only
+            // apply if still not success to avoid double-extending
+            // in memory beyond what was persisted.
+            if let Some(slot) = data.payments.iter_mut().find(|p| p.id == payment.id) {
+                if slot.status != "success" {
+                    *slot = payment.clone();
+                    data.subscriptions
+                        .insert(payment.user_id.clone(), subscription);
+                    data.usage.insert(payment.user_id.clone(), usage);
+                }
             }
         }
         self.save();
-        updated
+        Ok(Some(payment))
     }
 
     pub fn payments_of(&self, user_id: &str) -> Vec<Payment> {
@@ -533,15 +581,16 @@ impl BillingStore {
         self.data.read().unwrap().settings.clone()
     }
 
-    pub fn update_settings(&self, settings: PaymentSettings) {
+    pub fn update_settings(&self, settings: PaymentSettings) -> Result<(), String> {
         let mut settings = settings.clone();
         settings.youpi_webhook_secret = settings.youpi_webhook_secret.trim().to_string();
+        self.persist(crate::db_sql::upsert_billing_settings(&settings))?;
         {
             let mut data = self.data.write().unwrap();
             data.settings = settings.clone();
         }
-        self.persist(crate::db_sql::upsert_billing_settings(&settings));
         self.save();
+        Ok(())
     }
 
     // ----- admin overview -----
@@ -786,15 +835,15 @@ mod tests {
         let s = store();
         s.add_usage("u1", &UsageTotals { llm_prompt_tokens: 40_000, ..Default::default() });
         let basic = plan_by_id("basic").unwrap();
-        let p = s.create_payment("u1", "a@b.c", &basic, "mock");
-        let paid = s.mark_paid(&p.id, None).unwrap();
+        let p = s.create_payment("u1", "a@b.c", &basic, "mock").unwrap();
+        let paid = s.mark_paid(&p.id, None).unwrap().unwrap();
         assert_eq!(paid.status, "success");
         let (plan, sub) = s.current_plan("u1");
         assert_eq!(plan.id, "basic");
         assert!(sub.period_end > Utc::now());
         assert_eq!(s.usage_of("u1").total(), 0, "usage resets on plan activation");
         // Idempotent.
-        assert!(s.mark_paid(&p.id, None).is_some());
+        assert!(s.mark_paid(&p.id, None).unwrap().is_some());
     }
 
     #[test]
@@ -868,9 +917,9 @@ mod tests {
     fn plan_not_granted_without_verified_payment() {
         let s = store();
         let premium = plan_by_id("premium").unwrap();
-        let p = s.create_payment("u1", "a@b.c", &premium, "youpi");
+        let p = s.create_payment("u1", "a@b.c", &premium, "youpi").unwrap();
         assert_eq!(s.current_plan("u1").0.id, "free", "initiated payment grants nothing");
-        s.set_payment_status(&p.id, "failed");
+        s.set_payment_status(&p.id, "failed").unwrap();
         assert_eq!(s.current_plan("u1").0.id, "free", "failed payment grants nothing");
     }
 }

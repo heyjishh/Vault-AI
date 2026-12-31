@@ -460,7 +460,7 @@ async fn approve_create(
     state.rag.set_document_owner(&report.doc_id, &user.id);
     let mut filed_note = String::new();
     if let Some(mid) = &rec.matter_id {
-        if state.matters.add_document(mid, &report.doc_id).is_some() {
+        if matches!(state.matters.add_document(mid, &report.doc_id), Ok(Some(_))) {
             filed_note = " Filed into the chat's Workspace.".to_string();
         }
     }
@@ -527,7 +527,10 @@ async fn approve_delete(
         ));
     }
     let removed = state.rag.remove_document(&rec.doc_id).await?;
-    let unfiled = state.matters.unfile_document_everywhere(&rec.doc_id);
+    let unfiled = state
+        .matters
+        .unfile_document_everywhere(&rec.doc_id)
+        .map_err(crate::error::storage)?;
     crate::originals::delete_original(&rec.doc_id);
     let receipt = format!(
         "Deleted “{}” from the vault: {removed} chunk(s) removed and the document unfiled from {unfiled} workspace filing(s); its retained original file was removed too. Your account, billing, other documents, and the Confidential Vault are untouched.",
@@ -972,8 +975,12 @@ pub(crate) async fn approve_proposal(
             })
             .collect();
         for matter in &matters {
-            state.matters.remove_document(&matter.id, &rec.doc_id);
-            state.matters.add_document(&matter.id, &report.doc_id);
+            if let Err(e) = state.matters.remove_document(&matter.id, &rec.doc_id) {
+                tracing::error!(error = %e, "version filing removal not persisted");
+            }
+            if let Err(e) = state.matters.add_document(&matter.id, &report.doc_id) {
+                tracing::error!(error = %e, "version filing not persisted");
+            }
         }
         // Carry the source's legal-validity metadata over — it is the
         // same document, a new version of it.

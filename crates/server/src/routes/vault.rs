@@ -439,7 +439,9 @@ pub(crate) async fn run_upload(
         }
     }
     if let Some(mid) = &target_matter {
-        state.matters.add_document(mid, &report.doc_id);
+        if let Err(e) = state.matters.add_document(mid, &report.doc_id) {
+            tracing::error!(error = %e, "uploaded document filing not persisted");
+        }
     }
     // Legal-validity metadata supplied with the upload, if any (already
     // validated before ingest, above). Merged, not replaced: an
@@ -917,7 +919,10 @@ pub async fn delete_document(
     let removed = state.rag.remove_document(&id).await?;
     // Unfile it from every matter holding it (a document can be filed
     // in several briefs; the old code unfiled only the first).
-    state.matters.unfile_document_everywhere(&id);
+    state
+        .matters
+        .unfile_document_everywhere(&id)
+        .map_err(crate::error::storage)?;
     // Its retained original (Piece 29) goes with it.
     crate::originals::delete_original(&id);
     Ok(Json(HashMap::from([("removed_chunks".to_string(), removed)])))

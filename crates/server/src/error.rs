@@ -8,6 +8,11 @@ use serde_json::json;
 
 pub struct ApiError(pub DomainError);
 
+/// Map a store persistence error (critical-write ack failure) to 500.
+pub fn storage(e: String) -> ApiError {
+    ApiError(DomainError::Storage(e))
+}
+
 impl From<DomainError> for ApiError {
     fn from(e: DomainError) -> Self {
         Self(e)

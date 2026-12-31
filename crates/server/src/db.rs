@@ -12,20 +12,27 @@
 //!   `serde_json::Value` (the `::jsonb` casts in SQL give the
 //!   placeholders their type). (Read back the same way: JSONB columns
 //!   are selected as `col::text`.)
-//! * **One connection, one writer task.** Every write goes through a
-//!   bounded mpsc channel, in order; reads (startup load, manifest
-//!   resume) go through the same connection via oneshot replies. A
-//!   single connection is plenty for this system DB — a handful of
-//!   writes per user action. The writer reconnects (3 tries, backoff)
-//!   if the connection drops, retries the in-flight job once, and
-//!   otherwise logs + counts the failure instead of crashing the
-//!   server. A crash between the in-memory change and the writer
-//!   flushing loses at most that one write.
-//! * **Stores keep their in-memory `RwLock` caches.** Their (sync)
-//!   mutation methods enqueue a targeted write after the in-memory
-//!   change; `save()` writes the JSON file only when no writer is
-//!   attached (tests / no-DB mode). The server binary requires
-//!   `DATABASE_URL` and fails fast without it.
+//! * **One connection, one writer thread, two lanes.** Critical
+//!   writes (users, payments, subscriptions, matters, spaces,
+//!   activity/audit, settings) are acknowledged: the caller blocks
+//!   for the writer's verdict and gets an error on queue-full or DB
+//!   failure — never a silent drop behind a 200. Bulk writes (chunk
+//!   manifest, graph/registry/citator snapshots, other targeted
+//!   write-throughs) are fire-and-forget on a separate bounded lane;
+//!   keyed bulk writes coalesce (latest snapshot per key wins) and
+//!   drops are counted in `/health`. The writer runs on its own OS
+//!   thread so ack-blocking callers can never starve it. It
+//!   reconnects (3 tries, backoff) if the connection drops and
+//!   retries the in-flight job once.
+//! * **Snapshot generation guard.** Whole-table snapshot replaces
+//!   carry this boot's epoch (claimed from `snapshot_meta` at boot,
+//!   migration 002). A snapshot whose generation is older than the
+//!   one recorded for its key is refused, so a stale second process
+//!   cannot delete a newer process's rows.
+//! * **Stores keep their in-memory `RwLock` caches.** Critical
+//!   mutations persist-then-apply (a failed ack leaves memory
+//!   untouched); `save()` writes the JSON file only when no writer
+//!   is attached (tests / no-DB mode).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,7 +64,12 @@ use crate::settings::Settings;
 use crate::spaces::Space;
 
 /// Schema migration SQL (applied by the migrate-json-to-pg binary).
-pub const SCHEMA_SQL: &str = include_str!("../../../migrations/001_system_db.sql");
+/// 002 is additive + idempotent and also applied at server boot.
+pub const SCHEMA_SQL: &str = concat!(
+    include_str!("../../../migrations/001_system_db.sql"),
+    "\n",
+    include_str!("../../../migrations/002_snapshot_meta.sql")
+);
 
 // ---------------------------------------------------------------------------
 // Parameters and writes
@@ -138,6 +150,19 @@ impl DbParam {
 pub enum DbWrite {
     Sql { sql: String, params: Vec<DbParam> },
     Batch(Vec<DbWrite>),
+    /// Whole-table snapshot replace guarded by boot generation:
+    /// refused when `snapshot_meta[key]` already holds a newer
+    /// generation (a stale process must not overwrite newer rows).
+    Snapshot {
+        key: String,
+        generation: i64,
+        writes: Vec<DbWrite>,
+    },
+}
+
+/// May a snapshot of `incoming` generation replace the recorded one?
+pub fn snapshot_guard_allows(existing: Option<i64>, incoming: i64) -> bool {
+    existing.map_or(true, |e| incoming >= e)
 }
 
 impl DbWrite {
@@ -168,7 +193,7 @@ fn refs_of<'a>(
 fn collect_leaves<'a>(write: &'a DbWrite, out: &mut Vec<&'a DbWrite>) {
     match write {
         DbWrite::Sql { .. } => out.push(write),
-        DbWrite::Batch(writes) => {
+        DbWrite::Batch(writes) | DbWrite::Snapshot { writes, .. } => {
             for w in writes {
                 collect_leaves(w, out);
             }
@@ -176,16 +201,52 @@ fn collect_leaves<'a>(write: &'a DbWrite, out: &mut Vec<&'a DbWrite>) {
     }
 }
 
+/// What executing a write did. `StaleRefused` is not an error: the
+/// generation guard rejected a stale snapshot and nothing changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecuteOutcome {
+    Applied(u64),
+    StaleRefused,
+}
+
 /// Execute one write against a live client.
-pub async fn execute(client: &mut Client, write: &DbWrite) -> Result<u64, tokio_postgres::Error> {
+pub async fn execute(
+    client: &mut Client,
+    write: &DbWrite,
+) -> Result<ExecuteOutcome, tokio_postgres::Error> {
     match write {
         DbWrite::Sql { sql, params } => {
             let boxed = boxed_params(params);
             let refs = refs_of(&boxed);
-            client.execute(sql.as_str(), &refs[..]).await
+            Ok(ExecuteOutcome::Applied(
+                client.execute(sql.as_str(), &refs[..]).await?,
+            ))
         }
-        DbWrite::Batch(_) => {
+        DbWrite::Batch(_) | DbWrite::Snapshot { .. } => {
             let tx = client.transaction().await?;
+            if let DbWrite::Snapshot {
+                key, generation, ..
+            } = write
+            {
+                let rows = tx
+                    .query(
+                        "SELECT generation FROM snapshot_meta WHERE key = $1 FOR UPDATE",
+                        &[key],
+                    )
+                    .await?;
+                let existing: Option<i64> =
+                    rows.first().map(|r| r.try_get(0)).transpose()?;
+                if !snapshot_guard_allows(existing, *generation) {
+                    tx.rollback().await?;
+                    return Ok(ExecuteOutcome::StaleRefused);
+                }
+                tx.execute(
+                    "INSERT INTO snapshot_meta (key, generation, updated_at) VALUES ($1, $2, now()) \
+                     ON CONFLICT (key) DO UPDATE SET generation = EXCLUDED.generation, updated_at = now()",
+                    &[key, generation],
+                )
+                .await?;
+            }
             let mut leaves = Vec::new();
             collect_leaves(write, &mut leaves);
             let mut total = 0u64;
@@ -198,7 +259,7 @@ pub async fn execute(client: &mut Client, write: &DbWrite) -> Result<u64, tokio_
                 total += tx.execute(sql.as_str(), &refs[..]).await?;
             }
             tx.commit().await?;
-            Ok(total)
+            Ok(ExecuteOutcome::Applied(total))
         }
     }
 }
@@ -209,14 +270,28 @@ pub async fn execute(client: &mut Client, write: &DbWrite) -> Result<u64, tokio_
 
 #[derive(Debug, Default)]
 pub struct DbStats {
-    pub queued: AtomicU64,
-    pub applied: AtomicU64,
-    pub failed: AtomicU64,
-    pub dropped: AtomicU64,
+    pub critical_queued: AtomicU64,
+    pub critical_applied: AtomicU64,
+    pub critical_failed: AtomicU64,
+    pub bulk_queued: AtomicU64,
+    pub bulk_applied: AtomicU64,
+    pub bulk_failed: AtomicU64,
+    /// Bulk writes dropped because the lane was full / writer gone.
+    pub bulk_dropped: AtomicU64,
+    /// Keyed bulk writes replaced by a newer write for the same key
+    /// before the writer picked them up (snapshots, manifest).
+    pub bulk_coalesced: AtomicU64,
+    pub stale_snapshots_refused: AtomicU64,
 }
 
-enum DbJob {
-    Write(DbWrite),
+/// One critical-lane job. Writes carry a std-mpsc ack so sync store
+/// methods can block for the verdict; queries/flush ride the same
+/// lane so reads observe earlier critical writes.
+pub enum CriticalJob {
+    Write {
+        write: DbWrite,
+        ack: std::sync::mpsc::Sender<Result<(), String>>,
+    },
     Query {
         sql: String,
         params: Vec<DbParam>,
@@ -227,56 +302,242 @@ enum DbJob {
     },
 }
 
-/// Cloneable handle to the background writer. Safe to hold in stores:
-/// `enqueue` is sync and never blocks the caller.
+/// One bulk-lane job. Keyed jobs carry no write inline: the write
+/// lives in the handle's pending map so a newer write for the key
+/// replaces it in place (coalescing) instead of queueing behind it.
+pub struct BulkJob {
+    pub key: Option<String>,
+    pub write: Option<DbWrite>,
+}
+
+/// Test seam: the receiving ends of both lanes, so tests can fill
+/// queues, ack/fail critical writes, and count what a store wrote.
+pub struct TestWriter {
+    pub critical: mpsc::Receiver<CriticalJob>,
+    pub bulk: mpsc::Receiver<BulkJob>,
+}
+
+/// Cloneable handle to the background writer thread.
 #[derive(Debug, Clone)]
 pub struct DbWriterHandle {
-    tx: mpsc::Sender<DbJob>,
+    critical_tx: mpsc::Sender<CriticalJob>,
+    bulk_tx: mpsc::Sender<BulkJob>,
+    bulk_pending: Arc<std::sync::Mutex<HashMap<String, DbWrite>>>,
+    epoch: Arc<std::sync::atomic::AtomicI64>,
     pub stats: Arc<DbStats>,
 }
 
+pub const CRITICAL_QUEUE_CAP: usize = 1024;
+pub const BULK_QUEUE_CAP: usize = 4096;
+const CRITICAL_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl DbWriterHandle {
-    /// Fire-and-forget, in order. When the channel is full or the
-    /// writer is gone the write is dropped and counted, never panics.
-    pub fn enqueue(&self, write: DbWrite) {
-        self.stats.queued.fetch_add(1, Ordering::Relaxed);
-        if let Err(e) = self.tx.try_send(DbJob::Write(write)) {
-            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %e, "system-db writer unavailable; write dropped");
+    fn new(
+        critical_tx: mpsc::Sender<CriticalJob>,
+        bulk_tx: mpsc::Sender<BulkJob>,
+        stats: Arc<DbStats>,
+    ) -> Self {
+        Self {
+            critical_tx,
+            bulk_tx,
+            bulk_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            epoch: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            stats,
         }
     }
 
-    pub fn enqueue_sql(&self, sql: impl Into<String>, params: Vec<DbParam>) {
-        self.enqueue(DbWrite::sql(sql, params));
+    /// Counting/fake writer for tests: no DB, caller drives the lanes.
+    pub fn test_pair(critical_cap: usize, bulk_cap: usize) -> (Self, TestWriter) {
+        let (critical_tx, critical) = mpsc::channel(critical_cap);
+        let (bulk_tx, bulk) = mpsc::channel(bulk_cap);
+        (
+            Self::new(critical_tx, bulk_tx, Arc::new(DbStats::default())),
+            TestWriter { critical, bulk },
+        )
     }
 
-    /// Wait until every write enqueued so far has been applied.
-    /// Used at shutdown (and by the migration binary's flush step).
+    /// This boot's snapshot generation (0 until claimed at boot).
+    pub fn snapshot_generation(&self) -> i64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    pub fn set_snapshot_generation(&self, generation: i64) {
+        self.epoch.store(generation, Ordering::Relaxed);
+    }
+
+    /// Acknowledged critical write: blocks until the writer applied
+    /// it. Queue-full, writer-gone, DB failure and ack timeout all
+    /// return Err — the caller must surface it, never answer 200.
+    pub fn write_critical_sync(&self, write: DbWrite) -> Result<(), String> {
+        self.stats.critical_queued.fetch_add(1, Ordering::Relaxed);
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        match self
+            .critical_tx
+            .try_send(CriticalJob::Write { write, ack: ack_tx })
+        {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.stats.critical_failed.fetch_add(1, Ordering::Relaxed);
+                return Err("critical write queue full; write not persisted".to_string());
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.stats.critical_failed.fetch_add(1, Ordering::Relaxed);
+                return Err("system-db writer is gone; write not persisted".to_string());
+            }
+        }
+        // block_in_place lets the runtime replace this worker while
+        // we wait; outside a multi-thread runtime just block (the
+        // writer is its own OS thread, so this cannot starve it).
+        let wait = move || ack_rx.recv_timeout(CRITICAL_ACK_TIMEOUT);
+        let result = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(wait)
+            }
+            _ => wait(),
+        };
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.stats.critical_failed.fetch_add(1, Ordering::Relaxed);
+                Err("critical write ack timed out; persistence unconfirmed".to_string())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.stats.critical_failed.fetch_add(1, Ordering::Relaxed);
+                Err("system-db writer dropped the critical write".to_string())
+            }
+        }
+    }
+
+    /// Fire-and-forget bulk write. Full lane / gone writer drops and
+    /// counts (exposed in /health), never blocks the caller.
+    pub fn enqueue_bulk(&self, write: DbWrite) {
+        self.stats.bulk_queued.fetch_add(1, Ordering::Relaxed);
+        if self
+            .bulk_tx
+            .try_send(BulkJob { key: None, write: Some(write) })
+            .is_err()
+        {
+            self.stats.bulk_dropped.fetch_add(1, Ordering::Relaxed);
+            warn!("system-db bulk lane full/gone; bulk write dropped");
+        }
+    }
+
+    /// Keyed bulk write with coalescing: if a write for `key` is
+    /// still pending, the newer one replaces it (counted as
+    /// coalesced, not dropped) — snapshots never pile up.
+    pub fn enqueue_bulk_keyed(&self, key: &str, write: DbWrite) {
+        self.stats.bulk_queued.fetch_add(1, Ordering::Relaxed);
+        let replaced = {
+            let mut pending = self.bulk_pending.lock().unwrap();
+            pending.insert(key.to_string(), write).is_some()
+        };
+        if replaced {
+            self.stats.bulk_coalesced.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self
+            .bulk_tx
+            .try_send(BulkJob {
+                key: Some(key.to_string()),
+                write: None,
+            })
+            .is_err()
+        {
+            self.bulk_pending.lock().unwrap().remove(key);
+            self.stats.bulk_dropped.fetch_add(1, Ordering::Relaxed);
+            warn!(key, "system-db bulk lane full/gone; keyed bulk write dropped");
+        }
+    }
+
+    /// Legacy fire-and-forget entry: bulk lane. Critical stores must
+    /// use `write_critical_sync` instead.
+    pub fn enqueue(&self, write: DbWrite) {
+        self.enqueue_bulk(write);
+    }
+
+    pub fn enqueue_sql(&self, sql: impl Into<String>, params: Vec<DbParam>) {
+        self.enqueue_bulk(DbWrite::sql(sql, params));
+    }
+
+    /// Wait until every write enqueued so far (both lanes) applied.
     pub async fn flush(&self) {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(DbJob::Flush { ack: tx }).await.is_err() {
+        if self
+            .critical_tx
+            .send(CriticalJob::Flush { ack: tx })
+            .await
+            .is_err()
+        {
             return;
         }
         let _ = rx.await;
     }
 
-    /// One SELECT against the writer's connection.
+    /// One SELECT against the writer's connection (critical lane).
     pub async fn query(
         &self,
         sql: &str,
         params: Vec<DbParam>,
     ) -> Result<Vec<Row>, String> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(DbJob::Query {
+        self.critical_tx
+            .send(CriticalJob::Query {
                 sql: sql.to_string(),
                 params,
                 reply: tx,
             })
             .await
             .map_err(|_| "system-db writer is gone".to_string())?;
-        rx.await.map_err(|_| "system-db writer dropped the query".to_string())?
+        rx.await
+            .map_err(|_| "system-db writer dropped the query".to_string())?
     }
+
+    /// Lane counters for /health.
+    pub fn health_json(&self) -> serde_json::Value {
+        let s = &self.stats;
+        serde_json::json!({
+            "critical_queued": s.critical_queued.load(Ordering::Relaxed),
+            "critical_applied": s.critical_applied.load(Ordering::Relaxed),
+            "critical_failed": s.critical_failed.load(Ordering::Relaxed),
+            "bulk_queued": s.bulk_queued.load(Ordering::Relaxed),
+            "bulk_applied": s.bulk_applied.load(Ordering::Relaxed),
+            "bulk_failed": s.bulk_failed.load(Ordering::Relaxed),
+            "bulk_dropped": s.bulk_dropped.load(Ordering::Relaxed),
+            "bulk_coalesced": s.bulk_coalesced.load(Ordering::Relaxed),
+            "stale_snapshots_refused": s.stale_snapshots_refused.load(Ordering::Relaxed),
+            "snapshot_generation": self.snapshot_generation(),
+        })
+    }
+}
+
+/// Apply migration 002 (additive, idempotent) and claim this boot's
+/// snapshot epoch: each boot increments it, so snapshots from an
+/// older process are refused once a newer one has booted.
+pub async fn claim_snapshot_epoch(handle: &DbWriterHandle) -> Result<i64, String> {
+    handle
+        .query(
+            "CREATE TABLE IF NOT EXISTS snapshot_meta (\
+             key TEXT PRIMARY KEY, generation BIGINT NOT NULL, \
+             updated_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+            vec![],
+        )
+        .await?;
+    let rows = handle
+        .query(
+            "INSERT INTO snapshot_meta (key, generation, updated_at) VALUES ('__epoch__', 1, now()) \
+             ON CONFLICT (key) DO UPDATE SET generation = snapshot_meta.generation + 1, updated_at = now() \
+             RETURNING generation",
+            vec![],
+        )
+        .await?;
+    let generation: i64 = rows
+        .first()
+        .ok_or("snapshot epoch claim returned no row")?
+        .try_get(0)
+        .map_err(|e| e.to_string())?;
+    handle.set_snapshot_generation(generation);
+    Ok(generation)
 }
 
 async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
@@ -289,24 +550,48 @@ async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
     Ok(client)
 }
 
-/// Start the writer task. Fails fast when the URL is bad or the
+/// Start the writer thread. Fails fast when the URL is bad or the
 /// database is unreachable — the server must not boot against a
-/// missing system DB.
+/// missing system DB. The writer owns a dedicated OS thread (with
+/// its own current-thread runtime) so synchronous critical-ack
+/// callers blocking axum workers can never starve it.
 pub async fn spawn_writer(
     database_url: &str,
-) -> Result<(DbWriterHandle, tokio::task::JoinHandle<()>), String> {
-    let client = connect(database_url)
-        .await
-        .map_err(|e| format!("cannot connect to system DB: {e}"))?;
-    let (tx, rx) = mpsc::channel::<DbJob>(4096);
+) -> Result<(DbWriterHandle, std::thread::JoinHandle<()>), String> {
+    let (critical_tx, critical_rx) = mpsc::channel::<CriticalJob>(CRITICAL_QUEUE_CAP);
+    let (bulk_tx, bulk_rx) = mpsc::channel::<BulkJob>(BULK_QUEUE_CAP);
     let stats = Arc::new(DbStats::default());
-    let handle = DbWriterHandle {
-        tx,
-        stats: stats.clone(),
-    };
+    let handle = DbWriterHandle::new(critical_tx, bulk_tx, stats.clone());
+    let pending = handle.bulk_pending.clone();
     let url = database_url.to_string();
-    let join = tokio::spawn(writer_loop(client, url, rx, stats));
-    Ok((handle, join))
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let join = std::thread::Builder::new()
+        .name("system-db-writer".to_string())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("writer runtime");
+            runtime.block_on(async move {
+                match connect(&url).await {
+                    Ok(client) => {
+                        let _ = ready_tx.send(Ok(()));
+                        writer_loop(client, url, critical_rx, bulk_rx, pending, stats).await;
+                    }
+                    Err(e) => {
+                        let _ = ready_tx
+                            .send(Err(format!("cannot connect to system DB: {e}")));
+                    }
+                }
+            });
+        })
+        .map_err(|e| format!("cannot spawn system-db writer thread: {e}"))?;
+    // Fail fast on connect, without blocking the async caller.
+    match tokio::task::spawn_blocking(move || ready_rx.recv()).await {
+        Ok(Ok(Ok(()))) => Ok((handle, join)),
+        Ok(Ok(Err(e))) => Err(e),
+        _ => Err("system-db writer thread died during connect".to_string()),
+    }
 }
 
 async fn run_query(
@@ -332,58 +617,130 @@ pub fn db_error_detail(e: &tokio_postgres::Error) -> String {
     }
 }
 
+/// Execute with one reconnect+retry when the connection dropped.
+async fn execute_with_retry(
+    client: &mut Client,
+    url: &str,
+    write: &DbWrite,
+) -> Result<ExecuteOutcome, String> {
+    match execute(client, write).await {
+        Ok(outcome) => Ok(outcome),
+        Err(e) => {
+            if !client.is_closed() {
+                return Err(format!(
+                    "system-db write failed: {}",
+                    db_error_detail(&e)
+                ));
+            }
+            warn!(error = %e, detail = %db_error_detail(&e), "system-db connection dropped; reconnecting and retrying once");
+            *client = reconnect(url)
+                .await
+                .map_err(|e| format!("system-db reconnect failed: {}", db_error_detail(&e)))?;
+            execute(client, write)
+                .await
+                .map_err(|e| format!("system-db write failed after reconnect: {}", db_error_detail(&e)))
+        }
+    }
+}
+
+async fn apply_bulk(
+    client: &mut Client,
+    url: &str,
+    write: &DbWrite,
+    stats: &DbStats,
+) {
+    match execute_with_retry(client, url, write).await {
+        Ok(ExecuteOutcome::Applied(_)) => {
+            stats.bulk_applied.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(ExecuteOutcome::StaleRefused) => {
+            stats.stale_snapshots_refused.fetch_add(1, Ordering::Relaxed);
+            warn!("stale snapshot refused by generation guard; newer process owns the table");
+        }
+        Err(e) => {
+            stats.bulk_failed.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %e, "system-db bulk write failed; write lost");
+        }
+    }
+}
+
 async fn writer_loop(
     mut client: Client,
     url: String,
-    mut rx: mpsc::Receiver<DbJob>,
+    mut critical_rx: mpsc::Receiver<CriticalJob>,
+    mut bulk_rx: mpsc::Receiver<BulkJob>,
+    bulk_pending: Arc<std::sync::Mutex<HashMap<String, DbWrite>>>,
     stats: Arc<DbStats>,
 ) {
-    while let Some(job) = rx.recv().await {
-        match job {
-            DbJob::Write(write) => {
-                match execute(&mut client, &write).await {
-                    Ok(_) => {
-                        stats.applied.fetch_add(1, Ordering::Relaxed);
+    let mut critical_open = true;
+    let mut bulk_open = true;
+    while critical_open || bulk_open {
+        // Biased: critical lane always drains before bulk, so a
+        // manifest/snapshot backlog cannot delay payments.
+        tokio::select! {
+            biased;
+            job = critical_rx.recv(), if critical_open => {
+                match job {
+                    None => critical_open = false,
+                    Some(CriticalJob::Write { write, ack }) => {
+                        let result = match execute_with_retry(&mut client, &url, &write).await {
+                            Ok(ExecuteOutcome::Applied(_)) => {
+                                stats.critical_applied.fetch_add(1, Ordering::Relaxed);
+                                Ok(())
+                            }
+                            Ok(ExecuteOutcome::StaleRefused) => {
+                                stats.stale_snapshots_refused.fetch_add(1, Ordering::Relaxed);
+                                Err("stale snapshot refused by generation guard".to_string())
+                            }
+                            Err(e) => {
+                                stats.critical_failed.fetch_add(1, Ordering::Relaxed);
+                                warn!(error = %e, "system-db critical write failed");
+                                Err(e)
+                            }
+                        };
+                        let _ = ack.send(result);
                     }
-                    Err(e) => {
-                        warn!(error = %e, detail = %db_error_detail(&e), "system-db write failed; reconnecting and retrying once");
-                        if client.is_closed() {
-                            match reconnect(&url).await {
-                                Ok(c) => client = c,
-                                Err(e) => {
-                                    stats.failed.fetch_add(1, Ordering::Relaxed);
-                                    warn!(error = %e, detail = %db_error_detail(&e), "system-db reconnect failed; write lost");
-                                    continue;
-                                }
+                    Some(CriticalJob::Query { sql, params, reply }) => {
+                        let result = run_query(&client, &sql, &params)
+                            .await
+                            .map_err(|e| db_error_detail(&e));
+                        let _ = reply.send(result);
+                    }
+                    Some(CriticalJob::Flush { ack }) => {
+                        // Drain bulk queued before the flush so
+                        // shutdown does not lose the final snapshot.
+                        while let Ok(job) = bulk_rx.try_recv() {
+                            if let Some(write) = resolve_bulk(job, &bulk_pending) {
+                                apply_bulk(&mut client, &url, &write, &stats).await;
                             }
-                            match execute(&mut client, &write).await {
-                                Ok(_) => {
-                                    stats.applied.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(e) => {
-                                    stats.failed.fetch_add(1, Ordering::Relaxed);
-                                    warn!(error = %e, detail = %db_error_detail(&e), "system-db write failed after reconnect; write lost");
-                                }
-                            }
-                        } else {
-                            stats.failed.fetch_add(1, Ordering::Relaxed);
-                            warn!(error = %e, detail = %db_error_detail(&e), "system-db write failed; write lost");
+                        }
+                        let _ = ack.send(());
+                    }
+                }
+            }
+            job = bulk_rx.recv(), if bulk_open => {
+                match job {
+                    None => bulk_open = false,
+                    Some(job) => {
+                        if let Some(write) = resolve_bulk(job, &bulk_pending) {
+                            apply_bulk(&mut client, &url, &write, &stats).await;
                         }
                     }
                 }
             }
-            DbJob::Query { sql, params, reply } => {
-                let result = run_query(&client, &sql, &params)
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = reply.send(result);
-            }
-            DbJob::Flush { ack } => {
-                let _ = ack.send(());
-            }
         }
     }
-    info!("system-db writer stopped (channel closed)");
+    info!("system-db writer stopped (channels closed)");
+}
+
+fn resolve_bulk(
+    job: BulkJob,
+    pending: &std::sync::Mutex<HashMap<String, DbWrite>>,
+) -> Option<DbWrite> {
+    match (job.key, job.write) {
+        (Some(key), _) => pending.lock().unwrap().remove(&key),
+        (None, write) => write,
+    }
 }
 
 async fn reconnect(url: &str) -> Result<Client, tokio_postgres::Error> {
@@ -1184,5 +1541,69 @@ mod tests {
             loaded.users.iter().any(|u| u.id == user_id),
             "written user must load back"
         );
+    }
+    #[test]
+    fn critical_write_queue_full_errors_visibly() {
+        let (handle, _rx) = DbWriterHandle::test_pair(1, 1);
+        // Fill the critical lane without acking (writer stalled).
+        let h2 = handle.clone();
+        let t = std::thread::spawn(move || {
+            h2.write_critical_sync(DbWrite::sql("SELECT 1", vec![]))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let err = handle
+            .write_critical_sync(DbWrite::sql("SELECT 2", vec![]))
+            .expect_err("full critical queue must error, not drop silently");
+        assert!(err.contains("full"), "{err}");
+        drop(_rx); // writer gone -> first caller also errors, never hangs
+        assert!(t.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn critical_write_ack_failure_propagates() {
+        let (handle, mut rx) = DbWriterHandle::test_pair(4, 4);
+        let h2 = handle.clone();
+        let t = std::thread::spawn(move || {
+            h2.write_critical_sync(DbWrite::sql("INSERT INTO users", vec![]))
+        });
+        let job = rx.critical.blocking_recv().expect("critical job");
+        let CriticalJob::Write { ack, .. } = job else {
+            panic!("expected critical write job");
+        };
+        let _ = ack.send(Err("db exploded".to_string()));
+        assert_eq!(t.join().unwrap().unwrap_err(), "db exploded");
+    }
+
+    #[test]
+    fn bulk_drop_counted_and_keyed_bulk_coalesces() {
+        let (handle, mut rx) = DbWriterHandle::test_pair(1, 1);
+        handle.enqueue_bulk(DbWrite::sql("SELECT 1", vec![]));
+        handle.enqueue_bulk(DbWrite::sql("SELECT 2", vec![])); // full -> dropped+counted
+        assert_eq!(handle.stats.bulk_dropped.load(Ordering::Relaxed), 1);
+        let health = handle.health_json();
+        assert_eq!(health["bulk_dropped"], 1);
+        // Keyed: second snapshot for same key replaces pending first.
+        let (handle2, mut rx2) = DbWriterHandle::test_pair(1, 4);
+        handle2.enqueue_bulk_keyed("graph", DbWrite::sql("OLD", vec![]));
+        handle2.enqueue_bulk_keyed("graph", DbWrite::sql("NEW", vec![]));
+        assert_eq!(handle2.stats.bulk_coalesced.load(Ordering::Relaxed), 1);
+        let job = rx2.bulk.blocking_recv().expect("one coalesced job");
+        assert_eq!(job.key.as_deref(), Some("graph"));
+        let pending = handle2.bulk_pending.lock().unwrap();
+        match pending.get("graph") {
+            Some(DbWrite::Sql { sql, .. }) => assert_eq!(sql, "NEW"),
+            other => panic!("expected pending NEW, got {other:?}"),
+        }
+        drop(pending);
+        assert!(rx2.bulk.try_recv().is_err(), "coalesced to a single job");
+        let _ = rx.bulk.blocking_recv();
+    }
+
+    #[test]
+    fn stale_snapshot_generation_refused() {
+        assert!(snapshot_guard_allows(None, 1));
+        assert!(snapshot_guard_allows(Some(3), 3), "same epoch may re-snapshot");
+        assert!(snapshot_guard_allows(Some(3), 4), "newer epoch wins");
+        assert!(!snapshot_guard_allows(Some(4), 3), "stale process refused");
     }
 }

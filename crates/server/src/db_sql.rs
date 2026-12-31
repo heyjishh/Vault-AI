@@ -654,24 +654,36 @@ pub fn v2_kind_str(k: StoredV2Kind) -> String {
 
 // ------------------------------------------------- whole-table snapshots ---
 //
-// The 5-minute snapshot (same cadence as the old JSON snapshot) replaces
-// a table atomically: DELETE + INSERTs in one transaction. Used for the
-// rag-internal stores (graph, documents, citators), whose mutations
-// happen deep inside the pipeline rather than at a store seam.
+// The 5-minute snapshot replaces a table atomically: DELETE + INSERTs
+// in one transaction, on the bulk lane, coalesced per key, and
+// generation-guarded (see db::DbWrite::Snapshot) so a stale process
+// cannot overwrite a newer one's rows. Used only for the rag-internal
+// stores (graph, documents, citators), whose mutations happen deep
+// inside the pipeline rather than at a store seam — every store with
+// a mutation seam writes targeted single rows instead.
 
-pub fn snapshot_graph(entities: &[Entity], relations: &[Relation]) -> DbWrite {
+pub fn snapshot_graph(
+    entities: &[Entity],
+    relations: &[Relation],
+    generation: i64,
+) -> DbWrite {
     let mut writes = vec![
         DbWrite::sql("DELETE FROM graph_relations", vec![]),
         DbWrite::sql("DELETE FROM graph_entities", vec![]),
     ];
     writes.extend(entities.iter().map(upsert_entity));
     writes.extend(relations.iter().map(upsert_relation));
-    DbWrite::Batch(writes)
+    DbWrite::Snapshot {
+        key: "graph".to_string(),
+        generation,
+        writes,
+    }
 }
 
 pub fn snapshot_documents(
     documents: &std::collections::HashMap<String, DocumentInfo>,
     status: &std::collections::HashMap<String, DocStatusRecord>,
+    generation: i64,
 ) -> DbWrite {
     let mut writes = vec![
         DbWrite::sql("DELETE FROM document_status", vec![]),
@@ -683,19 +695,31 @@ pub fn snapshot_documents(
     let mut recs: Vec<&DocStatusRecord> = status.values().collect();
     recs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
     writes.extend(recs.iter().map(|r| upsert_doc_status(r)));
-    DbWrite::Batch(writes)
+    DbWrite::Snapshot {
+        key: "documents".to_string(),
+        generation,
+        writes,
+    }
 }
 
-pub fn snapshot_citator(edges: &[TreatmentEdge]) -> DbWrite {
+pub fn snapshot_citator(edges: &[TreatmentEdge], generation: i64) -> DbWrite {
     let mut writes = vec![DbWrite::sql("DELETE FROM citator_edges", vec![])];
     writes.extend(edges.iter().map(upsert_citator_edge));
-    DbWrite::Batch(writes)
+    DbWrite::Snapshot {
+        key: "citator".to_string(),
+        generation,
+        writes,
+    }
 }
 
-pub fn snapshot_citator_v2(edges: &[StoredV2Edge]) -> DbWrite {
+pub fn snapshot_citator_v2(edges: &[StoredV2Edge], generation: i64) -> DbWrite {
     let mut writes = vec![DbWrite::sql("DELETE FROM citator_v2_edges", vec![])];
     writes.extend(edges.iter().map(upsert_citator_v2_edge));
-    DbWrite::Batch(writes)
+    DbWrite::Snapshot {
+        key: "citator_v2".to_string(),
+        generation,
+        writes,
+    }
 }
 
 // ------------------------------------------------------- chunk manifest ---
@@ -764,6 +788,120 @@ pub fn manifest_write(event: &ManifestEvent, model: &str) -> DbWrite {
     DbWrite::sql(sql, params)
 }
 
+
+/// Coalescing manifest batcher: the pipeline emits pending ->
+/// processing -> done per chunk (3 events/chunk); this keeps only
+/// the latest status per (doc, chunk) and drains as ONE multi-row
+/// upsert per document, so a 1,000-chunk document costs a handful
+/// of bulk writes instead of 3,000 queue slots competing with
+/// payments. Best-effort like the manifest itself: never blocks
+/// chunking, drops are counted on the bulk lane.
+pub struct ManifestBatcher {
+    model: String,
+    pending: std::collections::HashMap<(String, i32), ManifestEvent>,
+    deleted: Vec<String>,
+}
+
+impl ManifestBatcher {
+    pub fn new(model: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            pending: std::collections::HashMap::new(),
+            deleted: Vec::new(),
+        }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len() + self.deleted.len()
+    }
+
+    /// Record one event; returns true when the caller should drain
+    /// now (batch full, or a delete that must not wait behind
+    /// re-ingest of the same doc).
+    pub fn push(&mut self, event: ManifestEvent) -> bool {
+        match event {
+            ManifestEvent::Deleted { doc_id } => {
+                self.pending.retain(|(d, _), _| d != &doc_id);
+                self.deleted.push(doc_id);
+                true
+            }
+            event => {
+                let key = (event.doc_id().to_string(), event.chunk_index());
+                self.pending.insert(key, event);
+                self.pending.len() >= 512
+            }
+        }
+    }
+
+    /// Drain as one batched write per document (multi-row upserts,
+    /// chunked at 500 rows/statement) plus one delete per deleted doc.
+    pub fn drain(&mut self) -> Vec<DbWrite> {
+        let mut by_doc: std::collections::HashMap<String, Vec<ManifestEvent>> =
+            std::collections::HashMap::new();
+        for ((doc, _), event) in self.pending.drain() {
+            by_doc.entry(doc).or_default().push(event);
+        }
+        let mut out: Vec<DbWrite> = by_doc
+            .into_values()
+            .map(|events| manifest_batch_write(&events, &self.model))
+            .collect();
+        for doc_id in self.deleted.drain(..) {
+            out.push(DbWrite::sql(
+                "DELETE FROM chunk_manifest WHERE doc_id = $1",
+                vec![p_text(&doc_id)],
+            ));
+        }
+        out
+    }
+}
+
+/// One document's manifest rows as multi-row upserts (500 rows per
+/// statement). Status/error/model per row; timestamps derive from
+/// the row status, matching `manifest_write` semantics.
+pub fn manifest_batch_write(events: &[ManifestEvent], model: &str) -> DbWrite {
+    let mut writes = Vec::new();
+    for chunk in events.chunks(500) {
+        let mut sql = String::from(
+            "INSERT INTO chunk_manifest (doc_id, chunk_index, status, started_at, finished_at, error, model) VALUES ",
+        );
+        let mut params: Vec<DbParam> = Vec::with_capacity(chunk.len() * 5);
+        for (i, event) in chunk.iter().enumerate() {
+            let base = i * 5;
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format!(
+                "(${}, ${}, ${}, now(), CASE WHEN ${} IN ('done', 'failed') THEN now() END, ${}, ${})",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 3,
+                base + 4,
+                base + 5
+            ));
+            let error = match event {
+                ManifestEvent::Failed { error, .. } => Some(error.clone()),
+                _ => None,
+            };
+            params.push(p_text(event.doc_id()));
+            params.push(DbParam::int(event.chunk_index() as i64));
+            params.push(p_text(event.status()));
+            params.push(DbParam::text_opt(error));
+            params.push(p_text(model));
+        }
+        sql.push_str(
+            " ON CONFLICT (doc_id, chunk_index) DO UPDATE SET status = EXCLUDED.status, \
+             started_at = CASE WHEN EXCLUDED.status = 'pending' THEN now() \
+             ELSE COALESCE(chunk_manifest.started_at, now()) END, \
+             finished_at = CASE WHEN EXCLUDED.status IN ('done', 'failed') THEN now() \
+             WHEN EXCLUDED.status = 'pending' THEN NULL ELSE chunk_manifest.finished_at END, \
+             error = EXCLUDED.error, model = EXCLUDED.model",
+        );
+        writes.push(DbWrite::sql(sql, params));
+    }
+    DbWrite::Batch(writes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,14 +914,18 @@ mod tests {
     fn sql_of(w: &DbWrite) -> &str {
         match w {
             DbWrite::Sql { sql, .. } => sql,
-            DbWrite::Batch(_) => panic!("expected a single statement"),
+            DbWrite::Batch(_) | DbWrite::Snapshot { .. } => {
+                panic!("expected a single statement")
+            }
         }
     }
 
     fn params_of(w: &DbWrite) -> usize {
         match w {
             DbWrite::Sql { params, .. } => params.len(),
-            DbWrite::Batch(_) => panic!("expected a single statement"),
+            DbWrite::Batch(_) | DbWrite::Snapshot { .. } => {
+                panic!("expected a single statement")
+            }
         }
     }
 
@@ -848,9 +990,10 @@ mod tests {
                 chunk_ids: vec![],
             }],
             &[],
+            1,
         );
-        let DbWrite::Batch(parts) = w else {
-            panic!("snapshot must be a batch");
+        let DbWrite::Snapshot { writes: parts, .. } = w else {
+            panic!("snapshot must be generation-guarded");
         };
         assert!(sql_of(&parts[0]).contains("DELETE FROM graph_relations"));
         assert!(sql_of(&parts[1]).contains("DELETE FROM graph_entities"));
@@ -909,5 +1052,31 @@ mod tests {
         );
         assert!(sql_of(&w).contains("DELETE FROM chunk_manifest WHERE doc_id = $1"));
         assert_eq!(params_of(&w), 1);
+    }
+    #[test]
+    fn manifest_batch_coalesces_three_events_per_chunk_into_one_write_per_doc() {
+        let mut batcher = ManifestBatcher::new("bge-m3");
+        for i in 0..100 {
+            batcher.push(ManifestEvent::Pending { doc_id: "d1".into(), chunk_index: i });
+            batcher.push(ManifestEvent::Processing { doc_id: "d1".into(), chunk_index: i });
+            batcher.push(ManifestEvent::Done { doc_id: "d1".into(), chunk_index: i });
+        }
+        let writes = batcher.drain();
+        assert_eq!(writes.len(), 1, "one batched write for the document");
+        let DbWrite::Batch(parts) = &writes[0] else { panic!("batch") };
+        assert_eq!(parts.len(), 1, "one multi-row statement, not 300");
+        assert_eq!(params_of(&parts[0]), 500, "100 rows x 5 params");
+        assert!(batcher.drain().is_empty());
+    }
+
+    #[test]
+    fn snapshot_carries_generation_guard() {
+        let w = snapshot_graph(&[], &[], 7);
+        let DbWrite::Snapshot { key, generation, writes } = w else {
+            panic!("snapshot must be generation-guarded");
+        };
+        assert_eq!(key, "graph");
+        assert_eq!(generation, 7);
+        assert!(matches!(&writes[0], DbWrite::Sql { sql, .. } if sql.contains("DELETE FROM graph_relations")));
     }
 }

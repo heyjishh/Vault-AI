@@ -101,7 +101,11 @@ pub async fn delete_my_activity(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if state.activity.remove_entry_for_user(&user.id, &id) {
+    if state
+        .activity
+        .remove_entry_for_user(&user.id, &id)
+        .map_err(crate::error::storage)?
+    {
         Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
     } else {
         Err(legal_rag_common::Error::NotFound("history entry not found".into()).into())
@@ -122,9 +126,12 @@ pub async fn delete_my_activities(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Json(body): Json<DeleteManyRequest>,
-) -> Json<serde_json::Value> {
-    let deleted = state.activity.remove_entries_for_user(&user.id, &body.ids);
-    Json(serde_json::json!({ "deleted": deleted }))
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted = state
+        .activity
+        .remove_entries_for_user(&user.id, &body.ids)
+        .map_err(crate::error::storage)?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
 // ------------------------------------------------------------ admin insights

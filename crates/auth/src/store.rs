@@ -58,7 +58,7 @@ pub enum UserPersistEvent {
 pub struct InMemoryUserStore {
     by_id: RwLock<HashMap<String, User>>,
     by_email: RwLock<HashMap<String, String>>,
-    persist_hook: RwLock<Option<std::sync::Arc<dyn Fn(UserPersistEvent) + Send + Sync>>>,
+    persist_hook: RwLock<Option<std::sync::Arc<dyn Fn(UserPersistEvent) -> Result<()> + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for InMemoryUserStore {
@@ -91,14 +91,17 @@ impl InMemoryUserStore {
     /// its event to the hook.
     pub fn set_persist_hook(
         &self,
-        hook: std::sync::Arc<dyn Fn(UserPersistEvent) + Send + Sync>,
+        hook: std::sync::Arc<dyn Fn(UserPersistEvent) -> Result<()> + Send + Sync>,
     ) {
         *self.persist_hook.write().expect("lock poisoned") = Some(hook);
     }
 
-    fn emit(&self, event: UserPersistEvent) {
-        if let Some(hook) = self.persist_hook.read().expect("lock poisoned").as_ref() {
-            hook(event);
+    /// Critical persist: the hook is acked by the DB writer; an
+    /// Err aborts the mutation before memory changes.
+    fn emit(&self, event: UserPersistEvent) -> Result<()> {
+        match self.persist_hook.read().expect("lock poisoned").as_ref() {
+            Some(hook) => hook(event),
+            None => Ok(()),
         }
     }
 
@@ -179,9 +182,9 @@ impl UserStore for InMemoryUserStore {
             created_at: now_utc(),
             role: ROLE_USER.to_string(),
         };
+        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&user)))?;
         by_email.insert(email, user.id.clone());
         self.by_id.write().expect("lock poisoned").insert(user.id.clone(), user.clone());
-        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&user)));
         Ok(user)
     }
 
@@ -209,16 +212,19 @@ impl UserStore for InMemoryUserStore {
     }
 
     fn delete_user(&self, id: &str) -> Result<bool> {
-        let mut by_id = self.by_id.write().expect("lock poisoned");
-        let user = match by_id.remove(id) {
-            Some(u) => u,
-            None => return Ok(false),
+        let user = {
+            let by_id = self.by_id.read().expect("lock poisoned");
+            match by_id.get(id) {
+                Some(u) => u.clone(),
+                None => return Ok(false),
+            }
         };
+        self.emit(UserPersistEvent::Delete(id.to_string()))?;
+        self.by_id.write().expect("lock poisoned").remove(id);
         self.by_email
             .write()
             .expect("lock poisoned")
             .remove(&user.email);
-        self.emit(UserPersistEvent::Delete(id.to_string()));
         Ok(true)
     }
 
@@ -226,28 +232,40 @@ impl UserStore for InMemoryUserStore {
         if role != ROLE_USER && role != ROLE_ADMIN {
             return Err(Error::BadRequest(format!("unknown role '{role}'")));
         }
-        let mut by_id = self.by_id.write().expect("lock poisoned");
-        let user = match by_id.get_mut(id) {
-            Some(u) => u,
-            None => return Ok(None),
+        let out = {
+            let by_id = self.by_id.read().expect("lock poisoned");
+            match by_id.get(id) {
+                Some(u) => {
+                    let mut u = u.clone();
+                    u.role = role.to_string();
+                    u
+                }
+                None => return Ok(None),
+            }
         };
-        user.role = role.to_string();
-        let out = user.clone();
-        drop(by_id);
-        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&out)));
+        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&out)))?;
+        if let Some(u) = self.by_id.write().expect("lock poisoned").get_mut(id) {
+            u.role = role.to_string();
+        }
         Ok(Some(out))
     }
 
     fn set_password_hash(&self, id: &str, password_hash: &str) -> Result<Option<User>> {
-        let mut by_id = self.by_id.write().expect("lock poisoned");
-        let user = match by_id.get_mut(id) {
-            Some(u) => u,
-            None => return Ok(None),
+        let out = {
+            let by_id = self.by_id.read().expect("lock poisoned");
+            match by_id.get(id) {
+                Some(u) => {
+                    let mut u = u.clone();
+                    u.password_hash = password_hash.to_string();
+                    u
+                }
+                None => return Ok(None),
+            }
         };
-        user.password_hash = password_hash.to_string();
-        let out = user.clone();
-        drop(by_id);
-        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&out)));
+        self.emit(UserPersistEvent::Upsert(Self::snapshot_of(&out)))?;
+        if let Some(u) = self.by_id.write().expect("lock poisoned").get_mut(id) {
+            u.password_hash = password_hash.to_string();
+        }
         Ok(Some(out))
     }
 }

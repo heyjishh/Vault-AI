@@ -54,6 +54,13 @@ async fn main() -> anyhow::Result<()> {
     let (db_writer, _db_writer_join) = legal_rag_server::db::spawn_writer(&database_url)
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
+    // Claim this boot's snapshot epoch (migration 002, additive):
+    // whole-table snapshots from an older process are refused once
+    // this boot has claimed a newer generation.
+    let snapshot_epoch = legal_rag_server::db::claim_snapshot_epoch(&db_writer)
+        .await
+        .map_err(|e| anyhow::anyhow!("snapshot epoch claim failed: {e}"))?;
+    info!(snapshot_epoch, "snapshot generation claimed");
     let legal_rag_server::db::LoadedState {
         users: pg_users,
         threads: pg_threads,
@@ -100,7 +107,10 @@ async fn main() -> anyhow::Result<()> {
                     legal_rag_server::db_sql::delete_user(id)
                 }
             };
-            hook_writer.enqueue(write);
+            // Users are critical: acked, error aborts the mutation.
+            hook_writer
+                .write_critical_sync(write)
+                .map_err(legal_rag_common::Error::Storage)
         }));
     }
     let auth = Arc::new(AuthService::new(user_store.clone(), &config));
@@ -370,14 +380,41 @@ async fn main() -> anyhow::Result<()> {
     ));
     // Chunk manifest: record per-chunk progress in Postgres — the
     // done-docs resume record for full-corpus chunking. Best-effort
-    // only: the hook enqueues fire-and-forget writes on the system-DB
-    // writer; chunking never waits on it and never fails for it.
+    // bulk lane, coalesced: pending->processing->done per chunk
+    // collapses to the latest status, drained as one multi-row
+    // upsert per document (every 2s, at 512 pending, or on delete),
+    // so manifest traffic cannot flood the queue ahead of payments.
+    let manifest_batcher = Arc::new(std::sync::Mutex::new(
+        legal_rag_server::db_sql::ManifestBatcher::new(&boot_embedding_model),
+    ));
     {
         let hook_writer = db_writer.clone();
-        let model = boot_embedding_model.clone();
+        let batcher = manifest_batcher.clone();
         rag.set_manifest_hook(Arc::new(move |event| {
-            hook_writer.enqueue(legal_rag_server::db_sql::manifest_write(&event, &model));
+            let writes = {
+                let mut b = batcher.lock().unwrap();
+                if b.push(event) {
+                    b.drain()
+                } else {
+                    Vec::new()
+                }
+            };
+            for write in writes {
+                hook_writer.enqueue_bulk(write);
+            }
         }));
+        let flush_writer = db_writer.clone();
+        let batcher = manifest_batcher.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                let writes = batcher.lock().unwrap().drain();
+                for write in writes {
+                    flush_writer.enqueue_bulk(write);
+                }
+            }
+        });
     }
     // Bedrock Batch ingest driver (gpt-oss is batch-only): when a
     // batch role + S3 are configured, document ingest sends its
@@ -607,7 +644,9 @@ async fn main() -> anyhow::Result<()> {
         .filter(|d| !d.is_corpus())
         .map(|d| d.id)
         .collect();
-    let default_matter = matters.ensure_default(&known_docs);
+    let default_matter = matters
+        .ensure_default(&known_docs)
+        .map_err(|e| anyhow::anyhow!("default matter persist failed: {e}"))?;
     tracing::info!(default_matter = %default_matter, matters = matters.list().len(), "matters ready");
     // Corpus backfill (idempotent, every boot): corpus documents
     // ingested before the corpus/Vault split were filed under the
@@ -619,7 +658,9 @@ async fn main() -> anyhow::Result<()> {
     let mut corpus_owner_cleared = 0usize;
     for doc in rag.list_documents() {
         if doc.is_corpus() {
-            corpus_unfiled += matters.unfile_document_everywhere(&doc.id);
+            corpus_unfiled += matters
+                .unfile_document_everywhere(&doc.id)
+                .map_err(|e| anyhow::anyhow!("corpus unfile persist failed: {e}"))?;
             if rag.clear_document_owner(&doc.id) {
                 corpus_owner_cleared += 1;
             }
@@ -676,6 +717,7 @@ async fn main() -> anyhow::Result<()> {
         boot_embedding_model: boot_embedding_model.clone(),
         phasec_apply_enabled: env::var("LEGAL_RAG_PHASEC_APPLY").map(|v| v == "1").unwrap_or(false),
         translate: legal_rag_server::translate::TranslateStore::new(),
+        db_writer: Some(db_writer.clone()),
     };
     if state.phasec_apply_enabled {
         info!("phasec apply endpoint enabled (LEGAL_RAG_PHASEC_APPLY=1)");
@@ -769,6 +811,9 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
         .await?;
     info!("shutting down; writing final snapshot");
+    for write in manifest_batcher.lock().unwrap().drain() {
+        db_writer.enqueue_bulk(write);
+    }
     if let Err(e) = snapshot_handles.save_all().await {
         tracing::warn!(error = %e, "final snapshot failed");
     }
@@ -904,14 +949,31 @@ impl SnapshotHandles {
             // Postgres path: replace the rag-side tables wholesale
             // (same 5-minute cadence as the old JSON snapshot).
             // Server-side stores and users write through on mutation.
+            // Bulk lane, coalesced per key (a slow snapshot never
+            // queues behind its own predecessor), generation-guarded
+            // against stale processes.
+            let generation = db.snapshot_generation();
             let (entities, relations) = self.graph_store.snapshot();
-            db.enqueue(legal_rag_server::db_sql::snapshot_graph(&entities, &relations));
+            db.enqueue_bulk_keyed(
+                "graph",
+                legal_rag_server::db_sql::snapshot_graph(&entities, &relations, generation),
+            );
             let (documents, status) = self.rag.snapshot_documents();
-            db.enqueue(legal_rag_server::db_sql::snapshot_documents(&documents, &status));
-            db.enqueue(legal_rag_server::db_sql::snapshot_citator(&self.treatments.snapshot()));
-            db.enqueue(legal_rag_server::db_sql::snapshot_citator_v2(
-                &self.v2_treatments.snapshot(),
-            ));
+            db.enqueue_bulk_keyed(
+                "documents",
+                legal_rag_server::db_sql::snapshot_documents(&documents, &status, generation),
+            );
+            db.enqueue_bulk_keyed(
+                "citator",
+                legal_rag_server::db_sql::snapshot_citator(&self.treatments.snapshot(), generation),
+            );
+            db.enqueue_bulk_keyed(
+                "citator_v2",
+                legal_rag_server::db_sql::snapshot_citator_v2(
+                    &self.v2_treatments.snapshot(),
+                    generation,
+                ),
+            );
         } else {
             let (entities, relations) = self.graph_store.snapshot();
             persist::save_json(

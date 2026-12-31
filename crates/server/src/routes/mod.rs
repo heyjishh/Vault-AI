@@ -296,5 +296,8 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "status": "ok",
         "documents_total": documents.len(),
         "documents_hollow": hollow.len(),
+        // Writer lane counters: bulk drops/coalescing and critical
+        // failures must be visible, never only in logs.
+        "db": state.db_writer.as_ref().map(|h| h.health_json()),
     }))
 }

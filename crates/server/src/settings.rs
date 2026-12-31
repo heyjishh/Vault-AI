@@ -171,9 +171,10 @@ impl SettingsStore {
         let _ = self.db.set(handle);
     }
 
-    fn persist(&self, write: crate::db::DbWrite) {
-        if let Some(h) = self.db.get() {
-            h.enqueue(write);
+    fn persist(&self, write: crate::db::DbWrite) -> Result<(), String> {
+        match self.db.get() {
+            Some(h) => h.write_critical_sync(write),
+            None => Ok(()),
         }
     }
 
@@ -203,8 +204,11 @@ impl SettingsStore {
             }
         }
         if self.db.get().is_some() {
-            // Postgres path: write through, no JSON file.
-            self.persist(crate::db_sql::upsert_settings(&settings));
+            // Postgres path: acked critical write, no JSON file.
+            // Memory updates only after the ack (below).
+            self.persist(crate::db_sql::upsert_settings(&settings))?;
+        } else if self.path.as_os_str().is_empty() {
+            // In-memory only (tests / no-DB): nothing to persist.
         } else {
             let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
             let tmp = self.path.with_extension("json.tmp");

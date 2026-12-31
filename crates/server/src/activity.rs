@@ -133,9 +133,11 @@ impl ActivityStore {
         let _ = self.db.set(handle);
     }
 
-    fn persist(&self, write: crate::db::DbWrite) {
-        if let Some(h) = self.db.get() {
-            h.enqueue(write);
+    /// Audit writes are critical: acked, Err to the caller.
+    fn persist(&self, write: crate::db::DbWrite) -> Result<(), String> {
+        match self.db.get() {
+            Some(h) => h.write_critical_sync(write),
+            None => Ok(()),
         }
     }
 
@@ -153,23 +155,29 @@ impl ActivityStore {
         }
     }
 
-    pub fn record(&self, event: ActivityEvent) {
-        let dropped: Vec<String>;
+    pub fn record(&self, event: ActivityEvent) -> Result<(), String> {
+        // Persist first (insert + retention deletes, one batch);
+        // memory changes only after the ack.
+        let dropped: Vec<String> = {
+            let events = self.events.read().unwrap();
+            events
+                .iter()
+                .skip(MAX_EVENTS.saturating_sub(1))
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        let mut writes = vec![crate::db_sql::insert_event(&event)];
+        if !dropped.is_empty() {
+            writes.push(crate::db_sql::delete_events(&dropped));
+        }
+        self.persist(crate::db::DbWrite::Batch(writes))?;
         {
             let mut events = self.events.write().unwrap();
-            events.insert(0, event.clone());
-            dropped = events
-                .iter()
-                .skip(MAX_EVENTS)
-                .map(|e| e.id.clone())
-                .collect();
+            events.insert(0, event);
             events.truncate(MAX_EVENTS);
         }
-        self.persist(crate::db_sql::insert_event(&event));
-        if !dropped.is_empty() {
-            self.persist(crate::db_sql::delete_events(&dropped));
-        }
         self.save();
+        Ok(())
     }
 
     /// Events belonging to one matter, newest first (its living history).
@@ -228,7 +236,7 @@ impl ActivityStore {
     /// many entries were removed. System purge records and every
     /// other user's entries are preserved. Idempotent: a second call
     /// removes nothing.
-    pub fn remove_for_user(&self, user_id: &str) -> usize {
+    pub fn remove_for_user(&self, user_id: &str)  -> Result<usize, String> {
         let removed_ids: Vec<String> = {
             let mut events = self.events.write().unwrap();
             let ids: Vec<String> = events
@@ -241,10 +249,10 @@ impl ActivityStore {
         };
         let removed = removed_ids.len();
         if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&removed_ids));
+            self.persist(crate::db_sql::delete_events(&removed_ids))?;
             self.save();
         }
-        removed
+        Ok(removed)
     }
 
     /// Remove ALL history entries belonging to one matter (Brief) —
@@ -258,7 +266,7 @@ impl ActivityStore {
     /// payment records live in other stores and are NOT touched here —
     /// only this history store. Returns how many entries were removed.
     /// Idempotent: a second call removes nothing.
-    pub fn remove_for_matter(&self, matter_id: &str) -> usize {
+    pub fn remove_for_matter(&self, matter_id: &str)  -> Result<usize, String> {
         let removed_ids: Vec<String> = {
             let mut events = self.events.write().unwrap();
             let ids: Vec<String> = events
@@ -275,10 +283,10 @@ impl ActivityStore {
         };
         let removed = removed_ids.len();
         if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&removed_ids));
+            self.persist(crate::db_sql::delete_events(&removed_ids))?;
             self.save();
         }
-        removed
+        Ok(removed)
     }
 
     /// Remove SEVERAL of a user's history entries in one pass
@@ -287,9 +295,9 @@ impl ActivityStore {
     /// caller's own entries go, system purge records never, and
     /// unknown or foreign ids are silently skipped. Returns how many
     /// entries were removed; persisted once.
-    pub fn remove_entries_for_user(&self, user_id: &str, event_ids: &[String]) -> usize {
+    pub fn remove_entries_for_user(&self, user_id: &str, event_ids: &[String])  -> Result<usize, String> {
         if event_ids.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let ids: std::collections::HashSet<&str> =
             event_ids.iter().map(String::as_str).collect();
@@ -313,10 +321,10 @@ impl ActivityStore {
         };
         let removed = removed_ids.len();
         if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&removed_ids));
+            self.persist(crate::db_sql::delete_events(&removed_ids))?;
             self.save();
         }
-        removed
+        Ok(removed)
     }
 
     /// Remove ONE history entry, only when it belongs to `user_id`
@@ -324,7 +332,7 @@ impl ActivityStore {
     /// Another user's entry is never removed through here, and system
     /// purge records are untouchable as everywhere else in this store.
     /// Returns true when an entry was removed (and persisted).
-    pub fn remove_entry_for_user(&self, user_id: &str, event_id: &str) -> bool {
+    pub fn remove_entry_for_user(&self, user_id: &str, event_id: &str) -> Result<bool, String> {
         let removed = {
             let mut events = self.events.write().unwrap();
             let before = events.len();
@@ -334,11 +342,11 @@ impl ActivityStore {
             before - events.len()
         };
         if removed > 0 {
-            self.persist(crate::db_sql::delete_events(&[event_id.to_string()]));
+            self.persist(crate::db_sql::delete_events(&[event_id.to_string()]))?;
             self.save();
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 }
@@ -373,14 +381,14 @@ mod tests {
     #[test]
     fn remove_for_user_keeps_system_records_and_other_users() {
         let (store, path) = temp_store();
-        store.record(ev("user-b", "query"));
-        store.record(ev("user-b", "upload"));
-        store.record(ev("user-b", ActivityStore::PURGE_KIND));
-        store.record(ev("admin-1", "query"));
-        store.record(ev("admin-1", ActivityStore::PURGE_KIND));
+        store.record(ev("user-b", "query")).unwrap();
+        store.record(ev("user-b", "upload")).unwrap();
+        store.record(ev("user-b", ActivityStore::PURGE_KIND)).unwrap();
+        store.record(ev("admin-1", "query")).unwrap();
+        store.record(ev("admin-1", ActivityStore::PURGE_KIND)).unwrap();
 
         assert_eq!(store.count_for_user("user-b"), 2);
-        assert_eq!(store.remove_for_user("user-b"), 2);
+        assert_eq!(store.remove_for_user("user-b").unwrap(), 2);
 
         let remaining = store.all();
         // user-b's purge record (system data) + both admin entries.
@@ -397,7 +405,7 @@ mod tests {
         );
 
         // Idempotent, and persisted to disk.
-        assert_eq!(store.remove_for_user("user-b"), 0);
+        assert_eq!(store.remove_for_user("user-b").unwrap(), 0);
         let reloaded = ActivityStore::load(path.clone());
         assert_eq!(reloaded.all().len(), 3);
         let _ = std::fs::remove_file(&path);
@@ -410,14 +418,15 @@ mod tests {
     #[test]
     fn remove_for_matter_takes_only_that_matters_history() {
         let (store, path) = temp_store();
-        store.record(ev("user-a", "query").with_matter(Some("matter-1".into())));
-        store.record(ev("user-b", "interact").with_matter(Some("matter-1".into())));
-        store.record(ev("user-a", "research").with_matter(Some("matter-2".into())));
-        store.record(ev("user-a", "query")); // unscoped
+        store.record(ev("user-a", "query").with_matter(Some("matter-1".into()))).unwrap();
+        store.record(ev("user-b", "interact").with_matter(Some("matter-1".into()))).unwrap();
+        store.record(ev("user-a", "research").with_matter(Some("matter-2".into()))).unwrap();
+        store.record(ev("user-a", "query")).unwrap(); // unscoped
         store
-            .record(ev("admin-1", ActivityStore::PURGE_KIND).with_matter(Some("matter-1".into())));
+            .record(ev("admin-1", ActivityStore::PURGE_KIND).with_matter(Some("matter-1".into())))
+            .unwrap();
 
-        assert_eq!(store.remove_for_matter("matter-1"), 2);
+        assert_eq!(store.remove_for_matter("matter-1").unwrap(), 2);
 
         let remaining = store.all();
         assert_eq!(remaining.len(), 3);
@@ -435,7 +444,7 @@ mod tests {
         assert_eq!(remaining.iter().filter(|e| e.matter_id.is_none()).count(), 1);
 
         // Idempotent, and persisted to disk.
-        assert_eq!(store.remove_for_matter("matter-1"), 0);
+        assert_eq!(store.remove_for_matter("matter-1").unwrap(), 0);
         let reloaded = ActivityStore::load(path.clone());
         assert_eq!(reloaded.all().len(), 3);
         let _ = std::fs::remove_file(&path);
@@ -453,20 +462,20 @@ mod tests {
         let other_id = other.id.clone();
         let purge = ev("user-a", ActivityStore::PURGE_KIND);
         let purge_id = purge.id.clone();
-        store.record(mine);
-        store.record(other);
-        store.record(purge);
+        store.record(mine).unwrap();
+        store.record(other).unwrap();
+        store.record(purge).unwrap();
 
         // Another user's entry: not removable by user-a.
-        assert!(!store.remove_entry_for_user("user-a", &other_id));
+        assert!(!store.remove_entry_for_user("user-a", &other_id).unwrap());
         // A system purge record: not removable even by its author.
-        assert!(!store.remove_entry_for_user("user-a", &purge_id));
+        assert!(!store.remove_entry_for_user("user-a", &purge_id).unwrap());
         // Unknown id: nothing removed.
-        assert!(!store.remove_entry_for_user("user-a", "no-such-id"));
+        assert!(!store.remove_entry_for_user("user-a", "no-such-id").unwrap());
         assert_eq!(store.all().len(), 3);
 
         // The owner's own entry: removed and persisted.
-        assert!(store.remove_entry_for_user("user-a", &mine_id));
+        assert!(store.remove_entry_for_user("user-a", &mine_id).unwrap());
         let remaining = store.all();
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().all(|e| e.id != mine_id));
@@ -489,10 +498,10 @@ mod tests {
         let other_id = other.id.clone();
         let purge = ev("user-a", ActivityStore::PURGE_KIND);
         let purge_id = purge.id.clone();
-        store.record(a);
-        store.record(b);
-        store.record(other);
-        store.record(purge);
+        store.record(a).unwrap();
+        store.record(b).unwrap();
+        store.record(other).unwrap();
+        store.record(purge).unwrap();
 
         let removed = store.remove_entries_for_user(
             "user-a",
@@ -503,14 +512,14 @@ mod tests {
                 purge_id.clone(),
                 "no-such-id".to_string(),
             ],
-        );
+        ).unwrap();
         assert_eq!(removed, 2);
         let remaining = store.all();
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().any(|e| e.id == other_id));
         assert!(remaining.iter().any(|e| e.id == purge_id));
         // Idempotent.
-        assert_eq!(store.remove_entries_for_user("user-a", &[a_id]), 0);
+        assert_eq!(store.remove_entries_for_user("user-a", &[a_id]).unwrap(), 0);
         let reloaded = ActivityStore::load(path.clone());
         assert_eq!(reloaded.all().len(), 2);
         let _ = std::fs::remove_file(&path);

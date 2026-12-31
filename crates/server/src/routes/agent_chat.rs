@@ -365,12 +365,12 @@ impl legal_rag_rag::DocAdmin for ChatDocAdmin {
                 if m.id != target.id
                     && crate::routes::matters::require_filing_change(&self.state, &self.user, &m, Some(doc_id)).is_ok()
                 {
-                    self.state.matters.remove_document(&m.id, doc_id);
+                    self.state.matters.remove_document(&m.id, doc_id)?;
                     moved_from += 1;
                 }
             }
         }
-        self.state.matters.add_document(&target.id, doc_id);
+        self.state.matters.add_document(&target.id, doc_id)?;
         Ok(format!(
             "Filed “{}” into the Workspace “{}”.{}",
             info.title,

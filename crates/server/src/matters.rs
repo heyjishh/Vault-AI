@@ -62,8 +62,8 @@ pub struct MatterStore {
     matters: RwLock<Vec<Matter>>,
     path: PathBuf,
     /// Postgres writer (RDS). Attached by main.rs; when present,
-    /// `save()` replaces the whole table in Postgres instead of
-    /// writing the JSON file (the store is tiny — a handful of rows).
+    /// mutations are targeted single-row critical writes (acked)
+    /// instead of JSON-file saves.
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
@@ -101,35 +101,33 @@ impl MatterStore {
         let _ = self.db.set(handle);
     }
 
-    /// Whole-table replace (one transaction): DELETE + INSERTs.
-    fn persist_all(&self) -> crate::db::DbWrite {
-        let mut writes = vec![crate::db::DbWrite::sql("DELETE FROM matters", vec![])];
-        writes.extend(
-            self.matters
-                .read()
-                .unwrap()
-                .iter()
-                .map(crate::db_sql::upsert_matter),
-        );
-        crate::db::DbWrite::Batch(writes)
+    /// Critical commit: with Postgres, persist the targeted write
+    /// FIRST (acked — Err leaves memory untouched, caller surfaces
+    /// it); JSON fallback applies then writes the file.
+    fn commit(
+        &self,
+        write: crate::db::DbWrite,
+        matters: &mut Vec<Matter>,
+        apply: impl FnOnce(&mut Vec<Matter>),
+    ) -> Result<(), String> {
+        if let Some(h) = self.db.get() {
+            h.write_critical_sync(write)?;
+            apply(matters);
+            Ok(())
+        } else {
+            apply(matters);
+            self.save_json(matters)
+        }
     }
 
-    fn save(&self) {
-        if let Some(h) = self.db.get() {
-            h.enqueue(self.persist_all());
-            return;
-        }
+    fn save_json(&self, matters: &[Matter]) -> Result<(), String> {
         if self.path.as_os_str().is_empty() {
-            return;
+            return Ok(());
         }
-        if let Ok(matters) = self.matters.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*matters) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
-        }
+        let bytes = serde_json::to_vec(matters).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())
     }
 
     pub fn list(&self) -> Vec<Matter> {
@@ -164,7 +162,7 @@ impl MatterStore {
         notes: &str,
         created_by: &str,
         space_id: Option<String>,
-    ) -> Matter {
+    ) -> Result<Matter, String> {
         let now = Utc::now();
         let matter = Matter {
             id: legal_rag_common::new_id(),
@@ -180,9 +178,11 @@ impl MatterStore {
             created_at: now,
             updated_at: now,
         };
-        self.matters.write().unwrap().push(matter.clone());
-        self.save();
-        matter
+        let mut matters = self.matters.write().unwrap();
+        let write = crate::db_sql::upsert_matter(&matter);
+        let out = matter.clone();
+        self.commit(write, &mut matters, move |ms| ms.push(matter))?;
+        Ok(out)
     }
 
     /// Partial update; returns the updated matter. `space` moves the
@@ -198,9 +198,11 @@ impl MatterStore {
         status: Option<String>,
         notes: Option<String>,
         space: Option<Option<String>>,
-    ) -> Option<Matter> {
+    ) -> Result<Option<Matter>, String> {
         let mut matters = self.matters.write().unwrap();
-        let matter = matters.iter_mut().find(|m| m.id == id)?;
+        let Some(mut matter) = matters.iter().find(|m| m.id == id).cloned() else {
+            return Ok(None);
+        };
         if let Some(v) = space {
             matter.space_id = v;
         }
@@ -220,70 +222,91 @@ impl MatterStore {
             matter.notes = v;
         }
         matter.updated_at = Utc::now();
+        let write = crate::db_sql::upsert_matter(&matter);
         let out = matter.clone();
-        drop(matters);
-        self.save();
-        Some(out)
+        self.commit(write, &mut matters, move |ms| {
+            if let Some(slot) = ms.iter_mut().find(|m| m.id == matter.id) {
+                *slot = matter;
+            }
+        })?;
+        Ok(Some(out))
     }
 
-    pub fn delete(&self, id: &str) -> bool {
+    pub fn delete(&self, id: &str) -> Result<bool, String> {
         let mut matters = self.matters.write().unwrap();
-        let before = matters.len();
-        matters.retain(|m| m.id != id);
-        let removed = matters.len() != before;
-        drop(matters);
-        if removed {
-            self.save();
+        if !matters.iter().any(|m| m.id == id) {
+            return Ok(false);
         }
-        removed
+        let write = crate::db_sql::delete_matter(id);
+        let id = id.to_string();
+        self.commit(write, &mut matters, move |ms| ms.retain(|m| m.id != id))?;
+        Ok(true)
     }
 
-    pub fn add_document(&self, id: &str, doc_id: &str) -> Option<Matter> {
+    pub fn add_document(&self, id: &str, doc_id: &str) -> Result<Option<Matter>, String> {
         let mut matters = self.matters.write().unwrap();
-        let matter = matters.iter_mut().find(|m| m.id == id)?;
+        let Some(mut matter) = matters.iter().find(|m| m.id == id).cloned() else {
+            return Ok(None);
+        };
         if !matter.document_ids.iter().any(|d| d == doc_id) {
             matter.document_ids.push(doc_id.to_string());
         }
         matter.updated_at = Utc::now();
+        let write = crate::db_sql::upsert_matter(&matter);
         let out = matter.clone();
-        drop(matters);
-        self.save();
-        Some(out)
+        self.commit(write, &mut matters, move |ms| {
+            if let Some(slot) = ms.iter_mut().find(|m| m.id == matter.id) {
+                *slot = matter;
+            }
+        })?;
+        Ok(Some(out))
     }
 
-    pub fn remove_document(&self, id: &str, doc_id: &str) -> Option<Matter> {
+    pub fn remove_document(&self, id: &str, doc_id: &str) -> Result<Option<Matter>, String> {
         let mut matters = self.matters.write().unwrap();
-        let matter = matters.iter_mut().find(|m| m.id == id)?;
+        let Some(mut matter) = matters.iter().find(|m| m.id == id).cloned() else {
+            return Ok(None);
+        };
         matter.document_ids.retain(|d| d != doc_id);
         matter.updated_at = Utc::now();
+        let write = crate::db_sql::upsert_matter(&matter);
         let out = matter.clone();
-        drop(matters);
-        self.save();
-        Some(out)
+        self.commit(write, &mut matters, move |ms| {
+            if let Some(slot) = ms.iter_mut().find(|m| m.id == matter.id) {
+                *slot = matter;
+            }
+        })?;
+        Ok(Some(out))
     }
 
     /// Remove a document's filing from EVERY brief holding it;
-    /// returns how many filings were removed. (The single-delete
-    /// route previously unfiled only from the first matching brief —
-    /// a document filed in two briefs kept a dangling filing in the
-    /// other.)
-    pub fn unfile_document_everywhere(&self, doc_id: &str) -> usize {
-        let mut removed = 0usize;
-        {
-            let mut matters = self.matters.write().unwrap();
-            for matter in matters.iter_mut() {
-                let before = matter.document_ids.len();
-                matter.document_ids.retain(|d| d != doc_id);
-                if matter.document_ids.len() != before {
-                    matter.updated_at = Utc::now();
-                    removed += 1;
-                }
+    /// returns how many filings were removed.
+    pub fn unfile_document_everywhere(&self, doc_id: &str) -> Result<usize, String> {
+        let mut matters = self.matters.write().unwrap();
+        let mut changed: Vec<Matter> = Vec::new();
+        for matter in matters.iter() {
+            if matter.document_ids.iter().any(|d| d == doc_id) {
+                let mut m = matter.clone();
+                m.document_ids.retain(|d| d != doc_id);
+                m.updated_at = Utc::now();
+                changed.push(m);
             }
         }
-        if removed > 0 {
-            self.save();
+        if changed.is_empty() {
+            return Ok(0);
         }
-        removed
+        let removed = changed.len();
+        let write = crate::db::DbWrite::Batch(
+            changed.iter().map(crate::db_sql::upsert_matter).collect(),
+        );
+        self.commit(write, &mut matters, move |ms| {
+            for c in changed {
+                if let Some(slot) = ms.iter_mut().find(|m| m.id == c.id) {
+                    *slot = c;
+                }
+            }
+        })?;
+        Ok(removed)
     }
 
     /// Which matter (if any) a document belongs to.
@@ -300,20 +323,31 @@ impl MatterStore {
     /// deleted): the briefs survive for creator/admin recovery but
     /// must NOT downgrade to spaceless, which every authenticated
     /// user can read (title/client/notes/created_by included).
-    pub fn clear_space(&self, space_id: &str) {
+    pub fn clear_space(&self, space_id: &str) -> Result<(), String> {
         let mut matters = self.matters.write().unwrap();
-        let mut touched = false;
-        for m in matters.iter_mut() {
-            if m.space_id.as_deref() == Some(space_id) {
+        let changed: Vec<Matter> = matters
+            .iter()
+            .filter(|m| m.space_id.as_deref() == Some(space_id))
+            .map(|m| {
+                let mut m = m.clone();
                 m.space_id = Some(format!("deleted:{space_id}"));
                 m.updated_at = Utc::now();
-                touched = true;
+                m
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let write = crate::db::DbWrite::Batch(
+            changed.iter().map(crate::db_sql::upsert_matter).collect(),
+        );
+        self.commit(write, &mut matters, move |ms| {
+            for c in changed {
+                if let Some(slot) = ms.iter_mut().find(|m| m.id == c.id) {
+                    *slot = c;
+                }
             }
-        }
-        drop(matters);
-        if touched {
-            self.save();
-        }
+        })
     }
 
     /// Every matter that files this document.
@@ -329,36 +363,48 @@ impl MatterStore {
 
     /// File every document in `doc_ids` that currently belongs to no
     /// brief into the default brief; returns how many were adopted.
-    /// The brief-only vault has no unfiled state: a document that
-    /// loses its last filing (its brief was deleted, or it was
-    /// detached from its only brief) lands in the default brief
-    /// instead of becoming unreachable. Idempotent — documents filed
-    /// in ANY brief (including the default) are left exactly where
-    /// they are.
-    pub fn adopt_unfiled(&self, doc_ids: &[String]) -> usize {
-        let Some(default_id) = self.default_id() else {
-            return 0;
+    /// Idempotent — documents filed in ANY brief are left alone.
+    pub fn adopt_unfiled(&self, doc_ids: &[String]) -> Result<usize, String> {
+        let mut matters = self.matters.write().unwrap();
+        let Some(mut default) = matters.iter().find(|m| m.is_default).cloned() else {
+            return Ok(0);
         };
+        let filed: std::collections::HashSet<&str> = matters
+            .iter()
+            .flat_map(|m| m.document_ids.iter().map(String::as_str))
+            .collect();
         let mut adopted = 0;
         for doc_id in doc_ids {
-            if self.matter_of_document(doc_id).is_none()
-                && self.add_document(&default_id, doc_id).is_some()
+            if !filed.contains(doc_id.as_str())
+                && !default.document_ids.iter().any(|d| d == doc_id)
             {
+                default.document_ids.push(doc_id.clone());
                 adopted += 1;
             }
         }
-        adopted
+        if adopted == 0 {
+            return Ok(0);
+        }
+        default.updated_at = Utc::now();
+        let write = crate::db_sql::upsert_matter(&default);
+        self.commit(write, &mut matters, move |ms| {
+            if let Some(slot) = ms.iter_mut().find(|m| m.id == default.id) {
+                *slot = default;
+            }
+        })?;
+        Ok(adopted)
     }
 
-    /// Boot migration: guarantee a default matter exists and adopt every
-    /// already-indexed document that belongs to no matter. Returns the
-    /// default matter id.
-    pub fn ensure_default(&self, existing_doc_ids: &[String]) -> String {
-        let default_id = match self.default_id() {
-            Some(id) => id,
+    /// Boot migration: guarantee a default matter exists and adopt
+    /// every already-indexed document that belongs to no matter.
+    /// Returns the default matter id. One acked batch.
+    pub fn ensure_default(&self, existing_doc_ids: &[String]) -> Result<String, String> {
+        let mut matters = self.matters.write().unwrap();
+        let mut default = match matters.iter().find(|m| m.is_default).cloned() {
+            Some(m) => m,
             None => {
                 let now = Utc::now();
-                let matter = Matter {
+                Matter {
                     id: legal_rag_common::new_id(),
                     title: "General".to_string(),
                     client: String::new(),
@@ -372,13 +418,21 @@ impl MatterStore {
                     created_by: "system".to_string(),
                     created_at: now,
                     updated_at: now,
-                };
-                let id = matter.id.clone();
-                self.matters.write().unwrap().push(matter);
-                id
+                }
             }
         };
-        let adopted = self.adopt_unfiled(existing_doc_ids);
+        let filed: std::collections::HashSet<String> = matters
+            .iter()
+            .flat_map(|m| m.document_ids.iter().cloned())
+            .collect();
+        let mut adopted = 0;
+        for doc_id in existing_doc_ids {
+            if !filed.contains(doc_id) && !default.document_ids.iter().any(|d| d == doc_id) {
+                default.document_ids.push(doc_id.clone());
+                adopted += 1;
+            }
+        }
+        let default_id = default.id.clone();
         if adopted > 0 {
             tracing::info!(
                 adopted,
@@ -386,8 +440,16 @@ impl MatterStore {
                 "boot migration: adopted unfiled documents into the default workspace"
             );
         }
-        self.save();
-        default_id
+        default.updated_at = Utc::now();
+        let write = crate::db_sql::upsert_matter(&default);
+        self.commit(write, &mut matters, move |ms| {
+            if let Some(slot) = ms.iter_mut().find(|m| m.id == default.id) {
+                *slot = default;
+            } else {
+                ms.push(default);
+            }
+        })?;
+        Ok(default_id)
     }
 }
 
@@ -419,7 +481,7 @@ mod tests {
     #[test]
     fn status_transitions_on_brief_with_filed_document() {
         let (store, path) = temp_store();
-        let m = store.create("Status probe", "", "", "", "user-1", None);
+        let m = store.create("Status probe", "", "", "", "user-1", None).unwrap();
         store
             .add_document(&m.id, "doc-filed-1")
             .expect("attach works");
@@ -436,6 +498,7 @@ mod tests {
                     None,
                     None,
                 )
+                .unwrap()
                 .expect("update returns the matter");
             assert_eq!(updated.status, target);
 
@@ -461,20 +524,20 @@ mod tests {
     #[test]
     fn unfile_document_everywhere_clears_all_briefs() {
         let (store, path) = temp_store();
-        let a = store.create("Brief A", "", "", "", "user-1", None);
-        let b = store.create("Brief B", "", "", "", "user-2", None);
-        store.add_document(&a.id, "doc-shared");
-        store.add_document(&b.id, "doc-shared");
-        store.add_document(&b.id, "doc-other");
+        let a = store.create("Brief A", "", "", "", "user-1", None).unwrap();
+        let b = store.create("Brief B", "", "", "", "user-2", None).unwrap();
+        store.add_document(&a.id, "doc-shared").unwrap();
+        store.add_document(&b.id, "doc-shared").unwrap();
+        store.add_document(&b.id, "doc-other").unwrap();
 
-        assert_eq!(store.unfile_document_everywhere("doc-shared"), 2);
+        assert_eq!(store.unfile_document_everywhere("doc-shared").unwrap(), 2);
         assert!(store.get(&a.id).unwrap().document_ids.is_empty());
         assert_eq!(
             store.get(&b.id).unwrap().document_ids,
             vec!["doc-other".to_string()]
         );
         // Briefs survive; a second pass is a no-op.
-        assert_eq!(store.unfile_document_everywhere("doc-shared"), 0);
+        assert_eq!(store.unfile_document_everywhere("doc-shared").unwrap(), 0);
         assert_eq!(store.list().len(), 2);
         let _ = std::fs::remove_file(&path);
     }
@@ -487,14 +550,16 @@ mod tests {
     #[test]
     fn ensure_default_adopts_unfiled_once_and_leaves_filed_docs_alone() {
         let (store, path) = temp_store();
-        let other = store.create("Brief B", "", "", "", "user-1", None);
-        store.add_document(&other.id, "doc-in-b");
+        let other = store.create("Brief B", "", "", "", "user-1", None).unwrap();
+        store.add_document(&other.id, "doc-in-b").unwrap();
 
-        let default_id = store.ensure_default(&[
-            "doc-in-b".to_string(),
-            "doc-loose-1".to_string(),
-            "doc-loose-2".to_string(),
-        ]);
+        let default_id = store
+            .ensure_default(&[
+                "doc-in-b".to_string(),
+                "doc-loose-1".to_string(),
+                "doc-loose-2".to_string(),
+            ])
+            .unwrap();
         let default = store.get(&default_id).expect("default brief exists");
         assert!(default.is_default);
         assert_eq!(
@@ -514,14 +579,16 @@ mod tests {
         // Idempotent: re-running the migration adopts nothing and the
         // filings are byte-identical afterwards, on disk too.
         assert_eq!(
-            store.adopt_unfiled(&[
-                "doc-in-b".to_string(),
-                "doc-loose-1".to_string(),
-                "doc-loose-2".to_string(),
-            ]),
+            store
+                .adopt_unfiled(&[
+                    "doc-in-b".to_string(),
+                    "doc-loose-1".to_string(),
+                    "doc-loose-2".to_string(),
+                ])
+                .unwrap(),
             0
         );
-        let again = store.ensure_default(&["doc-loose-1".to_string()]);
+        let again = store.ensure_default(&["doc-loose-1".to_string()]).unwrap();
         assert_eq!(again, default_id);
         let reloaded = MatterStore::load(path.clone());
         assert_eq!(
@@ -540,16 +607,16 @@ mod tests {
     #[test]
     fn adopt_unfiled_rehomes_documents_orphaned_by_brief_deletion() {
         let (store, path) = temp_store();
-        let default_id = store.ensure_default(&[]);
-        let brief_b = store.create("Brief B", "", "", "", "user-1", None);
-        let brief_c = store.create("Brief C", "", "", "", "user-1", None);
-        store.add_document(&brief_b.id, "doc-only-b");
-        store.add_document(&brief_b.id, "doc-b-and-c");
-        store.add_document(&brief_c.id, "doc-b-and-c");
+        let default_id = store.ensure_default(&[]).unwrap();
+        let brief_b = store.create("Brief B", "", "", "", "user-1", None).unwrap();
+        let brief_c = store.create("Brief C", "", "", "", "user-1", None).unwrap();
+        store.add_document(&brief_b.id, "doc-only-b").unwrap();
+        store.add_document(&brief_b.id, "doc-b-and-c").unwrap();
+        store.add_document(&brief_c.id, "doc-b-and-c").unwrap();
         let orphans = store.get(&brief_b.id).unwrap().document_ids;
 
-        assert!(store.delete(&brief_b.id));
-        assert_eq!(store.adopt_unfiled(&orphans), 1);
+        assert!(store.delete(&brief_b.id).unwrap());
+        assert_eq!(store.adopt_unfiled(&orphans).unwrap(), 1);
         let default = store.get(&default_id).unwrap();
         assert_eq!(default.document_ids, vec!["doc-only-b".to_string()]);
         assert_eq!(
@@ -562,4 +629,42 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
     }
+    /// One edit = one targeted row write on the critical lane,
+    /// acked; a failed ack leaves memory untouched.
+    #[test]
+    fn single_edit_writes_one_row_and_failure_is_atomic() {
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        let store = std::sync::Arc::new(MatterStore::new());
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let t = std::thread::spawn(move || s2.create("M", "", "General", "", "u@x", None));
+        let job = rx.critical.blocking_recv().expect("critical job");
+        let crate::db::CriticalJob::Write { write, ack } = job else {
+            panic!("expected write job");
+        };
+        match &write {
+            crate::db::DbWrite::Sql { sql, .. } => {
+                assert!(sql.contains("INSERT INTO matters"), "{sql}");
+                assert!(!sql.contains("DELETE"), "no whole-table replace: {sql}");
+            }
+            other => panic!("expected single-row sql, got {other:?}"),
+        }
+        assert!(rx.critical.try_recv().is_err(), "exactly one write");
+        let _ = ack.send(Ok(()));
+        let matter = t.join().unwrap().unwrap();
+        assert_eq!(store.list().len(), 1);
+
+        // Failed ack: error surfaces, memory unchanged.
+        let s3 = store.clone();
+        let id = matter.id.clone();
+        let t = std::thread::spawn(move || s3.delete(&id));
+        let job = rx.critical.blocking_recv().expect("critical job");
+        let crate::db::CriticalJob::Write { ack, .. } = job else {
+            panic!("expected write job");
+        };
+        let _ = ack.send(Err("db down".to_string()));
+        assert_eq!(t.join().unwrap().unwrap_err(), "db down");
+        assert_eq!(store.list().len(), 1, "failed delete must not apply");
+    }
 }
+

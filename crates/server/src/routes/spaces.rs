@@ -73,7 +73,12 @@ pub async fn create_space(
     if body.name.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("space name is empty".to_string()).into());
     }
-    Ok(Json(state.spaces.create(body.name.trim(), &user.id, &user.email)))
+    Ok(Json(
+        state
+            .spaces
+            .create(body.name.trim(), &user.id, &user.email)
+            .map_err(crate::error::storage)?,
+    ))
 }
 
 /// One space with its members.
@@ -104,6 +109,7 @@ pub async fn update_space(
     state
         .spaces
         .rename(&id, body.name.trim())
+        .map_err(crate::error::storage)?
         .map(Json)
         .ok_or_else(|| not_found("space not found"))
 }
@@ -118,8 +124,11 @@ pub async fn delete_space(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ownable_space(&state, &user, &id)?;
-    state.matters.clear_space(&id);
-    state.spaces.delete(&id);
+    state
+        .matters
+        .clear_space(&id)
+        .map_err(crate::error::storage)?;
+    state.spaces.delete(&id).map_err(crate::error::storage)?;
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
@@ -156,6 +165,7 @@ pub async fn add_member(
     state
         .spaces
         .upsert_member(&id, &target.id, &target.email, &role)
+        .map_err(crate::error::storage)?
         .map(Json)
         .ok_or_else(|| not_found("space not found"))
 }
@@ -176,6 +186,7 @@ pub async fn remove_member(
     state
         .spaces
         .remove_member(&id, &user_id)
+        .map_err(crate::error::storage)?
         .map(Json)
         .ok_or_else(|| not_found("space not found"))
 }

@@ -150,7 +150,7 @@ impl EditStore {
 
     fn persist(&self, write: crate::db::DbWrite) {
         if let Some(h) = self.db.get() {
-            h.enqueue(write);
+            h.enqueue_bulk(write);
         }
     }
 

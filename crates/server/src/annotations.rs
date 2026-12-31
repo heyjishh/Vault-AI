@@ -61,9 +61,7 @@ struct AnnotationData {
 pub struct AnnotationStore {
     data: RwLock<AnnotationData>,
     path: PathBuf,
-    /// Postgres writer (RDS). Attached by main.rs; when present,
-    /// `save()` replaces the whole table in Postgres instead of
-    /// writing the JSON file (the store is tiny).
+    /// Postgres writer; targeted bulk writes when present.
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
@@ -101,23 +99,10 @@ impl AnnotationStore {
         let _ = self.db.set(handle);
     }
 
-    /// Whole-table replace (one transaction): DELETE + INSERTs.
-    fn persist_all(&self) -> crate::db::DbWrite {
-        let mut writes = vec![crate::db::DbWrite::sql("DELETE FROM annotations", vec![])];
-        writes.extend(
-            self.data
-                .read()
-                .unwrap()
-                .records
-                .iter()
-                .map(crate::db_sql::upsert_annotation),
-        );
-        crate::db::DbWrite::Batch(writes)
-    }
-
-    fn save(&self) {
+    /// Targeted bulk write (one row); JSON fallback writes file.
+    fn persist(&self, write: crate::db::DbWrite) {
         if let Some(h) = self.db.get() {
-            h.enqueue(self.persist_all());
+            h.enqueue_bulk(write);
             return;
         }
         if self.path.as_os_str().is_empty() {
@@ -147,7 +132,7 @@ impl AnnotationStore {
             let mut data = self.data.write().unwrap();
             data.records.push(record.clone());
         }
-        self.save();
+        self.persist(crate::db_sql::upsert_annotation(&record));
         record
     }
 
@@ -159,25 +144,29 @@ impl AnnotationStore {
             data.records.len() != before
         };
         if removed {
-            self.save();
+            self.persist(crate::db_sql::delete_annotation(id));
         }
         removed
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> bool {
-        let found = {
+        let updated = {
             let mut data = self.data.write().unwrap();
-            if let Some(r) = data.records.iter_mut().find(|r| r.id == id) {
-                r.enabled = enabled;
-                true
-            } else {
-                false
+            match data.records.iter_mut().find(|r| r.id == id) {
+                Some(r) => {
+                    r.enabled = enabled;
+                    Some(r.clone())
+                }
+                None => None,
             }
         };
-        if found {
-            self.save();
+        match updated {
+            Some(r) => {
+                self.persist(crate::db_sql::upsert_annotation(&r));
+                true
+            }
+            None => false,
         }
-        found
     }
 }
 

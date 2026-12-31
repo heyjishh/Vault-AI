@@ -104,7 +104,7 @@ pub fn settle_matter_payload(
 ) {
     let totals = scope.lock().map(|t| *t).unwrap_or_default();
     state.billing.add_usage(&user.id, &totals);
-    state.activity.record(
+    if let Err(e) = state.activity.record(
         crate::activity::ActivityEvent::new(
             &user.id,
             &user.email,
@@ -117,7 +117,11 @@ pub fn settle_matter_payload(
         )
         .with_matter(matter_id)
         .with_payload(payload),
-    );
+    ) {
+        // Work already completed; audit failure is counted in
+        // /health (critical_failed) and logged, not silent.
+        tracing::error!(error = %e, "activity audit record not persisted");
+    }
 }
 
 // ------------------------------------------------------------ user side
@@ -190,12 +194,18 @@ pub async fn checkout(
     if settings.provider != "youpi" && !mock_checkout_allowed() {
         return Err(mock_disabled());
     }
-    let payment = state.billing.create_payment(&user.id, &user.email, &plan, &settings.provider);
+    let payment = state
+        .billing
+        .create_payment(&user.id, &user.email, &plan, &settings.provider)
+        .map_err(crate::error::storage)?;
     if settings.provider == "youpi" {
         let name = user.email.split('@').next().unwrap_or("Customer").to_string();
         match youpi_create_session(&settings, &payment, &name, &user.email).await {
             Ok((provider_payment_id, checkout_url)) => {
-                state.billing.set_provider_session(&payment.id, &provider_payment_id, &checkout_url);
+                state
+                    .billing
+                    .set_provider_session(&payment.id, &provider_payment_id, &checkout_url)
+                    .map_err(crate::error::storage)?;
                 Ok(Json(CheckoutResponse {
                     payment_id: payment.id,
                     mode: "redirect".into(),
@@ -204,7 +214,9 @@ pub async fn checkout(
                 }))
             }
             Err(e) => {
-                state.billing.set_payment_status(&payment.id, "failed");
+                if let Err(e) = state.billing.set_payment_status(&payment.id, "failed") {
+                    tracing::error!(error = %e, "payment failure status not persisted");
+                }
                 Err(legal_rag_common::Error::Upstream(e).into())
             }
         }
@@ -241,6 +253,7 @@ pub async fn complete_mock(
     let paid = state
         .billing
         .mark_paid(&id, None)
+        .map_err(crate::error::storage)?
         .ok_or_else(|| legal_rag_common::Error::NotFound("payment not found".into()))?;
     Ok(Json(paid))
 }
@@ -263,10 +276,16 @@ pub async fn payment_status(
             if let Ok(status) = youpi_get_status(&settings, provider_id).await {
                 match status.as_str() {
                     "SUCCESS" => {
-                        state.billing.mark_paid(&id, None);
+                        state
+                            .billing
+                            .mark_paid(&id, None)
+                            .map_err(crate::error::storage)?;
                     }
                     "FAILED" | "EXPIRED" | "CANCELLED" => {
-                        state.billing.set_payment_status(&id, &status.to_lowercase());
+                        state
+                            .billing
+                            .set_payment_status(&id, &status.to_lowercase())
+                            .map_err(crate::error::storage)?;
                     }
                     _ => {}
                 }
@@ -327,10 +346,16 @@ pub async fn youpi_webhook(
                     .get("utr")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                state.billing.mark_paid(&payment_id, utr);
+                state
+                    .billing
+                    .mark_paid(&payment_id, utr)
+                    .map_err(crate::error::storage)?;
             }
             "FAILED" | "EXPIRED" | "CANCELLED" => {
-                state.billing.set_payment_status(&payment_id, &event.to_lowercase());
+                state
+                    .billing
+                    .set_payment_status(&payment_id, &event.to_lowercase())
+                    .map_err(crate::error::storage)?;
             }
             _ => {}
         }
@@ -411,6 +436,9 @@ pub async fn admin_update_settings(
             settings.youpi_webhook_secret = secret.to_string();
         }
     }
-    state.billing.update_settings(settings.clone());
+    state
+        .billing
+        .update_settings(settings.clone())
+        .map_err(crate::error::storage)?;
     Ok(Json(settings.into()))
 }

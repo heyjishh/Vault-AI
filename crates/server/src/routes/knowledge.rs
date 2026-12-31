@@ -528,7 +528,7 @@ pub async fn query_stream(
                 "mode": mode_label,
             }))
         };
-        activity.record(
+        if let Err(e) = activity.record(
             crate::activity::ActivityEvent::new(
                 &user_id,
                 &user_email,
@@ -541,7 +541,9 @@ pub async fn query_stream(
             )
             .with_matter(matter_id)
             .with_payload(payload),
-        );
+        ) {
+            tracing::error!(error = %e, "activity audit record not persisted");
+        }
         if let Err(e) = result {
             let message = if e.to_string().contains("429") {
                 "error: The AI provider is rate-limiting requests right now — wait a few seconds and press Retry.".to_string()
@@ -1310,7 +1312,7 @@ async fn autonomous_stream(
                     None,
                 );
                 billing.add_usage(&user_id, &totals);
-                activity.record(
+                if let Err(e) = activity.record(
                     crate::activity::ActivityEvent::new(
                         &user_id,
                         &user_email,
@@ -1326,7 +1328,9 @@ async fn autonomous_stream(
                         "goal": goal,
                         "run": run,
                     }))),
-                );
+                ) {
+                    tracing::error!(error = %e, "activity audit record not persisted");
+                }
                 let _ = tx.send(QueryEvent::Done {
                     answer: run.final_report,
                     audit: run.citation_audit,

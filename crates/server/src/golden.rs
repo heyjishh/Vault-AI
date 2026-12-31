@@ -50,9 +50,7 @@ struct GoldenData {
 pub struct GoldenStore {
     data: RwLock<GoldenData>,
     path: PathBuf,
-    /// Postgres writer (RDS). Attached by main.rs; when present,
-    /// `save()` replaces the whole ruleset in Postgres instead of
-    /// writing the JSON file (the store is tiny).
+    /// Postgres writer; targeted bulk writes when present.
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
@@ -92,24 +90,10 @@ impl GoldenStore {
         let _ = self.db.set(handle);
     }
 
-    /// Whole-state replace (one transaction): DELETE + INSERTs for
-    /// the rules table and the last-run meta row.
-    fn persist_all(&self) -> crate::db::DbWrite {
-        let mut writes = vec![
-            crate::db::DbWrite::sql("DELETE FROM golden_meta", vec![]),
-            crate::db::DbWrite::sql("DELETE FROM golden_rules", vec![]),
-        ];
-        let data = self.data.read().unwrap();
-        writes.extend(data.rules.iter().map(crate::db_sql::upsert_rule));
-        if let Some(summary) = &data.last_run {
-            writes.push(crate::db_sql::upsert_last_run(summary));
-        }
-        crate::db::DbWrite::Batch(writes)
-    }
-
-    fn save(&self) {
+    /// Targeted bulk write (one row); JSON fallback writes file.
+    fn persist(&self, write: crate::db::DbWrite) {
         if let Some(h) = self.db.get() {
-            h.enqueue(self.persist_all());
+            h.enqueue_bulk(write);
             return;
         }
         if self.path.as_os_str().is_empty() {
@@ -138,7 +122,7 @@ impl GoldenStore {
             let mut data = self.data.write().unwrap();
             data.rules.push(rule.clone());
         }
-        self.save();
+        self.persist(crate::db_sql::upsert_rule(&rule));
         rule
     }
 
@@ -150,7 +134,7 @@ impl GoldenStore {
             data.rules.len() != before
         };
         if removed {
-            self.save();
+            self.persist(crate::db_sql::delete_rule(id));
         }
         removed
     }
@@ -184,26 +168,32 @@ impl GoldenStore {
             }
             rule.clone()
         };
-        self.save();
+        self.persist(crate::db_sql::upsert_rule(&updated));
         Some(updated)
     }
 
     pub fn set_result(&self, id: &str, result: RuleResult) {
-        {
+        let updated = {
             let mut data = self.data.write().unwrap();
-            if let Some(rule) = data.rules.iter_mut().find(|r| r.id == id) {
-                rule.last_result = Some(result);
+            match data.rules.iter_mut().find(|r| r.id == id) {
+                Some(rule) => {
+                    rule.last_result = Some(result);
+                    Some(rule.clone())
+                }
+                None => None,
             }
+        };
+        if let Some(rule) = updated {
+            self.persist(crate::db_sql::upsert_rule(&rule));
         }
-        self.save();
     }
 
     pub fn set_run_summary(&self, summary: RunSummary) {
         {
             let mut data = self.data.write().unwrap();
-            data.last_run = Some(summary);
+            data.last_run = Some(summary.clone());
         }
-        self.save();
+        self.persist(crate::db_sql::upsert_last_run(&summary));
     }
 }
 

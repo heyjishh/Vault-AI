@@ -77,6 +77,9 @@ pub struct AppState {
     pub phasec_apply_enabled: bool,
     /// PDF translation jobs (Translate feature).
     pub translate: Arc<crate::translate::TranslateStore>,
+    /// System-DB writer handle for /health lane counters.
+    /// `None` in tests / JSON mode.
+    pub db_writer: Option<crate::db::DbWriterHandle>,
 }
 
 impl FromRef<AppState> for Arc<AuthService> {
@@ -217,6 +220,7 @@ pub(crate) fn test_state(phasec_enabled: bool) -> (AppState, String) {
         default_llm_model: "mock".to_string(),
         boot_embedding_model: "mock".to_string(),
         phasec_apply_enabled: phasec_enabled,
+        db_writer: None,
     };
     (state, tokens.access_token)
 }
