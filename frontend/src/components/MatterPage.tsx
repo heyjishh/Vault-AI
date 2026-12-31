@@ -8,6 +8,7 @@ import { useAuth } from '../stores/auth'
 import { ConfirmDialog, DateChips, dateInRange, EmptyState, Pager, Spinner, StatCard, usePagination, type DateRange } from './ui'
 import { StatusPill } from './MattersPage'
 import AlertsPanel from './AlertsPanel'
+import { CaseOverview, HearingsTab, PartiesTab, TasksTab } from './CaseTabs'
 import AssistantPage from './AssistantPage'
 import InteractPage from './InteractPage'
 import DraftPage from './DraftPage'
@@ -16,7 +17,7 @@ import {
   UPLOAD_FORMATS_HINT, MAX_BATCH_FILES, MAX_BATCH_FOLDERS, type ProgressItemView,
 } from './UploadProgress'
 
-const TABS = ['Overview', 'Documents', 'Knowledge', 'Intelligence', 'Draft', 'History', 'Alerts', 'Notes'] as const
+const TABS = ['Overview', 'Hearings', 'Tasks', 'Parties', 'Documents', 'Knowledge', 'Intelligence', 'Draft', 'History', 'Alerts', 'Notes'] as const
 type Tab = (typeof TABS)[number]
 
 const KIND_LABEL: Record<string, string> = {
@@ -67,7 +68,10 @@ export default function MatterPage({ matterId, back, go }: { matterId: string; b
           </div>
 
           <div className="mt-6">
-            {tab === 'Overview' && <Overview matterId={matterId} notes={m.notes} />}
+            {tab === 'Overview' && <Overview matter={m} />}
+            {tab === 'Hearings' && <HearingsTab matter={m} />}
+            {tab === 'Tasks' && <TasksTab matter={m} />}
+            {tab === 'Parties' && <PartiesTab matter={m} />}
             {tab === 'Documents' && <Documents matterId={matterId} />}
             {tab === 'Knowledge' && <AssistantPage matterId={matterId} />}
             {tab === 'Intelligence' && <InteractPage matterId={matterId} go={go} />}
@@ -105,7 +109,9 @@ function StatusSelect({ matterId, status }: { matterId: string; status: string }
   )
 }
 
-function Overview({ matterId, notes }: { matterId: string; notes: string }) {
+function Overview({ matter }: { matter: import('../api/types').MatterDetail }) {
+  const matterId = matter.id
+  const notes = matter.notes
   const memory = useQuery({ queryKey: ['matter-memory', matterId], queryFn: () => mattersApi.memory(matterId) })
   const timeline = useQuery({ queryKey: ['matter-timeline', matterId], queryFn: () => mattersApi.timeline(matterId) })
   const d = memory.data
@@ -121,6 +127,8 @@ function Overview({ matterId, notes }: { matterId: string; notes: string }) {
           value={d?.last_activity_at ? new Date(d.last_activity_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) : '—'}
         />
       </div>
+
+      <CaseOverview key={matter.updated_at} matter={matter} />
 
       {notes && (
         <div className="mt-5 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4">

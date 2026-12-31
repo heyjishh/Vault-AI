@@ -1,0 +1,789 @@
+import { useState, type ReactNode } from 'react'
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { Pencil, Plus, Trash2 } from 'lucide-react'
+import { casesApi, mattersApi, spacesApi, type Party } from '../api/client'
+import type { CaseTask, Hearing, MatterDetail, SpaceMember } from '../api/types'
+import { useAuth } from '../stores/auth'
+import { useSession } from '../stores/session'
+import { ConfirmDialog, EmptyState, Spinner } from './ui'
+import { fmtIst } from './CaseManagementPage'
+
+/** Case tabs inside the Workspace (Phase 1): Overview case fields,
+ *  Hearings, Tasks, Parties. Space roles govern: viewer reads,
+ *  editor/owner writes, a legacy matter with no Space gets the
+ *  assign-a-Space prompt instead of forms. The API gate is the
+ *  authority — hiding a form here is only courtesy. Dates are
+ *  entered and shown in Asia/Kolkata with the weekday, stored UTC. */
+
+const cardCls =
+  'rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4'
+const inputCls =
+  'mt-1.5 w-full rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[14px] outline-none focus:border-stone-400 bg-white dark:bg-[#0a1a12] disabled:opacity-60'
+const labelCls = 'text-[12.5px] text-stone-400 dark:text-stone-500 font-medium'
+const ghostBtn =
+  'rounded-lex border border-stone-200 dark:border-white/10 px-3 py-1.5 text-[13px] font-medium hover:border-stone-300 transition-colors disabled:opacity-40'
+const iconBtn =
+  'p-1 rounded-lex text-stone-400 dark:text-stone-500 hover:text-ink transition-colors'
+
+/** datetime-local / date value read as IST wall time → UTC instant. */
+function istToUtc(local: string): string {
+  const v = local.length === 10 ? `${local}T00:00:00` : local.length === 16 ? `${local}:00` : local
+  return new Date(`${v}+05:30`).toISOString()
+}
+
+/** UTC instant → IST wall time for a datetime-local (or date) input. */
+function utcToIstInput(iso: string, dateOnly = false): string {
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).formatToParts(new Date(iso)).map((x) => [x.type, x.value]),
+  )
+  const date = `${p.year}-${p.month}-${p.day}`
+  return dateOnly ? date : `${date}T${p.hour}:${p.minute}`
+}
+
+/** Weekday check under a date input, so a wrong day is caught
+ *  before save, not after. */
+function DateHint({ value, dateOnly = false }: { value: string; dateOnly?: boolean }) {
+  if (!value) return null
+  const text = dateOnly
+    ? new Date(istToUtc(value)).toLocaleDateString('en-IN', {
+        timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'short', year: 'numeric',
+      })
+    : `${fmtIst(istToUtc(value))} IST`
+  return <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">{text}</span>
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="block">
+      <span className={labelCls}>{label}</span>
+      {children}
+    </label>
+  )
+}
+
+function useCaseAccess(matter: MatterDetail) {
+  const myId = useAuth((s) => s.user?.id)
+  const { data: spaces } = useQuery({ queryKey: ['spaces'], queryFn: spacesApi.list })
+  const space = (spaces ?? []).find((s) => s.id === matter.space_id)
+  const role = space?.members.find((m) => m.user_id === myId)?.role
+  return {
+    spaces: spaces ?? [],
+    members: space?.members ?? [],
+    role,
+    canWrite: role === 'owner' || role === 'editor',
+  }
+}
+
+function invalidateCase(qc: QueryClient, matterId: string) {
+  for (const key of [
+    ['matter', matterId], ['matters'], ['cases'], ['case-reminders'],
+    ['case-parties', matterId], ['case-hearings', matterId], ['case-tasks', matterId],
+    ['matter-timeline', matterId],
+  ]) qc.invalidateQueries({ queryKey: key })
+}
+
+const memberName = (members: SpaceMember[], id?: string | null) =>
+  id ? members.find((m) => m.user_id === id)?.email ?? id : null
+
+/** Legacy matter with no Space: no case forms until it is filed
+ *  into one (case data is never visible to every signed-in user). */
+function AssignSpacePrompt({ matter }: { matter: MatterDetail }) {
+  const toast = useSession((s) => s.toast)
+  const qc = useQueryClient()
+  const { spaces } = useCaseAccess(matter)
+  const myId = useAuth((s) => s.user?.id)
+  const writable = spaces.filter((s) =>
+    s.members.some((m) => m.user_id === myId && (m.role === 'owner' || m.role === 'editor')))
+  const [spaceId, setSpaceId] = useState('')
+  const [newName, setNewName] = useState('')
+
+  const assign = useMutation({
+    // File into the Space first; case fields are set afterwards in
+    // their own PATCH (one PATCH doing both is refused server-side).
+    mutationFn: async () => {
+      const target = newName.trim()
+        ? await spacesApi.create(newName.trim())
+        : writable.find((s) => s.id === spaceId)
+      if (!target) throw new Error('Choose a space first')
+      await mattersApi.update(matter.id, { space_id: target.id })
+      return target.name
+    },
+    onSuccess: (name) => {
+      qc.invalidateQueries({ queryKey: ['spaces'] })
+      invalidateCase(qc, matter.id)
+      toast('success', `Filed into ${name} — case features unlocked`)
+    },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+
+  return (
+    <div className={cardCls}>
+      <p className="text-[15px] font-medium">Assign a Space to use case features</p>
+      <p className="text-[13.5px] text-stone-500 dark:text-stone-400 mt-1.5 leading-relaxed">
+        Case details, hearings, tasks and parties are governed by Space
+        membership, so this workspace needs a Space before they unlock.
+        Nothing changes until you assign one.
+      </p>
+      <div className="mt-4 flex flex-wrap items-end gap-3">
+        {writable.length > 0 && (
+          <Field label="Existing space">
+            <select value={spaceId} onChange={(e) => { setSpaceId(e.target.value); setNewName('') }} className={inputCls}>
+              <option value="">Choose a space…</option>
+              {writable.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </Field>
+        )}
+        <Field label={writable.length > 0 ? '…or a new space' : 'New space'}>
+          <input
+            value={newName} onChange={(e) => setNewName(e.target.value)}
+            placeholder="e.g. Verma litigation team" className={inputCls}
+          />
+        </Field>
+        <button
+          onClick={() => assign.mutate()}
+          disabled={assign.isPending || (!spaceId && !newName.trim())}
+          className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40 transition-colors"
+        >
+          {assign.isPending ? 'Assigning…' : 'Assign space'}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function ViewerNote() {
+  return (
+    <p className="text-[13px] text-stone-500 dark:text-stone-400 mb-4">
+      You have view-only access to this case — an editor or the Space owner can make changes.
+    </p>
+  )
+}
+
+// ------------------------------------------------------------- Overview ---
+
+export function CaseOverview({ matter }: { matter: MatterDetail }) {
+  const toast = useSession((s) => s.toast)
+  const qc = useQueryClient()
+  const { members, role, canWrite } = useCaseAccess(matter)
+  const [form, setForm] = useState({
+    case_number: matter.case_number ?? '',
+    cnr: matter.cnr ?? '',
+    court: matter.court ?? '',
+    bench: matter.bench ?? '',
+    case_type: matter.case_type ?? '',
+    stage: matter.stage ?? '',
+    filing_date: matter.filing_date ? utcToIstInput(matter.filing_date, true) : '',
+    responsible_user_id: matter.responsible_user_id ?? '',
+  })
+  const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }))
+
+  const save = useMutation({
+    mutationFn: () => mattersApi.update(matter.id, {
+      case_number: form.case_number.trim() || null,
+      cnr: form.cnr.trim() || null,
+      court: form.court.trim() || null,
+      bench: form.bench.trim() || null,
+      case_type: form.case_type.trim() || null,
+      stage: form.stage.trim() || null,
+      filing_date: form.filing_date ? istToUtc(form.filing_date) : null,
+      responsible_user_id: form.responsible_user_id || null,
+    }),
+    onSuccess: () => {
+      invalidateCase(qc, matter.id)
+      toast('success', form.filing_date
+        ? `Case details saved — filed ${new Date(istToUtc(form.filing_date)).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'short', year: 'numeric' })}`
+        : 'Case details saved')
+    },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+
+  if (!matter.space_id) return <div className="mt-5"><AssignSpacePrompt matter={matter} /></div>
+
+  return (
+    <div className={`${cardCls} mt-5`}>
+      <p className={labelCls}>Case details</p>
+      {role === 'viewer' && <div className="mt-2"><ViewerNote /></div>}
+      <div className="grid sm:grid-cols-2 gap-4 mt-3">
+        <Field label="Case number">
+          <input value={form.case_number} onChange={set('case_number')} disabled={!canWrite} className={inputCls} placeholder="e.g. CS/123/2026" />
+        </Field>
+        <Field label="CNR">
+          <input value={form.cnr} onChange={set('cnr')} disabled={!canWrite} className={inputCls} placeholder="16-character CNR" />
+        </Field>
+        <Field label="Court">
+          <input value={form.court} onChange={set('court')} disabled={!canWrite} className={inputCls} placeholder="e.g. Delhi High Court" />
+        </Field>
+        <Field label="Bench">
+          <input value={form.bench} onChange={set('bench')} disabled={!canWrite} className={inputCls} placeholder="e.g. Court 12, Justice …" />
+        </Field>
+        <Field label="Case type">
+          <input value={form.case_type} onChange={set('case_type')} disabled={!canWrite} className={inputCls} placeholder="e.g. Writ petition" />
+        </Field>
+        <Field label="Stage">
+          <input value={form.stage} onChange={set('stage')} disabled={!canWrite} className={inputCls} placeholder="e.g. Arguments, Evidence, Admission" />
+        </Field>
+        <Field label="Filing date">
+          <input type="date" value={form.filing_date} onChange={set('filing_date')} disabled={!canWrite} className={inputCls} />
+          <DateHint value={form.filing_date} dateOnly />
+        </Field>
+        <Field label="Responsible">
+          <select value={form.responsible_user_id} onChange={set('responsible_user_id')} disabled={!canWrite} className={inputCls}>
+            <option value="">No one assigned</option>
+            {members.map((m) => <option key={m.user_id} value={m.user_id}>{m.email}</option>)}
+            {form.responsible_user_id && !members.some((m) => m.user_id === form.responsible_user_id) && (
+              <option value={form.responsible_user_id}>{form.responsible_user_id}</option>
+            )}
+          </select>
+        </Field>
+      </div>
+      {canWrite && (
+        <button
+          onClick={() => save.mutate()} disabled={save.isPending}
+          className="btn-brand mt-4 rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40 transition-colors"
+        >
+          {save.isPending ? 'Saving…' : 'Save case details'}
+        </button>
+      )}
+    </div>
+  )
+}
+
+// ------------------------------------------------------------- Hearings ---
+
+const emptyHearing = { hearing_at: '', purpose: '', court: '', bench: '', outcome: '', next_date: '' }
+
+export function HearingsTab({ matter }: { matter: MatterDetail }) {
+  const toast = useSession((s) => s.toast)
+  const qc = useQueryClient()
+  const { role, canWrite } = useCaseAccess(matter)
+  const list = useQuery({
+    queryKey: ['case-hearings', matter.id],
+    queryFn: () => casesApi.hearings(matter.id),
+    enabled: !!matter.space_id,
+  })
+  const [form, setForm] = useState(emptyHearing)
+  const [editing, setEditing] = useState<string | null>(null)
+  const [adding, setAdding] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState<Hearing | null>(null)
+  const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }))
+  const closeForm = () => { setForm(emptyHearing); setEditing(null); setAdding(false) }
+
+  const save = useMutation({
+    mutationFn: () => {
+      const body = {
+        hearing_at: istToUtc(form.hearing_at),
+        purpose: form.purpose.trim(),
+        court: form.court.trim() || null,
+        bench: form.bench.trim() || null,
+        outcome: form.outcome.trim() || null,
+        next_date: form.next_date ? istToUtc(form.next_date) : null,
+      }
+      return editing ? casesApi.updateHearing(editing, body) : casesApi.createHearing(matter.id, body)
+    },
+    onSuccess: (h) => {
+      invalidateCase(qc, matter.id)
+      toast('success', `Hearing saved — ${fmtIst(h.hearing_at)} IST`)
+      closeForm()
+    },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const remove = useMutation({
+    mutationFn: (id: string) => casesApi.deleteHearing(id),
+    onSuccess: () => { invalidateCase(qc, matter.id); setPendingDelete(null); toast('success', 'Hearing deleted') },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+
+  if (!matter.space_id) return <AssignSpacePrompt matter={matter} />
+  const hearings = list.data ?? []
+  const showForm = canWrite && (adding || editing !== null)
+
+  return (
+    <div>
+      {role === 'viewer' && <ViewerNote />}
+      {list.isLoading ? (
+        <Spinner label="Loading hearings…" />
+      ) : list.error ? (
+        <EmptyState title="Hearings unavailable" hint={(list.error as Error).message} />
+      ) : hearings.length === 0 ? (
+        <EmptyState title="No hearings yet" hint="Add the next hearing date — it is entered by you, never guessed." />
+      ) : (
+        <div className="space-y-2">
+          {hearings.map((h) => (
+            <div key={h.id} className={`${cardCls} flex gap-3`}>
+              <div className="min-w-0 flex-1">
+                <p className="text-[14px] font-medium">
+                  {fmtIst(h.hearing_at)} IST
+                  {new Date(h.hearing_at) < new Date() && (
+                    <span className="ml-2 text-[11px] font-medium text-stone-400 dark:text-stone-500">Past</span>
+                  )}
+                </p>
+                <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-0.5">
+                  {[h.purpose, h.court, h.bench].filter(Boolean).join(' · ') || '—'}
+                </p>
+                {h.outcome && <p className="text-[13px] mt-1">Outcome: {h.outcome}</p>}
+                {h.next_date && (
+                  <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-0.5">
+                    Next date: {fmtIst(h.next_date)} IST
+                  </p>
+                )}
+              </div>
+              {canWrite && (
+                <span className="flex items-start gap-1 shrink-0">
+                  <button
+                    title="Edit hearing" className={iconBtn}
+                    onClick={() => {
+                      setEditing(h.id); setAdding(false)
+                      setForm({
+                        hearing_at: utcToIstInput(h.hearing_at),
+                        purpose: h.purpose, court: h.court ?? '', bench: h.bench ?? '',
+                        outcome: h.outcome ?? '',
+                        next_date: h.next_date ? utcToIstInput(h.next_date) : '',
+                      })
+                    }}
+                  >
+                    <Pencil size={14} />
+                  </button>
+                  <button title="Delete hearing" className={`${iconBtn} hover:text-[#a02c2c]`} onClick={() => setPendingDelete(h)}>
+                    <Trash2 size={14} />
+                  </button>
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {canWrite && !showForm && (
+        <button onClick={() => { setAdding(true); setForm(emptyHearing) }} className={`${ghostBtn} mt-4 flex items-center gap-1.5`}>
+          <Plus size={13} /> Add hearing
+        </button>
+      )}
+      {showForm && (
+        <div className={`${cardCls} mt-4`}>
+          <p className={labelCls}>{editing ? 'Edit hearing' : 'Add hearing'} — dates in IST</p>
+          <div className="grid sm:grid-cols-2 gap-4 mt-3">
+            <Field label="Hearing date & time">
+              <input type="datetime-local" value={form.hearing_at} onChange={set('hearing_at')} className={inputCls} />
+              <DateHint value={form.hearing_at} />
+            </Field>
+            <Field label="Purpose">
+              <input value={form.purpose} onChange={set('purpose')} className={inputCls} placeholder="e.g. Arguments, Admission" />
+            </Field>
+            <Field label="Court (if different)">
+              <input value={form.court} onChange={set('court')} className={inputCls} />
+            </Field>
+            <Field label="Bench (if different)">
+              <input value={form.bench} onChange={set('bench')} className={inputCls} />
+            </Field>
+            <Field label="Outcome">
+              <input value={form.outcome} onChange={set('outcome')} className={inputCls} placeholder="What happened, once heard" />
+            </Field>
+            <Field label="Next date given">
+              <input type="datetime-local" value={form.next_date} onChange={set('next_date')} className={inputCls} />
+              <DateHint value={form.next_date} />
+            </Field>
+          </div>
+          <div className="flex gap-2 mt-4">
+            <button
+              onClick={() => save.mutate()} disabled={save.isPending || !form.hearing_at}
+              className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40 transition-colors"
+            >
+              {save.isPending ? 'Saving…' : 'Save hearing'}
+            </button>
+            <button onClick={closeForm} className={ghostBtn}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {pendingDelete && (
+        <ConfirmDialog
+          title="Delete this hearing permanently?"
+          body={`The hearing on ${fmtIst(pendingDelete.hearing_at)} IST will be removed for good.`}
+          busy={remove.isPending}
+          onConfirm={() => remove.mutate(pendingDelete.id)}
+          onCancel={() => setPendingDelete(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------- Tasks ---
+
+const emptyTask = { title: '', kind: 'task', priority: 'normal', due_at: '', assignee_user_id: '' }
+const KIND_LABEL: Record<string, string> = { task: 'Task', deadline: 'Deadline', limitation: 'Limitation' }
+const kindDot = (kind: string) => (kind === 'limitation' ? '#a02c2c' : kind === 'deadline' ? '#b7791f' : '#8f8b85')
+
+export function TasksTab({ matter }: { matter: MatterDetail }) {
+  const toast = useSession((s) => s.toast)
+  const qc = useQueryClient()
+  const { members, role, canWrite } = useCaseAccess(matter)
+  const list = useQuery({
+    queryKey: ['case-tasks', matter.id],
+    queryFn: () => casesApi.tasks(matter.id),
+    enabled: !!matter.space_id,
+  })
+  const [form, setForm] = useState(emptyTask)
+  const [editing, setEditing] = useState<CaseTask | null>(null)
+  const [adding, setAdding] = useState(false)
+  const [completing, setCompleting] = useState<CaseTask | null>(null)
+  const [completionNote, setCompletionNote] = useState('')
+  const [pendingDelete, setPendingDelete] = useState<CaseTask | null>(null)
+  const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }))
+  const closeForm = () => { setForm(emptyTask); setEditing(null); setAdding(false) }
+
+  const save = useMutation({
+    mutationFn: () => {
+      const body = {
+        title: form.title.trim(),
+        kind: form.kind,
+        priority: form.priority,
+        due_at: form.due_at ? istToUtc(form.due_at) : null,
+        assignee_user_id: form.assignee_user_id || null,
+      }
+      return editing ? casesApi.updateTask(editing.id, body) : casesApi.createTask(matter.id, body)
+    },
+    onSuccess: (t) => {
+      invalidateCase(qc, matter.id)
+      toast('success', t.due_at ? `Task saved — due ${fmtIst(t.due_at)} IST` : 'Task saved')
+      closeForm()
+    },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const complete = useMutation({
+    mutationFn: (t: CaseTask) => casesApi.updateTask(t.id, {
+      status: 'done',
+      completion_note: completionNote.trim() || null,
+    }),
+    onSuccess: () => {
+      invalidateCase(qc, matter.id)
+      setCompleting(null); setCompletionNote('')
+      toast('success', 'Task completed')
+    },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const reopen = useMutation({
+    mutationFn: (t: CaseTask) => casesApi.updateTask(t.id, { status: 'open', completion_note: null }),
+    onSuccess: () => { invalidateCase(qc, matter.id); toast('success', 'Task reopened') },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const remove = useMutation({
+    mutationFn: (id: string) => casesApi.deleteTask(id),
+    onSuccess: () => { invalidateCase(qc, matter.id); setPendingDelete(null); toast('success', 'Task deleted') },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+
+  if (!matter.space_id) return <AssignSpacePrompt matter={matter} />
+  const tasks = list.data ?? []
+  const showForm = canWrite && (adding || editing !== null)
+
+  return (
+    <div>
+      {role === 'viewer' && <ViewerNote />}
+      {list.isLoading ? (
+        <Spinner label="Loading tasks…" />
+      ) : list.error ? (
+        <EmptyState title="Tasks unavailable" hint={(list.error as Error).message} />
+      ) : tasks.length === 0 ? (
+        <EmptyState title="No tasks yet" hint="Add a task, a deadline, or a limitation date that must not be missed." />
+      ) : (
+        <div className="space-y-2">
+          {tasks.map((t) => {
+            const overdue = t.status === 'open' && t.due_at && new Date(t.due_at) < new Date()
+            return (
+              <div key={t.id} className={cardCls}>
+                <div className="flex gap-3">
+                  <span className="w-1.5 h-1.5 rounded-full shrink-0 mt-2" style={{ background: kindDot(t.kind) }} />
+                  <div className="min-w-0 flex-1">
+                    <p className={`text-[14px] font-medium ${t.status === 'done' ? 'line-through text-stone-400 dark:text-stone-500' : ''}`}>
+                      {t.title}
+                      <span className={`ml-2 text-[11px] font-medium ${t.kind === 'limitation' ? 'text-[#a02c2c]' : 'text-stone-400 dark:text-stone-500'}`}>
+                        {KIND_LABEL[t.kind] ?? t.kind}{t.priority !== 'normal' ? ` · ${t.priority}` : ''}
+                      </span>
+                    </p>
+                    <p className={`text-[13px] mt-0.5 ${overdue ? 'text-[#a02c2c] font-medium' : 'text-stone-500 dark:text-stone-400'}`}>
+                      {t.due_at ? `${overdue ? 'Overdue — due ' : 'Due '}${fmtIst(t.due_at)} IST` : 'No due date'}
+                      {memberName(members, t.assignee_user_id) ? ` · ${memberName(members, t.assignee_user_id)}` : ''}
+                    </p>
+                    {t.status === 'done' && (
+                      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-0.5">
+                        Completed{t.completed_at ? ` ${fmtIst(t.completed_at)} IST` : ''}
+                        {t.completion_note ? ` — ${t.completion_note}` : ''}
+                      </p>
+                    )}
+                    {t.kind === 'limitation' && t.status === 'open' && (
+                      <p className="text-[12px] text-stone-400 dark:text-stone-500 mt-0.5">
+                        Limitation tasks cannot be deleted — complete with a note.
+                      </p>
+                    )}
+                  </div>
+                  {canWrite && (
+                    <span className="flex items-start gap-1.5 shrink-0">
+                      {t.status === 'open' ? (
+                        <button className={ghostBtn} onClick={() => { setCompleting(t); setCompletionNote('') }}>
+                          Complete
+                        </button>
+                      ) : (
+                        <button className={ghostBtn} disabled={reopen.isPending} onClick={() => reopen.mutate(t)}>
+                          Reopen
+                        </button>
+                      )}
+                      <button
+                        title="Edit task" className={iconBtn}
+                        onClick={() => {
+                          setEditing(t); setAdding(false)
+                          setForm({
+                            title: t.title, kind: t.kind, priority: t.priority,
+                            due_at: t.due_at ? utcToIstInput(t.due_at) : '',
+                            assignee_user_id: t.assignee_user_id ?? '',
+                          })
+                        }}
+                      >
+                        <Pencil size={14} />
+                      </button>
+                      {t.kind !== 'limitation' && (
+                        <button title="Delete task" className={`${iconBtn} hover:text-[#a02c2c]`} onClick={() => setPendingDelete(t)}>
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </span>
+                  )}
+                </div>
+                {completing?.id === t.id && (
+                  <div className="mt-3 flex flex-wrap items-end gap-2">
+                    <div className="flex-1 min-w-[220px]">
+                      <Field label={t.kind === 'limitation' ? 'Completion note (required for limitation)' : 'Completion note (optional)'}>
+                        <input
+                          value={completionNote} onChange={(e) => setCompletionNote(e.target.value)}
+                          placeholder={t.kind === 'limitation' ? 'How was limitation met? e.g. Filed on …' : 'How was this done?'}
+                          className={inputCls} autoFocus
+                        />
+                      </Field>
+                    </div>
+                    <button
+                      disabled={complete.isPending}
+                      onClick={() => {
+                        if (t.kind === 'limitation' && !completionNote.trim()) {
+                          toast('error', 'A limitation task can be completed only with a completion note')
+                          return
+                        }
+                        complete.mutate(t)
+                      }}
+                      className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40 transition-colors"
+                    >
+                      {complete.isPending ? 'Completing…' : 'Mark done'}
+                    </button>
+                    <button onClick={() => setCompleting(null)} className={ghostBtn}>Cancel</button>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {canWrite && !showForm && (
+        <button onClick={() => { setAdding(true); setForm(emptyTask) }} className={`${ghostBtn} mt-4 flex items-center gap-1.5`}>
+          <Plus size={13} /> Add task
+        </button>
+      )}
+      {showForm && (
+        <div className={`${cardCls} mt-4`}>
+          <p className={labelCls}>{editing ? 'Edit task' : 'Add task'} — dates in IST</p>
+          <div className="grid sm:grid-cols-2 gap-4 mt-3">
+            <Field label="Title">
+              <input value={form.title} onChange={set('title')} className={inputCls} placeholder="e.g. File written statement" />
+            </Field>
+            <Field label="Kind">
+              <select value={form.kind} onChange={set('kind')} disabled={editing?.kind === 'limitation'} className={inputCls}>
+                <option value="task">Task</option>
+                <option value="deadline">Deadline</option>
+                <option value="limitation">Limitation</option>
+              </select>
+              {editing?.kind === 'limitation' && (
+                <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">A limitation task cannot be reclassified.</span>
+              )}
+            </Field>
+            <Field label="Due date & time">
+              <input type="datetime-local" value={form.due_at} onChange={set('due_at')} className={inputCls} />
+              <DateHint value={form.due_at} />
+            </Field>
+            <Field label="Priority">
+              <select value={form.priority} onChange={set('priority')} className={inputCls}>
+                <option value="low">Low</option>
+                <option value="normal">Normal</option>
+                <option value="high">High</option>
+              </select>
+            </Field>
+            <Field label="Assignee">
+              <select value={form.assignee_user_id} onChange={set('assignee_user_id')} className={inputCls}>
+                <option value="">Unassigned</option>
+                {members.map((m) => <option key={m.user_id} value={m.user_id}>{m.email}</option>)}
+              </select>
+            </Field>
+          </div>
+          <div className="flex gap-2 mt-4">
+            <button
+              onClick={() => save.mutate()} disabled={save.isPending || !form.title.trim()}
+              className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40 transition-colors"
+            >
+              {save.isPending ? 'Saving…' : 'Save task'}
+            </button>
+            <button onClick={closeForm} className={ghostBtn}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {pendingDelete && (
+        <ConfirmDialog
+          title="Delete this task permanently?"
+          body={`"${pendingDelete.title}" will be removed for good.`}
+          busy={remove.isPending}
+          onConfirm={() => remove.mutate(pendingDelete.id)}
+          onCancel={() => setPendingDelete(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+// -------------------------------------------------------------- Parties ---
+
+const emptyParty = { name: '', role: 'petitioner', advocate: '', contact: '' }
+const PARTY_ROLES = ['petitioner', 'respondent', 'accused', 'complainant', 'other']
+
+export function PartiesTab({ matter }: { matter: MatterDetail }) {
+  const toast = useSession((s) => s.toast)
+  const qc = useQueryClient()
+  const { role, canWrite } = useCaseAccess(matter)
+  const list = useQuery({
+    queryKey: ['case-parties', matter.id],
+    queryFn: () => casesApi.parties(matter.id),
+    enabled: !!matter.space_id,
+  })
+  const [form, setForm] = useState(emptyParty)
+  const [editing, setEditing] = useState<string | null>(null)
+  const [adding, setAdding] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState<Party | null>(null)
+  const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }))
+  const closeForm = () => { setForm(emptyParty); setEditing(null); setAdding(false) }
+
+  const save = useMutation({
+    mutationFn: () => {
+      const body = {
+        name: form.name.trim(), role: form.role,
+        advocate: form.advocate.trim() || null,
+        contact: form.contact.trim() || null,
+      }
+      return editing ? casesApi.updateParty(editing, body) : casesApi.createParty(matter.id, body)
+    },
+    onSuccess: () => { invalidateCase(qc, matter.id); toast('success', 'Party saved'); closeForm() },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const remove = useMutation({
+    mutationFn: (id: string) => casesApi.deleteParty(id),
+    onSuccess: () => { invalidateCase(qc, matter.id); setPendingDelete(null); toast('success', 'Party deleted') },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+
+  if (!matter.space_id) return <AssignSpacePrompt matter={matter} />
+  const parties = list.data ?? []
+  const showForm = canWrite && (adding || editing !== null)
+
+  return (
+    <div>
+      {role === 'viewer' && <ViewerNote />}
+      {list.isLoading ? (
+        <Spinner label="Loading parties…" />
+      ) : list.error ? (
+        <EmptyState title="Parties unavailable" hint={(list.error as Error).message} />
+      ) : parties.length === 0 ? (
+        <EmptyState title="No parties yet" hint="Add the petitioner, respondent and everyone else on record." />
+      ) : (
+        <div className="space-y-2">
+          {parties.map((p) => (
+            <div key={p.id} className={`${cardCls} flex gap-3`}>
+              <div className="min-w-0 flex-1">
+                <p className="text-[14px] font-medium">
+                  {p.name}
+                  <span className="ml-2 text-[11px] font-medium text-stone-400 dark:text-stone-500 capitalize">{p.role}</span>
+                </p>
+                {(p.advocate || p.contact) && (
+                  <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-0.5">
+                    {[p.advocate && `Adv. ${p.advocate}`, p.contact].filter(Boolean).join(' · ')}
+                  </p>
+                )}
+              </div>
+              {canWrite && (
+                <span className="flex items-start gap-1 shrink-0">
+                  <button
+                    title="Edit party" className={iconBtn}
+                    onClick={() => {
+                      setEditing(p.id); setAdding(false)
+                      setForm({ name: p.name, role: p.role, advocate: p.advocate ?? '', contact: p.contact ?? '' })
+                    }}
+                  >
+                    <Pencil size={14} />
+                  </button>
+                  <button title="Delete party" className={`${iconBtn} hover:text-[#a02c2c]`} onClick={() => setPendingDelete(p)}>
+                    <Trash2 size={14} />
+                  </button>
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {canWrite && !showForm && (
+        <button onClick={() => { setAdding(true); setForm(emptyParty) }} className={`${ghostBtn} mt-4 flex items-center gap-1.5`}>
+          <Plus size={13} /> Add party
+        </button>
+      )}
+      {showForm && (
+        <div className={`${cardCls} mt-4`}>
+          <p className={labelCls}>{editing ? 'Edit party' : 'Add party'}</p>
+          <div className="grid sm:grid-cols-2 gap-4 mt-3">
+            <Field label="Name">
+              <input value={form.name} onChange={set('name')} className={inputCls} placeholder="Party name" />
+            </Field>
+            <Field label="Role">
+              <select value={form.role} onChange={set('role')} className={inputCls}>
+                {PARTY_ROLES.map((r) => <option key={r} value={r} className="capitalize">{r}</option>)}
+              </select>
+            </Field>
+            <Field label="Advocate">
+              <input value={form.advocate} onChange={set('advocate')} className={inputCls} placeholder="Counsel on record" />
+            </Field>
+            <Field label="Contact">
+              <input value={form.contact} onChange={set('contact')} className={inputCls} placeholder="Phone or email" />
+            </Field>
+          </div>
+          <div className="flex gap-2 mt-4">
+            <button
+              onClick={() => save.mutate()} disabled={save.isPending || !form.name.trim()}
+              className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40 transition-colors"
+            >
+              {save.isPending ? 'Saving…' : 'Save party'}
+            </button>
+            <button onClick={closeForm} className={ghostBtn}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {pendingDelete && (
+        <ConfirmDialog
+          title="Delete this party permanently?"
+          body={`${pendingDelete.name} (${pendingDelete.role}) will be removed from this case for good.`}
+          busy={remove.isPending}
+          onConfirm={() => remove.mutate(pendingDelete.id)}
+          onCancel={() => setPendingDelete(null)}
+        />
+      )}
+    </div>
+  )
+}

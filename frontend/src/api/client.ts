@@ -6,7 +6,7 @@ import type {
   WorkflowDef, WorkflowRun, AutonomousRun, PlanBranch, PlannedStep, RunRecord, RunSummary, ToolRun,
   EditRecord, VersionView,
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
-  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary,
+  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Hearing,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -737,7 +737,20 @@ export const mattersApi = {
       return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async update(id: string, patch: Partial<Pick<Matter, 'title' | 'client' | 'kind' | 'status' | 'notes'>> & { space_id?: string }): Promise<Matter> {
+  /** Case fields ride the same PATCH: null clears, absent leaves
+   *  unchanged. Setting any requires case write access server-side,
+   *  so file into a Space first — one PATCH doing both is refused. */
+  async update(id: string, patch: Partial<Pick<Matter, 'title' | 'client' | 'kind' | 'status' | 'notes'>> & {
+    space_id?: string
+    case_number?: string | null
+    cnr?: string | null
+    court?: string | null
+    bench?: string | null
+    case_type?: string | null
+    stage?: string | null
+    filing_date?: string | null
+    responsible_user_id?: string | null
+  }): Promise<Matter> {
     try {
       const r = await api.patch<Matter>(`/matters/${id}`, patch); return r.data
     } catch (e) { throw new Error(err(e)) }
@@ -770,18 +783,125 @@ export const mattersApi = {
   },
 }
 
+/** A case party (mirrors crates/server/src/cases.rs Party). */
+export interface Party {
+  id: string
+  matter_id: string
+  space_id: string
+  name: string
+  role: string // petitioner | respondent | accused | complainant | other
+  advocate?: string | null
+  contact?: string | null
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface PartyPatch {
+  name?: string
+  role?: string
+  advocate?: string | null
+  contact?: string | null
+}
+
+/** Dates are UTC instants; the UI enters/displays Asia/Kolkata. */
+export interface HearingPatch {
+  hearing_at?: string
+  court?: string | null
+  bench?: string | null
+  purpose?: string
+  outcome?: string | null
+  next_date?: string | null
+}
+
+export interface CaseTaskPatch {
+  title?: string
+  due_at?: string | null
+  assignee_user_id?: string | null
+  status?: string // open | done
+  priority?: string
+  kind?: string // task | deadline | limitation
+  completion_note?: string | null
+}
+
 /** Case management Phase 1: the practice list, due reminders and the
- *  calendar over the same matters (Space-gated server-side). */
+ *  calendar over the same matters, plus parties/hearings/tasks under
+ *  one matter (Space-gated server-side; viewer read-only, legacy
+ *  spaceless refused). Every call wraps err(e) so the server's plain
+ *  reason reaches the user, never generic axios text. */
 export const casesApi = {
   async list(filters?: { court?: string; stage?: string; responsible?: string; due_before?: string }): Promise<CaseSummary[]> {
-    const r = await api.get<CaseSummary[]>('/cases', { params: filters }); return r.data
+    try {
+      const r = await api.get<CaseSummary[]>('/cases', { params: filters }); return r.data
+    } catch (e) { throw new Error(err(e)) }
   },
   async reminders(): Promise<CaseReminder[]> {
-    const r = await api.get<CaseReminder[]>('/cases/reminders'); return r.data
+    try {
+      const r = await api.get<CaseReminder[]>('/cases/reminders'); return r.data
+    } catch (e) { throw new Error(err(e)) }
   },
   /** Hearings and open due tasks in [from, to], inclusive UTC instants. */
   async calendar(from: string, to: string): Promise<CaseCalendar> {
-    const r = await api.get<CaseCalendar>('/cases/calendar', { params: { from, to } }); return r.data
+    try {
+      const r = await api.get<CaseCalendar>('/cases/calendar', { params: { from, to } }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async parties(matterId: string): Promise<Party[]> {
+    try {
+      const r = await api.get<Party[]>(`/matters/${matterId}/parties`); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async createParty(matterId: string, body: PartyPatch): Promise<Party> {
+    try {
+      const r = await api.post<Party>(`/matters/${matterId}/parties`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async updateParty(id: string, body: PartyPatch): Promise<Party> {
+    try {
+      const r = await api.patch<Party>(`/parties/${id}`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async deleteParty(id: string): Promise<void> {
+    try { await api.delete(`/parties/${id}`) }
+    catch (e) { throw new Error(err(e)) }
+  },
+  async hearings(matterId: string): Promise<Hearing[]> {
+    try {
+      const r = await api.get<Hearing[]>(`/matters/${matterId}/hearings`); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async createHearing(matterId: string, body: HearingPatch): Promise<Hearing> {
+    try {
+      const r = await api.post<Hearing>(`/matters/${matterId}/hearings`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async updateHearing(id: string, body: HearingPatch): Promise<Hearing> {
+    try {
+      const r = await api.patch<Hearing>(`/hearings/${id}`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async deleteHearing(id: string): Promise<void> {
+    try { await api.delete(`/hearings/${id}`) }
+    catch (e) { throw new Error(err(e)) }
+  },
+  async tasks(matterId: string): Promise<CaseTask[]> {
+    try {
+      const r = await api.get<CaseTask[]>(`/matters/${matterId}/tasks`); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async createTask(matterId: string, body: CaseTaskPatch): Promise<CaseTask> {
+    try {
+      const r = await api.post<CaseTask>(`/matters/${matterId}/tasks`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async updateTask(id: string, body: CaseTaskPatch): Promise<CaseTask> {
+    try {
+      const r = await api.patch<CaseTask>(`/tasks/${id}`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async deleteTask(id: string): Promise<void> {
+    try { await api.delete(`/tasks/${id}`) }
+    catch (e) { throw new Error(err(e)) }
   },
 }
 
