@@ -335,7 +335,10 @@ env -u LEGAL_RAG_DB_TLS DATABASE_URL="$DATABASE_URL_VALUE" \
   LEGAL_RAG_DATA_DIR="$DATA_DIR" "$MIGRATE_BIN" --schema-only \
   || checklist_fail "migrate-json-to-pg --schema-only failed"
 # Verify the case-management tables (002) actually exist.
-# The migrate binary (tokio-postgres) tolerates DATABASE_URL
+# The connection string goes via psql -d: PGDATABASE is only
+# a database name to libpq, so PGDATABASE=<URI> silently
+# dials the local socket (deploy run 53012516265). The
+# migrate binary (tokio-postgres) tolerates DATABASE_URL
 # query params libpq rejects (schema=, pgbouncer=, sslmode
 # variants the nossl RDS cannot satisfy, ...), so a psql
 # failure here does not mean the schema failed. Surface the
@@ -372,8 +375,9 @@ sanitize_psql_error() {
 }
 run_psql_verify() {
   local conn="$1"; shift
-  env "$@" PGDATABASE="$conn" PGCONNECT_TIMEOUT=10 \
-    psql -w -v ON_ERROR_STOP=1 -tAc "$PSQL_VERIFY_QUERY" \
+  env -u PGDATABASE -u PGHOST -u PGPORT -u PGUSER -u PGPASSWORD \
+    "$@" PGCONNECT_TIMEOUT=10 \
+    psql -w -d "$conn" -v ON_ERROR_STOP=1 -tAc "$PSQL_VERIFY_QUERY" \
     2>"$PSQL_ERR_FILE" | tr -d '[:space:]'
 }
 if CASE_TABLES="$(run_psql_verify "$DATABASE_URL_VALUE")"; then
