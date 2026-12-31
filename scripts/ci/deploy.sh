@@ -80,8 +80,12 @@ ssm_capture() {
 # binary loads state on the idle port while the old prod keeps serving,
 # and step 1b below flips nginx + stops the old process.
 echo "=== Deploying backend (b6e72cd+; box pulls main) ==="
+# Local tracked edits on the box (e.g. hand-patched deploy-backend.sh /
+# orchestrator.py) would block the ff-only merge; stash them first
+# (preserved on the box, ref logged) so the deploy can proceed.
+# Untracked files are left untouched.
 ssm_run "$BACKEND_INSTANCE_ID" "jv deploy backend $GITHUB_SHA" \
-  "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && git merge --ff-only origin/main && JV_DEPLOY_ORCHESTRATED=1 JV_PRESERVE_OVERRIDES=${JV_PRESERVE_OVERRIDES:-0} ./scripts/ci/deploy-backend.sh'"
+  "su hatch -c 'cd /home/hatch/workspace/legal-rag && git fetch origin main && { if ! git diff --quiet || ! git diff --cached --quiet; then echo \"dirty tracked changes on box; stashing before merge\"; git stash push -m \"deploy-stash-\$(date -u +%Y%m%dT%H%M%SZ)\"; echo \"stash ref: \$(git rev-parse \"stash@{0}\")\"; git stash list -1; fi; } && git merge --ff-only origin/main && JV_DEPLOY_ORCHESTRATED=1 JV_PRESERVE_OVERRIDES=${JV_PRESERVE_OVERRIDES:-0} ./scripts/ci/deploy-backend.sh'"
 
 # === 1b. Blue-green flip (only when the backend warmed a new prod) =======
 BG_STATE="$(ssm_capture "$BACKEND_INSTANCE_ID" "jv bluegreen state $GITHUB_SHA" \
