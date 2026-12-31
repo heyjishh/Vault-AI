@@ -14,6 +14,58 @@ use crate::store::{User, UserStore, ROLE_ADMIN};
 /// naturally). Bounds the in-memory registry.
 const MAX_LIVE_REFRESH_PER_USER: usize = 20;
 
+/// Grace window for a just-rotated refresh token: a second tab (or
+/// a stream helper) presenting the same token within this window
+/// gets the same successor back instead of triggering the
+/// theft-revocation. Replay after the window revokes the family.
+const REFRESH_GRACE_SECS: i64 = 30;
+
+/// A rotated-out refresh token. `successor` is kept only for the
+/// grace window so racing tabs converge on one pair.
+struct SpentRefresh {
+    user_id: String,
+    exp: i64,
+    spent_at: i64,
+    successor_jti: String,
+    successor: Option<TokenPair>,
+}
+
+/// All refresh-token state behind ONE lock: refresh, logout,
+/// password change and issuance are atomic against each other, so
+/// a revocation can never interleave with a rotation and resurrect
+/// a session.
+#[derive(Default)]
+struct RefreshState {
+    /// Live refresh tokens: jti → (user_id, exp). Single-use:
+    /// rotation removes the presented jti, registers its successor.
+    live: HashMap<String, (String, i64)>,
+    /// Rotated-out jtis (tombstones). Tokens revoked by
+    /// logout/password change are NOT tombstoned, so presenting
+    /// one cannot nuke the user's fresh sessions.
+    spent: HashMap<String, SpentRefresh>,
+}
+
+impl RefreshState {
+    fn revoke_all(&mut self, user_id: &str) {
+        self.live.retain(|_, (uid, _)| uid != user_id);
+    }
+    /// Follow a spent chain to its current live successor jti.
+    fn live_successor(&self, jti: &str, user_id: &str) -> Option<String> {
+        let mut jti = jti.to_string();
+        for _ in 0..100 {
+            let spent = self.spent.get(&jti)?;
+            if spent.user_id != user_id {
+                return None;
+            }
+            jti = spent.successor_jti.clone();
+            if self.live.get(&jti).is_some_and(|(uid, _)| uid == user_id) {
+                return Some(jti);
+            }
+        }
+        None
+    }
+}
+
 /// Coordinates user management and token issuance.
 #[derive(Clone)]
 pub struct AuthService {
@@ -22,19 +74,10 @@ pub struct AuthService {
     access_ttl_secs: i64,
     refresh_ttl_secs: i64,
     admin_emails: Vec<String>,
-    /// Live refresh tokens: jti → (user_id, exp). Refresh tokens are
-    /// single-use — rotation removes the presented jti and registers
-    /// its successor, so a stolen token dies on reuse, logout, or
-    /// password change instead of living until expiry.
     /// shortcut: in-memory only — a restart invalidates all refresh
     /// tokens (users re-login; access tokens still expire on their
     /// own TTL). Persist jtis alongside users if that ever matters.
-    live_refresh: Arc<Mutex<HashMap<String, (String, i64)>>>,
-    /// Rotated-out refresh jtis (tombstones): replaying one is the
-    /// theft signal that revokes the whole family. Tokens revoked
-    /// by logout/password change are NOT tombstoned, so presenting
-    /// one cannot nuke the user's fresh sessions.
-    spent_refresh: Arc<Mutex<HashMap<String, (String, i64)>>>,
+    refresh_state: Arc<Mutex<RefreshState>>,
 }
 
 impl AuthService {
@@ -45,16 +88,12 @@ impl AuthService {
             access_ttl_secs: config.jwt.access_ttl_secs,
             refresh_ttl_secs: config.jwt.refresh_ttl_secs,
             admin_emails: config.admin_emails.clone(),
-            live_refresh: Arc::new(Mutex::new(HashMap::new())),
-            spent_refresh: Arc::new(Mutex::new(HashMap::new())),
+            refresh_state: Arc::new(Mutex::new(RefreshState::default())),
         }
     }
 
     fn revoke_all_refresh(&self, user_id: &str) {
-        self.live_refresh
-            .lock()
-            .unwrap()
-            .retain(|_, (uid, _)| uid != user_id);
+        self.refresh_state.lock().unwrap().revoke_all(user_id);
     }
 
     /// Promote a user to admin when their email is configured as one.
@@ -90,53 +129,84 @@ impl AuthService {
     }
 
     /// Exchange a refresh token for a fresh pair (rotation). The
-    /// presented token is single-use: replaying a rotated-out token
-    /// revokes all of the user's refresh sessions.
+    /// presented token is single-use; a racing tab presenting it
+    /// again inside the grace window gets the same successor,
+    /// replay after the window revokes all of the user's sessions.
     pub fn refresh(&self, refresh_token: &str) -> Result<TokenPair> {
-        let claims = validate_token(refresh_token, &self.jwt_secret, TokenKind::Refresh)?;
-        let live = {
-            let mut map = self.live_refresh.lock().unwrap();
-            match map.remove(&claims.jti) {
-                Some((uid, exp)) if uid == claims.sub => {
-                    // Tombstone the rotated-out token until its exp.
-                    self.spent_refresh
-                        .lock()
-                        .unwrap()
-                        .insert(claims.jti.clone(), (uid, exp));
-                    true
-                }
-                _ => false,
-            }
-        };
-        if !live {
-            // Replay of a rotated-out token = possible theft: kill
-            // every session. A merely unknown/revoked token (logout,
-            // password change, restart) is just refused.
-            let replayed = self
-                .spent_refresh
-                .lock()
-                .unwrap()
-                .get(&claims.jti)
-                .is_some_and(|(uid, _)| uid == &claims.sub);
-            if replayed {
-                self.revoke_all_refresh(&claims.sub);
-            }
-            return Err(Error::Auth(
-                "refresh token revoked — sign in again".into(),
-            ));
-        }
-        let user = self
-            .store
-            .find_by_id(&claims.sub)?
-            .ok_or_else(|| Error::Auth("user no longer exists".into()))?;
-        self.issue_for(&user)
+        self.refresh_at(refresh_token, chrono::Utc::now().timestamp())
     }
 
-    /// Revoke the presented refresh token (one session). Idempotent:
-    /// unknown/expired/garbage tokens are simply already dead.
+    fn refresh_at(&self, refresh_token: &str, now: i64) -> Result<TokenPair> {
+        let claims = validate_token(refresh_token, &self.jwt_secret, TokenKind::Refresh)?;
+        // One lock across remove → lookup → issue: a concurrent
+        // logout/password-change either lands entirely before
+        // (this token is dead) or after (the successor is revoked
+        // with the rest) — never in between.
+        let mut state = self.refresh_state.lock().unwrap();
+        if let Some((uid, exp)) = state.live.remove(&claims.jti) {
+            if uid != claims.sub {
+                return Err(Error::Auth("refresh token revoked — sign in again".into()));
+            }
+            let user = self
+                .store
+                .find_by_id(&claims.sub)?
+                .ok_or_else(|| Error::Auth("user no longer exists".into()))?;
+            let (pair, successor_jti) = self.issue_locked(&mut state, &user, now)?;
+            state.spent.insert(
+                claims.jti.clone(),
+                SpentRefresh {
+                    user_id: uid,
+                    exp,
+                    spent_at: now,
+                    successor_jti,
+                    successor: Some(pair.clone()),
+                },
+            );
+            return Ok(pair);
+        }
+        // Not live: racing tab inside the grace window gets the
+        // same successor (following the chain if it rotated again);
+        // replay after grace is the theft signal.
+        let grace_pair = state.spent.get(&claims.jti).and_then(|spent| {
+            if spent.user_id != claims.sub || now - spent.spent_at > REFRESH_GRACE_SECS {
+                return None;
+            }
+            let live_jti = state.live_successor(&claims.jti, &claims.sub)?;
+            // The pair for the live successor: stored on the spent
+            // entry that issued it.
+            state
+                .spent
+                .values()
+                .find(|sp| sp.successor_jti == live_jti)
+                .and_then(|sp| sp.successor.clone())
+        });
+        if let Some(pair) = grace_pair {
+            return Ok(pair);
+        }
+        // Only post-grace replay revokes: inside grace with a dead
+        // successor (logout/password change won the race) is just
+        // refused, so it cannot kill the fresh session.
+        let replayed = state.spent.get(&claims.jti).is_some_and(|sp| {
+            sp.user_id == claims.sub && now - sp.spent_at > REFRESH_GRACE_SECS
+        });
+        if replayed {
+            state.revoke_all(&claims.sub);
+        }
+        Err(Error::Auth("refresh token revoked — sign in again".into()))
+    }
+
+    /// Revoke the presented refresh token (one session), following
+    /// the rotation chain so a logout racing another tab's refresh
+    /// still kills the live successor. Idempotent: unknown,
+    /// expired or garbage tokens are simply already dead.
     pub fn logout(&self, refresh_token: &str) {
         if let Ok(claims) = validate_token(refresh_token, &self.jwt_secret, TokenKind::Refresh) {
-            self.live_refresh.lock().unwrap().remove(&claims.jti);
+            let mut state = self.refresh_state.lock().unwrap();
+            if state.live.remove(&claims.jti).is_none() {
+                if let Some(successor) = state.live_successor(&claims.jti, &claims.sub) {
+                    state.live.remove(&successor);
+                }
+            }
         }
     }
 
@@ -163,8 +233,12 @@ impl AuthService {
             .store
             .set_password_hash(user_id, &hash)?
             .ok_or_else(|| Error::Auth("user no longer exists".into()))?;
-        self.revoke_all_refresh(user_id);
-        self.issue_for(&user)
+        // Revoke + issue under the one lock: a racing refresh
+        // cannot slip a successor in after the revocation.
+        let mut state = self.refresh_state.lock().unwrap();
+        state.revoke_all(user_id);
+        self.issue_locked(&mut state, &user, chrono::Utc::now().timestamp())
+            .map(|(pair, _)| pair)
     }
 
     /// Resolve a bearer access token to its user.
@@ -210,6 +284,19 @@ impl AuthService {
     }
 
     pub fn issue_for(&self, user: &User) -> Result<TokenPair> {
+        let mut state = self.refresh_state.lock().unwrap();
+        self.issue_locked(&mut state, user, chrono::Utc::now().timestamp())
+            .map(|(pair, _)| pair)
+    }
+
+    /// Issue a pair and register its refresh jti as live. Caller
+    /// holds the refresh-state lock. Returns (pair, refresh jti).
+    fn issue_locked(
+        &self,
+        state: &mut RefreshState,
+        user: &User,
+        now: i64,
+    ) -> Result<(TokenPair, String)> {
         let (pair, refresh_jti) = issue_token_pair(
             &user.id,
             &user.email,
@@ -217,15 +304,18 @@ impl AuthService {
             self.access_ttl_secs,
             self.refresh_ttl_secs,
         )?;
-        let now = chrono::Utc::now().timestamp();
-        self.spent_refresh
-            .lock()
-            .unwrap()
-            .retain(|_, (_, exp)| *exp > now);
-        let mut map = self.live_refresh.lock().unwrap();
-        map.retain(|_, (_, exp)| *exp > now);
+        state.spent.retain(|_, sp| sp.exp > now);
+        // Successor pairs are only needed inside the grace window;
+        // do not keep live refresh tokens in tombstones beyond it.
+        for sp in state.spent.values_mut() {
+            if now - sp.spent_at > REFRESH_GRACE_SECS {
+                sp.successor = None;
+            }
+        }
+        state.live.retain(|_, (_, exp)| *exp > now);
         // Evict this user's oldest sessions beyond the cap.
-        let mut mine: Vec<(String, i64)> = map
+        let mut mine: Vec<(String, i64)> = state
+            .live
             .iter()
             .filter(|(_, (uid, _))| uid == &user.id)
             .map(|(jti, (_, exp))| (jti.clone(), *exp))
@@ -233,10 +323,12 @@ impl AuthService {
         mine.sort_by_key(|(_, exp)| *exp);
         while mine.len() >= MAX_LIVE_REFRESH_PER_USER {
             let (oldest, _) = mine.remove(0);
-            map.remove(&oldest);
+            state.live.remove(&oldest);
         }
-        map.insert(refresh_jti, (user.id.clone(), now + self.refresh_ttl_secs));
-        Ok(pair)
+        state
+            .live
+            .insert(refresh_jti.clone(), (user.id.clone(), now + self.refresh_ttl_secs));
+        Ok((pair, refresh_jti))
     }
 
     /// Validate an access token and return its claims (for middleware).
@@ -312,14 +404,52 @@ mod tests {
         let svc = service();
         svc.register("dev@example.com", "s3cret-pw!").unwrap();
         let (_, pair) = svc.login("dev@example.com", "s3cret-pw!").unwrap();
-        let pair2 = svc.refresh(&pair.refresh_token).unwrap();
-        // Replaying the rotated-out token is theft-shaped: rejected,
+        let now = chrono::Utc::now().timestamp();
+        let pair2 = svc.refresh_at(&pair.refresh_token, now).unwrap();
+        // Two-tab race: replaying the just-rotated token inside the
+        // grace window returns the SAME successor, family intact.
+        let again = svc.refresh_at(&pair.refresh_token, now + 5).unwrap();
+        assert_eq!(again.refresh_token, pair2.refresh_token);
+        // Replay after the grace window is theft-shaped: rejected,
         // and the legitimately rotated successor dies with it.
-        assert!(svc.refresh(&pair.refresh_token).is_err());
+        assert!(svc.refresh_at(&pair.refresh_token, now + 3600).is_err());
         assert!(svc.refresh(&pair2.refresh_token).is_err());
         // A fresh login still works.
         let (_, pair3) = svc.login("dev@example.com", "s3cret-pw!").unwrap();
         assert!(svc.refresh(&pair3.refresh_token).is_ok());
+    }
+
+    #[test]
+    fn logout_with_rotated_token_kills_the_successor() {
+        let svc = service();
+        svc.register("dev@example.com", "s3cret-pw!").unwrap();
+        let (_, pair) = svc.login("dev@example.com", "s3cret-pw!").unwrap();
+        let pair2 = svc.refresh(&pair.refresh_token).unwrap();
+        // Logout presenting the pre-rotation token (other tab raced
+        // a refresh) must still kill the live successor.
+        svc.logout(&pair.refresh_token);
+        assert!(svc.refresh(&pair2.refresh_token).is_err());
+    }
+
+    #[test]
+    fn refresh_racing_password_change_never_resurrects_a_session() {
+        for _ in 0..20 {
+            let svc = service();
+            let (user, pair) = svc.register("dev@example.com", "s3cret-pw!").unwrap();
+            let svc2 = svc.clone();
+            let old = pair.refresh_token.clone();
+            let refresher = std::thread::spawn(move || svc2.refresh(&old));
+            let fresh = svc
+                .change_password(&user.id, "s3cret-pw!", "new-password-1")
+                .unwrap();
+            // Whichever order the race took, the pre-change session
+            // (or its successor) is dead and the fresh pair lives.
+            if let Ok(successor) = refresher.join().unwrap() {
+                assert!(svc.refresh(&successor.refresh_token).is_err());
+            }
+            assert!(svc.refresh(&pair.refresh_token).is_err());
+            assert!(svc.refresh(&fresh.refresh_token).is_ok());
+        }
     }
 
     #[test]
