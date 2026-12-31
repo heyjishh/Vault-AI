@@ -28,12 +28,20 @@
 # epoch, and only then serves writes. No script action needed;
 # LEGAL_RAG_WRITER_LOCK=off disables the guard.
 #
-# FIRST DEPLOY OF THE LOCK BINARY MUST BE LEGACY KILL-FIRST
-# (JV_DEPLOY_BLUEGREEN=0, or a standalone run): the currently
-# running old binary holds NO lock, so a blue-green warm-up
+# FIRST DEPLOY OF THE LOCK BINARY IS LEGACY KILL-FIRST,
+# automatically: if the running prod holds no writer lock (old
+# binary, or LEGAL_RAG_WRITER_LOCK=off), a blue-green warm-up
 # would take the lock immediately, believe itself the writer,
-# and dual-write against the old prod. Blue-green is safe only
-# once the live prod is a lock-aware binary.
+# and dual-write against the old prod — so the pre-restart
+# checklist below forces the legacy path in that case.
+# Blue-green is used only once the live prod holds the lock.
+#
+# Pre-restart checklist (after build, before any restart):
+# prod env sanity (JWT secret present/>=32/not dev default,
+# mock flags off, LEGAL_RAG_DB_TLS unset, connectors.json
+# 0600), then migrate-json-to-pg --schema-only with the NEW
+# binary (001+002+003, idempotent) and case-table verify.
+# Any failure aborts with the old prod still serving.
 set -euo pipefail
 
 cd /home/hatch/workspace/legal-rag
@@ -188,6 +196,130 @@ cargo build --release
 NEW_BIN="./target/release/legal-rag-server"
 echo "→ New binary: $(stat -c '%y %s' "$NEW_BIN")"
 
+# --- pre-restart checklist -------------------------------------------------
+# Effective prod env = launch overrides (win) over .env, matching
+# start_prod + dotenvy. Values are never printed; secrets are
+# checked by presence/length only.
+prod_env() {
+  local key="$1" v=""
+  if [ -s "$OVERRIDES_FILE" ] && grep -q "^${key}=" "$OVERRIDES_FILE"; then
+    v="$(sed -n "s/^${key}=//p" "$OVERRIDES_FILE" | tail -1)"
+  elif [ -f .env ] && grep -q "^${key}=" .env; then
+    v="$(sed -n "s/^${key}=//p" .env | tail -1)"
+  fi
+  v="${v%$'\r'}"
+  case "$v" in
+    \"*\") v="${v#\"}"; v="${v%\"}" ;;
+    \'*\') v="${v#\'}"; v="${v%\'}" ;;
+  esac
+  printf '%s' "$v"
+}
+flag_on() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+checklist_fail() {
+  echo "✗ Pre-restart checklist failed: $1"
+  echo "  Aborting before restart; old prod (if any) is untouched and still serving."
+  exit 1
+}
+echo "→ Pre-restart checklist"
+
+# 1a. JWT secret: present, >=32 chars, not the public dev
+# default (read from source so the copy cannot drift), and the
+# dev opt-in off. The new binary refuses to boot without this;
+# fail here instead of after killing the old prod.
+JWT_SECRET="$(prod_env LEGAL_RAG_JWT_SECRET)"
+JWT_SECRET="$(printf '%s' "$JWT_SECRET" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+[ -n "$JWT_SECRET" ] || checklist_fail "LEGAL_RAG_JWT_SECRET is not set in prod env (.env / launch overrides)"
+[ "${#JWT_SECRET}" -ge 32 ] || checklist_fail "LEGAL_RAG_JWT_SECRET is only ${#JWT_SECRET} characters; at least 32 required"
+DEV_JWT_SECRET="$(sed -n 's/.*DEV_JWT_SECRET[^=]*= *"\([^"]*\)".*/\1/p' crates/common/src/lib.rs | head -1)"
+[ -n "$DEV_JWT_SECRET" ] && [ "$JWT_SECRET" = "$DEV_JWT_SECRET" ] \
+  && checklist_fail "LEGAL_RAG_JWT_SECRET is the public dev default"
+flag_on "$(prod_env LEGAL_RAG_ALLOW_DEV_JWT_SECRET)" \
+  && checklist_fail "LEGAL_RAG_ALLOW_DEV_JWT_SECRET is on in prod env"
+unset JWT_SECRET DEV_JWT_SECRET
+echo "  ✓ LEGAL_RAG_JWT_SECRET present, >=32 chars, not the dev default"
+
+# 1b. Mock providers / mock checkout off, payment provider not mock.
+for MOCK_FLAG in LEGAL_RAG_USE_MOCK_PROVIDERS LEGAL_RAG_ALLOW_MOCK_CHECKOUT; do
+  flag_on "$(prod_env "$MOCK_FLAG")" && checklist_fail "$MOCK_FLAG is on in prod env"
+done
+[ "$(prod_env LEGAL_RAG_PAYMENT_PROVIDER)" = "mock" ] \
+  && checklist_fail "LEGAL_RAG_PAYMENT_PROVIDER=mock in prod env"
+echo "  ✓ mock flags off"
+
+# 1c. DB TLS unset: prod RDS runs the nossl parameter group;
+# LEGAL_RAG_DB_TLS on would make prod unable to connect.
+[ -n "$(prod_env LEGAL_RAG_DB_TLS)" ] \
+  && checklist_fail "LEGAL_RAG_DB_TLS is set in prod env; prod RDS is nossl, it must stay unset"
+echo "  ✓ LEGAL_RAG_DB_TLS unset"
+
+# 1d. connectors.json (per-user OAuth tokens) must be 0600:
+# fix the mode, or fail if it cannot be fixed.
+DATA_DIR="$(prod_env LEGAL_RAG_DATA_DIR)"
+[ -n "$DATA_DIR" ] || DATA_DIR="./data"
+CONNECTORS_JSON="$DATA_DIR/connectors.json"
+if [ -e "$CONNECTORS_JSON" ]; then
+  if [ "$(stat -c '%a' "$CONNECTORS_JSON")" != "600" ]; then
+    chmod 600 "$CONNECTORS_JSON" 2>/dev/null \
+      || sudo -n chmod 600 "$CONNECTORS_JSON" 2>/dev/null \
+      || checklist_fail "cannot chmod 600 $CONNECTORS_JSON (mode $(stat -c '%a' "$CONNECTORS_JSON"))"
+    echo "  ✓ $CONNECTORS_JSON mode fixed to 600"
+  else
+    echo "  ✓ $CONNECTORS_JSON mode 600"
+  fi
+else
+  echo "  ✓ $CONNECTORS_JSON not present yet (created 0600 at boot)"
+fi
+
+# 2. Schema first, with the NEW binary, before restart:
+# migrate-json-to-pg --schema-only applies 001+002+003
+# (idempotent IF NOT EXISTS; never the full JSON migration,
+# which would clobber live Postgres rows with stale JSON).
+DATABASE_URL_VALUE="$(prod_env DATABASE_URL)"
+[ -n "$DATABASE_URL_VALUE" ] || checklist_fail "DATABASE_URL is not set in prod env (.env / launch overrides)"
+MIGRATE_BIN="./target/release/migrate-json-to-pg"
+[ -x "$MIGRATE_BIN" ] || checklist_fail "$MIGRATE_BIN missing after cargo build --release"
+echo "  → Applying schema (migrate-json-to-pg --schema-only)"
+env -u LEGAL_RAG_DB_TLS DATABASE_URL="$DATABASE_URL_VALUE" \
+  LEGAL_RAG_DATA_DIR="$DATA_DIR" "$MIGRATE_BIN" --schema-only \
+  || checklist_fail "migrate-json-to-pg --schema-only failed"
+# Verify the case-management tables (002) actually exist.
+command -v psql >/dev/null 2>&1 \
+  || checklist_fail "psql not found on this box; cannot verify case tables after schema apply"
+CASE_TABLES="$(PGDATABASE="$DATABASE_URL_VALUE" psql -v ON_ERROR_STOP=1 -tAc \
+  "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('case_parties','hearings','case_tasks')" \
+  2>/dev/null | tr -d '[:space:]')" \
+  || checklist_fail "case-table verification query failed"
+unset DATABASE_URL_VALUE
+[ "$CASE_TABLES" = "3" ] \
+  || checklist_fail "case tables missing after schema apply (found $CASE_TABLES of case_parties/hearings/case_tasks)"
+echo "  ✓ schema applied; case_parties, hearings, case_tasks present"
+
+# 3. First deploy of the lock binary: if the running prod
+# holds no writer lock, blue-green would dual-write — force
+# legacy kill-first. Once prod holds the lock, blue-green.
+FORCE_LEGACY=""
+if [ -n "$OLD_PID" ]; then
+  WRITER_LOCK_FILE="$DATA_DIR/.writer.lock"
+  if [ ! -e "$WRITER_LOCK_FILE" ]; then
+    FORCE_LEGACY=1
+    echo "  → No writer lock file: running prod predates the lock; forcing legacy kill-first restart"
+  elif ! command -v flock >/dev/null 2>&1; then
+    FORCE_LEGACY=1
+    echo "  → flock unavailable; cannot prove prod holds the writer lock; forcing legacy kill-first restart"
+  elif flock -n "$WRITER_LOCK_FILE" true 2>/dev/null; then
+    FORCE_LEGACY=1
+    echo "  → Writer lock not held by running prod; forcing legacy kill-first restart"
+  else
+    echo "  ✓ Running prod holds the writer lock; blue-green allowed"
+  fi
+fi
+echo "✓ Pre-restart checklist passed"
+
 # --- restart the embeddings sidecar when its code changed -------------
 # The sidecar serves the repo file via jv-embed.service; a pull that
 # changes it must restart the unit or the old code keeps serving.
@@ -306,7 +438,7 @@ wait_healthy() {
 # exceeds its steady RSS, and overlapping loads OOM-killed this box on
 # 2026-12-02). Anything short of that takes the legacy path below.
 BLUEGREEN=""
-if [ "${JV_DEPLOY_ORCHESTRATED:-0}" = "1" ] && [ "${JV_DEPLOY_BLUEGREEN:-1}" != "0" ] && [ -n "$OLD_PID" ]; then
+if [ "${JV_DEPLOY_ORCHESTRATED:-0}" = "1" ] && [ "${JV_DEPLOY_BLUEGREEN:-1}" != "0" ] && [ -z "$FORCE_LEGACY" ] && [ -n "$OLD_PID" ]; then
   OLD_RSS_KB="$(awk '/^VmRSS:/ {print $2}' "/proc/$OLD_PID/status" 2>/dev/null || true)"
   AVAIL_KB="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
   case "$OLD_RSS_KB" in ''|*[!0-9]*) OLD_RSS_KB=0 ;; esac
