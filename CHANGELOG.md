@@ -14,6 +14,62 @@ live**, what is **built but unverified**, and what is **roadmap**.
 
 ## [Unreleased]
 
+### Added — 2026-12-31/2027-01-01: Case Management Phases 2–4 + ponytail review/audit fix-all (`feat/case-management-phases-2-4`; not yet claimed live on prod)
+- **Phase 2 — Clients + Workload.** Space-scoped clients store + API with a
+  `client_id` link on the matter, Clients tab, and an Overview client picker
+  replacing free text (viewer reads, editor writes, owner deletes; deleting
+  a linked client is refused). Per-member workload for the IST week with a
+  Workload tab; assignee/responsible must be Space members, locked by tests.
+- **Phase 3 — Fees.** Fee entries (fee / expense / time — time derives its
+  amount from minutes × hourly rate in exact half-up integer arithmetic),
+  invoices + payments API, and an Outstanding view. All money is integer
+  paise, derived server-side (invoice tax entered as basis points, e.g.
+  1800 = 18% GST); overpayment and void-after-payment are refused, invoice
+  numbers are unique per Space (case-insensitive), and a sent invoice
+  freezes a snapshot of what it billed so PDF/CSV export cannot change
+  after a rename/edit/void. Fees tab + Outstanding UI, fee-access grants UI
+  (money is owner-or-granted-editor only — no admin bypass), invoice
+  PDF/CSV export (formula-injection-safe CSV).
+- **Phase 4 — Order proposals, CNR v1, client updates, reports.** Propose
+  the next hearing date from an uploaded order; a human confirms, edits or
+  discards (confirming creates a future hearing with no outcome, so it
+  shows as next and gets reminders). CNR v1 is a manual eCourts check:
+  CNR shape-check, official district/High Court portal deep link, and
+  manual status import typed back by the user — the server makes no
+  external eCourts call (source spike: no official API for private use;
+  see `docs/superpowers/specs/cnr-source-spike.md`). Client-update draft
+  from the latest outcome/next date, and practice Reports.
+- **Migrations 004–009** (additive, idempotent): 004 clients + money tables
+  and `matters.client_id`; 005 fee time-entry columns; 006 invoice tax bps
+  + per-Space invoice-number uniqueness; 007 CNR court level + manual
+  status stamps; 008 invoice send snapshot + CNR-imported hearing marker;
+  009 Space-stamped audit. Deploy note: apply schema before restart with
+  `migrate-json-to-pg --schema-only` (migrations **001–009**), never a full
+  re-migrate; blue-green is now lock-aware (standby warm-up + promotion
+  after lock acquisition and state reload when prod holds the writer lock,
+  automatic legacy kill-first when it does not). See the deploy checklist
+  in README.md.
+- **Ponytail review + audit fix-all.** Read-only review (17 findings) and
+  whole-repo audit (15 findings) after Phases 2–4
+  (`.superpowers/sdd/2026-12-31-case-management/ponytail-{review,audit}-p234.md`),
+  then two fix waves addressing R1–R17 / A1–A15: proposal-confirm next
+  hearing, non-ASCII order-scan panic, metered order-proposal LLM call,
+  IST-day overdue boundary, fee-only cases visible in list/workload/
+  reports, CSV formula injection, money caps/overflow, frozen sent-invoice
+  export, atomic CNR import + corrected re-import, client relink guards,
+  grouped (non-quadratic) report/workload/outstanding scans, bounded
+  Space-stamped audit, and locking around grants/relinks.
+- Verification (this branch, rebased onto `origin/main`): server
+  (`cargo test -p legal-rag-server`) 285 passed / 0 failed; frontend 25/25
+  lib tests + production build (`tsc -b && vite build`). The live-PostgreSQL
+  case-money round-trip test exists but is gated on `TEST_DATABASE_URL`
+  (scratch DB) and was not run here. Residuals carried forward: optimistic
+  locking opt-in for raw API callers, rag snapshots whole-table
+  (guarded/bulk), DB TLS opt-in only (prod nossl), JSON stores hardened
+  not PostgreSQL, graph/vault scan partial, no email reminders (no mail
+  sender), refresh tokens in-memory (restart = re-login). Deploy + prod
+  smoke still owed before this is claimed live.
+
 ### Added — 2026-12-31: Case Management Phase 1 + audit fix-all (PR #15, merged to `main` at `578a51d`; not yet claimed live on prod)
 - **Case Management Phase 1 — case core inside Workspace.** Case fields on
   Workspace/matter, parties, hearings and tasks, Cases / Calendar / Tasks UI,

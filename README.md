@@ -19,7 +19,7 @@ document vault, with every answer grounded in cited, verifiable sources.
 | **Knowledge** | Grounded Q&A over the vault (plus optional live web blending), streamed token-by-token, with sentence-level citation pinpoints, a citation-integrity audit, an in-app source viewer that highlights the exact cited sentence, and an "As of" control — ask as of a date and jurisdiction, applied as a hard legal-validity boundary. Every cited authority also carries a Citator treatment status with its passage as provenance (Overruled / Followed / Distinguished / Applied / Good law / Unknown — never asserted without a cited passage, never a silent drop), detected deterministically from judgments in the vault at ingest. Retrieval runs a Spice-grade fusion suite rewritten natively in Rust (RRF / weighted RRF / DBSF, an in-fusion statute term, rank-interleave leg merging, and a stale-while-revalidate retrieval cache) — no sidecar search runtime. |
 | **Vault** | Document ingestion: PDF (text layer + Surya OCR for scans, incl. Hindi/Devanagari), pasted text, S3 import. Parent-child chunking, knowledge-graph extraction, per-document status, and legal-validity metadata (jurisdiction, in-force dates, superseded-by) per document. Password-protected PDFs accepted via an optional `file_password` (decrypted in memory; wrong password is a distinct error; encrypted S3 objects are skipped per-file, never batch-halting). |
 | **Workspaces** ("Living Workspace") | Matter workspaces. Retrieval is hard-scoped to the workspace's documents — a confidentiality boundary, not a filter hint. Workspaces can be grouped into multi-tenant **Spaces** with owner/editor/viewer roles; non-members cannot even see that a space's workspaces exist. |
-| **Case Management** (Phase 1, merged 31 Dec 2026) | Case core inside Workspace: case fields, parties, hearings, tasks, Cases / Calendar / Tasks views, dashboard practice widget, New case flow, server-linked next hearing, closed-case handling, optimistic locking. Case data requires Space membership (viewer read-only, no admin bypass). In-app IST reminders at 7 days / 1 day / morning-of with a 7-day catch-up window and overdue up to 7 days past — in-app only, no email reminders (no mail sender). |
+| **Case Management** (Phase 1 merged 31 Dec 2026; Phases 2–4 in `feat/case-management-phases-2-4`, not yet claimed live) | Case core inside Workspace: case fields, parties, hearings, tasks, Cases / Calendar / Tasks views, dashboard practice widget, New case flow, server-linked next hearing, closed-case handling, optimistic locking. Phase 2: Space-scoped Clients linked to matters (Clients tab, Overview client picker) and per-member Workload (IST week). Phase 3: Fees — fee/expense/time entries, invoices and payments in exact integer paise (tax in basis points), Outstanding view, invoice PDF/CSV export; money is owner-or-granted-editor only, no admin bypass. Phase 4: propose next hearing date from an uploaded order (human confirms/edits/discards), CNR v1 manual eCourts check (official-portal deep link + manual status import; the server makes no external eCourts call), client-update draft, and practice Reports. Case data requires Space membership (viewer read-only, no admin bypass). In-app IST reminders at 7 days / 1 day / morning-of with a 7-day catch-up window and overdue up to 7 days past — in-app only, no email reminders (no mail sender). |
 | **Intelligence** | Per-document summary, chronology, key clauses, risks, and grounded chat. |
 | **Draft** | Legal notice, agreement, IRAC memo, petition outline, advocate's letter — grounded in vault sources with citations. |
 | **Research** | Hypothesis-driven research: framing → evidence gathering → adjudication → verdict-first report. |
@@ -160,33 +160,53 @@ Routes under `/api/v1`: `auth` (register/login/refresh/me/OIDC),
 (query, query/stream SSE, research, workflows, autonomous agent, interact,
 draft, source-document, graph, stats, cache-stats), `matters` (workspaces,
 documents, timeline, memory), `spaces` (multi-tenant spaces and members),
-`cases` (case list/detail, parties, hearings, tasks, reminders, calendar — Space-gated), `billing` (plans, checkout, payments, webhook), `private-vault` (status,
+`cases` (case list/detail, parties, hearings, tasks, reminders, calendar,
+clients, workload, fee entries, invoices/payments, outstanding, order-date
+proposals, CNR manual status, client-update draft, reports — Space-gated,
+money owner-or-granted-editor only), `billing` (plans, checkout, payments, webhook), `private-vault` (status,
 password, unlock/lock, documents), `settings/public`, `dashboard/me`, and
 `admin/*` (users, settings, prompts, billing, insights, golden ruleset,
 annotations, hit-test). Full inventory: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#appendix-b--api-inventory).
 
-## Deploy checklist (Case Management Phase 1 release, first deploy)
+## Deploy checklist (Case Management Phases 1–4)
 
-Summary — full detail in [DEPLOY.md](DEPLOY.md) and PR #15:
+Summary — full detail in [DEPLOY.md](DEPLOY.md), PR #15 (Phase 1) and the
+Phases 2–4 PR. The deploy script runs the pre-restart checklist itself
+(env sanity, schema, case-table verify) and aborts with the old prod still
+serving on any failure:
 
 1. RDS snapshot + data backup first.
-2. Prod env: real `LEGAL_RAG_JWT_SECRET` (≥32 chars), mock flags off
+2. Prod env: real `LEGAL_RAG_JWT_SECRET` (≥32 chars; the checklist
+   auto-rotates and persists a missing/short/dev secret), mock flags off
    (`LEGAL_RAG_USE_MOCK_PROVIDERS`, `LEGAL_RAG_ALLOW_MOCK_CHECKOUT`),
    `LEGAL_RAG_YOUPI_WEBHOOK_SECRET` set, `LEGAL_RAG_DB_TLS` unset (nossl
    prod), `LEGAL_RAG_CONNECTOR_TOKEN_KEY` set, `connectors.json` mode 600.
 3. Apply schema before restart: `migrate-json-to-pg --schema-only`
-   (migrations 002+003). Never a full re-migrate.
-4. Legacy kill-first first deploy (`JV_DEPLOY_BLUEGREEN=0`): prod holds no
-   writer lock yet. Refresh tokens are in-memory — restart logs them out.
+   (migrations **001–009**; Phases 2–4 add 004 clients/money, 005 fee time
+   entries, 006 invoice tax bps, 007 CNR status, 008 invoice send snapshot
+   + CNR-imported hearing marker, 009 Space-stamped audit — all additive
+   and idempotent). Never a full re-migrate.
+4. Blue-green is now lock-aware: if the running prod holds the writer lock,
+   the new binary warms up standby (read-only) and promotes only after
+   acquiring the lock and reloading state; if prod holds no writer lock
+   (pre-Phase-1 binary), the script forces the legacy kill-first restart
+   automatically. Refresh tokens are in-memory — restart logs them out.
 5. Verify `/health` (`standby:false`, not degraded); smoke case create,
-   hearing correction, viewer read-only, admin-denied, cross-user denial,
-   mock checkout refused.
-6. Rollback is clean only before case data exists; afterwards restore the
-   snapshot.
+   client link, fee entry + invoice send/payment + Outstanding, order-date
+   proposal confirm, CNR manual import, hearing correction, viewer
+   read-only, fee access denied without grant, admin-denied, cross-user
+   denial, mock checkout refused.
+6. Rollback is clean only before case/money data exists; afterwards restore
+   the snapshot.
 
 ## Testing & verification status
 
 - Rust workspace test suite: **271 tests green** at last full run (31 Oct 2026).
+- Case Management Phases 2–4 branch (1 Jan 2027, rebased onto `main`):
+  server `cargo test -p legal-rag-server` **285 passed / 0 failed**,
+  frontend **25/25** lib tests + production build. The live-PostgreSQL
+  case-money round-trip test is gated on `TEST_DATABASE_URL` (scratch DB)
+  and self-skips when unset — it was not run for that count.
 - Retrieval benchmarks (offline, reproducible): hybrid BM25+vector fused
   MRR **0.833** vs 0.815 vector-only; reranker decision layer MRR **0.944**;
   Hindi↔English embedding cosine **0.89–0.92**.
