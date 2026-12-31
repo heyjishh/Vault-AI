@@ -506,27 +506,72 @@ pub async fn list_files(
     }
 }
 
-/// Download one file's bytes. Google Workspace files are exported
+/// Read a download body with a hard cap: the declared
+/// Content-Length is checked before reading, then the body is
+/// streamed chunk by chunk and aborted the moment it exceeds
+/// `max_bytes` — a multi-GB remote file never lands in RAM whole.
+async fn read_capped(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let too_big = || {
+        format!(
+            "{label} exceeds the {} MB per-file limit",
+            max_bytes / 1_048_576
+        )
+    };
+    if resp.content_length().is_some_and(|n| n > max_bytes) {
+        return Err(too_big());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() as u64 + chunk.len() as u64 > max_bytes {
+            return Err(too_big());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Download one file's bytes, refusing anything over `max_bytes`
+/// before/during the transfer. Google Workspace files are exported
 /// as PDF (the ingest pipeline's strongest format); everything else
 /// downloads as-is. Returns (bytes, effective file name).
 pub async fn download_file(
     def: &ProviderDef,
     access_token: &str,
     file: &RemoteFile,
+    max_bytes: u64,
 ) -> Result<(Vec<u8>, String), String> {
+    // Declared size first (Workspace exports are re-rendered as
+    // PDF, so their source size does not bound the export; the
+    // streaming cap still does).
+    let is_workspace = file
+        .mime_type
+        .as_deref()
+        .map(|m| m.starts_with("application/vnd.google-apps."))
+        .unwrap_or(false);
+    if !is_workspace {
+        if let Some(size) = file.size {
+            if size > max_bytes {
+                return Err(format!(
+                    "{} is {:.1} MB — the limit is {} MB per file",
+                    file.name,
+                    size as f64 / 1_048_576.0,
+                    max_bytes / 1_048_576
+                ));
+            }
+        }
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| e.to_string())?;
     match def.id {
         "google" => {
-            let is_workspace = file
-                .mime_type
-                .as_deref()
-                .map(|m| m.starts_with("application/vnd.google-apps."))
-                .unwrap_or(false);
             if is_workspace {
-                let bytes = client
+                let resp = client
                     .get(format!(
                         "https://www.googleapis.com/drive/v3/files/{}/export",
                         file.id
@@ -537,18 +582,16 @@ pub async fn download_file(
                     .await
                     .map_err(|e| e.to_string())?
                     .error_for_status()
-                    .map_err(|e| format!("Drive export failed: {e}"))?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("Drive export failed: {e}"))?;
+                let bytes = read_capped(resp, max_bytes, "Drive export").await?;
                 let name = if file.name.to_lowercase().ends_with(".pdf") {
                     file.name.clone()
                 } else {
                     format!("{}.pdf", file.name)
                 };
-                Ok((bytes.to_vec(), name))
+                Ok((bytes, name))
             } else {
-                let bytes = client
+                let resp = client
                     .get(format!(
                         "https://www.googleapis.com/drive/v3/files/{}",
                         file.id
@@ -559,15 +602,13 @@ pub async fn download_file(
                     .await
                     .map_err(|e| e.to_string())?
                     .error_for_status()
-                    .map_err(|e| format!("Drive download failed: {e}"))?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok((bytes.to_vec(), file.name.clone()))
+                    .map_err(|e| format!("Drive download failed: {e}"))?;
+                let bytes = read_capped(resp, max_bytes, "Drive download").await?;
+                Ok((bytes, file.name.clone()))
             }
         }
         "microsoft" => {
-            let bytes = client
+            let resp = client
                 .get(format!(
                     "https://graph.microsoft.com/v1.0/me/drive/items/{}/content",
                     file.id
@@ -577,14 +618,12 @@ pub async fn download_file(
                 .await
                 .map_err(|e| e.to_string())?
                 .error_for_status()
-                .map_err(|e| format!("OneDrive download failed: {e}"))?
-                .bytes()
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((bytes.to_vec(), file.name.clone()))
+                .map_err(|e| format!("OneDrive download failed: {e}"))?;
+            let bytes = read_capped(resp, max_bytes, "OneDrive download").await?;
+            Ok((bytes, file.name.clone()))
         }
         "dropbox" => {
-            let bytes = client
+            let resp = client
                 .post("https://content.dropboxapi.com/2/files/download")
                 .bearer_auth(access_token)
                 .header(
@@ -595,11 +634,9 @@ pub async fn download_file(
                 .await
                 .map_err(|e| e.to_string())?
                 .error_for_status()
-                .map_err(|e| format!("Dropbox download failed: {e}"))?
-                .bytes()
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((bytes.to_vec(), file.name.clone()))
+                .map_err(|e| format!("Dropbox download failed: {e}"))?;
+            let bytes = read_capped(resp, max_bytes, "Dropbox download").await?;
+            Ok((bytes, file.name.clone()))
         }
         _ => Err(format!("unknown provider {}", def.id)),
     }
@@ -620,6 +657,47 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         (ConnectorStore::load(path.clone()), path)
+    }
+
+    #[tokio::test]
+    async fn download_body_is_capped_while_streaming() {
+        // Raw HTTP server: one declared-oversize response, one
+        // chunked response with no declared size that grows past
+        // the cap. Both must abort instead of buffering whole.
+        for response in [
+            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n".to_string()
+                + &"x".repeat(100),
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n\
+             a\r\n0123456789\r\na\r\n0123456789\r\n0\r\n\r\n"
+                .to_string(),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(response.as_bytes()).await;
+            });
+            let resp = reqwest::get(format!("http://{addr}/f")).await.unwrap();
+            let err = read_capped(resp, 16, "test download").await.unwrap_err();
+            assert!(err.contains("limit"), "{err}");
+        }
+        // Under the cap the body comes through whole.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello")
+                .await;
+        });
+        let resp = reqwest::get(format!("http://{addr}/f")).await.unwrap();
+        assert_eq!(read_capped(resp, 16, "test").await.unwrap(), b"hello");
     }
 
     #[test]

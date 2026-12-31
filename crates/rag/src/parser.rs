@@ -348,6 +348,9 @@ impl DocumentParser for OfficeDocParser {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).map_err(|e| {
             Error::BadRequest(format!("office extraction failed for {file_name}: {e}"))
         })?;
+        if zip.len() > 100_000 {
+            return Err(zip_bomb_error(file_name, "has too many entries"));
+        }
         let lower = file_name.to_lowercase();
         let (cap, ratio) = zip_caps();
         let mut budget = cap;
@@ -464,12 +467,27 @@ fn read_zip_entry_capped<R: std::io::Read + std::io::Seek>(
     Ok(s)
 }
 
-/// Pre-scan a zip container's declared entry sizes before handing it
-/// to a parser that decompresses internally (calamine). A container
-/// that does not open as a zip is left for the parser to reject.
+/// Pre-scan a zip container before handing it to a parser that
+/// decompresses internally (calamine, which never enforces declared
+/// sizes). Declared sizes are checked first, then every entry is
+/// actually decompressed into a sink capped at declared+1 bytes:
+/// an entry whose real output differs from its header (lying
+/// header) or that cannot be opened at all is refused, so the
+/// declared total/ratio the parser later sees are the real ones.
+/// A container that does not open as a zip is left for the parser
+/// to reject.
 fn check_zip_bomb(file_name: &str, bytes: &[u8]) -> Result<()> {
-    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())) else {
-        return Ok(());
+    use std::io::Read as _;
+    let mut zip = match zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())) {
+        Ok(z) => z,
+        // Not a zip at all: calamine gives the real error. A zip
+        // that will not open is refused here, never waved through.
+        Err(_) if !bytes.starts_with(b"PK\x03\x04") => return Ok(()),
+        Err(e) => {
+            return Err(Error::BadRequest(format!(
+                "spreadsheet extraction failed for {file_name}: {e}"
+            )))
+        }
     };
     let (cap, ratio) = zip_caps();
     if zip.len() > 100_000 {
@@ -477,13 +495,38 @@ fn check_zip_bomb(file_name: &str, bytes: &[u8]) -> Result<()> {
     }
     let mut total: u64 = 0;
     for i in 0..zip.len() {
-        let Ok(f) = zip.by_index(i) else { continue };
+        let mut f = zip.by_index(i).map_err(|e| {
+            Error::BadRequest(format!(
+                "spreadsheet extraction failed for {file_name}: unreadable zip entry: {e}"
+            ))
+        })?;
+        if !matches!(
+            f.compression(),
+            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+        ) {
+            return Err(Error::BadRequest(format!(
+                "spreadsheet extraction failed for {file_name}: unsupported zip compression"
+            )));
+        }
         check_entry_ratio(file_name, f.size(), f.compressed_size(), ratio)?;
         total = total.saturating_add(f.size());
         if total > cap {
             return Err(zip_bomb_error(
                 file_name,
                 &format!("exceeds the {} MB limit", cap / 1_048_576),
+            ));
+        }
+        let declared = f.size();
+        let actual = std::io::copy(&mut f.by_ref().take(declared + 1), &mut std::io::sink())
+            .map_err(|e| {
+                Error::BadRequest(format!(
+                    "spreadsheet extraction failed for {file_name}: {e}"
+                ))
+            })?;
+        if actual != declared {
+            return Err(zip_bomb_error(
+                file_name,
+                "entry size does not match its header",
             ));
         }
     }
@@ -1093,9 +1136,10 @@ impl DocumentParser for SpreadsheetParser {
         // calamine 0.37 has no format-sniffing reader over a generic
         // stream, so dispatch on the extension to its concrete readers.
         let lower = file_name.to_lowercase();
-        // Zip-based sheets (.xlsx/.xlsm/.ods): calamine decompresses
-        // internally, so refuse bombs on declared sizes first.
-        if !lower.ends_with(".xls") && !lower.ends_with(".xlsb") {
+        // Zip-based sheets (.xlsx/.xlsm/.xlsb/.ods): calamine
+        // decompresses internally, so refuse bombs first. Only
+        // legacy .xls is an OLE container, not a zip.
+        if !lower.ends_with(".xls") {
             check_zip_bomb(file_name, bytes)?;
         }
         let cursor = || std::io::Cursor::new(bytes.to_vec());
@@ -1312,6 +1356,54 @@ mod tests {
             assert!(text.contains("310"), "{name} lost the amount cell");
             assert!(text.contains("Ledger"), "{name} lost the sheet name");
         }
+    }
+
+    fn zip_with_entry(name: &str, data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file(name, opts).unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    /// Patch every local+central header field at the given offsets.
+    fn patch_zip_headers(bytes: &mut [u8], value: &[u8], local_off: usize, central_off: usize) {
+        for sig_off in [(b"PK\x03\x04".as_slice(), local_off), (b"PK\x01\x02".as_slice(), central_off)] {
+            let (sig, off) = sig_off;
+            let mut i = 0;
+            while let Some(pos) = bytes[i..].windows(4).position(|w| w == sig) {
+                let at = i + pos + off;
+                bytes[at..at + value.len()].copy_from_slice(value);
+                i += pos + 4;
+            }
+        }
+    }
+
+    #[test]
+    fn spreadsheet_zip_lying_headers_and_xlsb_are_refused() {
+        // 2 MiB of zeros deflates to ~2 KB (>100:1). Declare 1 MiB
+        // (ratio-exempt) in the headers: the actual decompressed
+        // bytes must still be caught, not the declared size.
+        let mut bomb = zip_with_entry("xl/sharedStrings.xml", &vec![0u8; 2 * 1024 * 1024]);
+        patch_zip_headers(&mut bomb, &(1024u32 * 1024).to_le_bytes(), 22, 24);
+        let err = check_zip_bomb("a.xlsx", &bomb).unwrap_err();
+        assert!(err.to_string().contains("zip bomb"), "{err}");
+        // .xlsb is a zip container too: same bomb, honest headers,
+        // must hit the bomb check instead of calamine.
+        let honest = zip_with_entry("xl/worksheets/sheet1.bin", &vec![0u8; 2 * 1024 * 1024]);
+        let err = SpreadsheetParser.parse("a.xlsb", &honest).unwrap_err();
+        assert!(err.to_string().contains("zip bomb"), "{err}");
+        // An entry the zip reader cannot open (unsupported method)
+        // is refused, never skipped past unscanned.
+        let mut bad_method = zip_with_entry("xl/sharedStrings.xml", b"hello");
+        patch_zip_headers(&mut bad_method, &99u16.to_le_bytes(), 8, 10);
+        assert!(check_zip_bomb("a.xlsx", &bad_method).is_err());
     }
 
     #[test]

@@ -55,7 +55,7 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn max_file_bytes() -> u64 {
+pub fn max_file_bytes() -> u64 {
     env_u64("LEGAL_RAG_MAX_UPLOAD_BYTES", MAX_FILE_BYTES)
 }
 
