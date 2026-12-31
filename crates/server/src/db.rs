@@ -1335,7 +1335,7 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
 
     for row in handle
         .query(
-            "SELECT id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, order_document_id, created_by, created_at, updated_at \
+            "SELECT id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, next_hearing_id, order_document_id, created_by, created_at, updated_at \
              FROM hearings ORDER BY hearing_at",
             vec![],
         )
@@ -1351,10 +1351,11 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             purpose: row.try_get(6).map_err(|e| e.to_string())?,
             outcome: row_opt_text(&row, 7)?,
             next_date: row_opt_time(&row, 8)?,
-            order_document_id: row_opt_text(&row, 9)?,
-            created_by: row.try_get(10).map_err(|e| e.to_string())?,
-            created_at: row_time(&row, 11)?,
-            updated_at: row_time(&row, 12)?,
+            next_hearing_id: row_opt_text(&row, 9)?,
+            order_document_id: row_opt_text(&row, 10)?,
+            created_by: row.try_get(11).map_err(|e| e.to_string())?,
+            created_at: row_time(&row, 12)?,
+            updated_at: row_time(&row, 13)?,
         });
     }
 

@@ -452,6 +452,7 @@ mod tests {
             purpose: "Arguments".to_string(),
             outcome: None,
             next_date: None,
+            next_hearing_id: None,
             order_document_id: None,
             created_by: "user-1".to_string(),
             created_at: utc("2027-01-01T00:00:00Z"),

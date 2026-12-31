@@ -293,6 +293,7 @@ pub async fn create_hearing(
             purpose: body.purpose.unwrap_or_default(),
             outcome: clean(body.outcome.flatten()),
             next_date: body.next_date.flatten(),
+            next_hearing_id: None,
             order_document_id: clean(body.order_document_id.flatten()),
             created_by: user.id.clone(),
             created_at: now,
@@ -1714,7 +1715,7 @@ mod tests {
             id: String::new(), matter_id: f.plain_id.clone(),
             space_id: "some-other-space".into(), hearing_at: at,
             court: None, bench: None, purpose: "Stale".into(), outcome: None,
-            next_date: None, order_document_id: None,
+            next_date: None, next_hearing_id: None, order_document_id: None,
             created_by: "owner@case.test".into(),
             created_at: Utc::now(), updated_at: Utc::now(),
         }).unwrap();

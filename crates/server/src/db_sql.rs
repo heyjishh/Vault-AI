@@ -277,11 +277,12 @@ pub fn upsert_party(p: &Party) -> DbWrite {
 
 pub fn upsert_hearing(h: &Hearing) -> DbWrite {
     DbWrite::sql(
-        "INSERT INTO hearings (id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, order_document_id, created_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+        "INSERT INTO hearings (id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, next_hearing_id, order_document_id, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
          ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
          hearing_at = EXCLUDED.hearing_at, court = EXCLUDED.court, bench = EXCLUDED.bench, \
          purpose = EXCLUDED.purpose, outcome = EXCLUDED.outcome, next_date = EXCLUDED.next_date, \
+         next_hearing_id = EXCLUDED.next_hearing_id, \
          order_document_id = EXCLUDED.order_document_id, created_by = EXCLUDED.created_by, \
          created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
         vec![
@@ -294,6 +295,7 @@ pub fn upsert_hearing(h: &Hearing) -> DbWrite {
             p_text(&h.purpose),
             p_text_opt(&h.outcome),
             p_time_opt(h.next_date),
+            p_text_opt(&h.next_hearing_id),
             p_text_opt(&h.order_document_id),
             p_text(&h.created_by),
             p_time(h.created_at),

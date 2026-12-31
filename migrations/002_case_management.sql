@@ -75,12 +75,17 @@ CREATE TABLE IF NOT EXISTS hearings (
     purpose           TEXT NOT NULL DEFAULT '',
     outcome           TEXT,
     next_date         TIMESTAMPTZ,
+    -- The hearing record next_date created (server-maintained link):
+    -- correcting next_date moves that record, clearing removes it.
+    next_hearing_id   TEXT,
     order_document_id TEXT,
     created_by        TEXT NOT NULL,
     created_at        TIMESTAMPTZ NOT NULL,
     updated_at        TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_hearings_matter ON hearings (matter_id, hearing_at);
+-- For a database where an earlier draft of 002 already ran.
+ALTER TABLE hearings ADD COLUMN IF NOT EXISTS next_hearing_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_hearings_space ON hearings (space_id, hearing_at);
 
 -- Limitation tasks cannot be silently deleted and complete only
