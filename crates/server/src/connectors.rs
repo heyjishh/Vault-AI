@@ -20,6 +20,14 @@
 //! Per-user tokens persist to `connectors.json` in the data
 //! directory (access + refresh + the account email). Access tokens
 //! are refreshed transparently when expired.
+//!
+//! Tokens at rest (audit finding 11): with
+//! `LEGAL_RAG_CONNECTOR_TOKEN_KEY` set, access/refresh tokens are
+//! AES-256-GCM sealed (`enc:v1:` prefix, key = SHA-256 of the env
+//! value) before they touch disk; legacy plaintext is migrated on
+//! load. Without the key they stay plaintext in a 0600 file and
+//! boot warns loudly — set the key. A world-readable plaintext
+//! token file, or sealed tokens with no/wrong key, fails boot.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -136,13 +144,136 @@ pub fn redirect_uri(provider_id: &str) -> String {
     format!("{}/api/v1/connectors/{}/callback", public_base(), provider_id)
 }
 
+const ENC_PREFIX: &str = "enc:v1:";
+
+fn token_key() -> Option<[u8; 32]> {
+    token_key_from(&std::env::var("LEGAL_RAG_CONNECTOR_TOKEN_KEY").unwrap_or_default())
+}
+
+fn token_key_from(raw: &str) -> Option<[u8; 32]> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Hashing a short passphrase to 32 bytes does not make it a
+    // 32-byte key. Refuse weak keys at boot, plainly.
+    assert!(
+        raw.chars().count() >= 32,
+        "LEGAL_RAG_CONNECTOR_TOKEN_KEY must be at least 32 characters"
+    );
+    use sha2::{Digest, Sha256};
+    Some(Sha256::digest(raw.as_bytes()).into())
+}
+
+fn seal_token(key: &[u8; 32], plain: &str) -> String {
+    use aes_gcm::aead::Aead;
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+    use base64::Engine as _;
+    if plain.starts_with(ENC_PREFIX) {
+        return plain.to_string();
+    }
+    let nonce = uuid::Uuid::new_v4();
+    let nonce = &nonce.as_bytes()[..12];
+    let ct = Aes256Gcm::new_from_slice(key)
+        .expect("32-byte key")
+        .encrypt(Nonce::from_slice(nonce), plain.as_bytes())
+        .expect("aes-gcm encryption");
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(&ct);
+    format!("{ENC_PREFIX}{}", base64::engine::general_purpose::STANDARD.encode(out))
+}
+
+fn open_token(key: Option<&[u8; 32]>, stored: &str, path: &PathBuf) -> String {
+    use aes_gcm::aead::Aead;
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+    use base64::Engine as _;
+    let Some(sealed) = stored.strip_prefix(ENC_PREFIX) else {
+        return stored.to_string();
+    };
+    let Some(key) = key else {
+        panic!(
+            "connectors store {} holds sealed OAuth tokens but LEGAL_RAG_CONNECTOR_TOKEN_KEY is not set",
+            path.display()
+        );
+    };
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(sealed)
+        .unwrap_or_else(|_| panic!("connectors store {}: sealed token is not base64", path.display()));
+    if raw.len() < 13 {
+        panic!("connectors store {}: sealed token too short", path.display());
+    }
+    let (nonce, ct) = raw.split_at(12);
+    let plain = Aes256Gcm::new_from_slice(key)
+        .expect("32-byte key")
+        .decrypt(Nonce::from_slice(nonce), ct)
+        .unwrap_or_else(|_| {
+            panic!(
+                "connectors store {}: cannot decrypt OAuth tokens (wrong LEGAL_RAG_CONNECTOR_TOKEN_KEY?)",
+                path.display()
+            )
+        });
+    String::from_utf8(plain).unwrap_or_else(|_| panic!("connectors store {}: decrypted token not UTF-8", path.display()))
+}
+
+fn map_tokens(data: &mut ConnData, f: impl Fn(&str) -> String) {
+    for providers in data.connections.values_mut() {
+        for conn in providers.values_mut() {
+            conn.access_token = f(&conn.access_token);
+            if let Some(r) = &conn.refresh_token {
+                conn.refresh_token = Some(f(r));
+            }
+        }
+    }
+}
+
+fn has_plaintext_tokens(data: &ConnData) -> bool {
+    data.connections.values().flat_map(|m| m.values()).any(|c| {
+        !c.access_token.starts_with(ENC_PREFIX)
+            || c.refresh_token.as_deref().is_some_and(|r| !r.starts_with(ENC_PREFIX))
+    })
+}
+
 impl ConnectorStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: ConnData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Self { data: RwLock::new(data), path, nonces: RwLock::new(HashMap::new()) }
+        Self::load_with_key(path, token_key())
+    }
+
+    fn load_with_key(path: PathBuf, key: Option<[u8; 32]>) -> Self {
+        let mut data: ConnData = crate::json_store::load(&path);
+        let plaintext = has_plaintext_tokens(&data);
+        if plaintext && key.is_none() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if meta.permissions().mode() & 0o044 != 0 {
+                        panic!(
+                            "connectors store {} holds plaintext OAuth tokens and is group/world-readable; chmod 600 it and set LEGAL_RAG_CONNECTOR_TOKEN_KEY",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            tracing::warn!(
+                path = %path.display(),
+                "OAuth tokens stored PLAINTEXT (0600 file): set LEGAL_RAG_CONNECTOR_TOKEN_KEY to seal them at rest"
+            );
+        }
+        map_tokens(&mut data, |t| open_token(key.as_ref(), t, &path));
+        let store = Self { data: RwLock::new(data), path, nonces: RwLock::new(HashMap::new()) };
+        if plaintext && key.is_some() {
+            // Migrate legacy plaintext to sealed form immediately.
+            store.save_with_key(key);
+        }
+        store
+    }
+
+    /// Re-read the file, unsealing tokens exactly as load does
+    /// (standby promotion reload, C1). OAuth nonces are kept: a
+    /// connect flow started before promotion may still complete.
+    pub fn reload(&self) {
+        let fresh = Self::load_with_key(self.path.clone(), token_key());
+        *self.data.write().unwrap() = fresh.data.into_inner().unwrap();
     }
 
     pub fn path(&self) -> &PathBuf {
@@ -150,13 +281,23 @@ impl ConnectorStore {
     }
 
     fn save(&self) {
+        self.save_with_key(token_key());
+    }
+
+    fn save_with_key(&self, key: Option<[u8; 32]>) {
         if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
+            let mut disk = ConnData {
+                connections: data.connections.clone(),
+            };
+            match &key {
+                Some(k) => map_tokens(&mut disk, |t| seal_token(k, t)),
+                None => {
+                    if has_plaintext_tokens(&disk) {
+                        tracing::warn!("saving OAuth tokens PLAINTEXT (0600): LEGAL_RAG_CONNECTOR_TOKEN_KEY unset");
+                    }
                 }
             }
+            crate::json_store::save(&self.path, &disk, true);
         }
     }
 
@@ -506,27 +647,72 @@ pub async fn list_files(
     }
 }
 
-/// Download one file's bytes. Google Workspace files are exported
+/// Read a download body with a hard cap: the declared
+/// Content-Length is checked before reading, then the body is
+/// streamed chunk by chunk and aborted the moment it exceeds
+/// `max_bytes` — a multi-GB remote file never lands in RAM whole.
+async fn read_capped(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let too_big = || {
+        format!(
+            "{label} exceeds the {} MB per-file limit",
+            max_bytes / 1_048_576
+        )
+    };
+    if resp.content_length().is_some_and(|n| n > max_bytes) {
+        return Err(too_big());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() as u64 + chunk.len() as u64 > max_bytes {
+            return Err(too_big());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Download one file's bytes, refusing anything over `max_bytes`
+/// before/during the transfer. Google Workspace files are exported
 /// as PDF (the ingest pipeline's strongest format); everything else
 /// downloads as-is. Returns (bytes, effective file name).
 pub async fn download_file(
     def: &ProviderDef,
     access_token: &str,
     file: &RemoteFile,
+    max_bytes: u64,
 ) -> Result<(Vec<u8>, String), String> {
+    // Declared size first (Workspace exports are re-rendered as
+    // PDF, so their source size does not bound the export; the
+    // streaming cap still does).
+    let is_workspace = file
+        .mime_type
+        .as_deref()
+        .map(|m| m.starts_with("application/vnd.google-apps."))
+        .unwrap_or(false);
+    if !is_workspace {
+        if let Some(size) = file.size {
+            if size > max_bytes {
+                return Err(format!(
+                    "{} is {:.1} MB — the limit is {} MB per file",
+                    file.name,
+                    size as f64 / 1_048_576.0,
+                    max_bytes / 1_048_576
+                ));
+            }
+        }
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| e.to_string())?;
     match def.id {
         "google" => {
-            let is_workspace = file
-                .mime_type
-                .as_deref()
-                .map(|m| m.starts_with("application/vnd.google-apps."))
-                .unwrap_or(false);
             if is_workspace {
-                let bytes = client
+                let resp = client
                     .get(format!(
                         "https://www.googleapis.com/drive/v3/files/{}/export",
                         file.id
@@ -537,18 +723,16 @@ pub async fn download_file(
                     .await
                     .map_err(|e| e.to_string())?
                     .error_for_status()
-                    .map_err(|e| format!("Drive export failed: {e}"))?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("Drive export failed: {e}"))?;
+                let bytes = read_capped(resp, max_bytes, "Drive export").await?;
                 let name = if file.name.to_lowercase().ends_with(".pdf") {
                     file.name.clone()
                 } else {
                     format!("{}.pdf", file.name)
                 };
-                Ok((bytes.to_vec(), name))
+                Ok((bytes, name))
             } else {
-                let bytes = client
+                let resp = client
                     .get(format!(
                         "https://www.googleapis.com/drive/v3/files/{}",
                         file.id
@@ -559,15 +743,13 @@ pub async fn download_file(
                     .await
                     .map_err(|e| e.to_string())?
                     .error_for_status()
-                    .map_err(|e| format!("Drive download failed: {e}"))?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok((bytes.to_vec(), file.name.clone()))
+                    .map_err(|e| format!("Drive download failed: {e}"))?;
+                let bytes = read_capped(resp, max_bytes, "Drive download").await?;
+                Ok((bytes, file.name.clone()))
             }
         }
         "microsoft" => {
-            let bytes = client
+            let resp = client
                 .get(format!(
                     "https://graph.microsoft.com/v1.0/me/drive/items/{}/content",
                     file.id
@@ -577,14 +759,12 @@ pub async fn download_file(
                 .await
                 .map_err(|e| e.to_string())?
                 .error_for_status()
-                .map_err(|e| format!("OneDrive download failed: {e}"))?
-                .bytes()
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((bytes.to_vec(), file.name.clone()))
+                .map_err(|e| format!("OneDrive download failed: {e}"))?;
+            let bytes = read_capped(resp, max_bytes, "OneDrive download").await?;
+            Ok((bytes, file.name.clone()))
         }
         "dropbox" => {
-            let bytes = client
+            let resp = client
                 .post("https://content.dropboxapi.com/2/files/download")
                 .bearer_auth(access_token)
                 .header(
@@ -595,11 +775,9 @@ pub async fn download_file(
                 .await
                 .map_err(|e| e.to_string())?
                 .error_for_status()
-                .map_err(|e| format!("Dropbox download failed: {e}"))?
-                .bytes()
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((bytes.to_vec(), file.name.clone()))
+                .map_err(|e| format!("Dropbox download failed: {e}"))?;
+            let bytes = read_capped(resp, max_bytes, "Dropbox download").await?;
+            Ok((bytes, file.name.clone()))
         }
         _ => Err(format!("unknown provider {}", def.id)),
     }
@@ -620,6 +798,47 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         (ConnectorStore::load(path.clone()), path)
+    }
+
+    #[tokio::test]
+    async fn download_body_is_capped_while_streaming() {
+        // Raw HTTP server: one declared-oversize response, one
+        // chunked response with no declared size that grows past
+        // the cap. Both must abort instead of buffering whole.
+        for response in [
+            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n".to_string()
+                + &"x".repeat(100),
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n\
+             a\r\n0123456789\r\na\r\n0123456789\r\n0\r\n\r\n"
+                .to_string(),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(response.as_bytes()).await;
+            });
+            let resp = reqwest::get(format!("http://{addr}/f")).await.unwrap();
+            let err = read_capped(resp, 16, "test download").await.unwrap_err();
+            assert!(err.contains("limit"), "{err}");
+        }
+        // Under the cap the body comes through whole.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello")
+                .await;
+        });
+        let resp = reqwest::get(format!("http://{addr}/f")).await.unwrap();
+        assert_eq!(read_capped(resp, 16, "test").await.unwrap(), b"hello");
     }
 
     #[test]
@@ -665,6 +884,91 @@ mod tests {
         assert!(s.take_nonce(&stale).is_none());
         assert!(s.remove_connection("a@test.io", "google"));
         assert!(!s.remove_connection("a@test.io", "google"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn conn() -> StoredConnection {
+        StoredConnection {
+            access_token: "access-secret-123".into(),
+            refresh_token: Some("refresh-secret-456".into()),
+            account_email: Some("a@test.io".into()),
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn tokens_sealed_at_rest_and_legacy_plaintext_migrates() {
+        let key = [7u8; 32];
+        let (_s, path) = store();
+        // Legacy plaintext file (0600), loaded with a key: migrates.
+        let legacy = serde_json::json!({"connections": {"a@test.io": {"google": {
+            "access_token": "access-secret-123",
+            "refresh_token": "refresh-secret-456",
+            "account_email": "a@test.io", "expires_at": null}}}});
+        crate::json_store::write(&path, legacy.to_string().as_bytes(), true).unwrap();
+        let s = ConnectorStore::load_with_key(path.clone(), Some(key));
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("access-secret-123"), "plaintext access token on disk");
+        assert!(!disk.contains("refresh-secret-456"), "plaintext refresh token on disk");
+        assert!(disk.contains(ENC_PREFIX));
+        // In-memory + reload both yield the real tokens.
+        assert_eq!(s.connection("a@test.io", "google").unwrap().access_token, "access-secret-123");
+        let s2 = ConnectorStore::load_with_key(path.clone(), Some(key));
+        assert_eq!(
+            s2.connection("a@test.io", "google").unwrap().refresh_token.as_deref(),
+            Some("refresh-secret-456")
+        );
+        // Sealed tokens with no key fail loud, never empty.
+        let path2 = path.clone();
+        assert!(std::panic::catch_unwind(move || {
+            ConnectorStore::load_with_key(path2, None)
+        })
+        .is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn short_token_key_is_refused() {
+        // A short passphrase hashed to 32 bytes is still a short
+        // passphrase: refuse keys under 32 chars at boot.
+        assert!(std::panic::catch_unwind(|| token_key_from("short")).is_err());
+        assert!(token_key_from("").is_none());
+        assert!(token_key_from(&"x".repeat(32)).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_plaintext_tokens_fail_boot() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_s, path) = store();
+        let legacy = serde_json::json!({"connections": {"a@test.io": {"google": {
+            "access_token": "access-secret-123", "refresh_token": null,
+            "account_email": null, "expires_at": null}}}});
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let path2 = path.clone();
+        assert!(
+            std::panic::catch_unwind(move || ConnectorStore::load_with_key(path2, None)).is_err(),
+            "group-readable plaintext tokens must fail boot"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn world_readable_plaintext_tokens_fail_boot() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_s, path) = store();
+        let legacy = serde_json::json!({"connections": {"a@test.io": {"google": {
+            "access_token": "access-secret-123", "refresh_token": null,
+            "account_email": null, "expires_at": null}}}});
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path2 = path.clone();
+        assert!(std::panic::catch_unwind(move || {
+            ConnectorStore::load_with_key(path2, None)
+        })
+        .is_err());
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -7,7 +7,8 @@
 //!   migrate-json-to-pg [--data-dir ./data] [--schema-only] [--skip-schema]
 //! ```
 //!
-//! Steps: apply `migrations/001_system_db.sql`, then parse each JSON
+//! Steps: apply `migrations/001_system_db.sql` +
+//! `002_case_management.sql`, then parse each JSON
 //! file in the data dir and upsert its rows. Every write is an
 //! idempotent upsert, so re-running is safe — with one caveat: run it
 //! once, BEFORE the server first boots on Postgres. After the server
@@ -73,23 +74,19 @@ async fn run(
     schema_only: bool,
     skip_schema: bool,
 ) -> Result<(), String> {
-    let (mut client, connection) = tokio_postgres::connect(database_url, tokio_postgres::NoTls)
+    // Same connect path as the server (LEGAL_RAG_DB_TLS opt-in,
+    // NoTls default). Never print the raw URL: it carries the
+    // database password; the redacted form keeps host/database.
+    let mut client = db::connect_client(database_url)
         .await
-        // Never print the raw URL: it carries the database password.
-        // The redacted form keeps host/database for debugging.
         .map_err(|e| format!("cannot connect to {}: {e}", db::redact_database_url(database_url)))?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("system-db connection ended: {e}");
-        }
-    });
 
     if !skip_schema {
         client
             .batch_execute(SCHEMA_SQL)
             .await
             .map_err(|e| format!("schema apply failed: {e}"))?;
-        println!("schema applied (migrations/001_system_db.sql)");
+        println!("schema applied (migrations/001_system_db.sql + 002_case_management.sql)");
     }
     if schema_only {
         return Ok(());

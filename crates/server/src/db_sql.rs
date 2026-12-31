@@ -20,6 +20,7 @@ use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
 use crate::db::{DbParam, DbWrite};
 use crate::edits::EditRecord;
 use crate::golden::{GoldenRule, RunSummary};
+use crate::cases::{CaseTask, Hearing, Party};
 use crate::matters::Matter;
 use crate::prompts::Prompt;
 use crate::runs::RunRecord;
@@ -209,12 +210,16 @@ pub fn delete_events(ids: &[String]) -> DbWrite {
 
 pub fn upsert_matter(m: &Matter) -> DbWrite {
     DbWrite::sql(
-        "INSERT INTO matters (id, title, client, kind, status, notes, document_ids, is_default, space_id, created_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12) \
+        "INSERT INTO matters (id, title, client, kind, status, notes, document_ids, is_default, space_id, created_by, created_at, updated_at, \
+         case_number, cnr, court, bench, case_type, stage, filing_date, responsible_user_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
          ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, client = EXCLUDED.client, kind = EXCLUDED.kind, \
          status = EXCLUDED.status, notes = EXCLUDED.notes, document_ids = EXCLUDED.document_ids, \
          is_default = EXCLUDED.is_default, space_id = EXCLUDED.space_id, created_by = EXCLUDED.created_by, \
-         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, \
+         case_number = EXCLUDED.case_number, cnr = EXCLUDED.cnr, court = EXCLUDED.court, bench = EXCLUDED.bench, \
+         case_type = EXCLUDED.case_type, stage = EXCLUDED.stage, filing_date = EXCLUDED.filing_date, \
+         responsible_user_id = EXCLUDED.responsible_user_id",
         vec![
             p_text(&m.id),
             p_text(&m.title),
@@ -228,6 +233,14 @@ pub fn upsert_matter(m: &Matter) -> DbWrite {
             p_text(&m.created_by),
             p_time(m.created_at),
             p_time(m.updated_at),
+            p_text_opt(&m.case_number),
+            p_text_opt(&m.cnr),
+            p_text_opt(&m.court),
+            p_text_opt(&m.bench),
+            p_text_opt(&m.case_type),
+            p_text_opt(&m.stage),
+            p_time_opt(m.filing_date),
+            p_text_opt(&m.responsible_user_id),
         ],
     )
 }
@@ -236,27 +249,134 @@ pub fn delete_matter(id: &str) -> DbWrite {
     DbWrite::sql("DELETE FROM matters WHERE id = $1", vec![p_text(id)])
 }
 
-// -------------------------------------------------------------- documents ---
+// ----------------------------------------------------------- case records ---
 
-pub fn upsert_document(d: &DocumentInfo) -> DbWrite {
+pub fn upsert_party(p: &Party) -> DbWrite {
     DbWrite::sql(
-        "INSERT INTO documents (id, title, source_uri, chars, chunks, chunk_ids, ingested_at, meta, uploaded_by) \
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb, $9) \
-         ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, source_uri = EXCLUDED.source_uri, \
-         chars = EXCLUDED.chars, chunks = EXCLUDED.chunks, chunk_ids = EXCLUDED.chunk_ids, \
-         ingested_at = EXCLUDED.ingested_at, meta = EXCLUDED.meta, uploaded_by = EXCLUDED.uploaded_by",
+        "INSERT INTO case_parties (id, matter_id, space_id, name, role, advocate, contact, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
+         name = EXCLUDED.name, role = EXCLUDED.role, advocate = EXCLUDED.advocate, \
+         contact = EXCLUDED.contact, created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
         vec![
-            p_text(&d.id),
-            p_text(&d.title),
-            p_text(&d.source_uri),
-            DbParam::int_usize(d.chars),
-            DbParam::int_usize(d.chunks),
-            p_json(&d.chunk_ids),
-            p_time(d.ingested_at),
-            p_json(&d.meta),
-            p_text_opt(&d.uploaded_by),
+            p_text(&p.id),
+            p_text(&p.matter_id),
+            p_text(&p.space_id),
+            p_text(&p.name),
+            p_text(&p.role),
+            p_text_opt(&p.advocate),
+            p_text_opt(&p.contact),
+            p_text(&p.created_by),
+            p_time(p.created_at),
+            p_time(p.updated_at),
         ],
     )
+}
+
+pub fn upsert_hearing(h: &Hearing) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO hearings (id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, next_hearing_id, order_document_id, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+         ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
+         hearing_at = EXCLUDED.hearing_at, court = EXCLUDED.court, bench = EXCLUDED.bench, \
+         purpose = EXCLUDED.purpose, outcome = EXCLUDED.outcome, next_date = EXCLUDED.next_date, \
+         next_hearing_id = EXCLUDED.next_hearing_id, \
+         order_document_id = EXCLUDED.order_document_id, created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&h.id),
+            p_text(&h.matter_id),
+            p_text(&h.space_id),
+            p_time(h.hearing_at),
+            p_text_opt(&h.court),
+            p_text_opt(&h.bench),
+            p_text(&h.purpose),
+            p_text_opt(&h.outcome),
+            p_time_opt(h.next_date),
+            p_text_opt(&h.next_hearing_id),
+            p_text_opt(&h.order_document_id),
+            p_text(&h.created_by),
+            p_time(h.created_at),
+            p_time(h.updated_at),
+        ],
+    )
+}
+
+pub fn upsert_case_task(t: &CaseTask) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO case_tasks (id, matter_id, space_id, title, due_at, assignee_user_id, status, priority, kind, completed_at, completion_note, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+         ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
+         title = EXCLUDED.title, due_at = EXCLUDED.due_at, assignee_user_id = EXCLUDED.assignee_user_id, \
+         status = EXCLUDED.status, priority = EXCLUDED.priority, kind = EXCLUDED.kind, \
+         completed_at = EXCLUDED.completed_at, completion_note = EXCLUDED.completion_note, \
+         created_by = EXCLUDED.created_by, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&t.id),
+            p_text(&t.matter_id),
+            p_text(&t.space_id),
+            p_text(&t.title),
+            p_time_opt(t.due_at),
+            p_text_opt(&t.assignee_user_id),
+            p_text(&t.status),
+            p_text(&t.priority),
+            p_text(&t.kind),
+            p_time_opt(t.completed_at),
+            p_text_opt(&t.completion_note),
+            p_text(&t.created_by),
+            p_time(t.created_at),
+            p_time(t.updated_at),
+        ],
+    )
+}
+
+pub fn delete_party(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM case_parties WHERE id = $1", vec![p_text(id)])
+}
+
+pub fn delete_hearing(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM hearings WHERE id = $1", vec![p_text(id)])
+}
+
+pub fn delete_case_task(id: &str) -> DbWrite {
+    DbWrite::sql("DELETE FROM case_tasks WHERE id = $1", vec![p_text(id)])
+}
+
+/// Matter deletion cascade: the three child tables, one acked batch.
+pub fn delete_case_records_for_matter(matter_id: &str) -> DbWrite {
+    DbWrite::Batch(vec![
+        DbWrite::sql("DELETE FROM case_tasks WHERE matter_id = $1", vec![p_text(matter_id)]),
+        DbWrite::sql("DELETE FROM hearings WHERE matter_id = $1", vec![p_text(matter_id)]),
+        DbWrite::sql("DELETE FROM case_parties WHERE matter_id = $1", vec![p_text(matter_id)]),
+    ])
+}
+
+// -------------------------------------------------------------- documents ---
+
+const DOCUMENT_SPEC: RowSpec = RowSpec {
+    table: "documents",
+    columns: "id, title, source_uri, chars, chunks, chunk_ids, ingested_at, meta, uploaded_by",
+    casts: &["", "", "", "", "", "::jsonb", "", "::jsonb", ""],
+    conflict: "(id) DO UPDATE SET title = EXCLUDED.title, source_uri = EXCLUDED.source_uri, chars = EXCLUDED.chars, chunks = EXCLUDED.chunks, chunk_ids = EXCLUDED.chunk_ids, ingested_at = EXCLUDED.ingested_at, meta = EXCLUDED.meta, uploaded_by = EXCLUDED.uploaded_by",
+};
+
+fn document_params(d: &DocumentInfo) -> Vec<DbParam> {
+    vec![
+        p_text(&d.id),
+        p_text(&d.title),
+        p_text(&d.source_uri),
+        DbParam::int_usize(d.chars),
+        DbParam::int_usize(d.chunks),
+        p_json(&d.chunk_ids),
+        p_time(d.ingested_at),
+        p_json(&d.meta),
+        p_text_opt(&d.uploaded_by),
+    ]
+}
+
+pub fn upsert_document(d: &DocumentInfo) -> DbWrite {
+    one_row(&DOCUMENT_SPEC, d, |d| d.id.clone(), document_params)
 }
 
 pub fn doc_status_str(status: DocStatus) -> &'static str {
@@ -268,23 +388,27 @@ pub fn doc_status_str(status: DocStatus) -> &'static str {
     }
 }
 
+const DOC_STATUS_SPEC: RowSpec = RowSpec {
+    table: "document_status",
+    columns: "doc_id, file_name, status, error, chunks, modal_items, updated_at",
+    casts: &["", "", "", "", "", "", ""],
+    conflict: "(doc_id) DO UPDATE SET file_name = EXCLUDED.file_name, status = EXCLUDED.status, error = EXCLUDED.error, chunks = EXCLUDED.chunks, modal_items = EXCLUDED.modal_items, updated_at = EXCLUDED.updated_at",
+};
+
+fn doc_status_params(r: &DocStatusRecord) -> Vec<DbParam> {
+    vec![
+        p_text(&r.doc_id),
+        p_text(&r.file_name),
+        p_text(doc_status_str(r.status)),
+        p_text_opt(&r.error),
+        DbParam::int_usize(r.chunks),
+        DbParam::int_usize(r.modal_items),
+        p_time(r.updated_at),
+    ]
+}
+
 pub fn upsert_doc_status(r: &DocStatusRecord) -> DbWrite {
-    DbWrite::sql(
-        "INSERT INTO document_status (doc_id, file_name, status, error, chunks, modal_items, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
-         ON CONFLICT (doc_id) DO UPDATE SET file_name = EXCLUDED.file_name, status = EXCLUDED.status, \
-         error = EXCLUDED.error, chunks = EXCLUDED.chunks, modal_items = EXCLUDED.modal_items, \
-         updated_at = EXCLUDED.updated_at",
-        vec![
-            p_text(&r.doc_id),
-            p_text(&r.file_name),
-            p_text(doc_status_str(r.status)),
-            p_text_opt(&r.error),
-            DbParam::int_usize(r.chunks),
-            DbParam::int_usize(r.modal_items),
-            p_time(r.updated_at),
-        ],
-    )
+    one_row(&DOC_STATUS_SPEC, r, |r| r.doc_id.clone(), doc_status_params)
 }
 
 pub fn delete_document(id: &str) -> DbWrite {
@@ -438,6 +562,41 @@ pub fn upsert_usage(user_id: &str, u: &UsagePeriod) -> DbWrite {
     )
 }
 
+/// Usage delta SQL (C5): adds the delta to stored totals for the
+/// same period, resets to the delta when the stored period is
+/// older, and ignores a stale delta queued before a newer period
+/// began (payment reset) via the WHERE clause. Period alignment
+/// slack is 1s, matching the store's period check.
+pub(crate) fn usage_delta_sql() -> &'static str {
+    "INSERT INTO billing_usage (user_id, period_start, llm_prompt_tokens, llm_completion_tokens, embedding_tokens) \
+     VALUES ($1, $2, $3, $4, $5) \
+     ON CONFLICT (user_id) DO UPDATE SET \
+     period_start = EXCLUDED.period_start, \
+     llm_prompt_tokens = CASE WHEN billing_usage.period_start < EXCLUDED.period_start - interval '1 second' \
+       THEN EXCLUDED.llm_prompt_tokens \
+       ELSE billing_usage.llm_prompt_tokens + EXCLUDED.llm_prompt_tokens END, \
+     llm_completion_tokens = CASE WHEN billing_usage.period_start < EXCLUDED.period_start - interval '1 second' \
+       THEN EXCLUDED.llm_completion_tokens \
+       ELSE billing_usage.llm_completion_tokens + EXCLUDED.llm_completion_tokens END, \
+     embedding_tokens = CASE WHEN billing_usage.period_start < EXCLUDED.period_start - interval '1 second' \
+       THEN EXCLUDED.embedding_tokens \
+       ELSE billing_usage.embedding_tokens + EXCLUDED.embedding_tokens END \
+     WHERE billing_usage.period_start <= EXCLUDED.period_start + interval '1 second'"
+}
+
+/// One usage increment as a mergeable delta write (see
+/// `DbWrite::UsageDelta`); `delta` carries only this operation's
+/// tokens, not the running total.
+pub fn add_usage_delta(user_id: &str, delta: &UsagePeriod) -> DbWrite {
+    DbWrite::UsageDelta {
+        user_id: user_id.to_string(),
+        period_start: delta.period_start,
+        llm_prompt_tokens: delta.llm_prompt_tokens,
+        llm_completion_tokens: delta.llm_completion_tokens,
+        embedding_tokens: delta.embedding_tokens,
+    }
+}
+
 pub fn upsert_payment(p: &Payment) -> DbWrite {
     DbWrite::sql(
         "INSERT INTO billing_payments (id, order_id, user_id, user_email, plan_id, amount_inr, provider, provider_payment_id, checkout_url, status, utr, created_at, completed_at) \
@@ -553,20 +712,94 @@ pub fn upsert_last_run(s: &RunSummary) -> DbWrite {
     )
 }
 
+// ------------------------------------------------------- multi-row upserts ---
+//
+// Snapshot replaces (I8) insert in multi-row statements of 500
+// rows instead of one statement per row: a 36k-document snapshot
+// is ~72 statements, so the single writer connection is not held
+// for tens of thousands of round trips while critical acks queue
+// behind it. Rows are deduped by conflict key (last wins) —
+// Postgres rejects a multi-row ON CONFLICT DO UPDATE that would
+// affect the same row twice, which per-row upserts tolerated.
+
+struct RowSpec {
+    table: &'static str,
+    columns: &'static str,
+    /// Per-column cast suffix (e.g. "::jsonb"), "" for none.
+    casts: &'static [&'static str],
+    conflict: &'static str,
+}
+
+fn multi_row_upserts<T>(
+    spec: &RowSpec,
+    rows: &[T],
+    key: impl Fn(&T) -> String,
+    params: impl Fn(&T) -> Vec<DbParam>,
+) -> Vec<DbWrite> {
+    let mut order: Vec<&T> = Vec::with_capacity(rows.len());
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for row in rows {
+        match index.get(&key(row)) {
+            Some(&i) => order[i] = row,
+            None => {
+                index.insert(key(row), order.len());
+                order.push(row);
+            }
+        }
+    }
+    let width = spec.casts.len();
+    order
+        .chunks(500)
+        .map(|chunk| {
+            let mut sql = format!("INSERT INTO {} ({}) VALUES ", spec.table, spec.columns);
+            let mut all_params: Vec<DbParam> = Vec::with_capacity(chunk.len() * width);
+            for (i, row) in chunk.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('(');
+                for (j, cast) in spec.casts.iter().enumerate() {
+                    if j > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push_str(&format!("${}{}", i * width + j + 1, cast));
+                }
+                sql.push(')');
+                all_params.extend(params(row));
+            }
+            sql.push_str(&format!(" ON CONFLICT {}", spec.conflict));
+            DbWrite::sql(sql, all_params)
+        })
+        .collect()
+}
+
+fn one_row<T>(
+    spec: &RowSpec,
+    row: &T,
+    key: impl Fn(&T) -> String,
+    params: impl Fn(&T) -> Vec<DbParam>,
+) -> DbWrite {
+    multi_row_upserts(spec, std::slice::from_ref(row), key, params)
+        .into_iter()
+        .next()
+        .expect("one row always yields one statement")
+}
+
 // ------------------------------------------------------------------ graph ---
 
+const ENTITY_SPEC: RowSpec = RowSpec {
+    table: "graph_entities",
+    columns: "name, kind, description, chunk_ids",
+    casts: &["", "", "", "::jsonb"],
+    conflict: "(name) DO UPDATE SET kind = EXCLUDED.kind, description = EXCLUDED.description, chunk_ids = EXCLUDED.chunk_ids",
+};
+
+fn entity_params(e: &Entity) -> Vec<DbParam> {
+    vec![p_text(&e.name), p_text(&e.kind), p_text(&e.description), p_json(&e.chunk_ids)]
+}
+
 pub fn upsert_entity(e: &Entity) -> DbWrite {
-    DbWrite::sql(
-        "INSERT INTO graph_entities (name, kind, description, chunk_ids) VALUES ($1, $2, $3, $4::jsonb) \
-         ON CONFLICT (name) DO UPDATE SET kind = EXCLUDED.kind, description = EXCLUDED.description, \
-         chunk_ids = EXCLUDED.chunk_ids",
-        vec![
-            p_text(&e.name),
-            p_text(&e.kind),
-            p_text(&e.description),
-            p_json(&e.chunk_ids),
-        ],
-    )
+    one_row(&ENTITY_SPEC, e, |e| e.name.clone(), entity_params)
 }
 
 /// Surrogate id for a relation: hex sha256 of "from|to|description".
@@ -590,58 +823,81 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+const RELATION_SPEC: RowSpec = RowSpec {
+    table: "graph_relations",
+    columns: "id, from_name, to_name, description, chunk_ids",
+    casts: &["", "", "", "", "::jsonb"],
+    conflict: "(id) DO UPDATE SET from_name = EXCLUDED.from_name, to_name = EXCLUDED.to_name, description = EXCLUDED.description, chunk_ids = EXCLUDED.chunk_ids",
+};
+
+fn relation_params(r: &Relation) -> Vec<DbParam> {
+    vec![
+        p_text(&relation_id(&r.from, &r.to, &r.description)),
+        p_text(&r.from),
+        p_text(&r.to),
+        p_text(&r.description),
+        p_json(&r.chunk_ids),
+    ]
+}
+
 pub fn upsert_relation(r: &Relation) -> DbWrite {
-    DbWrite::sql(
-        "INSERT INTO graph_relations (id, from_name, to_name, description, chunk_ids) VALUES ($1, $2, $3, $4, $5::jsonb) \
-         ON CONFLICT (id) DO UPDATE SET from_name = EXCLUDED.from_name, to_name = EXCLUDED.to_name, \
-         description = EXCLUDED.description, chunk_ids = EXCLUDED.chunk_ids",
-        vec![
-            p_text(&relation_id(&r.from, &r.to, &r.description)),
-            p_text(&r.from),
-            p_text(&r.to),
-            p_text(&r.description),
-            p_json(&r.chunk_ids),
-        ],
-    )
+    one_row(&RELATION_SPEC, r, |r| relation_id(&r.from, &r.to, &r.description), relation_params)
 }
 
 // --------------------------------------------------------------- citators ---
 
+const CITATOR_SPEC: RowSpec = RowSpec {
+    table: "citator_edges",
+    columns: "target, kind, source_doc_id, source_chunk_id, source_title, passage",
+    casts: &["", "", "", "", "", ""],
+    conflict: "(target, kind, source_doc_id, source_chunk_id) DO UPDATE SET source_title = EXCLUDED.source_title, passage = EXCLUDED.passage",
+};
+
+fn citator_params(e: &TreatmentEdge) -> Vec<DbParam> {
+    vec![
+        p_text(&e.target),
+        p_text(&enum_str(&e.kind)),
+        p_text(&e.source_doc_id),
+        p_text(&e.source_chunk_id),
+        p_text_opt(&e.source_title),
+        p_text(&e.passage),
+    ]
+}
+
+fn citator_key(e: &TreatmentEdge) -> String {
+    format!("{}\u{1}{}\u{1}{}\u{1}{}", e.target, enum_str(&e.kind), e.source_doc_id, e.source_chunk_id)
+}
+
 pub fn upsert_citator_edge(e: &TreatmentEdge) -> DbWrite {
-    DbWrite::sql(
-        "INSERT INTO citator_edges (target, kind, source_doc_id, source_chunk_id, source_title, passage) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT (target, kind, source_doc_id, source_chunk_id) DO UPDATE SET \
-         source_title = EXCLUDED.source_title, passage = EXCLUDED.passage",
-        vec![
-            p_text(&e.target),
-            p_text(&enum_str(&e.kind)),
-            p_text(&e.source_doc_id),
-            p_text(&e.source_chunk_id),
-            p_text_opt(&e.source_title),
-            p_text(&e.passage),
-        ],
-    )
+    one_row(&CITATOR_SPEC, e, citator_key, citator_params)
+}
+
+const CITATOR_V2_SPEC: RowSpec = RowSpec {
+    table: "citator_v2_edges",
+    columns: "target_name, target_doc_id, kind, source_doc_id, source_chunk_id, source_title, passage, linkage",
+    casts: &["", "", "", "", "", "", "", ""],
+    conflict: "(target_name, kind, source_doc_id, source_chunk_id) DO UPDATE SET target_doc_id = EXCLUDED.target_doc_id, source_title = EXCLUDED.source_title, passage = EXCLUDED.passage, linkage = EXCLUDED.linkage",
+};
+
+fn citator_v2_params(e: &StoredV2Edge) -> Vec<DbParam> {
+    vec![
+        p_text(&e.target_name),
+        p_text_opt(&e.target_doc_id),
+        p_text(&enum_str(&e.kind)),
+        p_text(&e.source_doc_id),
+        p_text(&e.source_chunk_id),
+        p_text_opt(&e.source_title),
+        p_text(&e.passage),
+        p_text_opt(&e.linkage),
+    ]
+}
+
+fn citator_v2_key(e: &StoredV2Edge) -> String {
+    format!("{}\u{1}{}\u{1}{}\u{1}{}", e.target_name, enum_str(&e.kind), e.source_doc_id, e.source_chunk_id)
 }
 
 pub fn upsert_citator_v2_edge(e: &StoredV2Edge) -> DbWrite {
-    DbWrite::sql(
-        "INSERT INTO citator_v2_edges (target_name, target_doc_id, kind, source_doc_id, source_chunk_id, source_title, passage, linkage) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-         ON CONFLICT (target_name, kind, source_doc_id, source_chunk_id) DO UPDATE SET \
-         target_doc_id = EXCLUDED.target_doc_id, source_title = EXCLUDED.source_title, \
-         passage = EXCLUDED.passage, linkage = EXCLUDED.linkage",
-        vec![
-            p_text(&e.target_name),
-            p_text_opt(&e.target_doc_id),
-            p_text(&enum_str(&e.kind)),
-            p_text(&e.source_doc_id),
-            p_text(&e.source_chunk_id),
-            p_text_opt(&e.source_title),
-            p_text(&e.passage),
-            p_text_opt(&e.linkage),
-        ],
-    )
+    one_row(&CITATOR_V2_SPEC, e, citator_v2_key, citator_v2_params)
 }
 
 pub fn kind_str(k: TreatmentKind) -> String {
@@ -654,48 +910,77 @@ pub fn v2_kind_str(k: StoredV2Kind) -> String {
 
 // ------------------------------------------------- whole-table snapshots ---
 //
-// The 5-minute snapshot (same cadence as the old JSON snapshot) replaces
-// a table atomically: DELETE + INSERTs in one transaction. Used for the
-// rag-internal stores (graph, documents, citators), whose mutations
-// happen deep inside the pipeline rather than at a store seam.
+// The 5-minute snapshot replaces a table atomically: DELETE + INSERTs
+// in one transaction, on the bulk lane, coalesced per key, and
+// generation-guarded (see db::DbWrite::Snapshot) so a stale process
+// cannot overwrite a newer one's rows. Used only for the rag-internal
+// stores (graph, documents, citators), whose mutations happen deep
+// inside the pipeline rather than at a store seam — every store with
+// a mutation seam writes targeted single rows instead.
 
-pub fn snapshot_graph(entities: &[Entity], relations: &[Relation]) -> DbWrite {
+pub fn snapshot_graph(
+    entities: &[Entity],
+    relations: &[Relation],
+    generation: i64,
+) -> DbWrite {
     let mut writes = vec![
         DbWrite::sql("DELETE FROM graph_relations", vec![]),
         DbWrite::sql("DELETE FROM graph_entities", vec![]),
     ];
-    writes.extend(entities.iter().map(upsert_entity));
-    writes.extend(relations.iter().map(upsert_relation));
-    DbWrite::Batch(writes)
+    writes.extend(multi_row_upserts(&ENTITY_SPEC, entities, |e| e.name.clone(), entity_params));
+    writes.extend(multi_row_upserts(
+        &RELATION_SPEC,
+        relations,
+        |r| relation_id(&r.from, &r.to, &r.description),
+        relation_params,
+    ));
+    DbWrite::Snapshot {
+        key: "graph".to_string(),
+        generation,
+        writes,
+    }
 }
 
 pub fn snapshot_documents(
     documents: &std::collections::HashMap<String, DocumentInfo>,
     status: &std::collections::HashMap<String, DocStatusRecord>,
+    generation: i64,
 ) -> DbWrite {
     let mut writes = vec![
         DbWrite::sql("DELETE FROM document_status", vec![]),
         DbWrite::sql("DELETE FROM documents", vec![]),
     ];
-    let mut docs: Vec<&DocumentInfo> = documents.values().collect();
+    let mut docs: Vec<DocumentInfo> = documents.values().cloned().collect();
     docs.sort_by(|a, b| a.id.cmp(&b.id));
-    writes.extend(docs.iter().map(|d| upsert_document(d)));
-    let mut recs: Vec<&DocStatusRecord> = status.values().collect();
+    writes.extend(multi_row_upserts(&DOCUMENT_SPEC, &docs, |d| d.id.clone(), document_params));
+    let mut recs: Vec<DocStatusRecord> = status.values().cloned().collect();
     recs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
-    writes.extend(recs.iter().map(|r| upsert_doc_status(r)));
-    DbWrite::Batch(writes)
+    writes.extend(multi_row_upserts(&DOC_STATUS_SPEC, &recs, |r| r.doc_id.clone(), doc_status_params));
+    DbWrite::Snapshot {
+        key: "documents".to_string(),
+        generation,
+        writes,
+    }
 }
 
-pub fn snapshot_citator(edges: &[TreatmentEdge]) -> DbWrite {
+pub fn snapshot_citator(edges: &[TreatmentEdge], generation: i64) -> DbWrite {
     let mut writes = vec![DbWrite::sql("DELETE FROM citator_edges", vec![])];
-    writes.extend(edges.iter().map(upsert_citator_edge));
-    DbWrite::Batch(writes)
+    writes.extend(multi_row_upserts(&CITATOR_SPEC, edges, citator_key, citator_params));
+    DbWrite::Snapshot {
+        key: "citator".to_string(),
+        generation,
+        writes,
+    }
 }
 
-pub fn snapshot_citator_v2(edges: &[StoredV2Edge]) -> DbWrite {
+pub fn snapshot_citator_v2(edges: &[StoredV2Edge], generation: i64) -> DbWrite {
     let mut writes = vec![DbWrite::sql("DELETE FROM citator_v2_edges", vec![])];
-    writes.extend(edges.iter().map(upsert_citator_v2_edge));
-    DbWrite::Batch(writes)
+    writes.extend(multi_row_upserts(&CITATOR_V2_SPEC, edges, citator_v2_key, citator_v2_params));
+    DbWrite::Snapshot {
+        key: "citator_v2".to_string(),
+        generation,
+        writes,
+    }
 }
 
 // ------------------------------------------------------- chunk manifest ---
@@ -764,6 +1049,120 @@ pub fn manifest_write(event: &ManifestEvent, model: &str) -> DbWrite {
     DbWrite::sql(sql, params)
 }
 
+
+/// Coalescing manifest batcher: the pipeline emits pending ->
+/// processing -> done per chunk (3 events/chunk); this keeps only
+/// the latest status per (doc, chunk) and drains as ONE multi-row
+/// upsert per document, so a 1,000-chunk document costs a handful
+/// of bulk writes instead of 3,000 queue slots competing with
+/// payments. Best-effort like the manifest itself: never blocks
+/// chunking, drops are counted on the bulk lane.
+pub struct ManifestBatcher {
+    model: String,
+    pending: std::collections::HashMap<(String, i32), ManifestEvent>,
+    deleted: Vec<String>,
+}
+
+impl ManifestBatcher {
+    pub fn new(model: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            pending: std::collections::HashMap::new(),
+            deleted: Vec::new(),
+        }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len() + self.deleted.len()
+    }
+
+    /// Record one event; returns true when the caller should drain
+    /// now (batch full, or a delete that must not wait behind
+    /// re-ingest of the same doc).
+    pub fn push(&mut self, event: ManifestEvent) -> bool {
+        match event {
+            ManifestEvent::Deleted { doc_id } => {
+                self.pending.retain(|(d, _), _| d != &doc_id);
+                self.deleted.push(doc_id);
+                true
+            }
+            event => {
+                let key = (event.doc_id().to_string(), event.chunk_index());
+                self.pending.insert(key, event);
+                self.pending.len() >= 512
+            }
+        }
+    }
+
+    /// Drain as one batched write per document (multi-row upserts,
+    /// chunked at 500 rows/statement) plus one delete per deleted doc.
+    pub fn drain(&mut self) -> Vec<DbWrite> {
+        let mut by_doc: std::collections::HashMap<String, Vec<ManifestEvent>> =
+            std::collections::HashMap::new();
+        for ((doc, _), event) in self.pending.drain() {
+            by_doc.entry(doc).or_default().push(event);
+        }
+        let mut out: Vec<DbWrite> = by_doc
+            .into_values()
+            .map(|events| manifest_batch_write(&events, &self.model))
+            .collect();
+        for doc_id in self.deleted.drain(..) {
+            out.push(DbWrite::sql(
+                "DELETE FROM chunk_manifest WHERE doc_id = $1",
+                vec![p_text(&doc_id)],
+            ));
+        }
+        out
+    }
+}
+
+/// One document's manifest rows as multi-row upserts (500 rows per
+/// statement). Status/error/model per row; timestamps derive from
+/// the row status, matching `manifest_write` semantics.
+pub fn manifest_batch_write(events: &[ManifestEvent], model: &str) -> DbWrite {
+    let mut writes = Vec::new();
+    for chunk in events.chunks(500) {
+        let mut sql = String::from(
+            "INSERT INTO chunk_manifest (doc_id, chunk_index, status, started_at, finished_at, error, model) VALUES ",
+        );
+        let mut params: Vec<DbParam> = Vec::with_capacity(chunk.len() * 5);
+        for (i, event) in chunk.iter().enumerate() {
+            let base = i * 5;
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format!(
+                "(${}, ${}, ${}, now(), CASE WHEN ${} IN ('done', 'failed') THEN now() END, ${}, ${})",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 3,
+                base + 4,
+                base + 5
+            ));
+            let error = match event {
+                ManifestEvent::Failed { error, .. } => Some(error.clone()),
+                _ => None,
+            };
+            params.push(p_text(event.doc_id()));
+            params.push(DbParam::int(event.chunk_index() as i64));
+            params.push(p_text(event.status()));
+            params.push(DbParam::text_opt(error));
+            params.push(p_text(model));
+        }
+        sql.push_str(
+            " ON CONFLICT (doc_id, chunk_index) DO UPDATE SET status = EXCLUDED.status, \
+             started_at = CASE WHEN EXCLUDED.status = 'pending' THEN now() \
+             ELSE COALESCE(chunk_manifest.started_at, now()) END, \
+             finished_at = CASE WHEN EXCLUDED.status IN ('done', 'failed') THEN now() \
+             WHEN EXCLUDED.status = 'pending' THEN NULL ELSE chunk_manifest.finished_at END, \
+             error = EXCLUDED.error, model = EXCLUDED.model",
+        );
+        writes.push(DbWrite::sql(sql, params));
+    }
+    DbWrite::Batch(writes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,14 +1175,18 @@ mod tests {
     fn sql_of(w: &DbWrite) -> &str {
         match w {
             DbWrite::Sql { sql, .. } => sql,
-            DbWrite::Batch(_) => panic!("expected a single statement"),
+            DbWrite::Batch(_) | DbWrite::Snapshot { .. } | DbWrite::UsageDelta { .. } => {
+                panic!("expected a single statement")
+            }
         }
     }
 
     fn params_of(w: &DbWrite) -> usize {
         match w {
             DbWrite::Sql { params, .. } => params.len(),
-            DbWrite::Batch(_) => panic!("expected a single statement"),
+            DbWrite::Batch(_) | DbWrite::Snapshot { .. } | DbWrite::UsageDelta { .. } => {
+                panic!("expected a single statement")
+            }
         }
     }
 
@@ -848,9 +1251,10 @@ mod tests {
                 chunk_ids: vec![],
             }],
             &[],
+            1,
         );
-        let DbWrite::Batch(parts) = w else {
-            panic!("snapshot must be a batch");
+        let DbWrite::Snapshot { writes: parts, .. } = w else {
+            panic!("snapshot must be generation-guarded");
         };
         assert!(sql_of(&parts[0]).contains("DELETE FROM graph_relations"));
         assert!(sql_of(&parts[1]).contains("DELETE FROM graph_entities"));
@@ -909,5 +1313,59 @@ mod tests {
         );
         assert!(sql_of(&w).contains("DELETE FROM chunk_manifest WHERE doc_id = $1"));
         assert_eq!(params_of(&w), 1);
+    }
+    #[test]
+    fn manifest_batch_coalesces_three_events_per_chunk_into_one_write_per_doc() {
+        let mut batcher = ManifestBatcher::new("bge-m3");
+        for i in 0..100 {
+            batcher.push(ManifestEvent::Pending { doc_id: "d1".into(), chunk_index: i });
+            batcher.push(ManifestEvent::Processing { doc_id: "d1".into(), chunk_index: i });
+            batcher.push(ManifestEvent::Done { doc_id: "d1".into(), chunk_index: i });
+        }
+        let writes = batcher.drain();
+        assert_eq!(writes.len(), 1, "one batched write for the document");
+        let DbWrite::Batch(parts) = &writes[0] else { panic!("batch") };
+        assert_eq!(parts.len(), 1, "one multi-row statement, not 300");
+        assert_eq!(params_of(&parts[0]), 500, "100 rows x 5 params");
+        assert!(batcher.drain().is_empty());
+    }
+
+    #[test]
+    fn snapshot_carries_generation_guard() {
+        let w = snapshot_graph(&[], &[], 7);
+        let DbWrite::Snapshot { key, generation, writes } = w else {
+            panic!("snapshot must be generation-guarded");
+        };
+        assert_eq!(key, "graph");
+        assert_eq!(generation, 7);
+        assert!(matches!(&writes[0], DbWrite::Sql { sql, .. } if sql.contains("DELETE FROM graph_relations")));
+    }
+
+    #[test]
+    fn snapshot_inserts_are_multi_row_batches_of_500() {
+        let entities: Vec<Entity> = (0..1200)
+            .map(|i| Entity {
+                name: format!("E{i}"),
+                kind: "court".into(),
+                description: "d".into(),
+                chunk_ids: vec![],
+            })
+            .collect();
+        let w = snapshot_graph(&entities, &[], 1);
+        let DbWrite::Snapshot { writes: parts, .. } = w else { panic!("snapshot") };
+        // 2 deletes + ceil(1200/500)=3 multi-row inserts.
+        assert_eq!(parts.len(), 5, "1200 rows must batch, not 1200 statements");
+        assert_eq!(params_of(&parts[2]), 2000, "500 rows x 4 params");
+        assert_eq!(params_of(&parts[4]), 800, "200 rows x 4 params");
+        assert!(sql_of(&parts[2]).contains("$2000::jsonb"), "{}", sql_of(&parts[2]));
+    }
+
+
+    #[test]
+    fn usage_delta_sql_adds_instead_of_replacing() {
+        let sql = usage_delta_sql();
+        assert!(sql.contains("billing_usage.llm_prompt_tokens + EXCLUDED.llm_prompt_tokens"), "{sql}");
+        assert!(sql.contains("billing_usage.embedding_tokens + EXCLUDED.embedding_tokens"), "{sql}");
+        assert!(sql.contains("WHERE billing_usage.period_start <="), "{sql}");
     }
 }

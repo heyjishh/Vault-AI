@@ -261,6 +261,27 @@ def repair_shard(s3, rep):
             "queue_len": len(queue_rows)}
 
 
+def write_report(path, report):
+    """Write the JSON report, creating parent dirs. SSM runs as root,
+    where the default ~/workspace/tools/ path does not exist; fall
+    back to /tmp rather than crashing after the scan (or after
+    --apply repairs) and masking the verify result."""
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(report, f, indent=2)
+        return path
+    except OSError as exc:
+        fallback = os.path.join(tempfile.gettempdir(),
+                                "stranded-repair-report.json")
+        print(f"report write to {path} failed ({exc}); "
+              f"writing {fallback}")
+        with open(fallback, "w") as f:
+            json.dump(report, f, indent=2)
+        return fallback
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true",
@@ -328,9 +349,7 @@ def main():
         "applied": results,
         "failures": failures,
     }
-    with open(args.report, "w") as f:
-        json.dump(report, f, indent=2)
-    print(f"report: {args.report}")
+    print(f"report: {write_report(args.report, report)}")
     if failures:
         print(f"APPLY INCOMPLETE: {len(failures)} shard(s) failed; re-run")
         return 1

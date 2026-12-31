@@ -8,6 +8,8 @@
 //! - `/api/v1/knowledge/*` — RAG query over the indexed corpus
 
 pub mod activity;
+pub mod json_store;
+pub mod writer_lock;
 pub mod agent_chat;
 pub mod alerts;
 pub mod db;
@@ -17,6 +19,7 @@ pub mod runs;
 pub mod edits;
 pub mod exports;
 pub mod annotations;
+pub mod cases;
 pub mod matters;
 pub mod originals;
 pub mod spaces;

@@ -79,10 +79,9 @@ fn filtered_scope(
     if as_of.is_none() && juris.is_none() {
         return (base, false);
     }
-    let universe: Vec<String> = match base {
-        Some(docs) => docs,
-        None => state.rag.list_documents().into_iter().map(|d| d.id).collect(),
-    };
+    // Callers always pass the caller's visible scope as base; a
+    // missing base fails closed rather than widening to the index.
+    let universe: Vec<String> = base.unwrap_or_default();
     let kept = universe
         .into_iter()
         .filter(|id| {
@@ -138,8 +137,10 @@ fn settings_mode(state: &AppState) -> QueryMode {
         .unwrap_or_default()
 }
 
-/// Resolve a request's matter to its document scope (404 on unknown id).
-pub(crate) fn doc_scope(
+/// Workspace-only scope: `None` when no matter is named. For tool
+/// runs, where `None` means "not confined to a Workspace" and the
+/// caller's visible universe rides separately (ToolRunContext).
+pub(crate) fn workspace_scope(
     state: &AppState,
     matter_id: &Option<String>,
     user: &legal_rag_auth::User,
@@ -152,9 +153,57 @@ pub(crate) fn doc_scope(
     }
 }
 
+/// Retrieval scope for a user request (404 on unknown matter).
+/// No matter = the caller's visible universe (corpus + own +
+/// Space-shared), NEVER `None`: `None` searches the whole index,
+/// every user's documents included (audit finding 1).
+pub(crate) fn doc_scope(
+    state: &AppState,
+    matter_id: &Option<String>,
+    user: &legal_rag_auth::User,
+) -> Result<Option<Vec<String>>, ApiError> {
+    match workspace_scope(state, matter_id, user)? {
+        Some(docs) => Ok(Some(docs)),
+        None => Ok(Some(crate::routes::matters::visible_doc_ids(state, user))),
+    }
+}
+
+/// Ask scope resolution shared by the blocking + streaming routes:
+/// (docs, strict, opts, brief-vault). A matter-scoped soft ask may
+/// widen on zero hits only to the caller's visible universe.
+fn ask_scope(
+    state: &AppState,
+    body: &QueryRequest,
+    user: &legal_rag_auth::User,
+) -> Result<(Option<Vec<String>>, bool, legal_rag_rag::AskOptions, BriefVaultScope), ApiError> {
+    let bv = brief_vault_scope(state, body, user)?;
+    let docs = match bv.docs.clone() {
+        Some(d) => Some(d),
+        None => doc_scope(state, &body.matter_id, user)?,
+    };
+    let (docs, strict) = filtered_scope(state, docs, body);
+    // Brief-vault mode is a hard boundary regardless of the
+    // legal-validity filters (which can only narrow it further).
+    let strict = strict || bv.label.is_some();
+    let fallback_scope = if !strict
+        && body.matter_id.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    {
+        Some(crate::routes::matters::visible_doc_ids(state, user))
+    } else {
+        None
+    };
+    let opts = legal_rag_rag::AskOptions {
+        brief_vault: bv.label.clone(),
+        refine_terms: body_terms(&body.refine_terms),
+        fallback_scope,
+    };
+    Ok((docs, strict, opts, bv))
+}
+
 /// Piece 97 — resolve several matters to their UNION document
-/// scope (404 on an unknown id). Empty selection = whole vault
-/// (`None`), the same as a single absent matter. Duplicates
+/// scope (404 on an unknown id). Empty selection = no Workspace
+/// confinement (`None`); the caller's visible universe still
+/// bounds retrieval via ToolRunContext::visible_docs. Duplicates
 /// collapse; order is first-seen per matter, in the order given.
 pub(crate) fn doc_scope_multi(
     state: &AppState,
@@ -235,6 +284,23 @@ fn brief_vault_scope(
 }
 
 /// Ask a question; returns a grounded answer with citations.
+
+/// Degraded vector store gate (audit finding 13): when the
+/// configured store died at boot and an empty in-memory index is
+/// serving, Ask/research must fail plainly (503) instead of
+/// answering from nothing with a 200.
+pub(crate) fn ensure_vector_store(state: &AppState) -> Result<(), ApiError> {
+    // Plain reason to users; the internal detail is in logs and
+    // admin health only.
+    match state.degraded_reason() {
+        Some(_) => Err(legal_rag_common::Error::Unavailable(
+            "corpus index unavailable; answers are paused until it is restored".to_string(),
+        )
+        .into()),
+        None => Ok(()),
+    }
+}
+
 pub async fn query(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -243,23 +309,14 @@ pub async fn query(
     if body.query.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("query is empty".to_string()).into());
     }
+    // private=true still searches the corpus (blended), so it is
+    // not a private-only scope and does not bypass the gate (I4).
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let mode = body.mode.unwrap_or_else(|| settings_mode(&state));
     let top_k = body.top_k.unwrap_or(state.config.default_top_k);
     let ctx = citator_ctx(&body);
-    let bv = brief_vault_scope(&state, &body, &user)?;
-    let docs = match bv.docs.clone() {
-        Some(d) => Some(d),
-        None => doc_scope(&state, &body.matter_id, &user)?,
-    };
-    let (docs, strict) = filtered_scope(&state, docs, &body);
-    // Brief-vault mode is a hard boundary regardless of the
-    // legal-validity filters (which can only narrow it further).
-    let strict = strict || bv.label.is_some();
-    let opts = legal_rag_rag::AskOptions {
-        brief_vault: bv.label.clone(),
-        refine_terms: body_terms(&body.refine_terms),
-    };
+    let (docs, strict, opts, bv) = ask_scope(&state, &body, &user)?;
     let want_private = body.private.unwrap_or(false);
     let extra = private_sources(&state, &user.id, &body.query, want_private).await?;
     let scope = legal_rag_rag::usage::new_scope();
@@ -368,6 +425,7 @@ pub async fn source_document(
             document_id: None,
         }));
     }
+    ensure_vector_store(&state)?;
     if let Some(chunk_id) = body.chunk_id.filter(|d| !d.trim().is_empty()) {
         let (document_id, text) =
             state.rag.document_text_of_chunk(&chunk_id, 200_000).await?;
@@ -414,24 +472,16 @@ pub async fn query_stream(
     if body.query.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("query is empty".to_string()).into());
     }
+    // private=true still searches the corpus (blended), so it is
+    // not a private-only scope and does not bypass the gate (I4).
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let mode = body.mode.unwrap_or_else(|| settings_mode(&state));
     let top_k = body.top_k.unwrap_or(state.config.default_top_k);
     let ctx = citator_ctx(&body);
     let web = body.web.unwrap_or(false);
     let web_results = body.web_results.unwrap_or(3).clamp(1, 5);
-    let bv = brief_vault_scope(&state, &body, &user)?;
-    let docs = match bv.docs.clone() {
-        Some(d) => Some(d),
-        None => doc_scope(&state, &body.matter_id, &user)?,
-    };
-    let (docs, strict) = filtered_scope(&state, docs, &body);
-    // Brief-vault mode is a hard boundary on the stream too.
-    let strict = strict || bv.label.is_some();
-    let opts = legal_rag_rag::AskOptions {
-        brief_vault: bv.label.clone(),
-        refine_terms: body_terms(&body.refine_terms),
-    };
+    let (docs, strict, opts, bv) = ask_scope(&state, &body, &user)?;
     let matter_id = bv.matter_id.clone();
     let want_private = body.private.unwrap_or(false);
     let extra = private_sources(&state, &user.id, &body.query, want_private).await?;
@@ -488,7 +538,9 @@ pub async fn query_stream(
             Err(e) => Err(legal_rag_common::Error::Other(anyhow::anyhow!("stream task failed: {e}"))),
         };
         let totals = scope.lock().map(|t| *t).unwrap_or_default();
-        billing.add_usage(&user_id, &totals);
+        if let Err(e) = billing.add_usage(&user_id, &totals) {
+            tracing::error!(error = %e, "usage not persisted");
+        }
         // Private answers may quote confidential text — keep them out of
         // the plaintext activity log.
         let activity_result = if want_private { String::new() } else { answer_text.clone() };
@@ -502,7 +554,7 @@ pub async fn query_stream(
                 "mode": mode_label,
             }))
         };
-        activity.record(
+        if let Err(e) = activity.record(
             crate::activity::ActivityEvent::new(
                 &user_id,
                 &user_email,
@@ -515,7 +567,9 @@ pub async fn query_stream(
             )
             .with_matter(matter_id)
             .with_payload(payload),
-        );
+        ) {
+            tracing::error!(error = %e, "activity audit record not persisted");
+        }
         if let Err(e) = result {
             let message = if e.to_string().contains("429") {
                 "error: The AI provider is rate-limiting requests right now — wait a few seconds and press Retry.".to_string()
@@ -566,11 +620,12 @@ pub async fn research(
     if body.query.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("query is empty".to_string()).into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let scope = legal_rag_rag::usage::new_scope();
     let ctx = crate::routes::citator_context(body.state.as_deref(), body.applicant.as_deref());
     let report = legal_rag_rag::usage::scope_usage(scope.clone(), async {
-        state.query.research(&body.query, body.web.unwrap_or(false), &body_terms(&body.refine_terms), ctx).await
+        state.query.research(&body.query, body.web.unwrap_or(false), &body_terms(&body.refine_terms), ctx, Some(crate::routes::matters::visible_doc_ids(&state, &user))).await
     })
     .await?;
     crate::routes::billing::settle_with_payload(
@@ -657,7 +712,9 @@ pub async fn refine(
     })
     .await?;
     let totals = scope.lock().map(|t| *t).unwrap_or_default();
-    state.billing.add_usage(&user.id, &totals);
+    if let Err(e) = state.billing.add_usage(&user.id, &totals) {
+        tracing::error!(error = %e, "usage not persisted");
+    }
     Ok(Json(RefineResponse {
         refined: out.refined,
         terms: out.terms,
@@ -758,12 +815,13 @@ pub async fn workflow_run(
     if body.input.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("input is empty".to_string()).into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let scope = legal_rag_rag::usage::new_scope();
     let result = legal_rag_rag::usage::scope_usage(scope.clone(), async {
         state
             .workflows
-            .run_budgeted(&body.workflow_id, &body.input, &body_terms(&body.refine_terms), body.max_tokens)
+            .run_budgeted(&body.workflow_id, &body.input, &body_terms(&body.refine_terms), body.max_tokens, Some(crate::routes::matters::visible_doc_ids(&state, &user)))
             .await
     })
     .await;
@@ -876,6 +934,7 @@ pub async fn autonomous_run(
         )
         .into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let docs = doc_scope(&state, &body.matter_id, &user)?;
     let ctx = crate::routes::citator_context(body.state.as_deref(), body.applicant.as_deref());
@@ -1035,6 +1094,7 @@ pub async fn autonomous_plan(
     if body.goal.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("goal is empty".to_string()).into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let docs = doc_scope(&state, &body.matter_id, &user)?;
     let cfg = orchestration_config(&state);
@@ -1097,6 +1157,7 @@ pub async fn tool_plan(
     if body.goal.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("goal is empty".to_string()).into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
     let docs = doc_scope(&state, &body.matter_id, &user)?;
     let steps = state.agent.plan_upfront(body.goal.trim(), docs, &[]).await;
@@ -1137,8 +1198,9 @@ pub async fn tool_agent_run(
     if body.goal.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("goal is empty".to_string()).into());
     }
+    ensure_vector_store(&state)?;
     crate::routes::billing::ensure_quota(&state, &user.id)?;
-    let docs = doc_scope(&state, &body.matter_id, &user)?;
+    let docs = workspace_scope(&state, &body.matter_id, &user)?;
     // Piece 97 — name the single Workspace in the scope note.
     let scope_names: Vec<String> = body
         .matter_id
@@ -1149,6 +1211,7 @@ pub async fn tool_agent_run(
         .unwrap_or_default();
     let ctx = legal_rag_rag::ToolRunContext {
         scope_docs: docs,
+        visible_docs: Some(crate::routes::matters::visible_doc_ids(&state, &user)),
         scope_names,
         terms: body_terms(&body.refine_terms),
         citator: crate::routes::citator_context(body.state.as_deref(), body.applicant.as_deref()),
@@ -1282,8 +1345,10 @@ async fn autonomous_stream(
                     &run.final_report,
                     None,
                 );
-                billing.add_usage(&user_id, &totals);
-                activity.record(
+                if let Err(e) = billing.add_usage(&user_id, &totals) {
+            tracing::error!(error = %e, "usage not persisted");
+        }
+                if let Err(e) = activity.record(
                     crate::activity::ActivityEvent::new(
                         &user_id,
                         &user_email,
@@ -1299,7 +1364,9 @@ async fn autonomous_stream(
                         "goal": goal,
                         "run": run,
                     }))),
-                );
+                ) {
+                    tracing::error!(error = %e, "activity audit record not persisted");
+                }
                 let _ = tx.send(QueryEvent::Done {
                     answer: run.final_report,
                     audit: run.citation_audit,
@@ -1358,7 +1425,7 @@ pub async fn stats(
     AuthUser(_user): AuthUser,
 ) -> Result<Json<CorpusStats>, ApiError> {
     Ok(Json(CorpusStats {
-        documents: state.rag.list_documents().len(),
+        documents: state.rag.document_count(),
         chunks: state.rag.corpus_size().await,
         entities: state.graph.entity_count().await,
         relations: state.graph.relation_count().await,
@@ -1369,16 +1436,64 @@ pub async fn stats(
 pub struct GraphView {
     pub entities: Vec<Entity>,
     pub relations: Vec<Relation>,
+    /// Visible totals before paging, so truncation is never silent.
+    pub total_entities: usize,
+    pub total_relations: usize,
+    pub limit: usize,
+    pub offset: usize,
 }
 
-/// Full knowledge graph for visualization.
+#[derive(serde::Deserialize)]
+pub struct GraphQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+/// Default/max graph page (audit finding 12): the whole-corpus
+/// graph must never serialize unbounded per request.
+pub const GRAPH_DEFAULT_LIMIT: usize = 2000;
+pub const GRAPH_MAX_LIMIT: usize = 5000;
+
+pub fn graph_page(limit: Option<usize>, offset: Option<usize>) -> (usize, usize) {
+    (
+        limit.unwrap_or(GRAPH_DEFAULT_LIMIT).clamp(1, GRAPH_MAX_LIMIT),
+        offset.unwrap_or(0),
+    )
+}
+
+/// Knowledge graph for visualization, confined to documents the
+/// caller may touch: entities/relations extracted from another
+/// user's uploads must not surface (names included).
+/// `?limit=&offset=` page entities and relations (each).
 pub async fn graph_view(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
+    axum::extract::Query(q): axum::extract::Query<GraphQuery>,
 ) -> Result<Json<GraphView>, ApiError> {
+    let (limit, offset) = graph_page(q.limit, q.offset);
+    let vis = crate::routes::matters::Visibility::of(&state, &user);
+    let visible_chunks = state.rag.chunk_id_set_where(|d| vis.visible_info(d));
+    let mut entities = state.graph.all_entities().await?;
+    entities.retain_mut(|e| {
+        e.chunk_ids.retain(|c| visible_chunks.contains(c));
+        !e.chunk_ids.is_empty()
+    });
+    let total_entities = entities.len();
+    let entities: Vec<Entity> = entities.into_iter().skip(offset).take(limit).collect();
+    let mut relations = state.graph.all_relations().await?;
+    relations.retain_mut(|r| {
+        r.chunk_ids.retain(|c| visible_chunks.contains(c));
+        !r.chunk_ids.is_empty()
+    });
+    let total_relations = relations.len();
+    let relations: Vec<Relation> = relations.into_iter().skip(offset).take(limit).collect();
     Ok(Json(GraphView {
-        entities: state.graph.all_entities().await?,
-        relations: state.graph.all_relations().await?,
+        entities,
+        relations,
+        total_entities,
+        total_relations,
+        limit,
+        offset,
     }))
 }
 
@@ -1387,7 +1502,7 @@ mod refine_validation_tests {
     //! Piece 13: the refine endpoint's input contract — empty and
     //! over-cap prompts are clean client errors (the client keeps
     //! the original text); valid text passes trimmed.
-    use super::{validate_refine_text, REFINE_MAX_CHARS};
+    use super::{ensure_vector_store, graph_page, validate_refine_text, GRAPH_DEFAULT_LIMIT, GRAPH_MAX_LIMIT, REFINE_MAX_CHARS};
 
     #[test]
     fn empty_and_whitespace_prompts_are_rejected() {
@@ -1402,6 +1517,27 @@ mod refine_validation_tests {
         let over = "x".repeat(REFINE_MAX_CHARS + 1);
         let err = validate_refine_text(&over).unwrap_err();
         assert!(err.0.to_string().contains("too long"), "clean cap error: {}", err.0);
+    }
+
+    #[test]
+    fn degraded_vector_store_gates_ask() {
+        let (state, _token) = crate::state::test_support::test_state(false);
+        assert!(ensure_vector_store(&state).is_ok());
+        state.set_degraded("SereneDB unavailable at boot: refused 10.0.0.9");
+        let err = ensure_vector_store(&state).unwrap_err();
+        // Plain reason to users; detail stays in logs/admin health.
+        assert!(!err.0.to_string().contains("10.0.0.9"), "{}", err.0);
+        assert!(!err.0.to_string().contains("SereneDB"), "{}", err.0);
+        state.clear_degraded();
+        assert!(ensure_vector_store(&state).is_ok(), "healed store clears the gate");
+    }
+
+    #[test]
+    fn graph_page_defaults_and_clamps() {
+        assert_eq!(graph_page(None, None), (GRAPH_DEFAULT_LIMIT, 0));
+        assert_eq!(graph_page(Some(10), Some(5)), (10, 5));
+        assert_eq!(graph_page(Some(usize::MAX), None).0, GRAPH_MAX_LIMIT);
+        assert_eq!(graph_page(Some(0), None).0, 1);
     }
 
     #[test]

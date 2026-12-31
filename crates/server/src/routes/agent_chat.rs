@@ -324,12 +324,12 @@ impl legal_rag_rag::DocAdmin for ChatDocAdmin {
         let matters = self.state.matters.list();
         let target = matters.iter().find(|m| {
             (m.id == needle || m.title.eq_ignore_ascii_case(needle))
-                && crate::routes::matters::require_edit(&self.state, &self.user, m).is_ok()
+                && crate::routes::matters::require_filing_change(&self.state, &self.user, m, Some(doc_id)).is_ok()
         });
         let Some(target) = target else {
             let available: Vec<String> = matters
                 .iter()
-                .filter(|m| crate::routes::matters::require_edit(&self.state, &self.user, m).is_ok())
+                .filter(|m| crate::routes::matters::require_filing_change(&self.state, &self.user, m, Some(doc_id)).is_ok())
                 .map(|m| m.title.clone())
                 .collect();
             return Err(format!(
@@ -347,16 +347,30 @@ impl legal_rag_rag::DocAdmin for ChatDocAdmin {
                 );
             }
         }
+        // Filing into a Space workspace grants its members the
+        // document: owner/admin only, never a viewer/editor
+        // re-sharing someone else's document (audit C3).
+        if target.space_id.is_some()
+            && !crate::routes::matters::doc_owner_or_admin(&self.state, &self.user, doc_id)
+        {
+            return Err(
+                "only the document owner can file it into a Space Workspace".to_string(),
+            );
+        }
         let mut moved_from = 0usize;
         if move_doc {
             for m in self.state.matters.matters_of_document(doc_id) {
-                if m.id != target.id {
-                    self.state.matters.remove_document(&m.id, doc_id);
+                // Never remove a filing the caller may not change
+                // (spaceless: creator/admin, or own doc in default).
+                if m.id != target.id
+                    && crate::routes::matters::require_filing_change(&self.state, &self.user, &m, Some(doc_id)).is_ok()
+                {
+                    self.state.matters.remove_document(&m.id, doc_id)?;
                     moved_from += 1;
                 }
             }
         }
-        self.state.matters.add_document(&target.id, doc_id);
+        self.state.matters.add_document(&target.id, doc_id)?;
         Ok(format!(
             "Filed “{}” into the Workspace “{}”.{}",
             info.title,
@@ -583,6 +597,7 @@ impl legal_rag_rag::TeamResearcher for ChatTeamResearcher {
 struct ChatWorkflowRunner {
     state: AppState,
     terms: Vec<String>,
+    scope_docs: Option<Vec<String>>,
 }
 
 #[async_trait]
@@ -598,7 +613,7 @@ impl legal_rag_rag::WorkflowRunner for ChatWorkflowRunner {
         let run = self
             .state
             .workflows
-            .run_budgeted(workflow, input, &self.terms, None)
+            .run_budgeted(workflow, input, &self.terms, None, self.scope_docs.clone())
             .await
             .map_err(|e| e.to_string())?;
         Ok(legal_rag_rag::WorkflowInfo {
@@ -888,6 +903,9 @@ struct Prepared {
     /// direct-answer turn (see `is_direct_answer`).
     has_doc_refs: bool,
     scope_docs: Option<Vec<String>>,
+    /// The caller's visible universe (corpus + own + Space-shared):
+    /// bounds every retrieval/read leg when no Workspace confines it.
+    visible_docs: Vec<String>,
     /// The turn's Workspace (request or thread), for the draft
     /// seam's grounding scope.
     matter_id: Option<String>,
@@ -1215,6 +1233,7 @@ fn prepare_turn(
         goal,
         has_doc_refs,
         scope_docs,
+        visible_docs: crate::routes::matters::visible_doc_ids(state, user),
         matter_id,
         scope_names,
         terms: crate::routes::knowledge::body_terms(&body.refine_terms),
@@ -1367,6 +1386,10 @@ async fn execute_turn(
         workflow_runner: Some(Arc::new(ChatWorkflowRunner {
             state: state.clone(),
             terms: prep.terms.clone(),
+            scope_docs: prep
+                .scope_docs
+                .clone()
+                .or_else(|| Some(prep.visible_docs.clone())),
         })),
         allow_workflow: true,
         team_researcher: Some(Arc::new(ChatTeamResearcher {
@@ -1403,6 +1426,7 @@ async fn execute_turn(
     };
     let ctx = legal_rag_rag::ToolRunContext {
         scope_docs: prep.scope_docs.clone(),
+        visible_docs: Some(prep.visible_docs.clone()),
         scope_names: prep.scope_names.clone(),
         terms: prep.terms.clone(),
         citator: legal_rag_rag::CitatorContext::default(),
@@ -1580,6 +1604,7 @@ pub async fn chat_blocking(
     AuthUser(user): AuthUser,
     Json(body): Json<ChatRequest>,
 ) -> Result<Json<ChatTurnResponse>, ApiError> {
+    crate::routes::knowledge::ensure_vector_store(&state)?;
     let prep = prepare_turn(&state, &user, &body)?;
     let response = execute_turn(&state, &user, prep, None).await?;
     Ok(Json(response))
@@ -1600,6 +1625,7 @@ pub async fn chat_stream(
 > {
     use axum::response::sse::{Event, KeepAlive, Sse};
 
+    crate::routes::knowledge::ensure_vector_store(&state)?;
     let prep = prepare_turn(&state, &user, &body)?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AgentChatEvent>();
     let sink_tx = tx.clone();

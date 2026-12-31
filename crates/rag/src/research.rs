@@ -157,6 +157,7 @@ impl QueryService {
         use_web: bool,
         refine_terms: &[String],
         ctx: CitatorContext,
+        scope_docs: Option<Vec<String>>,
     ) -> Result<ResearchReport> {
         // Degradations are findings, not failures: every leg that could
         // not run is recorded here and lands in the report's open
@@ -229,8 +230,10 @@ impl QueryService {
         let mut web_failure: Option<WebOutcome> = None;
 
         for (hi, h) in hyps.iter().enumerate() {
+            let scope: Option<crate::query::DocScope> =
+                scope_docs.as_ref().map(|docs| docs.iter().cloned().collect());
             let (hits, graph_ctx) = match self
-                .retrieve_expanded(&h.question, QueryMode::Mix, 5, None, &term_pool)
+                .retrieve_expanded(&h.question, QueryMode::Mix, 5, scope.as_ref(), &term_pool)
                 .await
             {
                 Ok(v) => v,
@@ -690,7 +693,7 @@ mod tests {
         )
         .await;
         let report = svc
-            .research("Is agricultural income taxable?", false, &[], CitatorContext::default())
+            .research("Is agricultural income taxable?", false, &[], CitatorContext::default(), None)
             .await
             .expect("frame failure must degrade, not error");
         assert_eq!(report.hypotheses.len(), 1);
@@ -714,7 +717,7 @@ mod tests {
         )
         .await;
         let report = svc
-            .research("Does Acme Corp agree to confidentiality?", false, &[], CitatorContext::default())
+            .research("Does Acme Corp agree to confidentiality?", false, &[], CitatorContext::default(), None)
             .await
             .expect("adjudication failure must degrade, not error");
         assert!(
@@ -749,7 +752,7 @@ mod tests {
         )
         .await;
         let report = svc
-            .research("Does Acme Corp agree to confidentiality?", false, &[], CitatorContext::default())
+            .research("Does Acme Corp agree to confidentiality?", false, &[], CitatorContext::default(), None)
             .await
             .unwrap();
         assert_eq!(report.hypotheses[0].status, "inconclusive");
@@ -782,7 +785,7 @@ mod tests {
         )
         .await;
         let report = svc
-            .research("Does Acme Corp agree to confidentiality?", false, &[], CitatorContext::default())
+            .research("Does Acme Corp agree to confidentiality?", false, &[], CitatorContext::default(), None)
             .await
             .unwrap();
         assert_eq!(report.hypotheses.len(), 1);
@@ -816,7 +819,7 @@ mod tests {
         )
         .await;
         let report = svc
-            .research("Does Acme Corp agree to confidentiality?", true, &[], CitatorContext::default())
+            .research("Does Acme Corp agree to confidentiality?", true, &[], CitatorContext::default(), None)
             .await
             .expect("web failure must degrade, not error");
         let note = report.web_note.expect("web note on the report");
@@ -843,7 +846,7 @@ mod tests {
         )
         .await;
         let report = svc
-            .research("Is agricultural income taxable?", false, &[], CitatorContext::default())
+            .research("Is agricultural income taxable?", false, &[], CitatorContext::default(), None)
             .await
             .unwrap();
         assert!(

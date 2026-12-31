@@ -513,6 +513,7 @@ impl SubAgentOrchestrator {
         let opts = crate::query::AskOptions {
             brief_vault: None,
             refine_terms: terms.to_vec(),
+            fallback_scope: None,
         };
         match scope_docs {
             Some(docs) => {
@@ -715,6 +716,7 @@ impl SubAgentOrchestrator {
                         let opts = crate::query::AskOptions {
                             brief_vault: None,
                             refine_terms: terms_child,
+                            fallback_scope: None,
                         };
                         match &scope {
                             Some(docs) => {

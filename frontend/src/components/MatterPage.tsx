@@ -8,6 +8,7 @@ import { useAuth } from '../stores/auth'
 import { ConfirmDialog, DateChips, dateInRange, EmptyState, Pager, Spinner, StatCard, usePagination, type DateRange } from './ui'
 import { StatusPill } from './MattersPage'
 import AlertsPanel from './AlertsPanel'
+import { CaseOverview, HearingsTab, PartiesTab, TasksTab, useCaseAccess } from './CaseTabs'
 import AssistantPage from './AssistantPage'
 import InteractPage from './InteractPage'
 import DraftPage from './DraftPage'
@@ -18,8 +19,12 @@ import {
   UPLOAD_FORMATS_HINT, MAX_BATCH_FILES, MAX_BATCH_FOLDERS, type ProgressItemView,
 } from './UploadProgress'
 
-const TABS = ['Overview', 'Documents', 'Knowledge', 'Intelligence', 'Draft', 'Research', 'History', 'Alerts', 'Notes'] as const
-type Tab = (typeof TABS)[number]
+const ALL_TABS = ['Overview', 'Hearings', 'Tasks', 'Parties', 'Documents', 'Knowledge', 'Intelligence', 'Draft', 'Research', 'History', 'Alerts', 'Notes'] as const
+// Demo has no case adapter: case tabs are hidden plainly.
+const TABS = demoMode
+  ? ALL_TABS.filter((t) => !['Hearings', 'Tasks', 'Parties'].includes(t))
+  : ALL_TABS
+type Tab = (typeof ALL_TABS)[number]
 
 const KIND_LABEL: Record<string, string> = {
   query: 'Asked', research: 'Researched', workflow: 'Workflow', interact: 'Intelligence',
@@ -72,7 +77,7 @@ export default function MatterPage({ matterId, back, go }: { matterId: string; b
                 {new Date(m.created_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
               </p>
             </div>
-            <StatusSelect matterId={matterId} status={m.status} />
+            <StatusSelect matter={m} />
             <StatusPill status={m.status} />
           </div>
 
@@ -91,7 +96,10 @@ export default function MatterPage({ matterId, back, go }: { matterId: string; b
           </div>
 
           <div className="mt-6">
-            {tab === 'Overview' && <Overview matterId={matterId} notes={m.notes} />}
+            {tab === 'Overview' && <Overview matter={m} />}
+            {tab === 'Hearings' && <HearingsTab matter={m} />}
+            {tab === 'Tasks' && <TasksTab matter={m} />}
+            {tab === 'Parties' && <PartiesTab matter={m} />}
             {tab === 'Documents' && <Documents matterId={matterId} go={go} />}
             {tab === 'Knowledge' && <AssistantPage matterId={matterId} />}
             {tab === 'Intelligence' && <InteractPage matterId={matterId} go={go} />}
@@ -99,7 +107,7 @@ export default function MatterPage({ matterId, back, go }: { matterId: string; b
             {tab === 'Research' && <ResearchPage matterId={matterId} go={go} />}
             {tab === 'History' && <History matterId={matterId} />}
             {tab === 'Alerts' && <AlertsPanel matterId={matterId} />}
-            {tab === 'Notes' && <Notes matterId={matterId} initial={m.notes} />}
+            {tab === 'Notes' && <Notes matterId={matterId} initial={m.notes} initialUpdatedAt={m.updated_at} />}
           </div>
         </>
       )}
@@ -107,30 +115,42 @@ export default function MatterPage({ matterId, back, go }: { matterId: string; b
   )
 }
 
-function StatusSelect({ matterId, status }: { matterId: string; status: string }) {
+function StatusSelect({ matter }: { matter: import('../api/types').MatterDetail }) {
+  const matterId = matter.id
+  const status = matter.status
+  const { role } = useCaseAccess(matter)
   const qc = useQueryClient()
   const toast = useSession((s) => s.toast)
   const update = useMutation({
-    mutationFn: (s: string) => mattersApi.update(matterId, { status: s }),
+    mutationFn: (s: string) =>
+      mattersApi.update(matterId, { status: s, expected_updated_at: matter.updated_at }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['matter', matterId] })
       qc.invalidateQueries({ queryKey: ['matters'] })
+      qc.invalidateQueries({ queryKey: ['cases'] })
+      qc.invalidateQueries({ queryKey: ['case-reminders'] })
     },
-    onError: (e) => toast('error', (e as Error).message),
+    onError: (e) => {
+      qc.invalidateQueries({ queryKey: ['matter', matterId] })
+      toast('error', (e as Error).message)
+    },
   })
   return (
     <select
       value={status}
+      disabled={role === 'viewer' || update.isPending}
       onChange={(e) => update.mutate(e.target.value)}
-      className="rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-2.5 py-1.5 text-[13px] outline-none focus:border-stone-400"
-      title="Workspace status"
+      className="rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-2.5 py-1.5 text-[13px] outline-none focus:border-stone-400 disabled:opacity-60"
+      title={role === 'viewer' ? 'View-only access — an editor or the Space owner can change status' : 'Workspace status'}
     >
       {['Active', 'On hold', 'Closed'].map((s) => <option key={s}>{s}</option>)}
     </select>
   )
 }
 
-function Overview({ matterId, notes }: { matterId: string; notes: string }) {
+function Overview({ matter }: { matter: import('../api/types').MatterDetail }) {
+  const matterId = matter.id
+  const notes = matter.notes
   const memory = useQuery({ queryKey: ['matter-memory', matterId], queryFn: () => mattersApi.memory(matterId) })
   const timeline = useQuery({ queryKey: ['matter-timeline', matterId], queryFn: () => mattersApi.timeline(matterId) })
   const d = memory.data
@@ -146,6 +166,8 @@ function Overview({ matterId, notes }: { matterId: string; notes: string }) {
           value={d?.last_activity_at ? new Date(d.last_activity_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) : '—'}
         />
       </div>
+
+      {!demoMode && <CaseOverview matter={matter} />}
 
       {notes && (
         <div className="mt-5 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4">
@@ -687,18 +709,27 @@ function Documents({ matterId, go }: { matterId: string; go?: (view: string) => 
   )
 }
 
-function Notes({ matterId, initial }: { matterId: string; initial: string }) {
+function Notes({ matterId, initial, initialUpdatedAt }: {
+  matterId: string; initial: string; initialUpdatedAt: string
+}) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
   const [notes, setNotes] = useState(initial)
+  const [expected, setExpected] = useState(initialUpdatedAt)
   const save = useMutation({
-    mutationFn: () => mattersApi.update(matterId, { notes }),
-    onSuccess: () => {
+    mutationFn: () => mattersApi.update(matterId, { notes, expected_updated_at: expected }),
+    onSuccess: (saved) => {
+      setExpected(saved.updated_at)
       qc.invalidateQueries({ queryKey: ['matter', matterId] })
       qc.invalidateQueries({ queryKey: ['matters'] })
       toast('success', 'Notes saved to the workspace memory')
     },
-    onError: (e) => toast('error', (e as Error).message),
+    // 409: keep the typed notes, refresh the version snapshot.
+    onError: async (e) => {
+      qc.invalidateQueries({ queryKey: ['matter', matterId] })
+      try { setExpected((await mattersApi.get(matterId)).updated_at) } catch { /* keep */ }
+      toast('error', (e as Error).message)
+    },
   })
   return (
     <div>

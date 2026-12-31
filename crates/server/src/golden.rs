@@ -50,18 +50,13 @@ struct GoldenData {
 pub struct GoldenStore {
     data: RwLock<GoldenData>,
     path: PathBuf,
-    /// Postgres writer (RDS). Attached by main.rs; when present,
-    /// `save()` replaces the whole ruleset in Postgres instead of
-    /// writing the JSON file (the store is tiny).
+    /// Postgres writer; targeted bulk writes when present.
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 impl GoldenStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: GoldenData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: GoldenData = crate::json_store::load(&path);
         Self {
             data: RwLock::new(data),
             path,
@@ -92,37 +87,20 @@ impl GoldenStore {
         let _ = self.db.set(handle);
     }
 
-    /// Whole-state replace (one transaction): DELETE + INSERTs for
-    /// the rules table and the last-run meta row.
-    fn persist_all(&self) -> crate::db::DbWrite {
-        let mut writes = vec![
-            crate::db::DbWrite::sql("DELETE FROM golden_meta", vec![]),
-            crate::db::DbWrite::sql("DELETE FROM golden_rules", vec![]),
-        ];
-        let data = self.data.read().unwrap();
-        writes.extend(data.rules.iter().map(crate::db_sql::upsert_rule));
-        if let Some(summary) = &data.last_run {
-            writes.push(crate::db_sql::upsert_last_run(summary));
-        }
-        crate::db::DbWrite::Batch(writes)
-    }
-
-    fn save(&self) {
+    /// Targeted bulk write (one row); JSON fallback writes file.
+    /// Called with the store lock held (I7) so enqueue order
+    /// matches mutation order — a delete can never be overtaken
+    /// by the upsert it superseded. `data` is the locked state,
+    /// used for the JSON branch (reading it here would deadlock).
+    fn persist<T: serde::Serialize>(&self, write: crate::db::DbWrite, data: &T) {
         if let Some(h) = self.db.get() {
-            h.enqueue(self.persist_all());
+            h.enqueue_bulk(write);
             return;
         }
         if self.path.as_os_str().is_empty() {
             return;
         }
-        if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
-        }
+        crate::json_store::save(&self.path, data, false);
     }
 
     pub fn list(&self) -> Vec<GoldenRule> {
@@ -134,23 +112,19 @@ impl GoldenStore {
     }
 
     pub fn add(&self, rule: GoldenRule) -> GoldenRule {
-        {
-            let mut data = self.data.write().unwrap();
-            data.rules.push(rule.clone());
-        }
-        self.save();
+        let mut data = self.data.write().unwrap();
+        data.rules.push(rule.clone());
+        self.persist(crate::db_sql::upsert_rule(&rule), &*data);
         rule
     }
 
     pub fn delete(&self, id: &str) -> bool {
-        let removed = {
-            let mut data = self.data.write().unwrap();
-            let before = data.rules.len();
-            data.rules.retain(|r| r.id != id);
-            data.rules.len() != before
-        };
+        let mut data = self.data.write().unwrap();
+        let before = data.rules.len();
+        data.rules.retain(|r| r.id != id);
+        let removed = data.rules.len() != before;
         if removed {
-            self.save();
+            self.persist(crate::db_sql::delete_rule(id), &*data);
         }
         removed
     }
@@ -167,8 +141,8 @@ impl GoldenStore {
         expected_sources: Option<Vec<String>>,
         notes: Option<String>,
     ) -> Option<GoldenRule> {
+        let mut data = self.data.write().unwrap();
         let updated = {
-            let mut data = self.data.write().unwrap();
             let rule = data.rules.iter_mut().find(|r| r.id == id)?;
             if let Some(q) = question {
                 rule.question = q;
@@ -184,26 +158,30 @@ impl GoldenStore {
             }
             rule.clone()
         };
-        self.save();
+        self.persist(crate::db_sql::upsert_rule(&updated), &*data);
         Some(updated)
     }
 
     pub fn set_result(&self, id: &str, result: RuleResult) {
-        {
-            let mut data = self.data.write().unwrap();
-            if let Some(rule) = data.rules.iter_mut().find(|r| r.id == id) {
-                rule.last_result = Some(result);
+        let mut data = self.data.write().unwrap();
+        let updated = {
+            match data.rules.iter_mut().find(|r| r.id == id) {
+                Some(rule) => {
+                    rule.last_result = Some(result);
+                    Some(rule.clone())
+                }
+                None => None,
             }
+        };
+        if let Some(rule) = updated {
+            self.persist(crate::db_sql::upsert_rule(&rule), &*data);
         }
-        self.save();
     }
 
     pub fn set_run_summary(&self, summary: RunSummary) {
-        {
-            let mut data = self.data.write().unwrap();
-            data.last_run = Some(summary);
-        }
-        self.save();
+        let mut data = self.data.write().unwrap();
+        data.last_run = Some(summary.clone());
+        self.persist(crate::db_sql::upsert_last_run(&summary), &*data);
     }
 }
 

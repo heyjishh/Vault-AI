@@ -803,14 +803,46 @@ def cmd_image_to_pdf(args):
 # --- DOCX (stdlib zip + XML; no new dependency) ---------------------------
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
-def _docx_paragraphs(zf):
+def _docx_budget(zf):
+    """[remaining decompressed bytes] shared across every part read
+    from one .docx, so a zip bomb cannot expand unbounded in the
+    worker. Total cap mirrors the Rust office cap
+    (LEGAL_RAG_MAX_OFFICE_XML_BYTES, default 512 MiB); each part is
+    additionally capped (LEGAL_RAG_MAX_DOCX_PART_BYTES, 256 MiB)."""
+    if len(zf.infolist()) > 100_000:
+        raise SystemExit("docx refused: too many zip entries (possible zip bomb)")
+    total = int(os.environ.get("LEGAL_RAG_MAX_OFFICE_XML_BYTES") or 512 * 1024 * 1024)
+    return [total]
+
+def _read_part_capped(zf, info, budget):
+    """Read one zip part, enforcing per-part + cumulative
+    decompressed caps on actual bytes streamed (headers can lie)."""
+    per_part = int(os.environ.get("LEGAL_RAG_MAX_DOCX_PART_BYTES") or 256 * 1024 * 1024)
+    limit = min(per_part, budget[0])
+    if info.file_size > limit:
+        raise SystemExit("docx refused: decompressed content exceeds the limit (possible zip bomb)")
+    chunks = []
+    got = 0
+    with zf.open(info) as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            got += len(chunk)
+            if got > limit:
+                raise SystemExit("docx refused: decompressed content exceeds the limit (possible zip bomb)")
+            chunks.append(chunk)
+    budget[0] -= got
+    return b"".join(chunks)
+
+def _docx_paragraphs(zf, budget):
     """[(part_name, root, [paragraph elements])] for document/headers/footers."""
     import xml.etree.ElementTree as ET
     out = []
-    for name in zf.namelist():
-        if re.match(r"word/(document|header\d*|footer\d*)\.xml$", name):
-            root = ET.fromstring(zf.read(name))
-            out.append((name, root, root.iter(_W_NS + "p")))
+    for info in zf.infolist():
+        if re.match(r"word/(document|header\d*|footer\d*)\.xml$", info.filename):
+            root = ET.fromstring(_read_part_capped(zf, info, budget))
+            out.append((info.filename, root, root.iter(_W_NS + "p")))
     return out
 
 def _para_text(p):
@@ -824,7 +856,7 @@ def cmd_docx_extract(args):
         if "word/document.xml" not in zf.namelist():
             raise SystemExit("not a .docx (word/document.xml missing)")
         texts = []
-        for _name, _root, paras in _docx_paragraphs(zf):
+        for _name, _root, paras in _docx_paragraphs(zf, _docx_budget(zf)):
             for p in paras:
                 texts.append(_para_text(p))
     with open(args.output, "w", encoding="utf-8") as f:
@@ -845,7 +877,8 @@ def cmd_docx_rebuild(args):
     zin = zipfile.ZipFile(args.input)
     changed = {}
     idx = 0
-    for name, root, paras in _docx_paragraphs(zin):
+    budget = _docx_budget(zin)
+    for name, root, paras in _docx_paragraphs(zin, budget):
         for p in paras:
             if idx >= len(texts):
                 break
@@ -862,7 +895,7 @@ def cmd_docx_rebuild(args):
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
             data = changed.get(item.filename)
-            zout.writestr(item, data if data is not None else zin.read(item.filename))
+            zout.writestr(item, data if data is not None else _read_part_capped(zin, item, budget))
     with open(args.output, "wb") as f:
         f.write(buf.getvalue())
     emit({"ok": True, "paragraphs": idx, "bytes": len(buf.getvalue())})

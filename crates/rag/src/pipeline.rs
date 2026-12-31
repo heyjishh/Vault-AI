@@ -865,6 +865,86 @@ impl RagAnything {
         swept
     }
 
+    /// Ids of documents matching `keep`, without cloning every
+    /// DocumentInfo (chunk_ids included) — the per-request
+    /// visibility-scope builder runs this over the whole corpus.
+    pub fn document_ids_matching(&self, keep: impl Fn(&DocumentInfo) -> bool) -> Vec<String> {
+        self.documents
+            .read()
+            .expect("lock poisoned")
+            .values()
+            .filter(|d| keep(d))
+            .map(|d| d.id.clone())
+            .collect()
+    }
+
+    /// Registered document count, O(1) — no registry clone.
+    pub fn document_count(&self) -> usize {
+        self.documents.read().expect("lock poisoned").len()
+    }
+
+    /// Borrow one registry entry without cloning it (chunk_ids
+    /// included — a corpus document's clone is megabytes).
+    pub fn with_document<T>(&self, doc_id: &str, f: impl FnOnce(&DocumentInfo) -> T) -> Option<T> {
+        self.documents.read().expect("lock poisoned").get(doc_id).map(f)
+    }
+
+    /// Documents matching `keep`, cloning ONLY matches (newest
+    /// first, like list_documents). Corpus-scale callers filtering
+    /// to a user's own documents must use this, not list_documents.
+    pub fn documents_where(&self, keep: impl Fn(&DocumentInfo) -> bool) -> Vec<DocumentInfo> {
+        let mut docs: Vec<DocumentInfo> = self
+            .documents
+            .read()
+            .expect("lock poisoned")
+            .values()
+            .filter(|d| keep(d))
+            .cloned()
+            .collect();
+        docs.sort_by(|a, b| b.ingested_at.cmp(&a.ingested_at));
+        docs
+    }
+
+    /// (id, title) of documents matching `keep` — no chunk_ids clone.
+    pub fn doc_summaries_where(
+        &self,
+        keep: impl Fn(&DocumentInfo) -> bool,
+    ) -> Vec<(String, String)> {
+        self.documents
+            .read()
+            .expect("lock poisoned")
+            .values()
+            .filter(|d| keep(d))
+            .map(|d| (d.id.clone(), d.title.clone()))
+            .collect()
+    }
+
+    /// Chunk-id set of documents matching `keep`, built from
+    /// registry refs in one pass (no intermediate registry clone).
+    pub fn chunk_id_set_where(
+        &self,
+        keep: impl Fn(&DocumentInfo) -> bool,
+    ) -> std::collections::HashSet<String> {
+        self.documents
+            .read()
+            .expect("lock poisoned")
+            .values()
+            .filter(|d| keep(d))
+            .flat_map(|d| d.chunk_ids.iter().cloned())
+            .collect()
+    }
+
+    /// (doc_id, registered chunk count) for every document — the
+    /// hollow check's input without cloning chunk_ids.
+    pub fn doc_chunk_counts(&self) -> Vec<(String, usize)> {
+        self.documents
+            .read()
+            .expect("lock poisoned")
+            .values()
+            .map(|d| (d.id.clone(), d.chunk_ids.len()))
+            .collect()
+    }
+
     pub fn list_documents(&self) -> Vec<DocumentInfo> {
         let mut docs: Vec<DocumentInfo> =
             self.documents.read().expect("lock poisoned").values().cloned().collect();

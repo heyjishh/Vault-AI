@@ -9,7 +9,8 @@
 //!
 //! Roles: viewer = read + scoped queries; editor = viewer + upload /
 //! edit briefs; owner = editor + manage members + delete the space.
-//! Platform admins bypass membership (they administer the deployment).
+//! Platform admins can see/rename Spaces but cannot manage
+//! membership or reach case data without being members.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -63,17 +64,13 @@ pub struct SpaceStore {
     spaces: RwLock<Vec<Space>>,
     path: PathBuf,
     /// Postgres writer (RDS). Attached by main.rs; when present,
-    /// `save()` replaces the whole table in Postgres instead of
-    /// writing the JSON file (the store is tiny).
+    /// mutations are targeted single-row critical writes (acked).
     db: std::sync::OnceLock<crate::db::DbWriterHandle>,
 }
 
 impl SpaceStore {
     pub fn load(path: PathBuf) -> Self {
-        let spaces: Vec<Space> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let spaces: Vec<Space> = crate::json_store::load(&path);
         Self {
             spaces: RwLock::new(spaces),
             path,
@@ -102,38 +99,42 @@ impl SpaceStore {
         let _ = self.db.set(handle);
     }
 
-    /// Whole-table replace (one transaction): DELETE + INSERTs.
-    fn persist_all(&self) -> crate::db::DbWrite {
-        let mut writes = vec![crate::db::DbWrite::sql("DELETE FROM spaces", vec![])];
-        writes.extend(
-            self.spaces
-                .read()
-                .unwrap()
-                .iter()
-                .map(crate::db_sql::upsert_space),
-        );
-        crate::db::DbWrite::Batch(writes)
-    }
-
-    fn save(&self) {
+    /// Critical commit: persist-then-apply with Postgres (acked);
+    /// JSON fallback saves the would-be state, then applies.
+    fn commit(
+        &self,
+        write: crate::db::DbWrite,
+        spaces: &mut Vec<Space>,
+        apply: impl FnOnce(&mut Vec<Space>),
+    ) -> Result<(), String> {
         if let Some(h) = self.db.get() {
-            h.enqueue(self.persist_all());
-            return;
-        }
-        if self.path.as_os_str().is_empty() {
-            return;
-        }
-        if let Ok(spaces) = self.spaces.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*spaces) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
+            h.write_critical_sync(write)?;
+            apply(spaces);
+            Ok(())
+        } else {
+            // JSON persist-then-apply (I10): save the would-be
+            // state first; a failed save leaves memory untouched.
+            let mut next = spaces.clone();
+            apply(&mut next);
+            self.save_json(&next)?;
+            *spaces = next;
+            Ok(())
         }
     }
 
-    pub fn create(&self, name: &str, owner_id: &str, owner_email: &str) -> Space {
+    fn save_json(&self, spaces: &[Space]) -> Result<(), String> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(spaces).map_err(|e| e.to_string())?;        crate::json_store::write(&self.path, &bytes, false)
+    }
+
+    pub fn create(
+        &self,
+        name: &str,
+        owner_id: &str,
+        owner_email: &str,
+    ) -> Result<Space, String> {
         let now = Utc::now();
         let space = Space {
             id: legal_rag_common::new_id(),
@@ -147,9 +148,11 @@ impl SpaceStore {
             created_at: now,
             updated_at: now,
         };
-        self.spaces.write().unwrap().push(space.clone());
-        self.save();
-        space
+        let mut spaces = self.spaces.write().unwrap();
+        let write = crate::db_sql::upsert_space(&space);
+        let out = space.clone();
+        self.commit(write, &mut spaces, move |ss| ss.push(space))?;
+        Ok(out)
     }
 
     pub fn get(&self, id: &str) -> Option<Space> {
@@ -179,36 +182,53 @@ impl SpaceStore {
         self.spaces.read().unwrap().clone()
     }
 
-    pub fn rename(&self, id: &str, name: &str) -> Option<Space> {
-        let mut spaces = self.spaces.write().unwrap();
-        let space = spaces.iter_mut().find(|s| s.id == id)?;
-        space.name = name.to_string();
-        space.updated_at = Utc::now();
+    fn replace(&self, spaces: &mut Vec<Space>, space: Space) -> Result<Space, String> {
+        let write = crate::db_sql::upsert_space(&space);
         let out = space.clone();
-        drop(spaces);
-        self.save();
-        Some(out)
+        self.commit(write, spaces, move |ss| {
+            if let Some(slot) = ss.iter_mut().find(|s| s.id == space.id) {
+                *slot = space;
+            }
+        })?;
+        Ok(out)
     }
 
-    pub fn delete(&self, id: &str) -> bool {
+    pub fn rename(&self, id: &str, name: &str) -> Result<Option<Space>, String> {
         let mut spaces = self.spaces.write().unwrap();
-        let before = spaces.len();
-        spaces.retain(|s| s.id != id);
-        let removed = spaces.len() != before;
-        drop(spaces);
-        if removed {
-            self.save();
+        let Some(mut space) = spaces.iter().find(|s| s.id == id).cloned() else {
+            return Ok(None);
+        };
+        space.name = name.to_string();
+        space.updated_at = Utc::now();
+        Ok(Some(self.replace(&mut spaces, space)?))
+    }
+
+    pub fn delete(&self, id: &str) -> Result<bool, String> {
+        let mut spaces = self.spaces.write().unwrap();
+        if !spaces.iter().any(|s| s.id == id) {
+            return Ok(false);
         }
-        removed
+        let write = crate::db_sql::delete_space(id);
+        let id = id.to_string();
+        self.commit(write, &mut spaces, move |ss| ss.retain(|s| s.id != id))?;
+        Ok(true)
     }
 
     /// Add a member or change their role. The space owner can never be
     /// demoted or displaced through this path.
-    pub fn upsert_member(&self, id: &str, user_id: &str, email: &str, role: &str) -> Option<Space> {
+    pub fn upsert_member(
+        &self,
+        id: &str,
+        user_id: &str,
+        email: &str,
+        role: &str,
+    ) -> Result<Option<Space>, String> {
         let mut spaces = self.spaces.write().unwrap();
-        let space = spaces.iter_mut().find(|s| s.id == id)?;
+        let Some(mut space) = spaces.iter().find(|s| s.id == id).cloned() else {
+            return Ok(None);
+        };
         if space.owner_id == user_id && role != ROLE_OWNER {
-            return Some(space.clone()); // owner keeps the owner role
+            return Ok(Some(space)); // owner keeps the owner role
         }
         if let Some(m) = space.members.iter_mut().find(|m| m.user_id == user_id) {
             m.role = role.to_string();
@@ -221,25 +241,25 @@ impl SpaceStore {
             });
         }
         space.updated_at = Utc::now();
-        let out = space.clone();
-        drop(spaces);
-        self.save();
-        Some(out)
+        Ok(Some(self.replace(&mut spaces, space)?))
     }
 
     /// Remove a member. The owner cannot be removed.
-    pub fn remove_member(&self, id: &str, user_id: &str) -> Option<Space> {
+    pub fn remove_member(
+        &self,
+        id: &str,
+        user_id: &str,
+    ) -> Result<Option<Space>, String> {
         let mut spaces = self.spaces.write().unwrap();
-        let space = spaces.iter_mut().find(|s| s.id == id)?;
+        let Some(mut space) = spaces.iter().find(|s| s.id == id).cloned() else {
+            return Ok(None);
+        };
         if space.owner_id == user_id {
-            return None;
+            return Ok(None);
         }
         space.members.retain(|m| m.user_id != user_id);
         space.updated_at = Utc::now();
-        let out = space.clone();
-        drop(spaces);
-        self.save();
-        Some(out)
+        Ok(Some(self.replace(&mut spaces, space)?))
     }
 
     /// Map of space id → the user's role, for every space they belong to.
@@ -270,5 +290,182 @@ pub fn can_edit(space_id: Option<&str>, roles: &HashMap<String, String>, is_admi
         Some(sid) => {
             is_admin || roles.get(sid).map(|r| role_can_edit(r)).unwrap_or(false)
         }
+    }
+}
+
+/// Why case data was denied. Routes map these: `NoSpace` and
+/// `ReadOnly` are a plain 403 (the caller may see the matter itself),
+/// `NotMember` is a 404 so a private case's existence stays hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseAccessError {
+    /// Legacy matter with no Space: case features stay locked until
+    /// it is assigned one — never the visible-to-everyone legacy rule.
+    NoSpace,
+    /// Not a member of the matter's Space (or the Space is gone).
+    NotMember,
+    /// Member, but viewer: reads case data, cannot write it.
+    ReadOnly,
+}
+
+/// Read gate for case data: the caller's Space role, or why not.
+/// Unlike [`can_read`], a spaceless matter denies everyone and there
+/// is no admin bypass — case data (parties, fees, clients) is never
+/// world-visible. Every case endpoint goes through this (or
+/// [`case_write_access`]).
+pub fn case_access(
+    spaces: &SpaceStore,
+    matter: &crate::matters::Matter,
+    user_id: &str,
+) -> Result<String, CaseAccessError> {
+    let sid = matter
+        .space_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(CaseAccessError::NoSpace)?;
+    let space = spaces.get(sid).ok_or(CaseAccessError::NotMember)?;
+    match space.role_of(user_id) {
+        Some(role) if valid_role(role) => Ok(role.to_string()),
+        _ => Err(CaseAccessError::NotMember),
+    }
+}
+
+/// Write gate for case data: editor/owner only, viewer is read-only.
+pub fn case_write_access(
+    spaces: &SpaceStore,
+    matter: &crate::matters::Matter,
+    user_id: &str,
+) -> Result<String, CaseAccessError> {
+    let role = case_access(spaces, matter, user_id)?;
+    if role_can_edit(&role) {
+        Ok(role)
+    } else {
+        Err(CaseAccessError::ReadOnly)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matters::Matter;
+
+    fn matter(space_id: Option<String>) -> Matter {
+        Matter {
+            id: "m-1".to_string(),
+            title: "Case".to_string(),
+            client: String::new(),
+            kind: String::new(),
+            status: "Active".to_string(),
+            notes: String::new(),
+            document_ids: Vec::new(),
+            is_default: false,
+            space_id,
+            case_number: None,
+            cnr: None,
+            court: None,
+            bench: None,
+            case_type: None,
+            stage: None,
+            filing_date: None,
+            responsible_user_id: None,
+            created_by: "owner-1".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Store with one space: owner-1 owns, editor-1 edits, viewer-1 views.
+    fn store_with_space() -> (SpaceStore, String) {
+        let spaces = SpaceStore::new();
+        let space = spaces.create("Firm", "owner-1", "owner@example.com").unwrap();
+        spaces.upsert_member(&space.id, "editor-1", "editor@example.com", ROLE_EDITOR).unwrap();
+        spaces.upsert_member(&space.id, "viewer-1", "viewer@example.com", ROLE_VIEWER).unwrap();
+        (spaces, space.id)
+    }
+
+    #[test]
+    fn legacy_matter_without_space_denied() {
+        let (spaces, _sid) = store_with_space();
+        // Even the space owner gets no case access on a spaceless matter:
+        // case data must never ride the legacy visible-to-everyone rule.
+        assert_eq!(
+            case_access(&spaces, &matter(None), "owner-1"),
+            Err(CaseAccessError::NoSpace)
+        );
+        assert_eq!(
+            case_write_access(&spaces, &matter(None), "owner-1"),
+            Err(CaseAccessError::NoSpace)
+        );
+        // An empty space id is no space, not a lookup that might match.
+        assert_eq!(
+            case_access(&spaces, &matter(Some("  ".to_string())), "owner-1"),
+            Err(CaseAccessError::NoSpace)
+        );
+    }
+
+    #[test]
+    fn viewer_cannot_write_case() {
+        let (spaces, sid) = store_with_space();
+        let m = matter(Some(sid));
+        assert_eq!(case_access(&spaces, &m, "viewer-1").unwrap(), ROLE_VIEWER);
+        assert_eq!(
+            case_write_access(&spaces, &m, "viewer-1"),
+            Err(CaseAccessError::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn editor_can_write_case() {
+        let (spaces, sid) = store_with_space();
+        let m = matter(Some(sid));
+        assert_eq!(case_write_access(&spaces, &m, "editor-1").unwrap(), ROLE_EDITOR);
+        assert_eq!(case_write_access(&spaces, &m, "owner-1").unwrap(), ROLE_OWNER);
+    }
+
+    #[test]
+    fn non_member_denied_case() {
+        let (spaces, sid) = store_with_space();
+        assert_eq!(
+            case_access(&spaces, &matter(Some(sid)), "outsider-1"),
+            Err(CaseAccessError::NotMember)
+        );
+        // A dangling space id (space deleted) denies the same way.
+        assert_eq!(
+            case_access(&spaces, &matter(Some("gone".to_string())), "owner-1"),
+            Err(CaseAccessError::NotMember)
+        );
+    }
+
+    /// One edit = one targeted row write on the critical lane.
+    #[test]
+    fn single_edit_writes_one_row() {
+        let (handle, mut rx) = crate::db::DbWriterHandle::test_pair(4, 4);
+        let store = std::sync::Arc::new(SpaceStore::new());
+        store.attach_db(handle);
+        let s2 = store.clone();
+        let t = std::thread::spawn(move || s2.create("Team", "u1", "u@x"));
+        let job = rx.critical.blocking_recv().expect("critical job");
+        let crate::db::CriticalJob::Write { write, ack } = job else {
+            panic!("expected write job");
+        };
+        match &write {
+            crate::db::DbWrite::Sql { sql, .. } => {
+                assert!(sql.contains("INSERT INTO spaces"), "{sql}");
+                assert!(!sql.contains("DELETE"), "no whole-table replace: {sql}");
+            }
+            other => panic!("expected single-row sql, got {other:?}"),
+        }
+        assert!(rx.critical.try_recv().is_err(), "exactly one write");
+        let _ = ack.send(Ok(()));
+        t.join().unwrap().unwrap();
+        assert_eq!(store.list_all().len(), 1);
+    }
+
+    #[test]
+    fn json_save_failure_leaves_memory_untouched() {
+        let path = std::env::temp_dir().join("no-such-dir-b1b/spaces.json");
+        let store = SpaceStore::load(path);
+        assert!(store.create("Team", "u1", "u@x").is_err());
+        assert!(store.list_all().is_empty(), "failed JSON save must not apply in memory");
     }
 }

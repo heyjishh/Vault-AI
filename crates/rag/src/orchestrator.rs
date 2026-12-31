@@ -188,6 +188,7 @@ impl AutonomousAgent {
         let step_opts = crate::query::AskOptions {
             brief_vault: None,
             refine_terms: terms.to_vec(),
+            fallback_scope: None,
         };
         let scoping = self
             .query
@@ -272,6 +273,7 @@ impl AutonomousAgent {
             let step_opts = crate::query::AskOptions {
                 brief_vault: None,
                 refine_terms: terms.to_vec(),
+                fallback_scope: None,
             };
             let answer = if pstep.action == "search_web" {
                 self.query

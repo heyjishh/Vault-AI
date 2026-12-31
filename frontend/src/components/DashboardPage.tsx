@@ -6,7 +6,12 @@ import {
   MessageSquare, PenLine, Presentation, Scale, Search, Sparkles, Table, TextCursorInput,
   Trash2, Upload, WalletCards, WandSparkles, X,
 } from 'lucide-react'
-import { billingApi, dashboardApi, mattersApi, type ActivityEvent } from '../api/client'
+import { billingApi, casesApi, dashboardApi, mattersApi, type ActivityEvent } from '../api/client'
+import { demoMode } from '../api/demo'
+import { calendarEvents, type CaseEvent } from './CaseManagementPage'
+import {
+  addDaysKey, fmtIst, istDayEndIso, istDayKey, istDayStartIso, istTodayKey,
+} from '../lib/caseDates'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import type { View } from './AppShell'
@@ -217,6 +222,121 @@ function UsageRing({ pct }: { pct: number }) {
       <div className="absolute inset-0 flex flex-col items-center justify-center">
         <span className="text-[22px] font-medium tabular-nums leading-none">{pct}%</span>
         <span className="text-[11px] text-stone-400 dark:text-stone-500 mt-0.5">Uses</span>
+      </div>
+    </div>
+  )
+}
+
+/** Practice widget: today's + tomorrow's hearings, overdue tasks,
+ *  deadlines this week (Mon–Sun IST). Overdue tasks stay here with
+ *  no window (reminders only cover the last 7 days); limitation
+ *  is red. */
+function CaseWidget({ go, openMatter }: { go: (v: View) => void; openMatter?: (id: string) => void }) {
+  const today = istTodayKey()
+  const tomorrow = addDaysKey(today, 1)
+  const sunday = addDaysKey(today, 6 - ((new Date(`${today}T00:00:00Z`).getUTCDay() + 6) % 7))
+  // This week (hearings + tasks) plus every overdue open task via
+  // tasks_only — past hearings never leave the server.
+  const weekFrom = istDayStartIso(today)
+  // Tomorrow can fall past Sunday; fetch through whichever is later.
+  const weekTo = istDayEndIso(sunday > tomorrow ? sunday : tomorrow)
+  const cal = useQuery({
+    queryKey: ['cases', 'dashboard', weekFrom, weekTo],
+    queryFn: () => casesApi.calendar(weekFrom, weekTo),
+  })
+  const overdueTo = istDayEndIso(addDaysKey(today, -1))
+  const overdueCal = useQuery({
+    queryKey: ['cases', 'dashboard-overdue', overdueTo],
+    queryFn: () => casesApi.calendar(istDayStartIso('1970-01-01'), overdueTo, { tasks_only: true }),
+  })
+  const events = [
+    ...(cal.data ? calendarEvents(cal.data) : []),
+    ...(overdueCal.data ? calendarEvents(overdueCal.data) : []),
+  ]
+  const sections: { title: string; rows: CaseEvent[]; empty: string; tag?: string }[] = [
+    {
+      title: "Today's hearings",
+      rows: events.filter((e) => !e.isTask && istDayKey(e.at) === today),
+      empty: 'No hearings today.',
+    },
+    {
+      title: "Tomorrow's hearings",
+      rows: events.filter((e) => !e.isTask && istDayKey(e.at) === tomorrow),
+      empty: 'No hearings tomorrow.',
+    },
+    {
+      title: 'Overdue tasks',
+      rows: events.filter((e) => e.isTask && istDayKey(e.at) < today),
+      empty: 'Nothing overdue.',
+      tag: 'Overdue',
+    },
+    {
+      title: 'Deadlines this week',
+      rows: events.filter(
+        (e) => e.isTask && e.taskKind !== 'task' && istDayKey(e.at) >= today && istDayKey(e.at) <= sunday,
+      ),
+      empty: 'No deadlines this week.',
+    },
+  ]
+  const open = (id: string) => (openMatter ? openMatter(id) : go('cases'))
+  return (
+    <div className="mt-9">
+      <div className="flex items-baseline justify-between mb-3">
+        <h2 className="font-display text-xl">Today in your practice</h2>
+        <button onClick={() => go('cases')} className="text-[13px] text-stone-500 dark:text-stone-400 hover:text-ink inline-flex items-center gap-1">
+          Case Management <ArrowRight size={13} />
+        </button>
+      </div>
+      <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4">
+        {cal.isLoading ? (
+          <Spinner label="Loading your cases…" />
+        ) : cal.error ? (
+          <p className="text-[13px] text-[#a02c2c]">Cases unavailable — {(cal.error as Error).message}</p>
+        ) : (
+          <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-6">
+            {sections.map((sec) => (
+              <div key={sec.title} className="min-w-0">
+                <h3 className="text-[13px] font-medium text-stone-500 dark:text-stone-400">
+                  {sec.title}{' '}
+                  <span className="tabular-nums text-stone-400 dark:text-stone-500">{sec.rows.length}</span>
+                </h3>
+                {sec.rows.length === 0 ? (
+                  <p className="mt-2 text-[13px] text-stone-400 dark:text-stone-500">{sec.empty}</p>
+                ) : (
+                  <div className="mt-1">
+                    {sec.rows.slice(0, 5).map((e) => (
+                      <button
+                        key={e.id}
+                        onClick={() => open(e.matterId)}
+                        className="w-full flex items-start gap-2.5 py-2 text-left border-b border-stone-100 dark:border-white/10 last:border-0 hover:bg-stone-50 dark:hover:bg-white/5 transition-colors rounded-lex px-1 -mx-1"
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full shrink-0 mt-1.5" style={{ background: e.dot }} />
+                        <span className="min-w-0 flex-1">
+                          <span className={`block text-[13.5px] font-medium truncate ${e.taskKind === 'limitation' ? 'text-[#a02c2c]' : ''}`}>
+                            {e.label} — {e.title}
+                          </span>
+                          <span className="block text-[12px] text-stone-500 dark:text-stone-400 truncate">{e.matterTitle}</span>
+                          <span className="block text-[12px] text-stone-500 dark:text-stone-400">
+                            {sec.tag && <span className="text-[#a02c2c] font-medium">Overdue — </span>}
+                            {fmtIst(e.at)} IST
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                    {sec.rows.length > 5 && (
+                      <button
+                        onClick={() => go('cases')}
+                        className="mt-1.5 text-[12.5px] text-stone-500 dark:text-stone-400 hover:text-ink underline underline-offset-2"
+                      >
+                        +{sec.rows.length - 5} more in Case Management
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   )
@@ -521,6 +641,8 @@ export default function DashboardPage({ go, openMatter }: { go: (v: View) => voi
   </div>
 </div>
 </div>
+      {!demoMode && <CaseWidget go={go} openMatter={openMatter} />}
+
     {/* ——— What would you like to do? ——— */}
       <h2 className="font-display text-xl mt-9 mb-3">What would you like to do?</h2>
     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">

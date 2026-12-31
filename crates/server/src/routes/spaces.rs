@@ -37,13 +37,38 @@ fn visible_space(state: &AppState, user: &legal_rag_auth::User, id: &str) -> Res
     }
 }
 
-/// Only the space owner (or a platform admin) manages members/settings.
+/// Only the space owner (or a platform admin) manages settings.
+/// Membership is stricter — see `owner_space`.
 fn ownable_space(state: &AppState, user: &legal_rag_auth::User, id: &str) -> Result<Space, ApiError> {
     let space = visible_space(state, user, id)?;
     if is_admin(user) || space.owner_id == user.id {
         Ok(space)
     } else {
         Err(forbidden("only the space owner can manage this space"))
+    }
+}
+
+/// Membership changes are owner-only, with NO admin exception: a
+/// platform admin who could add themselves as editor would gain
+/// case access, voiding the no-admin-bypass rule for case data.
+/// (Admins keep rename via `ownable_space`.) Denial for a visible
+/// space is 403; a space the caller cannot see stays 404.
+fn owner_space(state: &AppState, user: &legal_rag_auth::User, id: &str) -> Result<Space, ApiError> {
+    let space = visible_space(state, user, id)?;
+    if space.owner_id == user.id {
+        Ok(space)
+    } else {
+        Err(forbidden("only the space owner can manage members"))
+    }
+}
+
+/// Audit a membership change in Activity (kind `space`, protected
+/// from user/purge deletion like case audit entries).
+fn log_membership(state: &AppState, user: &legal_rag_auth::User, title: &str, detail: String) {
+    if let Err(e) = state.activity.record(crate::activity::ActivityEvent::new(
+        &user.id, &user.email, "space", title, &detail, "", 0, 0,
+    )) {
+        tracing::error!(error = %e, "space membership audit record not persisted");
     }
 }
 
@@ -73,7 +98,12 @@ pub async fn create_space(
     if body.name.trim().is_empty() {
         return Err(legal_rag_common::Error::BadRequest("space name is empty".to_string()).into());
     }
-    Ok(Json(state.spaces.create(body.name.trim(), &user.id, &user.email)))
+    Ok(Json(
+        state
+            .spaces
+            .create(body.name.trim(), &user.id, &user.email)
+            .map_err(crate::error::storage)?,
+    ))
 }
 
 /// One space with its members.
@@ -104,20 +134,42 @@ pub async fn update_space(
     state
         .spaces
         .rename(&id, body.name.trim())
+        .map_err(crate::error::storage)?
         .map(Json)
         .ok_or_else(|| not_found("space not found"))
 }
 
-/// Delete a space (owner/admin). Its briefs are NOT deleted — they move
-/// out of the space and become legacy (spaceless) briefs.
+/// Delete a space (owner/admin). Its briefs are NOT deleted — they
+/// are tombstoned (`deleted:<space-id>`), readable only by their
+/// creator or an admin until reassigned; they never downgrade to
+/// spaceless-open briefs.
 pub async fn delete_space(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // Same lock as case creation: the case-data check below and a
+    // concurrent first party/hearing/task cannot interleave.
+    let _guard = state.cases.mutation_guard();
     ownable_space(&state, &user, &id)?;
-    state.matters.clear_space(&id);
-    state.spaces.delete(&id);
+    // Deleting the Space unfiles its briefs; a brief holding case
+    // data must stay filed, so the Space cannot go while one does.
+    if state
+        .matters
+        .list()
+        .iter()
+        .any(|m| m.space_id.as_deref() == Some(id.as_str())
+            && (m.has_case_fields() || state.cases.has_records(&m.id)))
+    {
+        return Err(forbidden(
+            "this Space holds case data and cannot be deleted; delete the case Workspaces in it as their owner, or keep this Space",
+        ));
+    }
+    state
+        .matters
+        .clear_space(&id)
+        .map_err(crate::error::storage)?;
+    state.spaces.delete(&id).map_err(crate::error::storage)?;
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
@@ -129,14 +181,18 @@ pub struct AddMemberRequest {
 }
 
 /// Add a member by email, or change an existing member's role
-/// (owner/admin only). The account must already exist.
+/// (space owner only — no admin exception). The account must
+/// already exist.
 pub async fn add_member(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
     Json(body): Json<AddMemberRequest>,
 ) -> Result<Json<Space>, ApiError> {
-    ownable_space(&state, &user, &id)?;
+    // Same lock as case writes (I6): a role change cannot land
+    // between a case write's membership check and its commit.
+    let guard = state.cases.mutation_guard();
+    let space = owner_space(&state, &user, &id)?;
     let role = body.role.trim().to_lowercase();
     if !crate::spaces::valid_role(&role) || role == ROLE_OWNER {
         return Err(legal_rag_common::Error::BadRequest(format!(
@@ -151,29 +207,48 @@ pub async fn add_member(
         .into_iter()
         .find(|u| u.email.to_lowercase() == email)
         .ok_or_else(|| not_found("no account with that email"))?;
-    state
+    let updated = state
         .spaces
         .upsert_member(&id, &target.id, &target.email, &role)
-        .map(Json)
-        .ok_or_else(|| not_found("space not found"))
+        .map_err(crate::error::storage)?
+        .ok_or_else(|| not_found("space not found"))?;
+    drop(guard);
+    if target.id != space.owner_id {
+        let title = if space.members.iter().any(|m| m.user_id == target.id) {
+            "Space member role changed"
+        } else { "Space member added" };
+        log_membership(&state, &user, title,
+            format!("{} as {role} in Space {}", target.email, space.name));
+    }
+    Ok(Json(updated))
 }
 
-/// Remove a member (owner/admin only; the owner cannot be removed).
+/// Remove a member (space owner only; the owner cannot be removed).
 pub async fn remove_member(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path((id, user_id)): Path<(String, String)>,
 ) -> Result<Json<Space>, ApiError> {
-    let space = ownable_space(&state, &user, &id)?;
+    let guard = state.cases.mutation_guard();
+    let space = owner_space(&state, &user, &id)?;
     if space.owner_id == user_id {
         return Err(legal_rag_common::Error::BadRequest(
             "the space owner cannot be removed".to_string(),
         )
         .into());
     }
-    state
+    let removed_email = space.members.iter()
+        .find(|m| m.user_id == user_id).map(|m| m.email.clone())
+        .unwrap_or_else(|| user_id.clone());
+    let updated = state
         .spaces
         .remove_member(&id, &user_id)
-        .map(Json)
-        .ok_or_else(|| not_found("space not found"))
+        .map_err(crate::error::storage)?
+        .ok_or_else(|| not_found("space not found"))?;
+    drop(guard);
+    if space.members.iter().any(|m| m.user_id == user_id) {
+        log_membership(&state, &user, "Space member removed",
+            format!("{removed_email} from Space {}", space.name));
+    }
+    Ok(Json(updated))
 }

@@ -386,6 +386,7 @@ pub struct InteractResponse {
 /// shares the caption, so a document cannot self-affirm here.
 fn doc_treatment(
     state: &AppState,
+    user: &legal_rag_auth::User,
     document_id: &str,
     title: &str,
     text: &str,
@@ -413,11 +414,15 @@ fn doc_treatment(
     }
     let mut real_to_positional = std::collections::HashMap::new();
     real_to_positional.insert(document_id.to_string(), "doc:0".to_string());
+    // Evidence may only come from documents this caller can see
+    // (audit I6): scope to their visible universe, never None.
+    let scope: std::collections::HashSet<String> =
+        crate::routes::matters::visible_doc_ids(state, user).into_iter().collect();
     let res = legal_rag_rag::citator_v2::resolve_v2(
         std::slice::from_ref(&citation),
         &state.rag.treatments().all(),
         &state.rag.v2_treatments().all(),
-        None,
+        Some(&scope),
         &meta_map,
         &legal_rag_rag::CitatorContext::default(),
         &real_to_positional,
@@ -458,9 +463,14 @@ async fn prepare_interact(
     user: &legal_rag_auth::User,
     body: &InteractRequest,
 ) -> Result<PreparedInteract, ApiError> {
-    crate::routes::billing::ensure_quota(state, &user.id)?;
     let source = parse_source(body.source.as_deref())?;
     ensure_action_allowed(source, &body.action)?;
+    // Degraded gate (I4): only an actual private-only scope
+    // (source=private) bypasses; vault/both read the corpus store.
+    if source != InteractSource::Private {
+        crate::routes::knowledge::ensure_vector_store(state)?;
+    }
+    crate::routes::billing::ensure_quota(state, &user.id)?;
     let mut instruction = interact_instruction(&body.action, body.question.as_deref())?;
     // Refinement terms fold (Piece 13): no retrieval leg exists here
     // to expand, so for the chat action the terms become an explicit
@@ -507,6 +517,9 @@ async fn prepare_interact(
     let per_doc = doc_budget(ids.len());
     let mut docs: Vec<(String, String, String, bool)> = Vec::new();
     for id in &ids {
+        if !crate::routes::matters::doc_visible(state, user, id) {
+            return Err(legal_rag_common::Error::NotFound("document not found".into()).into());
+        }
         let title = state
             .rag
             .doc_title(id)
@@ -530,7 +543,7 @@ async fn prepare_interact(
             document_id: id.clone(),
             document_title: title.clone(),
             truncated: *truncated,
-            treatment: doc_treatment(&state, id, title, text),
+            treatment: doc_treatment(state, user, id, title, text),
         })
         .collect();
     let prompt_docs: Vec<(String, String)> = docs
@@ -952,6 +965,11 @@ pub(crate) async fn generate_draft(
     want_private: bool,
     ctx: legal_rag_rag::CitatorContext,
 ) -> Result<(String, Vec<Citation>), ApiError> {
+    // Degraded gate (I4): corpus-grounded drafts pause; a
+    // corpus-off draft (template + private only) still serves.
+    if use_corpus {
+        crate::routes::knowledge::ensure_vector_store(state)?;
+    }
     let template = draft_template(kind)?;
     let mut grounding = String::new();
     let mut citations: Vec<Citation> = Vec::new();
@@ -959,7 +977,7 @@ pub(crate) async fn generate_draft(
         Some(mid) if !mid.trim().is_empty() => {
             Some(crate::routes::matters::scope_docs(state, mid, user).map_err(|e| e.0)?)
         }
-        _ => None,
+        _ => Some(crate::routes::matters::visible_doc_ids(state, user)),
     };
     // Piece 96: Workspace vault mode — the query layer hard-scopes
     // to the workspace's documents and stamps the label, exactly as
@@ -978,6 +996,9 @@ pub(crate) async fn generate_draft(
     let ground_opts = legal_rag_rag::AskOptions {
         brief_vault: bv_label,
         refine_terms: refine_terms.to_vec(),
+        // Soft matter grounding widens only to the caller's visible
+        // universe; brief-vault mode ignores the fallback.
+        fallback_scope: Some(crate::routes::matters::visible_doc_ids(state, user)),
     };
     if use_corpus {
         let answer = state

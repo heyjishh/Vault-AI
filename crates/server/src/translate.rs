@@ -180,6 +180,10 @@ pub fn output_format_for(input: &str) -> &'static str {
 pub struct TranslateStore {
     jobs: Mutex<HashMap<String, TranslateJob>>,
     cancelled: Mutex<HashSet<String>>,
+    /// In-flight staging reservations per owner, counted against
+    /// the per-user job cap before any bytes hit disk. Lock
+    /// order: jobs before reserved, never the reverse.
+    reserved: Mutex<HashMap<String, usize>>,
     pub work_root: PathBuf,
     pub tools_root: PathBuf,
 }
@@ -199,6 +203,7 @@ impl TranslateStore {
         Arc::new(Self {
             jobs: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
+            reserved: Mutex::new(HashMap::new()),
             work_root,
             tools_root,
         })
@@ -206,6 +211,52 @@ impl TranslateStore {
 
     pub fn insert(&self, job: TranslateJob) {
         self.jobs.lock().unwrap().insert(job.id.clone(), job);
+    }
+
+    pub fn count_for(&self, owner: &str) -> usize {
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|j| j.owner == owner)
+            .count()
+    }
+
+    /// Reserve a staging slot against the owner's cap (retained
+    /// jobs + in-flight reservations), before any bytes are
+    /// staged: concurrent creates cannot all pass a check and
+    /// stage 500 MB each, only to be refused at insert. False =
+    /// over cap. Every reservation must end in exactly one of
+    /// `insert_reserved` / `release_reservation`.
+    pub fn try_reserve(&self, owner: &str, cap: usize) -> bool {
+        let jobs = self.jobs.lock().unwrap();
+        let mut reserved = self.reserved.lock().unwrap();
+        let held = jobs.values().filter(|j| j.owner == owner).count()
+            + reserved.get(owner).copied().unwrap_or(0);
+        if held >= cap {
+            return false;
+        }
+        *reserved.entry(owner.to_string()).or_default() += 1;
+        true
+    }
+
+    /// Staging failed: give the reserved slot back.
+    pub fn release_reservation(&self, owner: &str) {
+        let mut reserved = self.reserved.lock().unwrap();
+        if let Some(n) = reserved.get_mut(owner) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                reserved.remove(owner);
+            }
+        }
+    }
+
+    /// Convert a held reservation into the retained job; the
+    /// owner's counted total does not change.
+    pub fn insert_reserved(&self, job: TranslateJob) {
+        let owner = job.owner.clone();
+        self.jobs.lock().unwrap().insert(job.id.clone(), job);
+        self.release_reservation(&owner);
     }
 
     pub fn get(&self, owner: &str, id: &str) -> Option<TranslateJob> {
@@ -1461,6 +1512,58 @@ mod detect_tests {
         assert!(detect_format(b"\x00\x01\x02", "a.bin").is_err());
         assert_eq!(output_format_for("docx"), "docx");
     }
+    #[test]
+    fn jobs_per_user_are_capped() {
+        let store = TranslateStore::new();
+        let job = |id: &str, owner: &str| TranslateJob {
+            id: id.into(),
+            owner: owner.into(),
+            filename: "a.pdf".into(),
+            status: "queued".into(),
+            message: String::new(),
+            source: "auto".into(),
+            target: "hi".into(),
+            total_pages: 0,
+            pages_done: 0,
+            progress_pct: 0,
+            progress_unit: "pages".into(),
+            chunks_total: 0,
+            chunks_done: 0,
+            current_chunk: String::new(),
+            error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            input_format: "pdf".into(),
+            output_format: "pdf".into(),
+            source_kind: "upload".into(),
+            output_choice: "exact".into(),
+            pages_state: Vec::new(),
+            workers: 0,
+            queue_position: 0,
+            pages_per_min: 0.0,
+        };
+        // In-flight staging reservations count against the cap
+        // before any bytes are staged: concurrent creates cannot
+        // all pass the check and stage 500 MB each.
+        assert!(store.try_reserve("a@x.io", 2));
+        assert!(store.try_reserve("a@x.io", 2));
+        assert!(!store.try_reserve("a@x.io", 2));
+        // Another user is unaffected; releasing (staging failed)
+        // frees the slot.
+        assert!(store.try_reserve("b@x.io", 2));
+        store.release_reservation("b@x.io");
+        store.release_reservation("a@x.io");
+        assert!(store.try_reserve("a@x.io", 2));
+        // Converting a reservation into a job keeps the count:
+        // 1 retained + 1 reserved = cap, no third slot.
+        store.insert_reserved(job("1", "a@x.io"));
+        assert_eq!(store.count_for("a@x.io"), 1);
+        assert!(!store.try_reserve("a@x.io", 2));
+        // Deleting the retained job frees a slot again.
+        assert!(store.remove("a@x.io", "1"));
+        assert!(store.try_reserve("a@x.io", 2));
+    }
+
     #[test]
     fn guard_hi_to_en_unchanged_fails() {
         let orig = vec!["न्यायालय ने अपील खारिज कर दी।".to_string()];

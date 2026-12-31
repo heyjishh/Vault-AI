@@ -72,24 +72,21 @@ pub struct AlertStore {
 
 impl AlertStore {
     pub fn load(path: PathBuf) -> Self {
-        let data: AlertData = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let data: AlertData = crate::json_store::load(&path);
         Self {
             data: RwLock::new(data),
             path,
         }
     }
 
+    /// Re-read the file (standby promotion reload, C1).
+    pub fn reload(&self) {
+        *self.data.write().unwrap() = crate::json_store::load(&self.path);
+    }
+
     fn save(&self) {
         if let Ok(data) = self.data.read() {
-            if let Ok(bytes) = serde_json::to_vec(&*data) {
-                let tmp = self.path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(tmp, &self.path);
-                }
-            }
+            crate::json_store::save(&self.path, &*data, false);
         }
     }
 
@@ -271,6 +268,115 @@ impl AlertStore {
     }
 }
 
+// ---------------------------------------------------------- reminders ---
+
+/// One due in-app reminder for a hearing or an open task. Derived
+/// on read, never stored: the list is idempotent, so one member
+/// polling it cannot consume another member's reminders.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reminder {
+    /// Deterministic per record per rule: `hearing:{id}:{rule}`.
+    pub id: String,
+    /// `hearing` | `task`
+    pub kind: String,
+    /// The task's kind (`task` | `deadline` | `limitation`) so the
+    /// frontend can render limitation reminders distinct; `None`
+    /// for hearings.
+    #[serde(default)]
+    pub task_kind: Option<String>,
+    pub record_id: String,
+    pub matter_id: String,
+    pub space_id: String,
+    /// Hearing purpose (or "Hearing"), or the task title.
+    pub title: String,
+    /// The hearing / due instant (UTC; displayed Asia/Kolkata).
+    pub at: DateTime<Utc>,
+    /// `7d` | `1d` | `morning_of` | `overdue`
+    pub rule: String,
+}
+
+/// Asia/Kolkata is UTC+05:30 year-round (no DST), so a fixed offset
+/// is exact and no timezone database dependency is needed.
+fn ist() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap()
+}
+
+/// The rule due for an event at `at`, by IST calendar day — a
+/// window, not exact days, so missing the exact 7d/1d day (not
+/// logged in) still catches up: 2–7 days out is `7d`, tomorrow
+/// `1d`, the event's IST day `morning_of`, and 1–7 days past
+/// `overdue` (until the task is done / the hearing gets an
+/// outcome). Older overdue work stays on the dashboard/Tasks
+/// lists, which have no window.
+fn reminder_rule(at: DateTime<Utc>, now: DateTime<Utc>) -> Option<&'static str> {
+    let days = (at.with_timezone(&ist()).date_naive()
+        - now.with_timezone(&ist()).date_naive())
+    .num_days();
+    match days {
+        2..=7 => Some("7d"),
+        1 => Some("1d"),
+        0 => Some("morning_of"),
+        -7..=-1 => Some("overdue"),
+        _ => None,
+    }
+}
+
+/// Reminders due at `now` across every hearing and open dated task
+/// in the store, soonest first, deduplicated per record per rule.
+/// Callers must filter to cases the user may read (routes do).
+/// In-app only: there is no mail sender in this codebase, so no
+/// email reminders are sent (documented in .env.example).
+pub fn due_reminders(store: &crate::cases::CaseStore, now: DateTime<Utc>) -> Vec<Reminder> {
+    let mut out: Vec<Reminder> = Vec::new();
+    for h in store.all_hearings() {
+        // A hearing with an outcome is history, even if its date
+        // is still future (I3): it never reminds.
+        if h.outcome.is_some() {
+            continue;
+        }
+        if let Some(rule) = reminder_rule(h.hearing_at, now) {
+            out.push(Reminder {
+                id: format!("hearing:{}:{rule}", h.id),
+                kind: "hearing".to_string(),
+                task_kind: None,
+                record_id: h.id,
+                matter_id: h.matter_id,
+                space_id: h.space_id,
+                title: if h.purpose.trim().is_empty() {
+                    "Hearing".to_string()
+                } else {
+                    h.purpose
+                },
+                at: h.hearing_at,
+                rule: rule.to_string(),
+            });
+        }
+    }
+    for t in store.all_tasks() {
+        if t.status != "open" {
+            continue;
+        }
+        let Some(due_at) = t.due_at else { continue };
+        if let Some(rule) = reminder_rule(due_at, now) {
+            out.push(Reminder {
+                id: format!("task:{}:{rule}", t.id),
+                kind: "task".to_string(),
+                task_kind: Some(t.kind),
+                record_id: t.id,
+                matter_id: t.matter_id,
+                space_id: t.space_id,
+                title: t.title,
+                at: due_at,
+                rule: rule.to_string(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|r| seen.insert(r.id.clone()));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +438,161 @@ mod tests {
         assert_eq!(s.unread_count("a@test.io", "m1"), 1);
         assert!(s.mark_watch_read("a@test.io", &w.id));
         assert_eq!(s.unread_count("a@test.io", "m1"), 0);
+    }
+
+    // ------------------------------------------------------ reminders ---
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    fn reminder_hearing(id: &str, at: &str) -> crate::cases::Hearing {
+        crate::cases::Hearing {
+            id: id.to_string(),
+            matter_id: "m-1".to_string(),
+            space_id: "space-1".to_string(),
+            hearing_at: utc(at),
+            court: None,
+            bench: None,
+            purpose: "Arguments".to_string(),
+            outcome: None,
+            next_date: None,
+            next_hearing_id: None,
+            order_document_id: None,
+            created_by: "user-1".to_string(),
+            created_at: utc("2027-01-01T00:00:00Z"),
+            updated_at: utc("2027-01-01T00:00:00Z"),
+        }
+    }
+
+    fn reminder_task(id: &str, due_at: Option<&str>, status: &str) -> crate::cases::CaseTask {
+        crate::cases::CaseTask {
+            id: id.to_string(),
+            matter_id: "m-1".to_string(),
+            space_id: "space-1".to_string(),
+            title: "File reply".to_string(),
+            due_at: due_at.map(utc),
+            assignee_user_id: None,
+            status: status.to_string(),
+            priority: "normal".to_string(),
+            kind: "deadline".to_string(),
+            completed_at: None,
+            completion_note: None,
+            created_by: "user-1".to_string(),
+            created_at: utc("2027-01-01T00:00:00Z"),
+            updated_at: utc("2027-01-01T00:00:00Z"),
+        }
+    }
+
+    #[test]
+    fn reminder_window_catches_up_and_overdue_persists() {
+        // Hearing and open task both at 2027-01-15 10:00 IST
+        // (04:30 UTC); a done task and an undated task never remind.
+        // The hearing row is duplicated in the store: still one
+        // reminder per record per rule.
+        let hearing = reminder_hearing("h-1", "2027-01-15T04:30:00Z");
+        // I3: a future hearing with an outcome never reminds.
+        let mut done = reminder_hearing("h-done", "2027-01-15T04:30:00Z");
+        done.outcome = Some("Adjourned".to_string());
+        let store = crate::cases::CaseStore::new();
+        store.restore(
+            vec![],
+            vec![hearing.clone(), hearing, done],
+            vec![
+                reminder_task("t-1", Some("2027-01-15T04:30:00Z"), "open"),
+                reminder_task("t-done", Some("2027-01-15T04:30:00Z"), "done"),
+                reminder_task("t-undated", None, "open"),
+            ],
+        );
+        // Window, not exact days: 8..=13 is the 7d catch-up (missed
+        // exact day still shows), 14 = 1d, 15 = morning_of, and
+        // 16..=22 overdue persists until done / outcome recorded.
+        // Day 7 (8 days out) and day 23 (8 days past) are outside.
+        let mut fired: Vec<(u32, String, String)> = Vec::new();
+        for day in 7..=23 {
+            let now = utc(&format!("2027-01-{day:02}T03:30:00Z"));
+            for r in due_reminders(&store, now) {
+                fired.push((day, r.record_id, r.rule));
+            }
+        }
+        let expect = |day: u32, rule: &str| {
+            vec![
+                (day, "h-1".to_string(), rule.to_string()),
+                (day, "t-1".to_string(), rule.to_string()),
+            ]
+        };
+        let mut want = Vec::new();
+        for day in 8..=13 { want.extend(expect(day, "7d")); }
+        want.extend(expect(14, "1d"));
+        want.extend(expect(15, "morning_of"));
+        for day in 16..=22 { want.extend(expect(day, "overdue")); }
+        assert_eq!(fired, want);
+    }
+
+    #[test]
+    fn morning_of_uses_ist() {
+        // Hearing 2027-01-15 10:00 IST (04:30 UTC).
+        let store = crate::cases::CaseStore::new();
+        store.restore(
+            vec![],
+            vec![reminder_hearing("h-1", "2027-01-15T04:30:00Z")],
+            vec![],
+        );
+        // 2027-01-14 23:59 IST: still the day before.
+        let before = due_reminders(&store, utc("2027-01-14T18:29:00Z"));
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].rule, "1d");
+        // 2027-01-15 00:30 IST (still 2027-01-14 in UTC): morning-of.
+        let morning = due_reminders(&store, utc("2027-01-14T19:00:00Z"));
+        assert_eq!(morning.len(), 1);
+        assert_eq!(morning[0].rule, "morning_of");
+        assert_eq!(morning[0].kind, "hearing");
+        // After the hearing instant, same IST day, no outcome yet:
+        // still shown (past hearing not yet handled).
+        let after = due_reminders(&store, utc("2027-01-15T05:00:00Z"));
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].rule, "morning_of");
+    }
+
+    #[test]
+    fn reminder_task_kind_distinguishes_limitation() {
+        // Limitation vs ordinary task vs hearing, all due the same
+        // IST day: only the task's own kind rides along, hearings
+        // carry null — the frontend keys its rendering off this.
+        let mut limitation = reminder_task("t-lim", Some("2027-01-15T04:30:00Z"), "open");
+        limitation.kind = "limitation".to_string();
+        let mut ordinary = reminder_task("t-plain", Some("2027-01-15T04:30:00Z"), "open");
+        ordinary.kind = "task".to_string();
+        let store = crate::cases::CaseStore::new();
+        store.restore(
+            vec![],
+            vec![reminder_hearing("h-1", "2027-01-15T04:30:00Z")],
+            vec![limitation, ordinary],
+        );
+        let due = due_reminders(&store, utc("2027-01-14T03:30:00Z"));
+        let kind_of = |id: &str| {
+            due.iter()
+                .find(|r| r.record_id == id)
+                .unwrap()
+                .task_kind
+                .clone()
+        };
+        assert_eq!(kind_of("h-1"), None);
+        assert_eq!(kind_of("t-lim").as_deref(), Some("limitation"));
+        assert_eq!(kind_of("t-plain").as_deref(), Some("task"));
+        // Serialized payload: null for the hearing, string for tasks.
+        let json = serde_json::to_value(&due).unwrap();
+        let field = |id: &str| {
+            json.as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["record_id"] == id)
+                .unwrap()["task_kind"]
+                .clone()
+        };
+        assert!(field("h-1").is_null());
+        assert_eq!(field("t-lim"), "limitation");
+        assert_eq!(field("t-plain"), "task");
     }
 
     #[test]

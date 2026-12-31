@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   MessageSquare, FlaskConical, Bot, FolderOpen, Network, LogOut, LayoutDashboard,
-  PenSquare, CreditCard, Languages, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu, Grid2X2,
+  PenSquare, Trash2, CreditCard, Languages, FileSearch, PenLine, Briefcase, ExternalLink, PanelTop, Search, X, BookOpen, LayoutTemplate, Plug, Menu, Scale, Grid2X2,
 } from 'lucide-react'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
@@ -22,6 +22,7 @@ import InteractPage from './InteractPage'
 import DraftPage from './DraftPage'
 import TranslatePage from './TranslatePage'
 import MattersPage from './MattersPage'
+import CaseManagementPage from './CaseManagementPage'
 import PrivateVaultPage from './PrivateVaultPage'
 import CustomTabPage from './CustomTabPage'
 import SearchPage from './SearchPage'
@@ -34,11 +35,12 @@ import Toaster from './Toaster'
 import ClausePet, { ClausePetToggle } from './ClausePet'
 import AppsPage from './AppsPage'
 
-export type View = 'dashboard' | 'apps' | 'matters' | 'matter' | 'assistant' | 'interact' | 'draft' | 'translate' | 'research' | 'agents' | 'agentchat' | 'vault' | 'search' | 'private' | 'graph' | 'plans' | 'tab' | 'prompts' | 'templates' | 'connectors'
+export type View = 'dashboard' | 'apps' | 'matters' | 'cases' | 'matter' | 'assistant' | 'interact' | 'draft' | 'translate' | 'research' | 'agents' | 'agentchat' | 'vault' | 'search' | 'private' | 'graph' | 'plans' | 'tab' | 'prompts' | 'templates' | 'connectors'
 
 const NAV: { id: View; label: string; icon: React.ElementType }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'matters', label: 'Workspaces', icon: Briefcase },
+  { id: 'cases', label: 'Case Management', icon: Scale },
   { id: 'agents', label: 'Clause', icon: Bot },
   { id: 'assistant', label: 'Knowledge', icon: MessageSquare },
   { id: 'interact', label: 'Intelligence', icon: FileSearch },
@@ -222,7 +224,8 @@ export default function AppShell() {
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-          {NAV.map(({ id, label, icon: Icon }) => (
+          {/* Demo has no case adapter: hide Case Management plainly. */}
+          {NAV.filter((n) => !demoMode || n.id !== 'cases').map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               onClick={() => {
@@ -323,6 +326,7 @@ export default function AppShell() {
               {view === 'dashboard' && <DashboardPage go={(v) => navigate(v)} openMatter={openMatter} />}
               {view === 'apps' && <AppsPage go={navigate} />}
               {view === 'matters' && <MattersPage open={openMatter} />}
+              {view === 'cases' && !demoMode && <CaseManagementPage open={openMatter} />}
               {view === 'matter' && openMatterId && (
                 <MatterPage matterId={openMatterId} back={() => setView('matters')} go={navigate} />
               )}

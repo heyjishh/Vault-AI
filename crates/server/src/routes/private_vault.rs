@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::error::ApiError;
 use crate::private_vault::sha256_hex;
-use crate::routes::billing::settle;
+use crate::routes::billing::{ensure_quota, settle};
 use crate::state::AppState;
 use zeroize::Zeroize;
 
@@ -173,6 +173,10 @@ pub(crate) async fn seal_upload(
         return Err(bad_request("empty document"));
     }
     crate::routes::uploads::check_file_size(&body.file_name, bytes.len() as u64)?;
+    // Embedding this upload bills tokens (settle below), so the same
+    // quota gate as every other metered path applies first. This is
+    // the shared completion for both private upload transports.
+    ensure_quota(state, &user.id)?;
     let title = body
         .title
         .clone()

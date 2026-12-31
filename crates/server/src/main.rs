@@ -39,12 +39,34 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::from_env().expect("invalid configuration");
     info!("starting legal-rag-server");
+    // Single-writer lock (blue-green): a second process sharing
+    // this data dir starts standby — JSON writes refused, snapshot
+    // saver skipped, mutations 503 — and promotes itself when the
+    // writer exits, reloading state before serving writes (the
+    // promotion task is spawned once AppState exists, below).
+    let writer_lock = std::sync::Arc::new(std::sync::Mutex::new(
+        legal_rag_server::writer_lock::WriterLock::acquire(
+            &legal_rag_rag::persist::data_dir(),
+        ),
+    ));
+    let standby = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        writer_lock.lock().unwrap().standby,
+    ));
+    let is_standby = || standby.load(std::sync::atomic::Ordering::SeqCst);
+    // Chunked-upload sessions are in-memory: staged parts from a
+    // previous process are orphans. Age-gated sweep before
+    // serving, so a still-live process's sessions survive. A
+    // standby process must not sweep the writer's staged parts.
+    if !is_standby() {
+        routes::uploads::sweep_orphans();
+    }
 
     // System DB (RDS PostgreSQL): required. Fail fast when
     // DATABASE_URL is unset or the database is unreachable — the
     // server must not boot against a missing system DB. Apply
-    // migrations/001_system_db.sql (via the migrate-json-to-pg
-    // binary) before the first boot against a fresh database.
+    // migrations/001_system_db.sql + 002_case_management.sql (via
+    // the migrate-json-to-pg binary) before the first boot against
+    // a fresh database.
     let database_url = legal_rag_server::db::database_url_from_env()
         .map_err(|e| anyhow::anyhow!(e))?;
     let (db_writer, _db_writer_join) = legal_rag_server::db::spawn_writer(&database_url)
@@ -56,6 +78,9 @@ async fn main() -> anyhow::Result<()> {
         runs: pg_runs,
         activity: pg_activity,
         matters: pg_matters,
+        parties: pg_parties,
+        hearings: pg_hearings,
+        case_tasks: pg_case_tasks,
         documents: pg_documents,
         doc_status: pg_doc_status,
         settings: pg_settings,
@@ -78,6 +103,21 @@ async fn main() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
     info!("system DB connected; state loaded from Postgres");
+    // Claim this boot's snapshot epoch (migration 003, additive)
+    // only AFTER state loaded successfully (C3): a boot that
+    // fails to load must not bump the epoch and thereby refuse
+    // the still-running process's snapshots. A STANDBY boot never
+    // claims it (C1): the epoch is claimed at promotion, after
+    // the state reload, so the live writer's snapshots keep
+    // landing throughout warm-up.
+    if is_standby() {
+        info!("standby: snapshot epoch claim deferred until promotion + reload");
+    } else {
+        let snapshot_epoch = legal_rag_server::db::claim_snapshot_epoch(&db_writer)
+            .await
+            .map_err(|e| anyhow::anyhow!("snapshot epoch claim failed: {e}"))?;
+        info!(snapshot_epoch, "snapshot generation claimed");
+    }
 
     // Auth: local user store + JWT; OIDC (Auth0-compatible) when configured.
     // Keep a concrete handle for persistence snapshots.
@@ -96,7 +136,10 @@ async fn main() -> anyhow::Result<()> {
                     legal_rag_server::db_sql::delete_user(id)
                 }
             };
-            hook_writer.enqueue(write);
+            // Users are critical: acked, error aborts the mutation.
+            hook_writer
+                .write_critical_sync(write)
+                .map_err(legal_rag_common::Error::Storage)
         }));
     }
     let auth = Arc::new(AuthService::new(user_store.clone(), &config));
@@ -287,6 +330,7 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     let mem_store: Option<Arc<InMemoryVectorStore>>;
+    let mut vector_degraded: Option<String> = None;
     let store: Arc<dyn VectorStore> = match choice.as_str() {
         "hnsw" => {
             let path = legal_rag_rag::persist::data_dir().join("hnsw-vectors.json");
@@ -297,7 +341,8 @@ async fn main() -> anyhow::Result<()> {
                     Arc::new(s)
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "HNSW store failed to open; falling back to in-memory index");
+                    tracing::error!(error = %e, "HNSW store unavailable; DEGRADED: empty in-memory index, Ask will 503");
+                    vector_degraded = Some(format!("HNSW store unavailable at boot: {e}"));
                     let m = Arc::new(InMemoryVectorStore::new());
                     mem_store = Some(m.clone());
                     m
@@ -318,7 +363,8 @@ async fn main() -> anyhow::Result<()> {
                     s
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "S3 Vectors unavailable; falling back to in-memory index");
+                    tracing::error!(error = %e, "S3 Vectors unavailable; DEGRADED: empty in-memory index, Ask will 503");
+                    vector_degraded = Some(format!("S3 Vectors unavailable at boot: {e}"));
                     let m = Arc::new(InMemoryVectorStore::new());
                     mem_store = Some(m.clone());
                     m
@@ -335,15 +381,28 @@ async fn main() -> anyhow::Result<()> {
                     Arc::new(s)
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "SereneDB unavailable; falling back to in-memory index");
+                    tracing::error!(error = %e, "SereneDB unavailable; DEGRADED: empty in-memory index, Ask will 503");
+                    vector_degraded = Some(format!("SereneDB unavailable at boot: {e}"));
                     let m = Arc::new(InMemoryVectorStore::new());
                     mem_store = Some(m.clone());
                     m
                 }
             }
         }
-        _ => {
+        "memory" => {
             info!("using in-memory vector index");
+            let m = Arc::new(InMemoryVectorStore::new());
+            mem_store = Some(m.clone());
+            m
+        }
+        other => {
+            // Unknown LEGAL_RAG_VECTOR_STORE (typo): degrade
+            // loudly instead of silently serving an empty
+            // in-memory index as if memory was chosen.
+            tracing::error!(choice = %other, "unknown LEGAL_RAG_VECTOR_STORE; DEGRADED: empty in-memory index, Ask will 503");
+            vector_degraded = Some(format!(
+                "unknown LEGAL_RAG_VECTOR_STORE '{other}' (expected hnsw|s3vectors|serenedb|memory)"
+            ));
             let m = Arc::new(InMemoryVectorStore::new());
             mem_store = Some(m.clone());
             m
@@ -366,14 +425,40 @@ async fn main() -> anyhow::Result<()> {
     ));
     // Chunk manifest: record per-chunk progress in Postgres — the
     // done-docs resume record for full-corpus chunking. Best-effort
-    // only: the hook enqueues fire-and-forget writes on the system-DB
-    // writer; chunking never waits on it and never fails for it.
+    // bulk lane, coalesced: pending->processing->done per chunk
+    // collapses to the latest status, drained as one multi-row
+    // upsert per document (every 2s, at 512 pending, or on delete),
+    // so manifest traffic cannot flood the queue ahead of payments.
+    let manifest_batcher = Arc::new(std::sync::Mutex::new(
+        legal_rag_server::db_sql::ManifestBatcher::new(&boot_embedding_model),
+    ));
+    let manifest_flush_task;
     {
         let hook_writer = db_writer.clone();
-        let model = boot_embedding_model.clone();
+        let batcher = manifest_batcher.clone();
         rag.set_manifest_hook(Arc::new(move |event| {
-            hook_writer.enqueue(legal_rag_server::db_sql::manifest_write(&event, &model));
+            // Enqueue under the batcher lock (I7): manifest batches
+            // reach the bulk lane in drain order, so an older batch
+            // cannot overwrite a newer chunk status.
+            let mut b = batcher.lock().unwrap();
+            if b.push(event) {
+                for write in b.drain() {
+                    hook_writer.enqueue_bulk(write);
+                }
+            }
         }));
+        let flush_writer = db_writer.clone();
+        let batcher = manifest_batcher.clone();
+        manifest_flush_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                let mut b = batcher.lock().unwrap();
+                for write in b.drain() {
+                    flush_writer.enqueue_bulk(write);
+                }
+            }
+        });
     }
     // Bedrock Batch ingest driver (gpt-oss is batch-only): when a
     // batch role + S3 are configured, document ingest sends its
@@ -496,9 +581,26 @@ async fn main() -> anyhow::Result<()> {
         rag.v2_treatments().restore(pg_citator_v2);
         info!(entities = n_entities, relations = n_relations, documents = n_docs, citator = n_citator, citator_v2 = n_v2, "restored rag state from Postgres");
     }
-    restore_snapshots(&data_dir, mem_store.as_ref(), &store, &rag).await;
+    let (restored_chunks, hollow_docs, snapshot_error) =
+        restore_snapshots(&data_dir, mem_store.as_ref(), &store, &rag, is_standby()).await;
+    if mem_store.is_some() {
+        if let Some(e) = &snapshot_error {
+            // Corrupt chunk snapshot + in-memory index = empty
+            // corpus serving. Degrade plainly instead (I4/I8).
+            if vector_degraded.is_none() {
+                vector_degraded = Some(format!("chunk snapshot unreadable: {e}"));
+            }
+        } else if vector_degraded.is_some() && restored_chunks > 0 && hollow_docs == 0 {
+            // Healed fallback: the snapshot restored the full
+            // registered corpus into the in-memory index, so
+            // retrieval can serve from it (I4).
+            info!(restored_chunks, "chunk snapshot healed the fallback index; degraded cleared");
+            vector_degraded = None;
+        }
+    }
 
     let snapshot_handles = SnapshotHandles {
+        standby: standby.clone(),
         data_dir: data_dir.clone(),
         mem_store: mem_store.clone(),
         store: store.clone(),
@@ -511,7 +613,7 @@ async fn main() -> anyhow::Result<()> {
     };
     // Periodic saver every 5 minutes (also covers crash-durability between saves).
     let saver_handles = snapshot_handles.clone();
-    tokio::spawn(async move {
+    let saver_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             interval.tick().await;
@@ -524,7 +626,11 @@ async fn main() -> anyhow::Result<()> {
     let billing = std::sync::Arc::new(legal_rag_server::billing::BillingStore::new());
     billing.restore(pg_subscriptions, pg_usage, pg_payments, pg_billing_settings);
     billing.attach_db(db_writer.clone());
-    billing.seed_from_env();
+    if !is_standby() {
+        if let Err(e) = billing.seed_from_env() {
+            tracing::error!(error = %e, "billing settings seed not persisted; env seed will retry next boot");
+        }
+    }
     tracing::info!(provider = %billing.settings().provider, "billing ready");
     let activity = std::sync::Arc::new(legal_rag_server::activity::ActivityStore::new());
     activity.restore(pg_activity);
@@ -567,6 +673,9 @@ async fn main() -> anyhow::Result<()> {
     let matters = std::sync::Arc::new(legal_rag_server::matters::MatterStore::new());
     matters.restore(pg_matters);
     matters.attach_db(db_writer.clone());
+    let cases = std::sync::Arc::new(legal_rag_server::cases::CaseStore::new());
+    cases.restore(pg_parties, pg_hearings, pg_case_tasks);
+    cases.attach_db(db_writer.clone());
     let spaces = std::sync::Arc::new(legal_rag_server::spaces::SpaceStore::new());
     spaces.restore(pg_spaces);
     spaces.attach_db(db_writer.clone());
@@ -593,40 +702,12 @@ async fn main() -> anyhow::Result<()> {
     let private_vault = std::sync::Arc::new(legal_rag_server::private_vault::PrivateVault::load(
         data_dir.join("private_vault.json"),
     ));
-    // Boot migration: a default matter always exists and adopts every
-    // indexed user document that is not filed anywhere yet. Corpus
-    // documents (S3 batch ingest) are never adopted: they are not
-    // Vault documents and must not surface in the default Workspace.
-    let known_docs: Vec<String> = rag
-        .list_documents()
-        .into_iter()
-        .filter(|d| !d.is_corpus())
-        .map(|d| d.id)
-        .collect();
-    let default_matter = matters.ensure_default(&known_docs);
-    tracing::info!(default_matter = %default_matter, matters = matters.list().len(), "matters ready");
-    // Corpus backfill (idempotent, every boot): corpus documents
-    // ingested before the corpus/Vault split were filed under the
-    // default matter and stamped with the ingest account. Unfile
-    // them everywhere and clear the owner stamp so they read as
-    // system corpus, never as user data. Retrieval and citations
-    // are unaffected (they do not consult matter filing or owner).
-    let mut corpus_unfiled = 0usize;
-    let mut corpus_owner_cleared = 0usize;
-    for doc in rag.list_documents() {
-        if doc.is_corpus() {
-            corpus_unfiled += matters.unfile_document_everywhere(&doc.id);
-            if rag.clear_document_owner(&doc.id) {
-                corpus_owner_cleared += 1;
-            }
-        }
-    }
-    if corpus_unfiled > 0 || corpus_owner_cleared > 0 {
-        tracing::info!(
-            corpus_unfiled,
-            corpus_owner_cleared,
-            "corpus backfill: corpus documents unfiled and owner stamps cleared"
-        );
+    // Boot migration: default-matter adoption + corpus unfiling.
+    // Both write, so a standby boot skips them; promotion reload
+    // runs them after taking the lock (C1).
+    if !is_standby() {
+        legal_rag_server::state::ensure_default_and_backfill(&rag, &matters)
+            .map_err(|e| anyhow::anyhow!("default matter / corpus backfill failed: {e}"))?;
     }
 
     let state = AppState {
@@ -662,6 +743,7 @@ async fn main() -> anyhow::Result<()> {
         connectors,
         annotations,
         matters,
+        cases,
         spaces,
         private_vault,
         private_embeddings,
@@ -672,6 +754,10 @@ async fn main() -> anyhow::Result<()> {
         boot_embedding_model: boot_embedding_model.clone(),
         phasec_apply_enabled: env::var("LEGAL_RAG_PHASEC_APPLY").map(|v| v == "1").unwrap_or(false),
         translate: legal_rag_server::translate::TranslateStore::new(),
+        db_writer: Some(db_writer.clone()),
+        standby: standby.clone(),
+        vector_degraded: std::sync::Arc::new(std::sync::RwLock::new(vector_degraded)),
+        health_cache: std::sync::Arc::new(legal_rag_server::state::HealthCache::default()),
     };
     if state.phasec_apply_enabled {
         info!("phasec apply endpoint enabled (LEGAL_RAG_PHASEC_APPLY=1)");
@@ -686,6 +772,9 @@ async fn main() -> anyhow::Result<()> {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1800));
             loop {
                 interval.tick().await;
+                if alert_state.is_standby() {
+                    continue;
+                }
                 for watch in alert_state.alerts.all_watches() {
                     let due = watch
                         .last_checked_at
@@ -721,6 +810,9 @@ async fn main() -> anyhow::Result<()> {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1800));
             loop {
                 interval.tick().await;
+                if golden_state.is_standby() || golden_state.degraded_reason().is_some() {
+                    continue;
+                }
                 if golden_state.golden.list().is_empty() {
                     continue;
                 }
@@ -755,19 +847,141 @@ async fn main() -> anyhow::Result<()> {
         info!("custom prompts applied from settings");
     }
 
+    // Promotion task (C1): a standby process polls the writer
+    // lock; once the old writer exits it takes the lock, reloads
+    // JSON + Postgres state + the chunk snapshot, claims the
+    // snapshot epoch, and only then clears standby so mutations
+    // serve. Reload/epoch failures retry with standby still set
+    // (mutations 503, reads serve) — never serve writes on stale
+    // state. The lock file itself is held from try_promote on.
+    if is_standby() {
+        let writer_lock = writer_lock.clone();
+        let promo_state = state.clone();
+        let promo_user_store = user_store.clone();
+        let promo_graph = graph_store.clone();
+        let promo_mem = mem_store.clone();
+        let promo_store = state.store.clone();
+        let promo_data_dir = data_dir.clone();
+        let promo_db = db_writer.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let acquired = {
+                    let mut lock = writer_lock.lock().unwrap();
+                    lock.standby && lock.try_promote()
+                };
+                if !acquired {
+                    continue;
+                }
+                info!("writer lock acquired; reloading state before serving writes");
+                loop {
+                    // Guarded (B2-3): a reload panic (corrupt JSON
+                    // quarantines + panics by design) becomes an
+                    // Err here — logged loud below, retried after
+                    // the sleep, standby still set — instead of
+                    // killing this task and stranding the process
+                    // standby forever.
+                    let reloaded = legal_rag_server::state::reload_state_guarded(
+                        &promo_state,
+                        &promo_user_store,
+                        &promo_graph,
+                    )
+                    .await;
+                    match reloaded {
+                        Ok(()) => {
+                            let (restored, hollow, snapshot_error) = restore_snapshots(
+                                &promo_data_dir,
+                                promo_mem.as_ref(),
+                                &promo_store,
+                                &promo_state.rag,
+                                false,
+                            )
+                            .await;
+                            if promo_mem.is_some() {
+                                if let Some(e) = &snapshot_error {
+                                    if promo_state.degraded_reason().is_none() {
+                                        promo_state.set_degraded(format!(
+                                            "chunk snapshot unreadable: {e}"
+                                        ));
+                                    }
+                                } else if restored > 0 && hollow == 0 {
+                                    promo_state.clear_degraded();
+                                }
+                            }
+                            // BM25 re-warm (B2-2): the writer mutated
+                            // the shared store during warm-up while
+                            // this process's store version never
+                            // moved, so the boot BM25 index is stale
+                            // but version-fresh. Invalidate + rebuild
+                            // before serving writes.
+                            promo_state.query.warm_bm25().await;
+                            legal_rag_server::routes::annotations::sync(&promo_state);
+                            let settings = promo_state.settings.get();
+                            legal_rag_server::routes::settings::apply_prompts(
+                                &promo_state,
+                                &settings,
+                            );
+                            if let Some(dyn_llm) = &promo_state.dyn_llm {
+                                let target = settings
+                                    .llm_model
+                                    .clone()
+                                    .unwrap_or_else(|| promo_state.default_llm_model.clone());
+                                if dyn_llm.model() != target {
+                                    if let Err(e) = dyn_llm.set_model(&target) {
+                                        tracing::warn!(error = %e, "promotion reload: LLM model swap failed");
+                                    }
+                                }
+                            }
+                            match legal_rag_server::db::claim_snapshot_epoch(&promo_db).await {
+                                Ok(epoch) => {
+                                    promo_state.set_standby(false);
+                                    info!(snapshot_epoch = epoch, "promoted from standby to writer; serving writes");
+                                    return;
+                                }
+                                Err(e) => {
+                                    tracing::error!(error = %e, "promotion: snapshot epoch claim failed; staying standby, retrying");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "promotion reload failed; staying standby, retrying");
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }
+        });
+    }
+
     let app = routes::router(state);
     let listener = tokio::net::TcpListener::bind(&config.server_addr).await?;
     info!(addr = %config.server_addr, data_dir = %data_dir.display(), "listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
         .await?;
     info!("shutting down; writing final snapshot");
+    // Stop the periodic producers before the final drain (I11):
+    // a manifest interval tick or periodic snapshot landing after
+    // the flush would be lost (or overwrite the final state).
+    manifest_flush_task.abort();
+    saver_task.abort();
+    if !is_standby() {
+        let mut b = manifest_batcher.lock().unwrap();
+        for write in b.drain() {
+            db_writer.enqueue_bulk(write);
+        }
+    }
     if let Err(e) = snapshot_handles.save_all().await {
         tracing::warn!(error = %e, "final snapshot failed");
     }
     // Drain the system-DB writer so the final snapshot + any
     // in-flight write-throughs land before the process exits.
-    db_writer.flush().await;
+    if let Err(e) = db_writer.flush().await {
+        tracing::error!(error = %e, "system-db flush on shutdown failed; final writes may be lost");
+    }
     Ok(())
 }
 
@@ -796,6 +1010,7 @@ use std::path::PathBuf;
 /// Everything the snapshot saver needs; all behind Arcs.
 #[derive(Clone)]
 struct SnapshotHandles {
+    standby: std::sync::Arc<std::sync::atomic::AtomicBool>,
     data_dir: PathBuf,
     mem_store: Option<Arc<InMemoryVectorStore>>,
     store: Arc<dyn VectorStore>,
@@ -824,6 +1039,12 @@ impl SnapshotHandles {
     /// (registered, but chunk-less in the store) are recomputed and
     /// re-logged while any exist.
     async fn save_all(&self) -> legal_rag_common::Result<()> {
+        if self.standby.load(std::sync::atomic::Ordering::SeqCst) {
+            // Standby (blue-green warm-up / promotion reload):
+            // never snapshot over the writer's state, and never
+            // snapshot stale state before the epoch claim.
+            return Ok(());
+        }
         // Bulk-apply guard (2026-12-04): the 5-minute chunk snapshot
         // dumps every vector from the store, merges with the on-disk
         // snapshot and rewrites chunks.json — O(corpus) IO + RAM per
@@ -839,7 +1060,9 @@ impl SnapshotHandles {
         if self.mem_store.is_none() && !skip_chunk_snapshot {
             match self.store.all_chunks().await {
                 Ok(chunks) => {
-                    let merged = self.merge_with_disk(chunks);
+                    // Corrupt on-disk snapshot aborts the whole
+                    // save (I8) — never overwrite it active-only.
+                    let merged = self.merge_with_disk(chunks)?;
                     legal_rag_rag::persist::save_json(&self.data_dir, "chunks.json", &merged)?;
                 }
                 Err(e) => tracing::warn!(error = %e, "chunk dump from vector store failed"),
@@ -857,24 +1080,12 @@ impl SnapshotHandles {
     fn merge_with_disk(
         &self,
         active: Vec<legal_rag_rag::ChunkRecord>,
-    ) -> Vec<legal_rag_rag::ChunkRecord> {
-        use legal_rag_rag::persist;
-        let on_disk: Vec<legal_rag_rag::ChunkRecord> =
-            match persist::load_json(&self.data_dir, "chunks.json") {
-                Ok(Some(chunks)) => chunks,
-                Ok(None) => Vec::new(),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "existing chunk snapshot unreadable; writing the active set only"
-                    );
-                    Vec::new()
-                }
-            };
+    ) -> legal_rag_common::Result<Vec<legal_rag_rag::ChunkRecord>> {
         let (documents, _status) = self.rag.snapshot_documents();
         let registered: std::collections::HashSet<String> =
             documents.keys().cloned().collect();
-        durability::merge_chunk_snapshot(active, on_disk, &registered)
+        durability::merge_with_disk(&self.data_dir, active, &registered)
+            .map_err(legal_rag_common::Error::Storage)
     }
 
     /// Recompute hollow documents against the active store and log them.
@@ -890,21 +1101,38 @@ impl SnapshotHandles {
     fn save(&self) -> legal_rag_common::Result<()> {
         use legal_rag_rag::persist;
         if let Some(store) = &self.mem_store {
-            let merged = self.merge_with_disk(store.snapshot());
+            let merged = self.merge_with_disk(store.snapshot())?;
             persist::save_json(&self.data_dir, "chunks.json", &merged)?;
         }
         if let Some(db) = &self.db_writer {
             // Postgres path: replace the rag-side tables wholesale
             // (same 5-minute cadence as the old JSON snapshot).
             // Server-side stores and users write through on mutation.
+            // Bulk lane, coalesced per key (a slow snapshot never
+            // queues behind its own predecessor), generation-guarded
+            // against stale processes.
+            let generation = db.snapshot_generation();
             let (entities, relations) = self.graph_store.snapshot();
-            db.enqueue(legal_rag_server::db_sql::snapshot_graph(&entities, &relations));
+            db.enqueue_bulk_keyed(
+                "graph",
+                legal_rag_server::db_sql::snapshot_graph(&entities, &relations, generation),
+            );
             let (documents, status) = self.rag.snapshot_documents();
-            db.enqueue(legal_rag_server::db_sql::snapshot_documents(&documents, &status));
-            db.enqueue(legal_rag_server::db_sql::snapshot_citator(&self.treatments.snapshot()));
-            db.enqueue(legal_rag_server::db_sql::snapshot_citator_v2(
-                &self.v2_treatments.snapshot(),
-            ));
+            db.enqueue_bulk_keyed(
+                "documents",
+                legal_rag_server::db_sql::snapshot_documents(&documents, &status, generation),
+            );
+            db.enqueue_bulk_keyed(
+                "citator",
+                legal_rag_server::db_sql::snapshot_citator(&self.treatments.snapshot(), generation),
+            );
+            db.enqueue_bulk_keyed(
+                "citator_v2",
+                legal_rag_server::db_sql::snapshot_citator_v2(
+                    &self.v2_treatments.snapshot(),
+                    generation,
+                ),
+            );
         } else {
             let (entities, relations) = self.graph_store.snapshot();
             persist::save_json(
@@ -940,8 +1168,13 @@ async fn restore_snapshots(
     mem_store: Option<&Arc<InMemoryVectorStore>>,
     store: &Arc<dyn VectorStore>,
     rag: &Arc<RagAnything>,
-) {
+    read_only: bool,
+) -> (usize, usize, Option<String>) {
+    // (chunks restored, hollow documents, snapshot load error) —
+    // the caller heals/clears degraded from these (I4).
     use legal_rag_rag::persist;
+    let mut restored = 0usize;
+    let mut load_error: Option<String> = None;
     // Bulk-apply mode (LEGAL_RAG_SKIP_CHUNK_SNAPSHOT=1): the external
     // store (SereneDB) already holds the vectors durably and the S3
     // shard artifacts are the apply source of truth, so skip loading
@@ -955,11 +1188,22 @@ async fn restore_snapshots(
     if skip_chunk_snapshot && mem_store.is_none() {
         info!("chunk snapshot restore skipped (bulk-apply mode); external store is authoritative");
     } else {
-        match persist::load_json::<Vec<legal_rag_rag::ChunkRecord>>(data_dir, "chunks.json") {
+        let loaded = if read_only {
+            persist::load_json_readonly::<Vec<legal_rag_rag::ChunkRecord>>(data_dir, "chunks.json")
+        } else {
+            persist::load_json::<Vec<legal_rag_rag::ChunkRecord>>(data_dir, "chunks.json")
+        };
+        match loaded {
         Ok(Some(chunks)) => {
+            restored = chunks.len();
             info!(chunks = chunks.len(), "restored chunk snapshot");
             if let Some(mem) = mem_store {
                 mem.restore(chunks);
+            } else if read_only {
+                // Standby: the external store is the writer's —
+                // upserting a stale snapshot could resurrect
+                // chunks it deleted. Heal runs at promotion.
+                info!("standby: chunk snapshot upsert into external store deferred until promotion");
             } else {
                 // External store (SereneDB): load the snapshot corpus into
                 // it — without this the running corpus is invisible to the
@@ -974,14 +1218,18 @@ async fn restore_snapshots(
             }
         }
         Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "chunk snapshot load failed"),
+        Err(e) => {
+            tracing::warn!(error = %e, "chunk snapshot load failed");
+            load_error = Some(e.to_string());
+        }
         }
     }
     // Piece 75: no ingest is running yet in this process, so any
     // upload still marked processing was orphaned by the previous
     // process dying mid-upload — mark it failed instead of leaving
     // it "processing" forever.
-    let swept = rag.sweep_interrupted_uploads();
+    // Standby must not mark the writer's in-flight uploads failed.
+    let swept = if read_only { 0 } else { rag.sweep_interrupted_uploads() };
     if swept > 0 {
         info!(swept, "marked interrupted uploads as failed (server restarted mid-upload)");
     }
@@ -990,8 +1238,11 @@ async fn restore_snapshots(
     // chunks for — loudly, at boot, instead of letting Interact/Ask
     // discover it per-request.
     let documents = rag.list_documents();
+    let mut hollow_count = 0usize;
     if !documents.is_empty() {
         let hollow = durability::hollow_documents(store.as_ref(), &documents).await;
+        hollow_count = hollow.len();
         durability::report_hollow(&hollow, "boot restore");
     }
+    (restored, hollow_count, load_error)
 }

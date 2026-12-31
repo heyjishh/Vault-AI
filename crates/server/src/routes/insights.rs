@@ -51,8 +51,16 @@ pub async fn my_dashboard(
     let usage = state.billing.usage_of(&user.id);
     let mine = state.activity.for_user(&user.id, 500);
     let count = |kind: &str| mine.iter().filter(|e| e.kind == kind).count();
-    let mut documents = state.rag.list_documents();
-    documents.sort_by(|a, b| b.ingested_at.cmp(&a.ingested_at));
+    // The caller's own recent Vault documents — never other users'
+    // uploads, never corpus (corpus is not a Vault document).
+    // One registry pass, cloning only the caller's own documents;
+    // corpus count is O(1). (Was: list_documents() twice, cloning
+    // the whole corpus registry incl. chunk_ids, plus a quadratic
+    // doc_visible per document.)
+    let vis = crate::routes::matters::Visibility::of(&state, &user);
+    let mut documents = state
+        .rag
+        .documents_where(|d| !d.is_corpus() && vis.visible_info(d));
     documents.truncate(6);
     Json(MyDashboard {
         plan_name: plan.name.clone(),
@@ -75,7 +83,7 @@ pub async fn my_dashboard(
         // not the history.
         recent_activity: mine,
         documents,
-        corpus_documents: state.rag.list_documents().len(),
+        corpus_documents: state.rag.document_count(),
         corpus_chunks: state.rag.corpus_size().await,
     })
 }
@@ -92,7 +100,11 @@ pub async fn delete_my_activity(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if state.activity.remove_entry_for_user(&user.id, &id) {
+    if state
+        .activity
+        .remove_entry_for_user(&user.id, &id)
+        .map_err(crate::error::storage)?
+    {
         Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
     } else {
         Err(legal_rag_common::Error::NotFound("history entry not found".into()).into())
@@ -113,9 +125,12 @@ pub async fn delete_my_activities(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Json(body): Json<DeleteManyRequest>,
-) -> Json<serde_json::Value> {
-    let deleted = state.activity.remove_entries_for_user(&user.id, &body.ids);
-    Json(serde_json::json!({ "deleted": deleted }))
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted = state
+        .activity
+        .remove_entries_for_user(&user.id, &body.ids)
+        .map_err(crate::error::storage)?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
 // ------------------------------------------------------------ admin insights
@@ -180,7 +195,17 @@ pub async fn admin_user_activity(
     AdminUser(_admin): AdminUser,
     axum::extract::Path(user_id): axum::extract::Path<String>,
 ) -> Json<Vec<ActivityEvent>> {
-    Json(state.activity.for_user(&user_id, 50))
+    // Case Activity is Space-member-only (no admin bypass): party
+    // names, hearing dates and task titles never reach admin feeds.
+    Json(
+        state
+            .activity
+            .for_user(&user_id, usize::MAX)
+            .into_iter()
+            .filter(|e| e.kind != "case")
+            .take(50)
+            .collect(),
+    )
 }
 
 pub async fn admin_insights(
@@ -263,7 +288,7 @@ pub async fn admin_insights(
         total_events: events.len(),
         total_queries: events.iter().filter(|e| e.kind == "query").count(),
         total_tokens_billed: overview.users.iter().map(|u| u.tokens_used).sum(),
-        documents: state.rag.list_documents().len(),
+        documents: state.rag.document_count(),
         chunks: state.rag.corpus_size().await,
         mrr_inr: overview.mrr_inr,
         collected_inr: overview.collected_inr,
@@ -272,6 +297,12 @@ pub async fn admin_insights(
         plan_distribution,
         per_user,
         top_queries,
-        recent_activity: state.activity.recent(30),
+        // Case Activity excluded: see admin_user_activity.
+        recent_activity: events
+            .iter()
+            .filter(|e| e.kind != "case")
+            .take(30)
+            .cloned()
+            .collect(),
     }))
 }

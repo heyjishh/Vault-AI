@@ -1,0 +1,717 @@
+import { useEffect, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ChevronLeft, ChevronRight, Plus } from 'lucide-react'
+import { casesApi, mattersApi, spacesApi } from '../api/client'
+import type { CaseCalendar, CaseReminder, Space } from '../api/types'
+import { useAuth } from '../stores/auth'
+import { useSession } from '../stores/session'
+import { EmptyState, Pager, Spinner, usePagination } from './ui'
+import {
+  addDaysKey, dueDayLabel, fmtIst, istDayEndIso, istDayKey, istDayStartIso,
+  istToUtc, istTodayKey,
+} from '../lib/caseDates'
+
+const TABS = ['Cases', 'Calendar', 'Tasks'] as const
+type Tab = (typeof TABS)[number]
+
+export const TASK_KIND_LABEL: Record<string, string> = {
+  task: 'Task', deadline: 'Deadline', limitation: 'Limitation',
+}
+/** The one priority vocabulary (server: low | normal | high). */
+export const PRIORITY_LABEL: Record<string, string> = {
+  low: 'Low', normal: 'Normal', high: 'High',
+}
+/** Limitation is always the red dot, everywhere it appears. */
+export const taskKindDot = (kind: string) =>
+  kind === 'limitation' ? '#a02c2c' : kind === 'deadline' ? '#b7791f' : '#8f8b85'
+
+/** One hearing or open due task from the calendar endpoint, unified
+ *  for the Calendar, Tasks and dashboard views. */
+export interface CaseEvent {
+  id: string
+  label: string // Hearing | Task | Deadline | Limitation
+  dot: string
+  title: string
+  matterId: string
+  matterTitle: string
+  at: string
+  isTask: boolean
+  taskKind?: string
+}
+
+export function calendarEvents(cal: CaseCalendar): CaseEvent[] {
+  const events: CaseEvent[] = [
+    ...cal.hearings.map((h) => ({
+      id: `h-${h.id}`, label: 'Hearing', dot: '#b7791f',
+      title: h.purpose || 'Hearing', matterId: h.matter_id,
+      matterTitle: h.matter_title, at: h.hearing_at, isTask: false,
+    })),
+    ...cal.tasks
+      .filter((t) => t.due_at)
+      .map((t) => ({
+        id: `t-${t.id}`, label: TASK_KIND_LABEL[t.kind] ?? 'Task',
+        dot: taskKindDot(t.kind), title: t.title, matterId: t.matter_id,
+        matterTitle: t.matter_title, at: t.due_at as string,
+        isTask: true, taskKind: t.kind,
+      })),
+  ]
+  return events.sort((a, b) => a.at.localeCompare(b.at))
+}
+
+const selectCls =
+  'rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-2.5 py-1.5 text-[13px] outline-none focus:border-stone-400'
+const navBtnCls =
+  'rounded-lex border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-2.5 py-1.5 text-[13px] font-medium text-stone-600 dark:text-stone-300 hover:text-ink hover:border-stone-300 transition-colors inline-flex items-center gap-1'
+
+export default function CaseManagementPage({ open }: { open: (id: string) => void }) {
+  const [tab, setTab] = useState<Tab>('Cases')
+  const [court, setCourt] = useState('')
+  const [stage, setStage] = useState('')
+  const [responsible, setResponsible] = useState('')
+  const [dueOnOrBefore, setDueOnOrBefore] = useState('')
+  const [includeClosed, setIncludeClosed] = useState(false)
+  const [creating, setCreating] = useState(false)
+
+  // Unfiltered list feeds the filter options; the filtered list is a
+  // second query only while a filter is actually set.
+  const all = useQuery({
+    queryKey: ['cases', 'all', includeClosed],
+    queryFn: () => casesApi.list({ include_closed: includeClosed || undefined }),
+    enabled: tab === 'Cases',
+  })
+  const hasFilters = !!(court || stage || responsible || dueOnOrBefore)
+  const filtered = useQuery({
+    queryKey: ['cases', court, stage, responsible, dueOnOrBefore, includeClosed],
+    queryFn: () => casesApi.list({
+      include_closed: includeClosed || undefined,
+      court: court || undefined,
+      stage: stage || undefined,
+      responsible: responsible || undefined,
+      // "Due on or before <date>" in IST = due_before the next IST midnight.
+      due_before: dueOnOrBefore
+        ? new Date(new Date(`${dueOnOrBefore}T00:00:00+05:30`).getTime() + 86_400_000).toISOString()
+        : undefined,
+    }),
+    enabled: tab === 'Cases' && hasFilters,
+  })
+  const reminders = useQuery({
+    queryKey: ['case-reminders', includeClosed],
+    queryFn: () => casesApi.reminders(includeClosed || undefined),
+    enabled: tab === 'Cases',
+  })
+  const { data: spaces } = useQuery({
+    queryKey: ['spaces'], queryFn: spacesApi.list,
+  })
+
+  const cases = hasFilters ? filtered.data : all.data
+  const isLoading = hasFilters ? filtered.isLoading : all.isLoading
+  const error = hasFilters ? filtered.error : all.error
+  const paged = usePagination(cases ?? [], 10)
+  const { setPage } = paged
+  // A filter change starts again at page 1, never a stale page.
+  useEffect(() => { setPage(1) }, [court, stage, responsible, dueOnOrBefore, includeClosed, setPage])
+
+  const distinct = (pick: (c: NonNullable<typeof all.data>[number]) => string | null | undefined) =>
+    [...new Set((all.data ?? []).map(pick).filter((v): v is string => !!v))].sort((a, b) => a.localeCompare(b))
+  const courts = distinct((c) => c.court)
+  const stages = distinct((c) => c.stage)
+  // Responsible is a user id; Space memberships give it a face
+  // (email). Only editors/owners can be responsible (viewers are
+  // read-only; the server refuses them too), so the filter lists
+  // only them.
+  const memberEmail = new Map((spaces ?? []).flatMap((s) => s.members.map((m) => [m.user_id, m.email] as const)))
+  const responsibleIds = [...new Map(
+    (spaces ?? []).flatMap((s) => s.members)
+      .filter((m) => m.role === 'editor' || m.role === 'owner')
+      .map((m) => [m.user_id, m.email] as const),
+  ).keys()].sort((a, b) => (memberEmail.get(a) ?? a).localeCompare(memberEmail.get(b) ?? b))
+  const responsibleName = (id?: string | null) => (id ? memberEmail.get(id) ?? id : '—')
+
+  const clearFilters = () => { setCourt(''); setStage(''); setResponsible(''); setDueOnOrBefore('') }
+
+  return (
+    <div className="w-full px-6 py-8">
+      <div className="flex flex-wrap items-start gap-3">
+        <h1 className="font-display text-[2rem] tracking-tight flex-1">Case Management</h1>
+        <button
+          onClick={() => setCreating((v) => !v)}
+          className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium inline-flex items-center gap-1.5"
+        >
+          <Plus size={14} /> New case
+        </button>
+      </div>
+      {creating && (
+        <NewCaseForm spaces={spaces ?? []} open={open} close={() => setCreating(false)} />
+      )}
+      <p className="text-stone-500 dark:text-stone-400 mt-1.5 text-[15px] max-w-xl">
+        Your practice at a glance — every case is its workspace, with its
+        hearings, deadlines and documents already inside.
+      </p>
+
+      <div className="mt-6 flex gap-1 border-b border-stone-200 dark:border-white/10 overflow-x-auto">
+        {TABS.map((t) => (
+          <button
+            key={t}
+            onClick={() => setTab(t)}
+            aria-pressed={tab === t}
+            className={`px-3.5 py-2 text-[14px] whitespace-nowrap border-b-2 -mb-px transition-colors ${
+              tab === t
+                ? 'border-ink text-ink dark:text-[#f4f2ee] font-medium'
+                : 'border-transparent text-stone-500 dark:text-stone-400 hover:text-ink'
+            }`}
+          >
+            {t}
+          </button>
+        ))}
+        {/* One Show-closed toggle governs Cases, Calendar, Tasks
+            and reminders alike (I8 consistency). */}
+        <label className="ml-auto flex items-center gap-1.5 text-[13px] text-stone-500 dark:text-stone-400 pb-2">
+          <input
+            type="checkbox" checked={includeClosed}
+            onChange={(e) => setIncludeClosed(e.target.checked)}
+          />
+          Show closed
+        </label>
+      </div>
+
+      {tab === 'Calendar' && <CalendarTab open={open} includeClosed={includeClosed} />}
+      {tab === 'Tasks' && <TasksTab open={open} includeClosed={includeClosed} />}
+
+      {tab === 'Cases' && (
+        <>
+          <Reminders
+            reminders={reminders.data} error={reminders.error}
+            isLoading={reminders.isLoading} open={open}
+          />
+
+          <div className="mt-8 flex items-center gap-2 flex-wrap">
+            <h2 className="font-display text-xl tracking-tight mr-2">Cases</h2>
+            <select value={court} onChange={(e) => setCourt(e.target.value)} className={selectCls} aria-label="Filter by court">
+              <option value="">All courts</option>
+              {courts.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+            <select value={stage} onChange={(e) => setStage(e.target.value)} className={selectCls} aria-label="Filter by stage">
+              <option value="">All stages</option>
+              {stages.map((s) => <option key={s} value={s}>{s}</option>)}
+            </select>
+            <select value={responsible} onChange={(e) => setResponsible(e.target.value)} className={selectCls} aria-label="Filter by responsible person">
+              <option value="">Anyone responsible</option>
+              {responsibleIds.map((id) => <option key={id} value={id}>{responsibleName(id)}</option>)}
+            </select>
+            <label className="flex items-center gap-1.5 text-[13px] text-stone-500 dark:text-stone-400">
+              Due on or before
+              <input
+                type="date" value={dueOnOrBefore} onChange={(e) => setDueOnOrBefore(e.target.value)}
+                className={selectCls} aria-label="Due on or before"
+              />
+            </label>
+            {hasFilters && (
+              <button onClick={clearFilters} className="text-[12.5px] text-stone-500 dark:text-stone-400 hover:text-ink underline underline-offset-2">
+                Clear filters
+              </button>
+            )}
+          </div>
+
+          <div className="mt-4">
+            {isLoading ? (
+              <Spinner label="Loading cases…" />
+            ) : error ? (
+              <EmptyState title="Cases unavailable" hint={(error as Error).message} />
+            ) : !cases || cases.length === 0 ? (
+              hasFilters ? (
+                <EmptyState title="No cases match" hint="Try different filters, or clear them to see every case." />
+              ) : (
+                <EmptyState
+                  title="No cases yet"
+                  hint="A workspace in a space appears here once it carries case details, a hearing or a task."
+                />
+              )
+            ) : (
+              <>
+                <div className="rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-x-auto">
+                  <table className="w-full text-[13.5px]">
+                    <thead>
+                      <tr className="text-left text-meta text-stone-500 dark:text-stone-400 border-b border-stone-200 dark:border-white/10">
+                        <th className="px-5 py-3 font-medium">Case</th>
+                        <th className="px-5 py-3 font-medium">Court</th>
+                        <th className="px-5 py-3 font-medium">Stage</th>
+                        <th className="px-5 py-3 font-medium">Next hearing</th>
+                        <th className="px-5 py-3 font-medium">Open tasks</th>
+                        <th className="px-5 py-3 font-medium">Responsible</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {paged.pageItems.map((c) => (
+                        <tr
+                          key={c.id}
+                          onClick={() => open(c.id)}
+                          className="border-b border-stone-100 dark:border-white/10 last:border-0 cursor-pointer hover:bg-stone-50 dark:hover:bg-white/5 transition-colors"
+                        >
+                          <td className="px-5 py-3">
+                            {/* Title cell is a real button so the row is
+                                keyboard-operable, not mouse-only. */}
+                            <button
+                              onClick={(e) => { e.stopPropagation(); open(c.id) }}
+                              className="text-left rounded-lex focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-400"
+                              aria-label={`Open case ${c.title}`}
+                            >
+                              <span className="block font-medium text-ink dark:text-[#f4f2ee]">{c.title}</span>
+                              <span className="block text-[12px] text-stone-500 dark:text-stone-400">
+                                {[c.case_number, c.cnr, c.client].filter(Boolean).join(' · ') || '—'}
+                              </span>
+                            </button>
+                          </td>
+                          <td className="px-5 py-3">
+                            {c.court ?? '—'}
+                            {c.bench && <p className="text-[12px] text-stone-500 dark:text-stone-400">{c.bench}</p>}
+                          </td>
+                          <td className="px-5 py-3">{c.stage ?? '—'}</td>
+                          <td className="px-5 py-3 whitespace-nowrap">
+                            {c.next_hearing_at ? fmtIst(c.next_hearing_at) : '—'}
+                            {c.next_hearing?.purpose && (
+                              <p className="text-[12px] text-stone-500 dark:text-stone-400">{c.next_hearing.purpose}</p>
+                            )}
+                          </td>
+                          <td className="px-5 py-3 tabular-nums">{c.open_task_count}</td>
+                          <td className="px-5 py-3">{responsibleName(c.responsible_user_id)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <Pager page={paged.page} pages={paged.pages} from={paged.from} to={paged.to} total={paged.total} onPage={paged.setPage} />
+              </>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+
+const emptyCase = {
+  title: '', client: '', space_id: '', new_space: '',
+  case_number: '', cnr: '', court: '', bench: '', case_type: '',
+  stage: '', filing_date: '', responsible_user_id: '',
+}
+
+/** New case in one flow: Workspace (in a Space the caller can
+ *  edit, or a new Space) + case fields, then open the case.
+ *  Sequential existing APIs; if the case-field PATCH fails the
+ *  workspace exists and is opened so nothing typed is lost. */
+function NewCaseForm({ spaces, open, close }: {
+  spaces: Space[]; open: (id: string) => void; close: () => void
+}) {
+  const toast = useSession((s) => s.toast)
+  const qc = useQueryClient()
+  const myId = useAuth((s) => s.user?.id)
+  const [form, setForm] = useState(emptyCase)
+  const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }))
+  const writable = spaces.filter((s) =>
+    s.members.some((m) => m.user_id === myId && (m.role === 'owner' || m.role === 'editor')))
+  const chosen = writable.find((s) => s.id === form.space_id)
+  const responsibleOptions = (chosen?.members ?? [])
+    .filter((m) => m.role === 'editor' || m.role === 'owner')
+  const inputCls =
+    'mt-1 w-full rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[14px] outline-none focus:border-stone-400 bg-white dark:bg-[#0a1a12]'
+  const labelCls = 'text-[12.5px] text-stone-400 dark:text-stone-500 font-medium'
+  const field = (label: string, k: keyof typeof form, placeholder = '', type = 'text') => (
+    <label className="block">
+      <span className={labelCls}>{label}</span>
+      <input type={type} value={form[k]} onChange={set(k)} placeholder={placeholder} className={inputCls} />
+    </label>
+  )
+
+  const create = useMutation({
+    mutationFn: async () => {
+      const space = form.new_space.trim()
+        ? await spacesApi.create(form.new_space.trim())
+        : chosen
+      if (!space) throw new Error('Choose a space (or name a new one) first')
+      const matter = await mattersApi.create(
+        form.title.trim(), form.client.trim(), form.case_type.trim() || 'Case', '', space.id,
+      )
+      try {
+        await mattersApi.update(matter.id, {
+          expected_updated_at: matter.updated_at,
+          case_number: form.case_number.trim() || null,
+          cnr: form.cnr.trim() || null,
+          court: form.court.trim() || null,
+          bench: form.bench.trim() || null,
+          case_type: form.case_type.trim() || null,
+          stage: form.stage.trim() || null,
+          filing_date: form.filing_date ? istToUtc(form.filing_date) : null,
+          responsible_user_id: form.responsible_user_id || null,
+        })
+      } catch (e) {
+        // Workspace exists; open it and say what did not save.
+        qc.invalidateQueries({ queryKey: ['spaces'] })
+        qc.invalidateQueries({ queryKey: ['matters'] })
+        toast('error', `Workspace created, but case details did not save: ${(e as Error).message}`)
+        open(matter.id)
+        return null
+      }
+      return matter
+    },
+    onSuccess: (matter) => {
+      if (!matter) return
+      qc.invalidateQueries({ queryKey: ['spaces'] })
+      qc.invalidateQueries({ queryKey: ['matters'] })
+      qc.invalidateQueries({ queryKey: ['cases'] })
+      toast('success', 'Case created')
+      close()
+      open(matter.id)
+    },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+
+  return (
+    <div className="mt-6 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4">
+      <p className={labelCls}>New case — workspace + case details in one flow</p>
+      <div className="grid sm:grid-cols-2 gap-4 mt-3">
+        {field('Case title *', 'title', 'e.g. Verma v. State of UP')}
+        {field('Client', 'client', 'Client name')}
+        <label className="block">
+          <span className={labelCls}>Space *</span>
+          <select
+            value={form.space_id}
+            onChange={(e) => setForm((f) => ({ ...f, space_id: e.target.value, new_space: '', responsible_user_id: '' }))}
+            className={inputCls}
+          >
+            <option value="">Choose a space…</option>
+            {writable.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        </label>
+        <label className="block">
+          <span className={labelCls}>…or a new space</span>
+          <input
+            value={form.new_space}
+            onChange={(e) => setForm((f) => ({ ...f, new_space: e.target.value, space_id: '', responsible_user_id: '' }))}
+            placeholder="e.g. Verma litigation team" className={inputCls}
+          />
+        </label>
+        {field('Case number', 'case_number', 'e.g. CS/123/2026')}
+        {field('CNR', 'cnr', '16-character CNR')}
+        {field('Court', 'court', 'e.g. Delhi High Court')}
+        {field('Bench', 'bench', 'e.g. Court 12, Justice …')}
+        {field('Case type', 'case_type', 'e.g. Writ petition')}
+        {field('Stage', 'stage', 'e.g. Arguments, Evidence, Admission')}
+        {field('Filing date', 'filing_date', '', 'date')}
+        <label className="block">
+          <span className={labelCls}>Responsible</span>
+          <select value={form.responsible_user_id} onChange={set('responsible_user_id')} className={inputCls}>
+            <option value="">No one assigned</option>
+            {responsibleOptions.map((m) => (
+              <option key={m.user_id} value={m.user_id}>{m.email}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <div className="flex gap-2 mt-4">
+        <button
+          onClick={() => create.mutate()}
+          disabled={create.isPending || !form.title.trim() || (!form.space_id && !form.new_space.trim())}
+          className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40"
+        >
+          {create.isPending ? 'Creating…' : 'Create case'}
+        </button>
+        <button onClick={close} className={navBtnCls}>Cancel</button>
+      </div>
+    </div>
+  )
+}
+
+/** One event row, shared by the Calendar list and the Tasks tab. */
+function EventRow({ e, open, tag }: { e: CaseEvent; open: (id: string) => void; tag?: string }) {
+  return (
+    <button
+      onClick={() => open(e.matterId)}
+      className="w-full flex items-center gap-3 px-5 py-3 text-left border-b border-stone-100 dark:border-white/10 last:border-0 hover:bg-stone-50 dark:hover:bg-white/5 transition-colors"
+    >
+      <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: e.dot }} />
+      <span className="min-w-0 flex-1">
+        <span className={`text-[13.5px] font-medium ${e.taskKind === 'limitation' ? 'text-[#a02c2c]' : 'text-ink dark:text-[#f4f2ee]'}`}>
+          {e.label} — {e.title}
+        </span>
+        <span className="block text-[12px] text-stone-500 dark:text-stone-400 truncate">{e.matterTitle}</span>
+      </span>
+      <span className="text-right shrink-0">
+        {tag && <span className="block text-[13px] font-medium text-[#a02c2c]">{tag}</span>}
+        <span className="block text-[12px] text-stone-500 dark:text-stone-400">{fmtIst(e.at)} IST</span>
+      </span>
+    </button>
+  )
+}
+
+/** Month grid (Mon–Sun, IST days) over hearings + open due tasks,
+ *  with the month's events as a list below; clicking a day narrows
+ *  the list to that day. */
+function CalendarTab({ open, includeClosed }: { open: (id: string) => void; includeClosed: boolean }) {
+  const today = istTodayKey()
+  const [month, setMonth] = useState(() => today.slice(0, 7)) // YYYY-MM, IST
+  const [selectedDay, setSelectedDay] = useState<string | null>(null)
+
+  const firstKey = `${month}-01`
+  // Monday on or before the 1st; 42 cells cover every month shape.
+  const lead = (new Date(`${firstKey}T00:00:00Z`).getUTCDay() + 6) % 7
+  const gridStart = addDaysKey(firstKey, -lead)
+  const days = Array.from({ length: 42 }, (_, i) => addDaysKey(gridStart, i))
+  const from = istDayStartIso(gridStart)
+  const to = istDayEndIso(days[41])
+  const cal = useQuery({
+    queryKey: ['cases', 'calendar', from, to, includeClosed],
+    queryFn: () => casesApi.calendar(from, to, { include_closed: includeClosed || undefined }),
+  })
+  const events = cal.data ? calendarEvents(cal.data) : []
+  const byDay = new Map<string, CaseEvent[]>()
+  for (const e of events) {
+    const k = istDayKey(e.at)
+    byDay.set(k, [...(byDay.get(k) ?? []), e])
+  }
+  const listed = selectedDay
+    ? events.filter((e) => istDayKey(e.at) === selectedDay)
+    : events.filter((e) => istDayKey(e.at).startsWith(month))
+  const monthLabel = new Date(`${firstKey}T00:00:00Z`).toLocaleDateString('en-IN', {
+    timeZone: 'UTC', month: 'long', year: 'numeric',
+  })
+  const moveMonth = (delta: number) => {
+    const d = new Date(`${firstKey}T00:00:00Z`)
+    d.setUTCMonth(d.getUTCMonth() + delta)
+    setMonth(d.toISOString().slice(0, 7))
+    setSelectedDay(null)
+  }
+
+  return (
+    <div className="mt-6">
+      <div className="flex items-center gap-2 flex-wrap">
+        <h2 className="font-display text-xl tracking-tight mr-2">{monthLabel}</h2>
+        <button onClick={() => moveMonth(-1)} className={navBtnCls} aria-label="Previous month">
+          <ChevronLeft size={13} /> Prev
+        </button>
+        <button
+          onClick={() => { setMonth(today.slice(0, 7)); setSelectedDay(null) }}
+          className={navBtnCls}
+        >
+          Today
+        </button>
+        <button onClick={() => moveMonth(1)} className={navBtnCls} aria-label="Next month">
+          Next <ChevronRight size={13} />
+        </button>
+        <span className="text-[12.5px] text-stone-400 dark:text-stone-500 ml-1">
+          Hearings and open due tasks, IST. Click a day to narrow the list.
+        </span>
+      </div>
+
+      {cal.isLoading ? (
+        <Spinner label="Loading calendar…" />
+      ) : cal.error ? (
+        <EmptyState title="Calendar unavailable" hint={(cal.error as Error).message} />
+      ) : (
+        <>
+          <div className="mt-4 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-hidden">
+            <div className="grid grid-cols-7 border-b border-stone-200 dark:border-white/10">
+              {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
+                <div key={d} className="px-2 py-2 text-[12px] font-medium text-stone-500 dark:text-stone-400 text-center">{d}</div>
+              ))}
+            </div>
+            <div className="grid grid-cols-7">
+              {days.map((day) => {
+                const dayEvents = byDay.get(day) ?? []
+                const inMonth = day.startsWith(month)
+                return (
+                  <div
+                    key={day}
+                    onClick={() => setSelectedDay(selectedDay === day ? null : day)}
+                    className={`min-h-[92px] border-b border-r border-stone-100 dark:border-white/10 p-1.5 cursor-pointer ${
+                      selectedDay === day ? 'bg-stone-100/80 dark:bg-white/10' : 'hover:bg-stone-50 dark:hover:bg-white/5'
+                    } ${inMonth ? '' : 'opacity-40'}`}
+                  >
+                    <button
+                      onClick={(e) => { e.stopPropagation(); setSelectedDay(selectedDay === day ? null : day) }}
+                      aria-label={`Show ${day}`}
+                      aria-pressed={selectedDay === day}
+                      className={`text-[12.5px] tabular-nums rounded-full w-6 h-6 inline-flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-400 ${
+                        day === today ? 'bg-ink text-ivory font-medium' : 'text-stone-600 dark:text-stone-300'
+                      }`}
+                    >
+                      {Number(day.slice(8))}
+                    </button>
+                    <div className="mt-1 space-y-1">
+                      {dayEvents.slice(0, 3).map((e) => (
+                        <button
+                          key={e.id}
+                          onClick={(ev) => { ev.stopPropagation(); open(e.matterId) }}
+                          title={`${e.label} — ${e.title} · ${e.matterTitle} · ${fmtIst(e.at)} IST`}
+                          className="w-full flex items-center gap-1.5 rounded-lex bg-stone-100 dark:bg-white/10 px-1.5 py-0.5 text-left text-[11.5px] leading-tight hover:bg-stone-200 dark:hover:bg-white/15 transition-colors"
+                        >
+                          <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: e.dot }} />
+                          <span className={`truncate ${e.taskKind === 'limitation' ? 'text-[#a02c2c] font-medium' : ''}`}>
+                            {e.label}: {e.title}
+                          </span>
+                        </button>
+                      ))}
+                      {dayEvents.length > 3 && (
+                        <p className="text-[11px] text-stone-400 dark:text-stone-500 px-1">+{dayEvents.length - 3} more</p>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="mt-6 flex items-center gap-2 flex-wrap">
+            <h3 className="font-display text-lg tracking-tight">
+              {selectedDay
+                ? new Date(istDayStartIso(selectedDay)).toLocaleDateString('en-IN', {
+                    timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
+                  })
+                : `In ${monthLabel}`}
+            </h3>
+            {selectedDay && (
+              <button
+                onClick={() => setSelectedDay(null)}
+                className="text-[12.5px] text-stone-500 dark:text-stone-400 hover:text-ink underline underline-offset-2"
+              >
+                Show whole month
+              </button>
+            )}
+          </div>
+          {listed.length === 0 ? (
+            <EmptyState
+              title={selectedDay ? 'Nothing on this day' : `Nothing scheduled in ${monthLabel}`}
+              hint="Hearings and open tasks with a due date appear here."
+            />
+          ) : (
+            <div className="mt-3 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-hidden">
+              {listed.map((e) => <EventRow key={e.id} e={e} open={open} />)}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
+/** Every open due task across cases, overdue first. This list
+ *  (and the dashboard's) has no window: overdue tasks stay until
+ *  done, past the reminders' 7-day catch-up. */
+function TasksTab({ open, includeClosed }: { open: (id: string) => void; includeClosed: boolean }) {
+  const today = istTodayKey()
+  // tasks_only: open due tasks over all time, no hearings shipped.
+  // Undated open tasks stay in their case's Tasks tab only.
+  const from = istDayStartIso('1970-01-01')
+  const to = istDayEndIso('2100-12-31')
+  const cal = useQuery({
+    queryKey: ['cases', 'tasks', from, to, includeClosed],
+    queryFn: () => casesApi.calendar(from, to, {
+      tasks_only: true, include_closed: includeClosed || undefined,
+    }),
+  })
+  const tasks = (cal.data ? calendarEvents(cal.data) : []).filter((e) => e.isTask)
+  const overdue = tasks.filter((e) => istDayKey(e.at) < today)
+  const upcoming = tasks.filter((e) => istDayKey(e.at) >= today)
+
+  const section = (title: string, rows: CaseEvent[], empty: string) => (
+    <div className="mt-6">
+      <h3 className="font-display text-lg tracking-tight">
+        {title} <span className="text-stone-400 dark:text-stone-500 text-[14px] tabular-nums">{rows.length}</span>
+      </h3>
+      {rows.length === 0 ? (
+        <p className="mt-2 text-[13px] text-stone-400 dark:text-stone-500">{empty}</p>
+      ) : (
+        <div className="mt-3 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-hidden">
+          {rows.map((e) => (
+            <EventRow key={e.id} e={e} open={open} tag={title === 'Overdue' ? 'Overdue' : undefined} />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+
+  return (
+    <div className="mt-6">
+      <h2 className="font-display text-xl tracking-tight">Tasks</h2>
+      <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1">
+        Open tasks with a due date across every case, overdue first.
+      </p>
+      {cal.isLoading ? (
+        <Spinner label="Loading tasks…" />
+      ) : cal.error ? (
+        <EmptyState title="Tasks unavailable" hint={(cal.error as Error).message} />
+      ) : tasks.length === 0 ? (
+        <EmptyState
+          title="No open tasks with a due date."
+          hint="Add a task, a deadline or a limitation date inside a case and it will appear here."
+        />
+      ) : (
+        <>
+          {section('Overdue', overdue, 'Nothing overdue.')}
+          {section('Upcoming', upcoming, 'Nothing upcoming.')}
+        </>
+      )}
+    </div>
+  )
+}
+
+/** Due reminders as a plain list — today first, no inbox, nothing to mark read. */
+function Reminders({ reminders, error, isLoading, open }: {
+  reminders?: CaseReminder[]
+  error: unknown
+  isLoading: boolean
+  open: (id: string) => void
+}) {
+  if (error) {
+    return <p className="mt-6 text-[13px] text-[#a02c2c]">Reminders unavailable — {(error as Error).message}</p>
+  }
+  if (isLoading || !reminders) {
+    return (
+      <div className="mt-6">
+        <h2 className="font-display text-xl tracking-tight">Reminders</h2>
+        <Spinner label="Loading reminders…" />
+      </div>
+    )
+  }
+  // Label from the actual IST day (catch-up window: a 7d reminder
+  // can be 3 days out; overdue is past due, still unhandled).
+  const ruleLabel = (r: CaseReminder) => dueDayLabel(istDayKey(r.at), istTodayKey())
+  const kindLabel = (r: CaseReminder) =>
+    r.kind === 'hearing' ? 'Hearing' : TASK_KIND_LABEL[r.task_kind ?? ''] ?? 'Task'
+  return (
+    <div className="mt-6">
+      <h2 className="font-display text-xl tracking-tight">Reminders</h2>
+      {reminders.length === 0 ? (
+        <p className="mt-2 text-[13px] text-stone-400 dark:text-stone-500">
+          No reminders due. Reminders are in-app only — no email is sent.
+        </p>
+      ) : (
+        <div className="mt-3 rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] overflow-hidden">
+          {reminders.map((r) => (
+            <button
+              key={r.id}
+              onClick={() => open(r.matter_id)}
+              className="w-full flex items-center gap-3 px-5 py-3 text-left border-b border-stone-100 dark:border-white/10 last:border-0 hover:bg-stone-50 dark:hover:bg-white/5 transition-colors"
+            >
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ background: r.kind === 'hearing' ? '#b7791f' : taskKindDot(r.task_kind ?? 'task') }}
+              />
+              <span className="min-w-0 flex-1">
+                <span className={`text-[13.5px] font-medium ${r.task_kind === 'limitation' ? 'text-[#a02c2c]' : 'text-ink dark:text-[#f4f2ee]'}`}>
+                  {kindLabel(r)} — {r.title}
+                </span>
+                <span className="block text-[12px] text-stone-500 dark:text-stone-400 truncate">{r.matter_title}</span>
+              </span>
+              <span className="text-right shrink-0">
+                <span className="block text-[13px] font-medium">{ruleLabel(r)}</span>
+                <span className="block text-[12px] text-stone-500 dark:text-stone-400">{fmtIst(r.at)}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
