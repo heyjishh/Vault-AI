@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Pencil, Plus, Trash2 } from 'lucide-react'
-import { casesApi, mattersApi, spacesApi, type Party } from '../api/client'
+import { casesApi, clientsApi, mattersApi, spacesApi, type Party } from '../api/client'
 import type { CaseTask, Hearing, MatterDetail, SpaceMember } from '../api/types'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Spinner } from './ui'
 import { PRIORITY_LABEL, TASK_KIND_LABEL, taskKindDot } from './CaseManagementPage'
 import { fmtIst, istDayKey, istTodayKey, istToUtc, utcToIstInput } from '../lib/caseDates'
+import { clientLinkPatch } from '../lib/clients'
 
 /** Case tabs inside the Workspace (Phase 1): Overview case fields,
  *  Hearings, Tasks, Parties. Space roles govern: viewer reads,
@@ -65,7 +66,7 @@ export function useCaseAccess(matter: MatterDetail) {
 
 function invalidateCase(qc: QueryClient, matterId: string) {
   for (const key of [
-    ['matter', matterId], ['matters'], ['cases'], ['case-reminders'],
+    ['matter', matterId], ['matters'], ['cases'], ['clients'], ['case-reminders'],
     ['case-parties', matterId], ['case-hearings', matterId], ['case-tasks', matterId],
     ['matter-timeline', matterId],
   ]) qc.invalidateQueries({ queryKey: key })
@@ -162,7 +163,15 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
   const qc = useQueryClient()
   const { members, role, canWrite, closed } = useCaseAccess(matter)
+  // Clients in this matter's Space feed the picker (a linked
+  // client must live in the same Space; the server refuses else).
+  const clients = useQuery({
+    queryKey: ['clients', matter.space_id],
+    queryFn: () => clientsApi.list(matter.space_id as string),
+    enabled: !!matter.space_id,
+  })
   const serverForm = (m: MatterDetail) => ({
+    client_id: m.client_id ?? '',
     case_number: m.case_number ?? '',
     cnr: m.cnr ?? '',
     court: m.court ?? '',
@@ -200,6 +209,9 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
       stage: form.stage.trim() || null,
       filing_date: form.filing_date ? istToUtc(form.filing_date) : null,
       responsible_user_id: form.responsible_user_id || null,
+      // Picker replaces free-text client only on an actual pick;
+      // untouched, no client keys are sent and the old text stays.
+      ...clientLinkPatch(matter, form.client_id, clients.data ?? []),
     }),
     onSuccess: (saved) => {
       dirty.current = false
@@ -227,6 +239,50 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
       {closed && <div className="mt-2"><ClosedNote /></div>}
       {role === 'viewer' && <div className="mt-2"><ViewerNote /></div>}
       <div className="grid sm:grid-cols-2 gap-4 mt-3">
+        <Field label="Client">
+          <select
+            value={form.client_id} onChange={set('client_id')}
+            disabled={!canWrite || clients.isLoading} className={inputCls}
+          >
+            <option value="">
+              {matter.client_id
+                ? 'No client (unlink)'
+                : matter.client
+                  ? `Not linked — “${matter.client}” (text)`
+                  : 'No client'}
+            </option>
+            {[...(clients.data ?? [])]
+              .sort((a, b) => a.name.localeCompare(b.name))
+              .map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}{c.kind === 'company' ? ' (company)' : ''}
+                </option>
+              ))}
+            {/* Linked client not in the loaded list (load failed):
+                keep the current value selectable, never blank it. */}
+            {form.client_id && !(clients.data ?? []).some((c) => c.id === form.client_id) && (
+              <option value={form.client_id}>{matter.client || 'Linked client'}</option>
+            )}
+          </select>
+          {clients.error ? (
+            <span className="block mt-1 text-[12px] text-[#a02c2c]">
+              Clients unavailable — {(clients.error as Error).message}. Other details can still save.
+            </span>
+          ) : !matter.client_id && matter.client ? (
+            <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">
+              “{matter.client}” is free text from before client records. Pick a
+              client to replace it; saving other details leaves it as is.
+            </span>
+          ) : matter.client_id && !form.client_id ? (
+            <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">
+              Saving will unlink the client and clear the name shown on this workspace.
+            </span>
+          ) : canWrite && clients.data && clients.data.length === 0 ? (
+            <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">
+              No clients in this Space yet — add one in Case Management → Clients, then pick it here.
+            </span>
+          ) : null}
+        </Field>
         <Field label="Case number">
           <input value={form.case_number} onChange={set('case_number')} disabled={!canWrite} className={inputCls} placeholder="e.g. CS/123/2026" />
         </Field>

@@ -146,6 +146,9 @@ export interface Matter {
   is_default: boolean
   /** Owning Space id; absent/null = no space boundary. */
   space_id?: string | null
+  /** Linked client record (Phase 2); null/absent = free-text
+   *  `client` above is all there is, until a client is picked. */
+  client_id?: string | null
   /** Case fields (Phase 1); null/absent on non-case workspaces. */
   case_number?: string | null
   cnr?: string | null
@@ -183,6 +186,23 @@ export interface MatterSummary extends Matter {
 
 export interface MatterDetail extends Matter {
   documents: DocumentInfo[]
+}
+
+/** A client record (Phase 2; mirrors crates/server/src/cases.rs).
+ *  Scoped to one Space: viewer reads, editor writes, owner deletes.
+ *  One client, many matters (Matter.client_id). */
+export interface Client {
+  id: string
+  space_id: string
+  name: string
+  kind: string // individual | company
+  email?: string | null
+  phone?: string | null
+  address?: string | null
+  notes?: string | null
+  created_by: string
+  created_at: string
+  updated_at: string
 }
 
 /** Case records (case management Phase 1; mirrors crates/server/src/cases.rs).

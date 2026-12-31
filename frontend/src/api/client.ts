@@ -6,7 +6,7 @@ import type {
   WorkflowDef, WorkflowRun, AutonomousRun, PlanBranch, PlannedStep, RunRecord, RunSummary, ToolRun,
   EditRecord, VersionView,
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
-  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Hearing,
+  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -758,6 +758,8 @@ export const mattersApi = {
     stage?: string | null
     filing_date?: string | null
     responsible_user_id?: string | null
+    /** Linked client in the matter's Space; null unlinks. */
+    client_id?: string | null
   }): Promise<Matter> {
     try {
       const r = await api.patch<Matter>(`/matters/${id}`, patch); return r.data
@@ -926,6 +928,52 @@ export const casesApi = {
   async deleteTask(id: string, expected_updated_at?: string): Promise<void> {
     try {
       await api.delete(`/tasks/${id}`, {
+        params: expected_updated_at ? { expected_updated_at } : undefined,
+      })
+    }
+    catch (e) { throw new Error(err(e)) }
+  },
+}
+
+export interface ClientPatch {
+  /** Create only: the Space the client belongs to (immutable). */
+  space_id?: string
+  /** Optimistic locking: mismatch is a plain 409 from the server. */
+  expected_updated_at?: string
+  name?: string
+  kind?: string // individual | company
+  email?: string | null
+  phone?: string | null
+  address?: string | null
+  notes?: string | null
+}
+
+/** Clients (Phase 2): Space-scoped case data — viewer reads,
+ *  editor/owner writes, owner deletes; delete is refused plainly
+ *  while a matter links to the client. err(e) wrapping like
+ *  casesApi, so the server's plain reason reaches the user. */
+export const clientsApi = {
+  /** Every client in Spaces the caller belongs to, or one Space. */
+  async list(spaceId?: string): Promise<Client[]> {
+    try {
+      const r = await api.get<Client[]>('/clients', {
+        params: spaceId ? { space_id: spaceId } : undefined,
+      }); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async create(body: ClientPatch): Promise<Client> {
+    try {
+      const r = await api.post<Client>('/clients', body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async update(id: string, body: ClientPatch): Promise<Client> {
+    try {
+      const r = await api.patch<Client>(`/clients/${id}`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async remove(id: string, expected_updated_at?: string): Promise<void> {
+    try {
+      await api.delete(`/clients/${id}`, {
         params: expected_updated_at ? { expected_updated_at } : undefined,
       })
     }
