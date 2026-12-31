@@ -526,7 +526,16 @@ pub async fn list_cases(
         if require_case_read(&state, &user, &matter).is_err() {
             continue;
         }
-        if !matter.has_case_fields() && !state.cases.has_records(&matter.id) {
+        // Only records whose Space still matches the matter's count
+        // (same rule as reminders): a stale-space record is invisible.
+        let space_id = matter.space_id.as_deref().unwrap_or_default();
+        let hearings: Vec<Hearing> = state.cases.list_hearings(&matter.id)
+            .into_iter().filter(|h| h.space_id == space_id).collect();
+        let tasks: Vec<CaseTask> = state.cases.list_tasks(&matter.id)
+            .into_iter().filter(|t| t.space_id == space_id).collect();
+        let has_records = !hearings.is_empty() || !tasks.is_empty()
+            || state.cases.list_parties(&matter.id).iter().any(|x| x.space_id == space_id);
+        if !matter.has_case_fields() && !has_records {
             continue;
         }
         if !eq_filter(&matter.court, &q.court)
@@ -535,8 +544,8 @@ pub async fn list_cases(
         {
             continue;
         }
-        let next_hearing = state.cases.next_hearing(&matter.id, now);
-        let tasks = state.cases.list_tasks(&matter.id);
+        // list_hearings is hearing_at-sorted: first at/after now.
+        let next_hearing = hearings.into_iter().find(|h| h.hearing_at >= now);
         let open: Vec<&CaseTask> = tasks.iter().filter(|t| t.status == "open").collect();
         if let Some(limit) = due_before {
             let hearing_due = next_hearing
@@ -616,12 +625,12 @@ pub async fn calendar(
     }
     // matter id -> title, for exactly the matters the caller may
     // case-read; everything else is invisible, not just unlabelled.
-    let visible: std::collections::HashMap<String, String> = state
+    let visible: std::collections::HashMap<String, (String, String)> = state
         .matters
         .list()
         .into_iter()
         .filter(|m| require_case_read(&state, &user, m).is_ok())
-        .map(|m| (m.id, m.title))
+        .map(|m| (m.id, (m.title, m.space_id.unwrap_or_default())))
         .collect();
     let mut hearings: Vec<CalendarHearing> = state
         .cases
@@ -629,7 +638,8 @@ pub async fn calendar(
         .into_iter()
         .filter(|h| h.hearing_at >= from && h.hearing_at <= to)
         .filter_map(|h| {
-            visible.get(&h.matter_id).map(|title| CalendarHearing {
+            let (title, space_id) = visible.get(&h.matter_id)?;
+            (space_id == &h.space_id).then(|| CalendarHearing {
                 matter_title: title.clone(),
                 hearing: h,
             })
@@ -645,7 +655,8 @@ pub async fn calendar(
                 && t.due_at.map(|d| d >= from && d <= to).unwrap_or(false)
         })
         .filter_map(|t| {
-            visible.get(&t.matter_id).map(|title| CalendarTask {
+            let (title, space_id) = visible.get(&t.matter_id)?;
+            (space_id == &t.space_id).then(|| CalendarTask {
                 matter_title: title.clone(),
                 task: t,
             })
@@ -1600,5 +1611,81 @@ mod tests {
             assert_eq!(body.as_array().unwrap().len(), 0, "{body}");
             assert!(!body.to_string().contains("Rao v State"), "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_self_join_space_to_gain_case_access() {
+        let f = fixture().await;
+        // Admin rename still works (settings), membership does not.
+        let (status, _) = call(&f, "PATCH", &format!("/api/v1/spaces/{}", f.space_id),
+            &f.admin, Some(serde_json::json!({ "name": "Chamber" }))).await;
+        assert_eq!(status, 200);
+        // Self-join as editor: refused, and case endpoints stay 404.
+        let (status, body) = call(&f, "POST", &format!("/api/v1/spaces/{}/members", f.space_id),
+            &f.admin, Some(serde_json::json!({ "email": "admin@case.test", "role": "editor" }))).await;
+        assert_eq!(status, 403, "{body}");
+        let (status, _) = call(&f, "GET", &format!("/api/v1/matters/{}/parties", f.matter_id),
+            &f.admin, None).await;
+        assert_eq!(status, 404);
+        let (status, body) = call(&f, "GET", "/api/v1/cases", &f.admin, None).await;
+        assert_eq!(status, 200);
+        assert!(body.as_array().unwrap().is_empty(), "{body}");
+        // Admin cannot remove a member either; editor cannot add.
+        let viewer_id = f.state.spaces.get(&f.space_id).unwrap().members.iter()
+            .find(|m| m.email == "viewer@case.test").unwrap().user_id.clone();
+        let (status, _) = call(&f, "DELETE",
+            &format!("/api/v1/spaces/{}/members/{viewer_id}", f.space_id), &f.admin, None).await;
+        assert_eq!(status, 403);
+        let (status, _) = call(&f, "POST", &format!("/api/v1/spaces/{}/members", f.space_id),
+            &f.editor, Some(serde_json::json!({ "email": "outsider@case.test", "role": "viewer" }))).await;
+        assert_eq!(status, 403);
+        // Owner add/remove works and is audited in Activity.
+        let (status, _) = call(&f, "POST", &format!("/api/v1/spaces/{}/members", f.space_id),
+            &f.owner, Some(serde_json::json!({ "email": "outsider@case.test", "role": "viewer" }))).await;
+        assert_eq!(status, 200);
+        let outsider_id = f.state.spaces.get(&f.space_id).unwrap().members.iter()
+            .find(|m| m.email == "outsider@case.test").unwrap().user_id.clone();
+        let (status, _) = call(&f, "DELETE",
+            &format!("/api/v1/spaces/{}/members/{outsider_id}", f.space_id), &f.owner, None).await;
+        assert_eq!(status, 200);
+        let audit: Vec<_> = f.state.activity.all().into_iter()
+            .filter(|e| e.kind == "space").collect();
+        assert_eq!(audit.len(), 2, "{audit:?}");
+        assert!(audit.iter().all(|e| e.detail.contains("outsider@case.test")));
+    }
+
+    #[tokio::test]
+    async fn aggregate_list_and_calendar_ignore_stale_space_records() {
+        let f = fixture().await;
+        // Records on the plain matter whose Space no longer matches
+        // the matter's Space: invisible in list and calendar alike.
+        let at = Utc::now() + chrono::Duration::days(3);
+        f.state.cases.upsert_hearing(Hearing {
+            id: String::new(), matter_id: f.plain_id.clone(),
+            space_id: "some-other-space".into(), hearing_at: at,
+            court: None, bench: None, purpose: "Stale".into(), outcome: None,
+            next_date: None, order_document_id: None,
+            created_by: "owner@case.test".into(),
+            created_at: Utc::now(), updated_at: Utc::now(),
+        }).unwrap();
+        f.state.cases.upsert_task(CaseTask {
+            id: String::new(), matter_id: f.plain_id.clone(),
+            space_id: "some-other-space".into(), title: "Stale task".into(),
+            due_at: Some(at), assignee_user_id: None, status: "open".into(),
+            priority: "normal".into(), kind: "task".into(),
+            completed_at: None, completion_note: None,
+            created_by: "owner@case.test".into(),
+            created_at: Utc::now(), updated_at: Utc::now(),
+        }).unwrap();
+        let (status, body) = call(&f, "GET", "/api/v1/cases", &f.owner, None).await;
+        assert_eq!(status, 200);
+        assert!(body.as_array().unwrap().iter().all(|c| c["id"] != f.plain_id.as_str()), "{body}");
+        let from = (Utc::now() - chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M:%SZ");
+        let to = (Utc::now() + chrono::Duration::days(7)).format("%Y-%m-%dT%H:%M:%SZ");
+        let (status, body) = call(&f, "GET",
+            &format!("/api/v1/cases/calendar?from={from}&to={to}"), &f.owner, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body["hearings"].as_array().unwrap().is_empty(), "{body}");
+        assert!(body["tasks"].as_array().unwrap().is_empty(), "{body}");
     }
 }

@@ -43,8 +43,9 @@ async fn main() -> anyhow::Result<()> {
     // System DB (RDS PostgreSQL): required. Fail fast when
     // DATABASE_URL is unset or the database is unreachable — the
     // server must not boot against a missing system DB. Apply
-    // migrations/001_system_db.sql (via the migrate-json-to-pg
-    // binary) before the first boot against a fresh database.
+    // migrations/001_system_db.sql + 002_case_management.sql (via
+    // the migrate-json-to-pg binary) before the first boot against
+    // a fresh database.
     let database_url = legal_rag_server::db::database_url_from_env()
         .map_err(|e| anyhow::anyhow!(e))?;
     let (db_writer, _db_writer_join) = legal_rag_server::db::spawn_writer(&database_url)

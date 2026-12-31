@@ -9,7 +9,8 @@
 //!
 //! Roles: viewer = read + scoped queries; editor = viewer + upload /
 //! edit briefs; owner = editor + manage members + delete the space.
-//! Platform admins bypass membership (they administer the deployment).
+//! Platform admins can see/rename Spaces but cannot manage
+//! membership or reach case data without being members.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

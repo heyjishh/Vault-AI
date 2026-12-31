@@ -213,6 +213,17 @@ impl ActivityStore {
     /// whoever authored them.
     pub const PURGE_KIND: &str = "admin_purge";
 
+    /// Audit kinds a user (or an admin user-data purge) must never
+    /// delete: system purge records, case audit entries (kind
+    /// `case` — the case trail must not be erasable from the
+    /// dashboard), and Space membership changes (kind `space` —
+    /// who was granted case access). Matter deletion is separate:
+    /// `remove_for_matter` still takes a deleted matter's case
+    /// entries with it, protecting only purge records.
+    fn is_audit_kind(kind: &str) -> bool {
+        matches!(kind, Self::PURGE_KIND | "case" | "space")
+    }
+
     /// How many of a user's entries a purge would remove (their
     /// history, excluding system purge records).
     pub fn count_for_user(&self, user_id: &str) -> usize {
@@ -220,7 +231,7 @@ impl ActivityStore {
             .read()
             .unwrap()
             .iter()
-            .filter(|e| e.user_id == user_id && e.kind != Self::PURGE_KIND)
+            .filter(|e| e.user_id == user_id && !Self::is_audit_kind(&e.kind))
             .count()
     }
 
@@ -233,10 +244,10 @@ impl ActivityStore {
             let mut events = self.events.write().unwrap();
             let ids: Vec<String> = events
                 .iter()
-                .filter(|e| e.user_id == user_id && e.kind != Self::PURGE_KIND)
+                .filter(|e| e.user_id == user_id && !Self::is_audit_kind(&e.kind))
                 .map(|e| e.id.clone())
                 .collect();
-            events.retain(|e| e.user_id != user_id || e.kind == Self::PURGE_KIND);
+            events.retain(|e| e.user_id != user_id || Self::is_audit_kind(&e.kind));
             ids
         };
         let removed = removed_ids.len();
@@ -300,14 +311,14 @@ impl ActivityStore {
                 .filter(|e| {
                     ids.contains(e.id.as_str())
                         && e.user_id == user_id
-                        && e.kind != Self::PURGE_KIND
+                        && !Self::is_audit_kind(&e.kind)
                 })
                 .map(|e| e.id.clone())
                 .collect();
             events.retain(|e| {
                 !(ids.contains(e.id.as_str())
                     && e.user_id == user_id
-                    && e.kind != Self::PURGE_KIND)
+                    && !Self::is_audit_kind(&e.kind))
             });
             gone
         };
@@ -329,7 +340,7 @@ impl ActivityStore {
             let mut events = self.events.write().unwrap();
             let before = events.len();
             events.retain(|e| {
-                !(e.id == event_id && e.user_id == user_id && e.kind != Self::PURGE_KIND)
+                !(e.id == event_id && e.user_id == user_id && !Self::is_audit_kind(&e.kind))
             });
             before - events.len()
         };
@@ -511,6 +522,37 @@ mod tests {
         assert!(remaining.iter().any(|e| e.id == purge_id));
         // Idempotent.
         assert_eq!(store.remove_entries_for_user("user-a", &[a_id]), 0);
+        let reloaded = ActivityStore::load(path.clone());
+        assert_eq!(reloaded.all().len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Case/space audit entries are undeletable: not by their author
+    /// (single or bulk dashboard delete), not by an admin user-data
+    /// purge; the purge count preview excludes them too.
+    #[test]
+    fn case_and_space_audit_entries_survive_user_deletion() {
+        let (store, path) = temp_store();
+        let case = ev("user-a", "case");
+        let case_id = case.id.clone();
+        let space = ev("user-a", "space");
+        let space_id = space.id.clone();
+        let plain = ev("user-a", "query");
+        let plain_id = plain.id.clone();
+        store.record(case);
+        store.record(space);
+        store.record(plain);
+
+        assert!(!store.remove_entry_for_user("user-a", &case_id));
+        assert_eq!(
+            store.remove_entries_for_user("user-a", &[case_id.clone(), space_id.clone()]),
+            0
+        );
+        assert_eq!(store.count_for_user("user-a"), 1);
+        assert_eq!(store.remove_for_user("user-a"), 1);
+        let remaining = store.all();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|e| e.id != plain_id));
         let reloaded = ActivityStore::load(path.clone());
         assert_eq!(reloaded.all().len(), 2);
         let _ = std::fs::remove_file(&path);
