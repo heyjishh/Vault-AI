@@ -20,6 +20,7 @@ use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
 use crate::db::{DbParam, DbWrite};
 use crate::edits::EditRecord;
 use crate::golden::{GoldenRule, RunSummary};
+use crate::cases::{CaseTask, Hearing, Party};
 use crate::matters::Matter;
 use crate::prompts::Prompt;
 use crate::runs::RunRecord;
@@ -247,6 +248,86 @@ pub fn upsert_matter(m: &Matter) -> DbWrite {
 
 pub fn delete_matter(id: &str) -> DbWrite {
     DbWrite::sql("DELETE FROM matters WHERE id = $1", vec![p_text(id)])
+}
+
+// ----------------------------------------------------------- case records ---
+
+pub fn upsert_party(p: &Party) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO case_parties (id, matter_id, space_id, name, role, advocate, contact, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
+         name = EXCLUDED.name, role = EXCLUDED.role, advocate = EXCLUDED.advocate, \
+         contact = EXCLUDED.contact, created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&p.id),
+            p_text(&p.matter_id),
+            p_text(&p.space_id),
+            p_text(&p.name),
+            p_text(&p.role),
+            p_text_opt(&p.advocate),
+            p_text_opt(&p.contact),
+            p_text(&p.created_by),
+            p_time(p.created_at),
+            p_time(p.updated_at),
+        ],
+    )
+}
+
+pub fn upsert_hearing(h: &Hearing) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO hearings (id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, order_document_id, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+         ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
+         hearing_at = EXCLUDED.hearing_at, court = EXCLUDED.court, bench = EXCLUDED.bench, \
+         purpose = EXCLUDED.purpose, outcome = EXCLUDED.outcome, next_date = EXCLUDED.next_date, \
+         order_document_id = EXCLUDED.order_document_id, created_by = EXCLUDED.created_by, \
+         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&h.id),
+            p_text(&h.matter_id),
+            p_text(&h.space_id),
+            p_time(h.hearing_at),
+            p_text_opt(&h.court),
+            p_text_opt(&h.bench),
+            p_text(&h.purpose),
+            p_text_opt(&h.outcome),
+            p_time_opt(h.next_date),
+            p_text_opt(&h.order_document_id),
+            p_text(&h.created_by),
+            p_time(h.created_at),
+            p_time(h.updated_at),
+        ],
+    )
+}
+
+pub fn upsert_case_task(t: &CaseTask) -> DbWrite {
+    DbWrite::sql(
+        "INSERT INTO case_tasks (id, matter_id, space_id, title, due_at, assignee_user_id, status, priority, kind, completed_at, completion_note, created_by, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+         ON CONFLICT (id) DO UPDATE SET matter_id = EXCLUDED.matter_id, space_id = EXCLUDED.space_id, \
+         title = EXCLUDED.title, due_at = EXCLUDED.due_at, assignee_user_id = EXCLUDED.assignee_user_id, \
+         status = EXCLUDED.status, priority = EXCLUDED.priority, kind = EXCLUDED.kind, \
+         completed_at = EXCLUDED.completed_at, completion_note = EXCLUDED.completion_note, \
+         created_by = EXCLUDED.created_by, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at",
+        vec![
+            p_text(&t.id),
+            p_text(&t.matter_id),
+            p_text(&t.space_id),
+            p_text(&t.title),
+            p_time_opt(t.due_at),
+            p_text_opt(&t.assignee_user_id),
+            p_text(&t.status),
+            p_text(&t.priority),
+            p_text(&t.kind),
+            p_time_opt(t.completed_at),
+            p_text_opt(&t.completion_note),
+            p_text(&t.created_by),
+            p_time(t.created_at),
+            p_time(t.updated_at),
+        ],
+    )
 }
 
 // -------------------------------------------------------------- documents ---

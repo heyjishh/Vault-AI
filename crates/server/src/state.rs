@@ -54,6 +54,8 @@ pub struct AppState {
     pub connectors: Arc<crate::connectors::ConnectorStore>,
     pub annotations: Arc<crate::annotations::AnnotationStore>,
     pub matters: Arc<crate::matters::MatterStore>,
+    /// Case records (parties, hearings, tasks) for matters.
+    pub cases: Arc<crate::cases::CaseStore>,
     pub spaces: Arc<crate::spaces::SpaceStore>,
     pub private_vault: Arc<crate::private_vault::PrivateVault>,
     /// Embeddings provider for confidential-vault traffic only — the

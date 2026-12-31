@@ -17,6 +17,7 @@ pub mod runs;
 pub mod edits;
 pub mod exports;
 pub mod annotations;
+pub mod cases;
 pub mod matters;
 pub mod originals;
 pub mod spaces;

@@ -50,6 +50,7 @@ use crate::annotations::AnnotationRecord;
 use crate::billing::{Payment, PaymentSettings, Subscription, UsagePeriod};
 use crate::edits::EditRecord;
 use crate::golden::{GoldenRule, RunSummary};
+use crate::cases::{CaseTask, Hearing, Party};
 use crate::matters::Matter;
 use crate::prompts::Prompt;
 use crate::runs::RunRecord;
@@ -487,6 +488,9 @@ pub struct LoadedState {
     pub runs: Vec<RunRecord>,
     pub activity: Vec<ActivityEvent>,
     pub matters: Vec<Matter>,
+    pub parties: Vec<Party>,
+    pub hearings: Vec<Hearing>,
+    pub case_tasks: Vec<CaseTask>,
     pub documents: HashMap<String, DocumentInfo>,
     pub doc_status: HashMap<String, DocStatusRecord>,
     pub settings: Settings,
@@ -667,6 +671,80 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
             filing_date: row_opt_time(&row, 18)?,
             client_id: row_opt_text(&row, 19)?,
             responsible_user_id: row_opt_text(&row, 20)?,
+        });
+    }
+
+    // Case records (migration 002): parties, hearings, tasks.
+    for row in handle
+        .query(
+            "SELECT id, matter_id, space_id, name, role, advocate, contact, created_by, created_at, updated_at \
+             FROM case_parties ORDER BY created_at",
+            vec![],
+        )
+        .await?
+    {
+        out.parties.push(Party {
+            id: row.try_get(0).map_err(|e| e.to_string())?,
+            matter_id: row.try_get(1).map_err(|e| e.to_string())?,
+            space_id: row.try_get(2).map_err(|e| e.to_string())?,
+            name: row.try_get(3).map_err(|e| e.to_string())?,
+            role: row.try_get(4).map_err(|e| e.to_string())?,
+            advocate: row_opt_text(&row, 5)?,
+            contact: row_opt_text(&row, 6)?,
+            created_by: row.try_get(7).map_err(|e| e.to_string())?,
+            created_at: row_time(&row, 8)?,
+            updated_at: row_time(&row, 9)?,
+        });
+    }
+
+    for row in handle
+        .query(
+            "SELECT id, matter_id, space_id, hearing_at, court, bench, purpose, outcome, next_date, order_document_id, created_by, created_at, updated_at \
+             FROM hearings ORDER BY hearing_at",
+            vec![],
+        )
+        .await?
+    {
+        out.hearings.push(Hearing {
+            id: row.try_get(0).map_err(|e| e.to_string())?,
+            matter_id: row.try_get(1).map_err(|e| e.to_string())?,
+            space_id: row.try_get(2).map_err(|e| e.to_string())?,
+            hearing_at: row_time(&row, 3)?,
+            court: row_opt_text(&row, 4)?,
+            bench: row_opt_text(&row, 5)?,
+            purpose: row.try_get(6).map_err(|e| e.to_string())?,
+            outcome: row_opt_text(&row, 7)?,
+            next_date: row_opt_time(&row, 8)?,
+            order_document_id: row_opt_text(&row, 9)?,
+            created_by: row.try_get(10).map_err(|e| e.to_string())?,
+            created_at: row_time(&row, 11)?,
+            updated_at: row_time(&row, 12)?,
+        });
+    }
+
+    for row in handle
+        .query(
+            "SELECT id, matter_id, space_id, title, due_at, assignee_user_id, status, priority, kind, completed_at, completion_note, created_by, created_at, updated_at \
+             FROM case_tasks ORDER BY created_at",
+            vec![],
+        )
+        .await?
+    {
+        out.case_tasks.push(CaseTask {
+            id: row.try_get(0).map_err(|e| e.to_string())?,
+            matter_id: row.try_get(1).map_err(|e| e.to_string())?,
+            space_id: row.try_get(2).map_err(|e| e.to_string())?,
+            title: row.try_get(3).map_err(|e| e.to_string())?,
+            due_at: row_opt_time(&row, 4)?,
+            assignee_user_id: row_opt_text(&row, 5)?,
+            status: row.try_get(6).map_err(|e| e.to_string())?,
+            priority: row.try_get(7).map_err(|e| e.to_string())?,
+            kind: row.try_get(8).map_err(|e| e.to_string())?,
+            completed_at: row_opt_time(&row, 9)?,
+            completion_note: row_opt_text(&row, 10)?,
+            created_by: row.try_get(11).map_err(|e| e.to_string())?,
+            created_at: row_time(&row, 12)?,
+            updated_at: row_time(&row, 13)?,
         });
     }
 
@@ -1025,6 +1103,9 @@ pub async fn load_all(handle: &DbWriterHandle) -> Result<LoadedState, String> {
         runs = out.runs.len(),
         activity = out.activity.len(),
         matters = out.matters.len(),
+        parties = out.parties.len(),
+        hearings = out.hearings.len(),
+        case_tasks = out.case_tasks.len(),
         documents = out.documents.len(),
         "system state loaded from Postgres"
     );

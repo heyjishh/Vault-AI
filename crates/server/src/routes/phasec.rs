@@ -353,6 +353,7 @@ mod tests {
             connectors: Arc::new(crate::connectors::ConnectorStore::load(tmp.join("connectors.json"))),
             annotations: Arc::new(crate::annotations::AnnotationStore::new()),
             matters: Arc::new(crate::matters::MatterStore::new()),
+            cases: Arc::new(crate::cases::CaseStore::new()),
             spaces: Arc::new(crate::spaces::SpaceStore::new()),
             private_vault: Arc::new(crate::private_vault::PrivateVault::load(tmp.join("private_vault.json"))),
             private_embeddings: embeddings,

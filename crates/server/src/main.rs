@@ -56,6 +56,9 @@ async fn main() -> anyhow::Result<()> {
         runs: pg_runs,
         activity: pg_activity,
         matters: pg_matters,
+        parties: pg_parties,
+        hearings: pg_hearings,
+        case_tasks: pg_case_tasks,
         documents: pg_documents,
         doc_status: pg_doc_status,
         settings: pg_settings,
@@ -567,6 +570,9 @@ async fn main() -> anyhow::Result<()> {
     let matters = std::sync::Arc::new(legal_rag_server::matters::MatterStore::new());
     matters.restore(pg_matters);
     matters.attach_db(db_writer.clone());
+    let cases = std::sync::Arc::new(legal_rag_server::cases::CaseStore::new());
+    cases.restore(pg_parties, pg_hearings, pg_case_tasks);
+    cases.attach_db(db_writer.clone());
     let spaces = std::sync::Arc::new(legal_rag_server::spaces::SpaceStore::new());
     spaces.restore(pg_spaces);
     spaces.attach_db(db_writer.clone());
@@ -662,6 +668,7 @@ async fn main() -> anyhow::Result<()> {
         connectors,
         annotations,
         matters,
+        cases,
         spaces,
         private_vault,
         private_embeddings,

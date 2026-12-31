@@ -1,0 +1,562 @@
+//! Case records (case management Phase 1): parties, hearings and
+//! tasks/deadlines as child records of a Workspace (matter). Space
+//! roles govern access (enforced in routes); every record carries
+//! its `space_id` denormalised for those checks, so a legacy matter
+//! with no Space can hold no case records. Persisted like
+//! MatterStore: Postgres writer when attached, JSON file otherwise.
+//! `next_hearing_at` is derived from hearings, never stored.
+
+use std::path::PathBuf;
+use std::sync::RwLock;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Party {
+    pub id: String,
+    pub matter_id: String,
+    pub space_id: String,
+    pub name: String,
+    /// petitioner | respondent | accused | complainant | other
+    #[serde(default = "default_party_role")]
+    pub role: String,
+    #[serde(default)]
+    pub advocate: Option<String>,
+    #[serde(default)]
+    pub contact: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_party_role() -> String {
+    "other".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hearing {
+    pub id: String,
+    pub matter_id: String,
+    pub space_id: String,
+    /// UTC instant, displayed Asia/Kolkata with weekday. Entered or
+    /// confirmed by a human; AI may only propose.
+    pub hearing_at: DateTime<Utc>,
+    /// Court/bench override when it differs from the matter's.
+    #[serde(default)]
+    pub court: Option<String>,
+    #[serde(default)]
+    pub bench: Option<String>,
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub next_date: Option<DateTime<Utc>>,
+    /// Vault (user-uploaded) order document; never a corpus doc.
+    #[serde(default)]
+    pub order_document_id: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaseTask {
+    pub id: String,
+    pub matter_id: String,
+    pub space_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub due_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub assignee_user_id: Option<String>,
+    /// open | done
+    #[serde(default = "default_task_status")]
+    pub status: String,
+    #[serde(default = "default_priority")]
+    pub priority: String,
+    /// task | deadline | limitation. Limitation tasks cannot be
+    /// deleted and complete only with a note (enforced below).
+    #[serde(default = "default_task_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completion_note: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_task_status() -> String {
+    "open".to_string()
+}
+fn default_priority() -> String {
+    "normal".to_string()
+}
+fn default_task_kind() -> String {
+    "task".to_string()
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CaseData {
+    #[serde(default)]
+    parties: Vec<Party>,
+    #[serde(default)]
+    hearings: Vec<Hearing>,
+    #[serde(default)]
+    tasks: Vec<CaseTask>,
+}
+
+pub struct CaseStore {
+    data: RwLock<CaseData>,
+    path: PathBuf,
+    /// Postgres writer (RDS), attached by main.rs; when present,
+    /// `save()` replaces the three case tables instead of writing
+    /// the JSON file, mirroring MatterStore.
+    db: std::sync::OnceLock<crate::db::DbWriterHandle>,
+}
+
+impl CaseStore {
+    pub fn load(path: PathBuf) -> Self {
+        let data: CaseData = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            data: RwLock::new(data),
+            path,
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Empty store (no file backing); used with [`Self::restore`]
+    /// when the state comes from Postgres.
+    pub fn new() -> Self {
+        Self {
+            data: RwLock::new(CaseData::default()),
+            path: PathBuf::new(),
+            db: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Replace the in-memory state with rows loaded from Postgres.
+    pub fn restore(&self, parties: Vec<Party>, hearings: Vec<Hearing>, tasks: Vec<CaseTask>) {
+        *self.data.write().unwrap() = CaseData {
+            parties,
+            hearings,
+            tasks,
+        };
+    }
+
+    /// Attach the Postgres writer; after this, `save()` writes
+    /// through to Postgres and stops touching the JSON file.
+    pub fn attach_db(&self, handle: crate::db::DbWriterHandle) {
+        let _ = self.db.set(handle);
+    }
+
+    /// Whole-table replace (one transaction): DELETE + INSERTs.
+    fn persist_all(&self) -> crate::db::DbWrite {
+        let data = self.data.read().unwrap();
+        let mut writes = vec![
+            crate::db::DbWrite::sql("DELETE FROM case_tasks", vec![]),
+            crate::db::DbWrite::sql("DELETE FROM hearings", vec![]),
+            crate::db::DbWrite::sql("DELETE FROM case_parties", vec![]),
+        ];
+        writes.extend(data.parties.iter().map(crate::db_sql::upsert_party));
+        writes.extend(data.hearings.iter().map(crate::db_sql::upsert_hearing));
+        writes.extend(data.tasks.iter().map(crate::db_sql::upsert_case_task));
+        crate::db::DbWrite::Batch(writes)
+    }
+
+    fn save(&self) {
+        if let Some(h) = self.db.get() {
+            h.enqueue(self.persist_all());
+            return;
+        }
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(data) = self.data.read() {
+            if let Ok(bytes) = serde_json::to_vec(&*data) {
+                let tmp = self.path.with_extension("json.tmp");
+                if std::fs::write(&tmp, bytes).is_ok() {
+                    let _ = std::fs::rename(tmp, &self.path);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ parties ---
+
+    pub fn list_parties(&self, matter_id: &str) -> Vec<Party> {
+        let mut out: Vec<Party> = self
+            .data
+            .read()
+            .unwrap()
+            .parties
+            .iter()
+            .filter(|p| p.matter_id == matter_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        out
+    }
+
+    pub fn upsert_party(&self, mut party: Party) -> Result<Party, String> {
+        if party.name.trim().is_empty() {
+            return Err("party name is required".to_string());
+        }
+        if !matches!(
+            party.role.as_str(),
+            "petitioner" | "respondent" | "accused" | "complainant" | "other"
+        ) {
+            return Err(format!("unknown party role: {}", party.role));
+        }
+        check_scope(&party.matter_id, &party.space_id)?;
+        if party.id.is_empty() {
+            party.id = legal_rag_common::new_id();
+        }
+        party.updated_at = Utc::now();
+        {
+            let mut data = self.data.write().unwrap();
+            match data.parties.iter_mut().find(|p| p.id == party.id) {
+                Some(existing) => {
+                    party.created_at = existing.created_at;
+                    *existing = party.clone();
+                }
+                None => data.parties.push(party.clone()),
+            }
+        }
+        self.save();
+        Ok(party)
+    }
+
+    pub fn delete_party(&self, id: &str) -> Result<bool, String> {
+        Ok(self.delete_from(|d| &mut d.parties, |p: &Party| &p.id, id))
+    }
+
+    // ----------------------------------------------------------- hearings ---
+
+    pub fn list_hearings(&self, matter_id: &str) -> Vec<Hearing> {
+        let mut out: Vec<Hearing> = self
+            .data
+            .read()
+            .unwrap()
+            .hearings
+            .iter()
+            .filter(|h| h.matter_id == matter_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.hearing_at.cmp(&b.hearing_at));
+        out
+    }
+
+    pub fn upsert_hearing(&self, mut hearing: Hearing) -> Result<Hearing, String> {
+        check_scope(&hearing.matter_id, &hearing.space_id)?;
+        if hearing.id.is_empty() {
+            hearing.id = legal_rag_common::new_id();
+        }
+        hearing.updated_at = Utc::now();
+        {
+            let mut data = self.data.write().unwrap();
+            match data.hearings.iter_mut().find(|h| h.id == hearing.id) {
+                Some(existing) => {
+                    hearing.created_at = existing.created_at;
+                    *existing = hearing.clone();
+                }
+                None => data.hearings.push(hearing.clone()),
+            }
+        }
+        self.save();
+        Ok(hearing)
+    }
+
+    pub fn delete_hearing(&self, id: &str) -> Result<bool, String> {
+        Ok(self.delete_from(|d| &mut d.hearings, |h: &Hearing| &h.id, id))
+    }
+
+    /// Earliest hearing at or after `now` — the derived
+    /// `next_hearing_at`, never typed by hand.
+    pub fn next_hearing(&self, matter_id: &str, now: DateTime<Utc>) -> Option<Hearing> {
+        self.data
+            .read()
+            .unwrap()
+            .hearings
+            .iter()
+            .filter(|h| h.matter_id == matter_id && h.hearing_at >= now)
+            .min_by(|a, b| a.hearing_at.cmp(&b.hearing_at))
+            .cloned()
+    }
+
+    // -------------------------------------------------------------- tasks ---
+
+    pub fn list_tasks(&self, matter_id: &str) -> Vec<CaseTask> {
+        let mut out: Vec<CaseTask> = self
+            .data
+            .read()
+            .unwrap()
+            .tasks
+            .iter()
+            .filter(|t| t.matter_id == matter_id)
+            .cloned()
+            .collect();
+        // Due soonest first; undated tasks last.
+        out.sort_by(|a, b| match (a.due_at, b.due_at) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.created_at.cmp(&b.created_at),
+        });
+        out
+    }
+
+    pub fn upsert_task(&self, mut task: CaseTask) -> Result<CaseTask, String> {
+        if task.title.trim().is_empty() {
+            return Err("task title is required".to_string());
+        }
+        if !matches!(task.kind.as_str(), "task" | "deadline" | "limitation") {
+            return Err(format!("unknown task kind: {}", task.kind));
+        }
+        if !matches!(task.status.as_str(), "open" | "done") {
+            return Err(format!("unknown task status: {}", task.status));
+        }
+        check_scope(&task.matter_id, &task.space_id)?;
+        // A limitation task completes only with a note saying how it
+        // was met; the single write path enforces it, so no caller
+        // can bypass the rule.
+        if task.kind == "limitation"
+            && task.status == "done"
+            && task
+                .completion_note
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(
+                "a limitation task can be completed only with a completion note".to_string(),
+            );
+        }
+        if task.id.is_empty() {
+            task.id = legal_rag_common::new_id();
+        }
+        task.updated_at = Utc::now();
+        if task.status == "done" && task.completed_at.is_none() {
+            task.completed_at = Some(task.updated_at);
+        }
+        {
+            let mut data = self.data.write().unwrap();
+            match data.tasks.iter_mut().find(|t| t.id == task.id) {
+                Some(existing) => {
+                    // Reclassifying a limitation task would dodge the
+                    // delete/note rules; refuse it.
+                    if existing.kind == "limitation" && task.kind != "limitation" {
+                        return Err(
+                            "a limitation task cannot be reclassified".to_string()
+                        );
+                    }
+                    task.created_at = existing.created_at;
+                    *existing = task.clone();
+                }
+                None => data.tasks.push(task.clone()),
+            }
+        }
+        self.save();
+        Ok(task)
+    }
+
+    pub fn delete_task(&self, id: &str) -> Result<bool, String> {
+        {
+            let data = self.data.read().unwrap();
+            if data
+                .tasks
+                .iter()
+                .any(|t| t.id == id && t.kind == "limitation")
+            {
+                return Err(
+                    "a limitation task cannot be deleted; complete it with a note instead"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(self.delete_from(|d| &mut d.tasks, |t: &CaseTask| &t.id, id))
+    }
+
+    fn delete_from<T>(
+        &self,
+        pick: impl Fn(&mut CaseData) -> &mut Vec<T>,
+        id_of: impl Fn(&T) -> &String,
+        id: &str,
+    ) -> bool {
+        let removed = {
+            let mut data = self.data.write().unwrap();
+            let rows = pick(&mut data);
+            let before = rows.len();
+            rows.retain(|r| id_of(r) != id);
+            rows.len() != before
+        };
+        if removed {
+            self.save();
+        }
+        removed
+    }
+}
+
+/// Case data requires a Space: a record with no matter or no space
+/// is refused here, so legacy spaceless matters can never acquire
+/// case records through the store.
+fn check_scope(matter_id: &str, space_id: &str) -> Result<(), String> {
+    if matter_id.trim().is_empty() {
+        return Err("matter_id is required".to_string());
+    }
+    if space_id.trim().is_empty() {
+        return Err("case records require a Space".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn ts(day: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2027, 1, day, 10, 0, 0).unwrap()
+    }
+
+    fn temp_store() -> (CaseStore, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "cases-test-{}-{}.json",
+            std::process::id(),
+            legal_rag_common::new_id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        (CaseStore::load(path.clone()), path)
+    }
+
+    fn hearing(id: &str, matter_id: &str, at: DateTime<Utc>) -> Hearing {
+        Hearing {
+            id: id.to_string(),
+            matter_id: matter_id.to_string(),
+            space_id: "space-1".to_string(),
+            hearing_at: at,
+            court: None,
+            bench: None,
+            purpose: String::new(),
+            outcome: None,
+            next_date: None,
+            order_document_id: None,
+            created_by: "user-1".to_string(),
+            created_at: ts(1),
+            updated_at: ts(1),
+        }
+    }
+
+    fn task(id: &str, kind: &str) -> CaseTask {
+        CaseTask {
+            id: id.to_string(),
+            matter_id: "m-1".to_string(),
+            space_id: "space-1".to_string(),
+            title: "File reply".to_string(),
+            due_at: Some(ts(20)),
+            assignee_user_id: None,
+            status: "open".to_string(),
+            priority: "normal".to_string(),
+            kind: kind.to_string(),
+            completed_at: None,
+            completion_note: None,
+            created_by: "user-1".to_string(),
+            created_at: ts(1),
+            updated_at: ts(1),
+        }
+    }
+
+    #[test]
+    fn next_hearing_picks_earliest_future() {
+        let (store, path) = temp_store();
+        store.upsert_hearing(hearing("h-past", "m-1", ts(2))).unwrap();
+        store.upsert_hearing(hearing("h-later", "m-1", ts(15))).unwrap();
+        store.upsert_hearing(hearing("h-next", "m-1", ts(9))).unwrap();
+        store.upsert_hearing(hearing("h-other", "m-2", ts(5))).unwrap();
+
+        let next = store.next_hearing("m-1", ts(3)).expect("a future hearing");
+        assert_eq!(next.id, "h-next");
+        // All hearings in the past: no next hearing, never a stale one.
+        assert!(store.next_hearing("m-1", ts(16)).is_none());
+        assert!(store.next_hearing("m-none", ts(3)).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn limitation_task_delete_refused() {
+        let (store, path) = temp_store();
+        store.upsert_task(task("t-lim", "limitation")).unwrap();
+        store.upsert_task(task("t-plain", "task")).unwrap();
+
+        assert!(store.delete_task("t-lim").is_err());
+        assert_eq!(store.list_tasks("m-1").len(), 2, "refused delete keeps the task");
+        assert_eq!(store.delete_task("t-plain"), Ok(true));
+        assert_eq!(store.delete_task("t-missing"), Ok(false));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn task_completion_requires_note_for_limitation() {
+        let (store, path) = temp_store();
+        store.upsert_task(task("t-lim", "limitation")).unwrap();
+        store.upsert_task(task("t-plain", "task")).unwrap();
+
+        // Completing a limitation task with no note (or a blank one)
+        // is refused and leaves it open.
+        let mut done = task("t-lim", "limitation");
+        done.status = "done".to_string();
+        assert!(store.upsert_task(done.clone()).is_err());
+        done.completion_note = Some("   ".to_string());
+        assert!(store.upsert_task(done.clone()).is_err());
+        assert_eq!(store.list_tasks("m-1")[0].status, "open");
+
+        done.completion_note = Some("Filed on 2027-01-10, diary no. 42".to_string());
+        let saved = store.upsert_task(done).unwrap();
+        assert_eq!(saved.status, "done");
+
+        // Ordinary tasks complete without a note.
+        let mut plain = task("t-plain", "task");
+        plain.status = "done".to_string();
+        assert!(store.upsert_task(plain).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parties_hearings_tasks_round_trip_through_json() {
+        let (store, path) = temp_store();
+        let party = Party {
+            id: "p-1".to_string(),
+            matter_id: "m-1".to_string(),
+            space_id: "space-1".to_string(),
+            name: "Rao".to_string(),
+            role: "petitioner".to_string(),
+            advocate: None,
+            contact: None,
+            created_by: "user-1".to_string(),
+            created_at: ts(1),
+            updated_at: ts(1),
+        };
+        store.upsert_party(party).unwrap();
+        store.upsert_hearing(hearing("h-1", "m-1", ts(9))).unwrap();
+        store.upsert_task(task("t-1", "deadline")).unwrap();
+
+        let reloaded = CaseStore::load(path.clone());
+        assert_eq!(reloaded.list_parties("m-1")[0].name, "Rao");
+        assert_eq!(reloaded.list_hearings("m-1")[0].id, "h-1");
+        assert_eq!(reloaded.list_tasks("m-1")[0].kind, "deadline");
+        assert!(reloaded.list_parties("m-other").is_empty());
+
+        assert_eq!(reloaded.delete_party("p-1"), Ok(true));
+        assert_eq!(reloaded.delete_hearing("h-1"), Ok(true));
+        assert!(reloaded.list_parties("m-1").is_empty());
+        assert!(reloaded.list_hearings("m-1").is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+}
