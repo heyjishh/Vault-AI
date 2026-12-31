@@ -183,6 +183,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/matters/{id}/parties", get(cases::list_parties).post(cases::create_party))
         .route("/api/v1/parties/{id}", patch(cases::update_party).delete(cases::delete_party))
         .route("/api/v1/matters/{id}/hearings", get(cases::list_hearings).post(cases::create_hearing))
+        // Phase 4: propose outcome/next date from an uploaded order.
+        // Writes nothing — human confirms via hearing create.
+        .route(
+            "/api/v1/matters/{id}/hearings/propose-from-order",
+            post(cases::propose_hearing_from_order),
+        )
         .route("/api/v1/hearings/{id}", patch(cases::update_hearing).delete(cases::delete_hearing))
         .route("/api/v1/matters/{id}/tasks", get(cases::list_tasks).post(cases::create_task))
         .route("/api/v1/tasks/{id}", patch(cases::update_task).delete(cases::delete_task))

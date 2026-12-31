@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { casesApi, clientsApi, mattersApi, spacesApi, type Party } from '../api/client'
-import type { CaseTask, Hearing, MatterDetail, SpaceMember } from '../api/types'
+import type { CaseTask, Hearing, HearingProposal, MatterDetail, SpaceMember } from '../api/types'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Spinner } from './ui'
@@ -334,7 +334,7 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
 
 // ------------------------------------------------------------- Hearings ---
 
-const emptyHearing = { hearing_at: '', purpose: '', court: '', bench: '', outcome: '', next_date: '' }
+const emptyHearing = { hearing_at: '', purpose: '', court: '', bench: '', outcome: '', next_date: '', order_document_id: '' }
 
 export function HearingsTab({ matter }: { matter: MatterDetail }) {
   const toast = useSession((s) => s.toast)
@@ -349,6 +349,8 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
   const [editing, setEditing] = useState<Hearing | null>(null)
   const [adding, setAdding] = useState(false)
   const [pendingDelete, setPendingDelete] = useState<Hearing | null>(null)
+  const [orderDocId, setOrderDocId] = useState('')
+  const [proposal, setProposal] = useState<HearingProposal | null>(null)
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
     setForm((f) => ({ ...f, [k]: e.target.value }))
   const closeForm = () => { setForm(emptyHearing); setEditing(null); setAdding(false) }
@@ -364,6 +366,8 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
         bench: form.bench.trim() || null,
         outcome: form.outcome.trim() || null,
         next_date: form.next_date ? istToUtc(form.next_date) : null,
+        // Only send when set: absent leaves any attached order as-is.
+        ...(form.order_document_id ? { order_document_id: form.order_document_id } : {}),
         ...(editing ? { expected_updated_at: editing.updated_at } : {}),
       }
       return editing
@@ -403,6 +407,37 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
       toast('error', (e as Error).message)
     },
   })
+
+  // Phase 4: propose from an uploaded order. The proposal writes
+  // nothing server-side; Confirm creates the hearing through the
+  // same create path, Edit prefills that form, Discard drops it.
+  const propose = useMutation({
+    mutationFn: () => casesApi.proposeHearingFromOrder(matter.id, orderDocId),
+    onSuccess: (p) => setProposal(p),
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const confirmProposal = useMutation({
+    mutationFn: (p: HearingProposal) => casesApi.createHearing(matter.id, {
+      hearing_at: p.next_date ?? undefined,
+      outcome: p.outcome,
+      order_document_id: p.source_document_id,
+    }),
+    onSuccess: (saved) => {
+      invalidateCase(qc, matter.id)
+      setProposal(null)
+      toast('success', `Hearing saved — ${fmtIst(saved.hearing_at)} IST`)
+    },
+    onError: (e) => toast('error', (e as Error).message),
+  })
+  const editProposal = (p: HearingProposal) => {
+    setEditing(null); setAdding(true); setProposal(null)
+    setForm({
+      ...emptyHearing,
+      hearing_at: p.next_date ? utcToIstInput(p.next_date) : '',
+      outcome: p.outcome ?? '',
+      order_document_id: p.source_document_id,
+    })
+  }
 
   if (!matter.space_id) return <AssignSpacePrompt matter={matter} />
   const hearings = list.data ?? []
@@ -450,6 +485,7 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
                         purpose: h.purpose, court: h.court ?? '', bench: h.bench ?? '',
                         outcome: h.outcome ?? '',
                         next_date: h.next_date ? utcToIstInput(h.next_date) : '',
+                        order_document_id: h.order_document_id ?? '',
                       })
                     }}
                   >
@@ -469,6 +505,59 @@ export function HearingsTab({ matter }: { matter: MatterDetail }) {
         <button onClick={() => { setAdding(true); setForm(emptyHearing) }} className={`${ghostBtn} mt-4 flex items-center gap-1.5`}>
           <Plus size={13} /> Add hearing
         </button>
+      )}
+      {canWrite && !showForm && matter.documents.length > 0 && (
+        <div className={`${cardCls} mt-4`}>
+          <p className={labelCls}>Propose next date from an order</p>
+          <p className="text-[13px] text-stone-500 dark:text-stone-400 mt-1">
+            Pick an uploaded order — nothing is saved until you confirm the proposal.
+          </p>
+          <div className="flex flex-wrap gap-2 mt-3">
+            <select
+              value={orderDocId} onChange={(e) => setOrderDocId(e.target.value)}
+              className={`${inputCls} mt-0 w-auto min-w-56 flex-1`}
+              aria-label="Order document"
+            >
+              <option value="">Select order document…</option>
+              {matter.documents.map((d) => (
+                <option key={d.id} value={d.id}>{d.title}</option>
+              ))}
+            </select>
+            <button
+              onClick={() => propose.mutate()} disabled={!orderDocId || propose.isPending}
+              className={ghostBtn}
+            >
+              {propose.isPending ? 'Reading order…' : 'Propose'}
+            </button>
+          </div>
+          {proposal && (
+            <div className="mt-4 border-t border-stone-200 dark:border-white/10 pt-3">
+              <p className="text-[14px] font-medium">
+                {proposal.next_date
+                  ? <>Next date: {fmtIst(proposal.next_date)} IST</>
+                  : 'No next date found in this order'}
+                <span className="ml-2 text-[12px] font-normal text-stone-400 dark:text-stone-500">
+                  {Math.round(proposal.confidence * 100)}% confidence · {proposal.method}
+                  {proposal.source_title ? ` · from ${proposal.source_title}` : ''}
+                </span>
+              </p>
+              {proposal.outcome && (
+                <p className="text-[13px] mt-1">Outcome: {proposal.outcome}</p>
+              )}
+              <div className="flex gap-2 mt-3">
+                <button
+                  onClick={() => confirmProposal.mutate(proposal)}
+                  disabled={!proposal.next_date || confirmProposal.isPending}
+                  className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40 transition-colors"
+                >
+                  {confirmProposal.isPending ? 'Saving…' : 'Confirm hearing'}
+                </button>
+                <button onClick={() => editProposal(proposal)} className={ghostBtn}>Edit</button>
+                <button onClick={() => setProposal(null)} className={ghostBtn}>Discard</button>
+              </div>
+            </div>
+          )}
+        </div>
       )}
       {showForm && (
         <div className={`${cardCls} mt-4`}>

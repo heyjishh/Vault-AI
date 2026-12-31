@@ -788,6 +788,246 @@ pub async fn delete_hearing(
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
+// ------------------------------------------------- order-date proposal ---
+
+#[derive(Deserialize)]
+pub struct ProposeFromOrderRequest {
+    pub document_id: String,
+}
+
+/// A hearing proposed from an uploaded order. Proposal only — the
+/// handler writes nothing; a human confirms/edits/discards it in
+/// the hearing create UI, and only that save creates a hearing.
+#[derive(Serialize)]
+pub struct HearingProposal {
+    pub outcome: Option<String>,
+    pub next_date: Option<DateTime<Utc>>,
+    pub confidence: f64,
+    pub source_document_id: String,
+    pub source_title: Option<String>,
+    /// "llm" when a configured provider extracted it, else
+    /// "deterministic" (date scan over the document text).
+    pub method: &'static str,
+}
+
+pub async fn propose_hearing_from_order(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(matter_id): Path<String>,
+    Json(body): Json<ProposeFromOrderRequest>,
+) -> Result<Json<HearingProposal>, ApiError> {
+    // Case-write gate: viewers cannot propose, Closed is refused —
+    // a proposal exists only to become a hearing on this case.
+    let (_matter, _space_id) = gate(&state, &user, &matter_id, true)?;
+    let doc_id = body.document_id.trim().to_string();
+    if doc_id.is_empty() {
+        return Err(bad_request("document_id is required".to_string()));
+    }
+    // Same rule as attaching an order document: doc_visible and
+    // never corpus, else a plain 404 (no leak).
+    check_order_document(&state, &user, &Some(doc_id.clone()))?;
+    let title = state.rag.doc_info(&doc_id).map(|d| d.title);
+    let text = state.rag.document_text(&doc_id, 60_000).await?;
+    if text.trim().is_empty() {
+        return Err(bad_request(
+            "This document has no extracted text yet — wait for processing to finish, then try again."
+                .to_string(),
+        ));
+    }
+    let deterministic = extract_order_proposal(&text);
+    // LLM extraction when a real provider is configured (dyn_llm is
+    // None in mock mode); the uncached handle, because order text is
+    // private Vault material. Any failure or dateless answer falls
+    // back to the deterministic scan — never an error to the user.
+    if state.dyn_llm.is_some() {
+        if let Some(p) = llm_order_proposal(&state, &text).await {
+            if p.1.is_some() || deterministic.1.is_none() {
+                return Ok(Json(HearingProposal {
+                    outcome: p.0.or(deterministic.0),
+                    next_date: p.1,
+                    confidence: p.2,
+                    source_document_id: doc_id,
+                    source_title: title,
+                    method: "llm",
+                }));
+            }
+        }
+    }
+    Ok(Json(HearingProposal {
+        outcome: deterministic.0,
+        next_date: deterministic.1,
+        confidence: deterministic.2,
+        source_document_id: doc_id,
+        source_title: title,
+        method: "deterministic",
+    }))
+}
+
+async fn llm_order_proposal(
+    state: &AppState,
+    text: &str,
+) -> Option<(Option<String>, Option<DateTime<Utc>>, f64)> {
+    let system = "You extract the outcome and next hearing date from an Indian court order. \
+        Reply with one JSON object only: {\"outcome\": string or null, \
+        \"next_date\": \"YYYY-MM-DD\" or null, \"confidence\": number 0..1}. \
+        next_date is the date the matter is next listed/adjourned to, never the order's own date. \
+        If the order gives no next date, use null. Do not invent a date.";
+    let excerpt: String = text.chars().take(12_000).collect();
+    let raw = state.llm_uncached.complete_json(system, &excerpt).await.ok()?;
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    let v: serde_json::Value = serde_json::from_str(&raw[start..=end]).ok()?;
+    let outcome = v["outcome"].as_str().map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let next_date = v["next_date"].as_str().and_then(|s| {
+        chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok()
+            .map(order_date_to_utc)
+            .or_else(|| DateTime::parse_from_rfc3339(s.trim()).ok().map(|d| d.with_timezone(&Utc)))
+    });
+    if outcome.is_none() && next_date.is_none() {
+        return None;
+    }
+    let confidence = v["confidence"].as_f64().unwrap_or(0.7).clamp(0.0, 1.0);
+    Some((outcome, next_date, confidence))
+}
+
+/// Court dates carry no time in orders; propose 10:30 IST (05:00
+/// UTC, the usual court start) — the human edits it on confirm.
+fn order_date_to_utc(d: chrono::NaiveDate) -> DateTime<Utc> {
+    d.and_hms_opt(5, 0, 0).unwrap().and_utc()
+}
+
+/// Deterministic scan: every date in the text, scored by the
+/// listing language just before it ("list on", "adjourned to",
+/// "next date" …). No keyword = low confidence, never presented
+/// as certain. Outcome is the disposition sentence when present.
+fn extract_order_proposal(text: &str) -> (Option<String>, Option<DateTime<Utc>>, f64) {
+    let lower = text.to_lowercase();
+    let today = Utc::now().date_naive();
+    let mut best: Option<(f64, chrono::NaiveDate)> = None;
+    for (pos, date) in find_dates(text) {
+        let window = &lower[pos.saturating_sub(90)..pos.min(lower.len())];
+        let score = if window.contains("next date") {
+            0.95
+        } else if [
+            "list on", "listed on", "adjourned to", "adjourn to", "post on",
+            "put up on", "fixed for", "hearing on", "renotify", "come up on",
+            "listed for", "post for",
+        ].iter().any(|k| window.contains(k)) {
+            0.85
+        } else if window.contains("adjourn") {
+            0.75
+        } else if date >= today {
+            0.4
+        } else {
+            0.2
+        };
+        let better = match best {
+            None => true,
+            Some((s, d)) => score > s || (score == s && date >= today && (d < today || date < d)),
+        };
+        if better {
+            best = Some((score, date));
+        }
+    }
+    let outcome = disposition_sentence(text);
+    match best {
+        Some((score, date)) => (outcome, Some(order_date_to_utc(date)), score),
+        None => (outcome, None, 0.0),
+    }
+}
+
+fn disposition_sentence(text: &str) -> Option<String> {
+    text.split(['.', ';', '\n'])
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        // Last match: an order's operative outcome is at its end.
+        .filter(|s| {
+            let l = s.to_lowercase();
+            s.len() > 8 && [
+                "adjourned", "disposed", "allowed", "dismissed", "granted",
+                "part-heard", "part heard", "arguments heard", "reserved",
+            ].iter().any(|k| l.contains(k))
+        })
+        .last()
+        .map(|s| s.chars().take(300).collect())
+}
+
+/// All dates in `text` with byte position: numeric d/m/Y (`.`, `/`
+/// or `-` separated, Indian order) and month-name both ways
+/// ("12 March 2027", "March 12, 2027", "12th March 2027").
+fn find_dates(text: &str) -> Vec<(usize, chrono::NaiveDate)> {
+    // Alphanumeric tokens with byte positions.
+    let mut toks: Vec<(usize, usize, String)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        if c.is_alphanumeric() {
+            start.get_or_insert(i);
+        } else if let Some(s) = start.take() {
+            toks.push((s, i, text[s..i].to_lowercase()));
+        }
+    }
+    if let Some(s) = start {
+        toks.push((s, text.len(), text[s..].to_lowercase()));
+    }
+    let num = |t: &str| -> Option<i64> {
+        let t = t.strip_suffix("st").or_else(|| t.strip_suffix("nd"))
+            .or_else(|| t.strip_suffix("rd")).or_else(|| t.strip_suffix("th"))
+            .unwrap_or(t);
+        t.parse().ok()
+    };
+    let month = |t: &str| -> Option<u32> {
+        Some(match &t[..t.len().min(3)] {
+            "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4, "may" => 5,
+            "jun" => 6, "jul" => 7, "aug" => 8, "sep" => 9, "oct" => 10,
+            "nov" => 11, "dec" => 12, _ => return None,
+        })
+    };
+    let valid = |y: i64, m: i64, d: i64| -> Option<chrono::NaiveDate> {
+        if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) {
+            return None;
+        }
+        chrono::NaiveDate::from_ymd_opt(y as i32, m as u32, d as u32)
+    };
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        let (pos, _, ref t) = toks[i];
+        // Numeric d<sep>m<sep>Y: separators are single ./- chars.
+        if i + 2 < toks.len() {
+            let sep = |a: usize, b: usize| {
+                let s = &text[toks[a].1..toks[b].0];
+                s.len() == 1 && matches!(s, "." | "/" | "-")
+            };
+            if sep(i, i + 1) && sep(i + 1, i + 2) {
+                if let (Some(d), Some(m), Some(y)) =
+                    (num(t), num(&toks[i + 1].2), num(&toks[i + 2].2))
+                {
+                    if toks[i + 2].2.len() == 4 {
+                        if let Some(date) = valid(y, m, d) {
+                            out.push((pos, date));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        // Month-name: "12 March 2027" or "March 12 2027".
+        if let Some(m) = month(t) {
+            let prev = i.checked_sub(1).and_then(|j| num(&toks[j].2));
+            let next = toks.get(i + 1).and_then(|x| num(&x.2));
+            let after = toks.get(i + 2).and_then(|x| num(&x.2));
+            let date = match (prev, next, after) {
+                (Some(d), Some(y), _) if (2020..=2100).contains(&y) => valid(y, m as i64, d),
+                (_, Some(d), Some(y)) => valid(y, m as i64, d),
+                _ => None,
+            };
+            if let Some(date) = date {
+                out.push((pos, date));
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------- tasks ---
 
 #[derive(Deserialize)]
@@ -4135,5 +4375,66 @@ mod tests {
         assert!(ctype.contains("application/pdf"), "{ctype}");
         let (status, _, _) = raw(&f, &format!("{export}?format=docx"), &f.owner).await;
         assert_eq!(status, 400);
+    }
+
+    #[tokio::test]
+    async fn proposal_writes_nothing() {
+        let f = fixture().await;
+        let seed = |name: &'static str, text: &'static str, owner: Option<String>, corpus: bool| {
+            let state = f.state.clone();
+            async move {
+                let uri = corpus.then(|| format!("s3://corpus-bucket/{name}"));
+                let report = state.rag
+                    .process_document_complete_with_password(name, text.as_bytes(), None, None, None, uri)
+                    .await.unwrap();
+                if let Some(owner) = owner {
+                    assert!(state.rag.set_document_owner(&report.doc_id, &owner));
+                }
+                report.doc_id
+            }
+        };
+        let order = seed("order.txt",
+            "IN THE DELHI HIGH COURT. Arguments heard in part. \
+             The matter is adjourned. List on 12.03.2027 for further arguments.",
+            Some(f.owner_id.clone()), false).await;
+        let corpus = seed("corpus-order.txt",
+            "List on 12.03.2027.", None, true).await;
+        let others = seed("others-order.txt",
+            "List on 12.03.2027.", Some(f.viewer_id.clone()), false).await;
+        let path = format!("/api/v1/matters/{}/hearings/propose-from-order", f.matter_id);
+
+        let (status, body) = call(&f, "POST", &path, &f.owner,
+            Some(serde_json::json!({ "document_id": order }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["source_document_id"], order);
+        // 12 Mar 2027, 10:30 IST court time = 05:00 UTC.
+        assert_eq!(body["next_date"], "2027-03-12T05:00:00Z", "{body}");
+        assert!(body["confidence"].as_f64().unwrap() >= 0.8, "{body}");
+        assert!(body["outcome"].as_str().unwrap_or("").contains("adjourned"), "{body}");
+
+        // Nothing written: no hearing, no activity.
+        let (status, hearings) = call(&f, "GET",
+            &format!("/api/v1/matters/{}/hearings", f.matter_id), &f.owner, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(hearings.as_array().unwrap().len(), 0, "{hearings}");
+        assert!(f.state.activity.for_matter(&f.matter_id, 10).is_empty());
+
+        // Case-write gate: viewer cannot propose.
+        let (status, _) = call(&f, "POST", &path, &f.viewer,
+            Some(serde_json::json!({ "document_id": order }))).await;
+        assert_eq!(status, 403);
+        // Corpus and another user's document are not order sources.
+        for doc in [corpus, others] {
+            let (status, _) = call(&f, "POST", &path, &f.owner,
+                Some(serde_json::json!({ "document_id": doc }))).await;
+            assert_eq!(status, 404);
+        }
+        // Closed case refused.
+        let mut closed = f.state.matters.get(&f.matter_id).unwrap();
+        closed.status = "Closed".to_string();
+        f.state.matters.restore(vec![closed]);
+        let (status, _) = call(&f, "POST", &path, &f.owner,
+            Some(serde_json::json!({ "document_id": order }))).await;
+        assert_eq!(status, 403);
     }
 }

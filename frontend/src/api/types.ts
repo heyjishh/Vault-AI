@@ -226,6 +226,18 @@ export interface Hearing {
   updated_at: string
 }
 
+/** Phase 4: outcome/next date proposed from an uploaded order.
+ *  Nothing is written server-side — the human confirms (creates
+ *  the hearing), edits in the hearing form, or discards. */
+export interface HearingProposal {
+  outcome: string | null
+  next_date: string | null
+  confidence: number // 0..1
+  source_document_id: string
+  source_title: string | null
+  method: string // llm | deterministic
+}
+
 export interface CaseTask {
   id: string
   matter_id: string

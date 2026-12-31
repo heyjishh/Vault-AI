@@ -6,7 +6,7 @@ import type {
   WorkflowDef, WorkflowRun, AutonomousRun, PlanBranch, PlannedStep, RunRecord, RunSummary, ToolRun,
   EditRecord, VersionView,
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
-  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, WorkloadView,
+  AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, WorkloadView,
   FeeEntry, InvoiceView, OutstandingView,
 } from './types'
 import {
@@ -825,6 +825,7 @@ export interface HearingPatch {
   purpose?: string
   outcome?: string | null
   next_date?: string | null
+  order_document_id?: string | null
 }
 
 export interface CaseTaskPatch {
@@ -906,6 +907,15 @@ export const casesApi = {
   async createHearing(matterId: string, body: HearingPatch): Promise<Hearing> {
     try {
       const r = await api.post<Hearing>(`/matters/${matterId}/hearings`, body); return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Phase 4: propose outcome/next date from an uploaded order.
+   *  Writes nothing — confirm via createHearing. */
+  async proposeHearingFromOrder(matterId: string, documentId: string): Promise<HearingProposal> {
+    try {
+      const r = await api.post<HearingProposal>(
+        `/matters/${matterId}/hearings/propose-from-order`, { document_id: documentId })
+      return r.data
     } catch (e) { throw new Error(err(e)) }
   },
   async updateHearing(id: string, body: HearingPatch): Promise<Hearing> {
