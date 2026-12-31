@@ -69,16 +69,63 @@ fn require_space_edit(state: &AppState, user: &legal_rag_auth::User, space_id: &
     }
 }
 
-/// Document visibility under Spaces: a document filed only inside
-/// space briefs is visible solely to members of those spaces (and
-/// admins). Unfiled documents, and documents also filed in a spaceless
-/// brief, keep the legacy open visibility.
+/// Document visibility (audit finding 1): a caller may touch a
+/// document only if it is corpus (S3-ingested, shared retrieval
+/// material), theirs (uploaded_by), filed in a Space matter they
+/// belong to, or they are admin. Filing in a spaceless matter —
+/// including the shared default matter every upload lands in —
+/// grants nothing; unowned non-corpus documents fail closed.
 pub(crate) fn doc_visible(state: &AppState, user: &legal_rag_auth::User, doc_id: &str) -> bool {
-    let containing = state.matters.matters_of_document(doc_id);
-    if containing.is_empty() {
-        return true;
+    match state.rag.doc_info(doc_id) {
+        Some(doc) => doc_visible_info(state, user, &doc),
+        None => false,
     }
-    containing.iter().any(|m| require_read(state, user, m).is_ok())
+}
+
+fn doc_visible_info(state: &AppState, user: &legal_rag_auth::User, doc: &legal_rag_rag::DocumentInfo) -> bool {
+    doc.is_corpus()
+        || is_admin(user)
+        || doc.uploaded_by.as_deref() == Some(user.id.as_str())
+        || state
+            .matters
+            .matters_of_document(&doc.id)
+            .iter()
+            .any(|m| m.space_id.is_some() && matter_role(state, user, m).is_some())
+}
+
+/// Edit/delete gate: owner, admin, or editor+ in a Space matter the
+/// document is filed in. Corpus documents are admin-only here —
+/// they are not Vault documents and no user edit route may touch
+/// them. Read-only Space members can read, never delete/edit.
+pub(crate) fn doc_editable(state: &AppState, user: &legal_rag_auth::User, doc_id: &str) -> bool {
+    let Some(doc) = state.rag.doc_info(doc_id) else { return false };
+    if doc.is_corpus() {
+        return is_admin(user);
+    }
+    is_admin(user)
+        || doc.uploaded_by.as_deref() == Some(user.id.as_str())
+        || state
+            .matters
+            .matters_of_document(doc_id)
+            .iter()
+            .any(|m| {
+                m.space_id.is_some()
+                    && matter_role(state, user, m)
+                        .map(|r| crate::spaces::role_can_edit(&r))
+                        .unwrap_or(false)
+            })
+}
+
+/// Every document id this caller may touch: corpus + theirs +
+/// Space-shared. This is the unscoped-Ask universe — retrieval is
+/// never handed `None` (the whole index, all users) for a user.
+pub(crate) fn visible_doc_ids(state: &AppState, user: &legal_rag_auth::User) -> Vec<String> {
+    state.rag.document_ids_matching(|doc| doc_visible_info(state, user, doc))
+}
+
+/// Corpus-only ids (alerts/background legs with no caller user).
+pub(crate) fn corpus_doc_ids(state: &AppState) -> Vec<String> {
+    state.rag.document_ids_matching(|doc| doc.is_corpus())
 }
 
 /// Resolve a matter id to its document ids for retrieval scoping,
@@ -93,7 +140,13 @@ pub fn scope_docs(
         .get(matter_id)
         .ok_or_else(|| not_found("brief not found"))?;
     require_read(state, user, &matter)?;
-    Ok(matter.document_ids)
+    // A spaceless/default matter holds every user's uploads: the
+    // retrieval scope is only the documents this caller may touch.
+    Ok(matter
+        .document_ids
+        .into_iter()
+        .filter(|id| doc_visible(state, user, id))
+        .collect())
 }
 
 #[derive(Serialize)]
@@ -104,10 +157,14 @@ pub struct MatterSummary {
     pub activity_count: usize,
 }
 
-fn summarize(state: &AppState, matter: Matter) -> MatterSummary {
+fn summarize(state: &AppState, user: &legal_rag_auth::User, matter: Matter) -> MatterSummary {
     let activity_count = state.activity.for_matter(&matter.id, 10_000).len();
     MatterSummary {
-        document_count: matter.document_ids.len(),
+        document_count: matter
+            .document_ids
+            .iter()
+            .filter(|id| doc_visible(state, user, id))
+            .count(),
         activity_count,
         matter,
     }
@@ -128,7 +185,7 @@ pub async fn list_matters(
             .filter(|m| {
                 crate::spaces::can_read(m.space_id.as_deref(), &roles, is_admin(&user))
             })
-            .map(|m| summarize(&state, m))
+            .map(|m| summarize(&state, &user, m))
             .collect(),
     )
 }
@@ -192,8 +249,11 @@ pub async fn get_matter(
     let documents = matter
         .document_ids
         .iter()
+        .filter(|doc_id| doc_visible(&state, &user, doc_id))
         .filter_map(|doc_id| state.rag.doc_info(doc_id))
         .collect();
+    let mut matter = matter;
+    matter.document_ids.retain(|id| doc_visible(&state, &user, id));
     Ok(Json(MatterDetail { matter, documents }))
 }
 
@@ -295,7 +355,7 @@ pub async fn attach_document(
 ) -> Result<Json<Matter>, ApiError> {
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
     require_edit(&state, &user, &matter)?;
-    if state.rag.doc_info(&body.doc_id).is_none() {
+    if !doc_visible(&state, &user, &body.doc_id) {
         return Err(not_found("document not found"));
     }
     state
@@ -318,6 +378,9 @@ pub async fn detach_document(
 ) -> Result<Json<Matter>, ApiError> {
     let matter = state.matters.get(&id).ok_or_else(|| not_found("brief not found"))?;
     require_edit(&state, &user, &matter)?;
+    if state.rag.doc_info(&doc_id).is_some() && !doc_visible(&state, &user, &doc_id) {
+        return Err(not_found("document not found"));
+    }
     state
         .matters
         .remove_document(&id, &doc_id)
@@ -377,6 +440,9 @@ pub async fn matter_timeline(
         })
         .collect();
     for doc_id in &matter.document_ids {
+        if !doc_visible(&state, &user, doc_id) {
+            continue;
+        }
         if let Some(doc) = state.rag.doc_info(doc_id) {
             items.push(TimelineItem {
                 at: doc.ingested_at,
@@ -434,8 +500,13 @@ pub async fn matter_memory(
     require_read(&state, &user, &matter)?;
     let mut chunk_ids: std::collections::HashSet<String> = Default::default();
     let mut chunk_count = 0usize;
+    let mut document_count = 0usize;
     for doc_id in &matter.document_ids {
+        if !doc_visible(&state, &user, doc_id) {
+            continue;
+        }
         if let Some(doc) = state.rag.doc_info(doc_id) {
+            document_count += 1;
             chunk_count += doc.chunks;
             chunk_ids.extend(doc.chunk_ids.iter().cloned());
         }
@@ -461,10 +532,175 @@ pub async fn matter_memory(
     }
     let activity = state.activity.for_matter(&id, 10_000);
     Ok(Json(MatterMemory {
-        document_count: matter.document_ids.len(),
+        document_count,
         chunk_count,
         entities,
         activity_count: activity.len(),
         last_activity_at: activity.first().map(|e| e.created_at),
     }))
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    struct Fixture {
+        state: AppState,
+        base: String,
+        admin_token: String,
+        a: legal_rag_auth::User,
+        a_token: String,
+        b: legal_rag_auth::User,
+        b_token: String,
+        doc_a: String,
+        doc_b: String,
+        doc_corpus: String,
+        default_matter: String,
+    }
+
+    async fn seed(state: &AppState, name: &str, text: &str, owner: Option<&str>, corpus: bool) -> String {
+        let uri = corpus.then(|| format!("s3://corpus-bucket/{name}"));
+        let report = state
+            .rag
+            .process_document_complete_with_password(name, text.as_bytes(), None, None, None, uri)
+            .await
+            .unwrap();
+        if let Some(owner) = owner {
+            assert!(state.rag.set_document_owner(&report.doc_id, owner));
+        }
+        report.doc_id
+    }
+
+    async fn fixture() -> Fixture {
+        let (state, admin_token) = crate::state::test_support::test_state(false);
+        let (a, a_tokens) = state.auth.register("a@access.test", "access-test-password").unwrap();
+        let (b, b_tokens) = state.auth.register("b@access.test", "access-test-password").unwrap();
+        let doc_a = seed(&state, "a-secret.txt", "Zqxalpha confidential merger terms for Alpha Holdings.", Some(&a.id), false).await;
+        let doc_b = seed(&state, "b-note.txt", "Bravo own note about tenancy deposits.", Some(&b.id), false).await;
+        let doc_corpus = seed(&state, "corpus.txt", "Corpus judgment on section 34 arbitration timelines.", None, true).await;
+        // Prod shape: uploads are filed in the shared default (spaceless)
+        // matter; corpus stays unfiled.
+        let default_matter = state.matters.ensure_default(&[doc_a.clone(), doc_b.clone()]);
+        let app = crate::routes::router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Fixture {
+            state,
+            base: format!("http://{addr}"),
+            admin_token,
+            a,
+            a_token: a_tokens.access_token,
+            b,
+            b_token: b_tokens.access_token,
+            doc_a,
+            doc_b,
+            doc_corpus,
+            default_matter,
+        }
+    }
+
+    #[tokio::test]
+    async fn doc_visible_is_corpus_own_or_space_only() {
+        let f = fixture().await;
+        assert!(doc_visible(&f.state, &f.b, &f.doc_corpus), "corpus visible to all");
+        assert!(doc_visible(&f.state, &f.b, &f.doc_b), "own visible");
+        assert!(!doc_visible(&f.state, &f.b, &f.doc_a), "other user's doc in default matter must not leak");
+        assert!(doc_visible(&f.state, &f.a, &f.doc_a));
+        // Filed in a Space matter B belongs to: visible to B.
+        let space = f.state.spaces.create("Team", &f.a.id, &f.a.email);
+        f.state.spaces.upsert_member(&space.id, &f.b.id, &f.b.email, "viewer");
+        let matter = f.state.matters.create("Shared", "", "General", "", &f.a.email, Some(space.id));
+        f.state.matters.add_document(&matter.id, &f.doc_a);
+        assert!(doc_visible(&f.state, &f.b, &f.doc_a), "space-filed doc visible to member");
+    }
+
+    #[tokio::test]
+    async fn unscoped_ask_scope_is_corpus_plus_mine() {
+        let f = fixture().await;
+        let scope = crate::routes::knowledge::doc_scope(&f.state, &None, &f.b).ok().unwrap().expect("unscoped Ask must carry an explicit scope");
+        assert!(scope.contains(&f.doc_corpus) && scope.contains(&f.doc_b), "{scope:?}");
+        assert!(!scope.contains(&f.doc_a), "other user's doc in Ask scope: {scope:?}");
+        // Matter scope is filtered the same way.
+        let matter_scope = scope_docs(&f.state, &f.default_matter, &f.b).ok().unwrap();
+        assert!(matter_scope.contains(&f.doc_b) && !matter_scope.contains(&f.doc_a), "{matter_scope:?}");
+        // HTTP Ask as B must not cite A's document.
+        let resp = reqwest::Client::new()
+            .post(format!("{}/api/v1/knowledge/query", f.base))
+            .bearer_auth(&f.b_token)
+            .json(&serde_json::json!({"query": "Zqxalpha confidential merger terms"}))
+            .send().await.unwrap().text().await.unwrap();
+        assert!(!resp.contains("a-secret") && !resp.contains("Zqxalpha confidential"), "Ask leaked: {resp}");
+    }
+
+    #[tokio::test]
+    async fn cross_user_vault_search_delete_and_meta_denied() {
+        let f = fixture().await;
+        let client = reqwest::Client::new();
+        let hits: serde_json::Value = client
+            .get(format!("{}/api/v1/vault/search?q=Zqxalpha", f.base))
+            .bearer_auth(&f.b_token)
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(hits.as_array().map(|a| a.len()), Some(0), "search leaked: {hits}");
+        let resp = client
+            .delete(format!("{}/api/v1/vault/documents/{}", f.base, f.doc_a))
+            .bearer_auth(&f.b_token).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "cross-user delete");
+        assert!(f.state.rag.doc_info(&f.doc_a).is_some(), "doc must survive");
+        let resp = client
+            .patch(format!("{}/api/v1/vault/documents/{}/metadata", f.base, f.doc_a))
+            .bearer_auth(&f.b_token)
+            .json(&serde_json::json!({"jurisdiction": "MH"}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 404, "cross-user metadata edit");
+        // Own search + meta still work.
+        let hits: serde_json::Value = client
+            .get(format!("{}/api/v1/vault/search?q=Zqxalpha", f.base))
+            .bearer_auth(&f.a_token)
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(hits.as_array().map(|a| a.len()), Some(1), "own search: {hits}");
+        let resp = client
+            .patch(format!("{}/api/v1/vault/documents/{}/metadata", f.base, f.doc_a))
+            .bearer_auth(&f.a_token)
+            .json(&serde_json::json!({"jurisdiction": "MH"}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), 200, "own metadata edit");
+    }
+
+    #[tokio::test]
+    async fn mcp_is_scoped_to_the_caller() {
+        let f = fixture().await;
+        let client = reqwest::Client::new();
+        let call = |name: &'static str, args: serde_json::Value| {
+            let client = client.clone();
+            let base = f.base.clone();
+            let token = f.b_token.clone();
+            async move {
+                client.post(format!("{base}/mcp")).bearer_auth(token)
+                    .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))
+                    .send().await.unwrap().text().await.unwrap()
+            }
+        };
+        let listed = call("list_workspace", serde_json::json!({})).await;
+        assert!(!listed.contains(&f.doc_a) && !listed.contains("a-secret"), "list leaked: {listed}");
+        assert!(listed.contains(&f.doc_b), "own doc missing: {listed}");
+        let read = call("read_document", serde_json::json!({"doc_id": f.doc_a})).await;
+        assert!(!read.contains("Zqxalpha"), "read leaked: {read}");
+        let read_own = call("read_document", serde_json::json!({"doc_id": f.doc_b})).await;
+        assert!(read_own.contains("tenancy deposits"), "own read: {read_own}");
+        let read_corpus = call("read_document", serde_json::json!({"doc_id": f.doc_corpus})).await;
+        assert!(read_corpus.contains("arbitration"), "corpus read: {read_corpus}");
+    }
+
+    #[tokio::test]
+    async fn s3_ingest_is_admin_only() {
+        let f = fixture().await;
+        let client = reqwest::Client::new();
+        let resp = client.post(format!("{}/api/v1/vault/ingest?bucket=attacker-bucket", f.base))
+            .bearer_auth(&f.b_token).send().await.unwrap();
+        assert_eq!(resp.status(), 403, "non-admin S3 ingest must be denied");
+        let resp = client.post(format!("{}/api/v1/vault/ingest", f.base))
+            .bearer_auth(&f.admin_token).send().await.unwrap();
+        assert_ne!(resp.status(), 403, "admin must pass the gate (S3 unconfigured in tests)");
+    }
 }

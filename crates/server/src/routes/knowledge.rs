@@ -79,10 +79,9 @@ fn filtered_scope(
     if as_of.is_none() && juris.is_none() {
         return (base, false);
     }
-    let universe: Vec<String> = match base {
-        Some(docs) => docs,
-        None => state.rag.list_documents().into_iter().map(|d| d.id).collect(),
-    };
+    // Callers always pass the caller's visible scope as base; a
+    // missing base fails closed rather than widening to the index.
+    let universe: Vec<String> = base.unwrap_or_default();
     let kept = universe
         .into_iter()
         .filter(|id| {
@@ -138,8 +137,10 @@ fn settings_mode(state: &AppState) -> QueryMode {
         .unwrap_or_default()
 }
 
-/// Resolve a request's matter to its document scope (404 on unknown id).
-pub(crate) fn doc_scope(
+/// Workspace-only scope: `None` when no matter is named. For tool
+/// runs, where `None` means "not confined to a Workspace" and the
+/// caller's visible universe rides separately (ToolRunContext).
+pub(crate) fn workspace_scope(
     state: &AppState,
     matter_id: &Option<String>,
     user: &legal_rag_auth::User,
@@ -152,9 +153,57 @@ pub(crate) fn doc_scope(
     }
 }
 
+/// Retrieval scope for a user request (404 on unknown matter).
+/// No matter = the caller's visible universe (corpus + own +
+/// Space-shared), NEVER `None`: `None` searches the whole index,
+/// every user's documents included (audit finding 1).
+pub(crate) fn doc_scope(
+    state: &AppState,
+    matter_id: &Option<String>,
+    user: &legal_rag_auth::User,
+) -> Result<Option<Vec<String>>, ApiError> {
+    match workspace_scope(state, matter_id, user)? {
+        Some(docs) => Ok(Some(docs)),
+        None => Ok(Some(crate::routes::matters::visible_doc_ids(state, user))),
+    }
+}
+
+/// Ask scope resolution shared by the blocking + streaming routes:
+/// (docs, strict, opts, brief-vault). A matter-scoped soft ask may
+/// widen on zero hits only to the caller's visible universe.
+fn ask_scope(
+    state: &AppState,
+    body: &QueryRequest,
+    user: &legal_rag_auth::User,
+) -> Result<(Option<Vec<String>>, bool, legal_rag_rag::AskOptions, BriefVaultScope), ApiError> {
+    let bv = brief_vault_scope(state, body, user)?;
+    let docs = match bv.docs.clone() {
+        Some(d) => Some(d),
+        None => doc_scope(state, &body.matter_id, user)?,
+    };
+    let (docs, strict) = filtered_scope(state, docs, body);
+    // Brief-vault mode is a hard boundary regardless of the
+    // legal-validity filters (which can only narrow it further).
+    let strict = strict || bv.label.is_some();
+    let fallback_scope = if !strict
+        && body.matter_id.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    {
+        Some(crate::routes::matters::visible_doc_ids(state, user))
+    } else {
+        None
+    };
+    let opts = legal_rag_rag::AskOptions {
+        brief_vault: bv.label.clone(),
+        refine_terms: body_terms(&body.refine_terms),
+        fallback_scope,
+    };
+    Ok((docs, strict, opts, bv))
+}
+
 /// Piece 97 — resolve several matters to their UNION document
-/// scope (404 on an unknown id). Empty selection = whole vault
-/// (`None`), the same as a single absent matter. Duplicates
+/// scope (404 on an unknown id). Empty selection = no Workspace
+/// confinement (`None`); the caller's visible universe still
+/// bounds retrieval via ToolRunContext::visible_docs. Duplicates
 /// collapse; order is first-seen per matter, in the order given.
 pub(crate) fn doc_scope_multi(
     state: &AppState,
@@ -247,19 +296,7 @@ pub async fn query(
     let mode = body.mode.unwrap_or_else(|| settings_mode(&state));
     let top_k = body.top_k.unwrap_or(state.config.default_top_k);
     let ctx = citator_ctx(&body);
-    let bv = brief_vault_scope(&state, &body, &user)?;
-    let docs = match bv.docs.clone() {
-        Some(d) => Some(d),
-        None => doc_scope(&state, &body.matter_id, &user)?,
-    };
-    let (docs, strict) = filtered_scope(&state, docs, &body);
-    // Brief-vault mode is a hard boundary regardless of the
-    // legal-validity filters (which can only narrow it further).
-    let strict = strict || bv.label.is_some();
-    let opts = legal_rag_rag::AskOptions {
-        brief_vault: bv.label.clone(),
-        refine_terms: body_terms(&body.refine_terms),
-    };
+    let (docs, strict, opts, bv) = ask_scope(&state, &body, &user)?;
     let want_private = body.private.unwrap_or(false);
     let extra = private_sources(&state, &user.id, &body.query, want_private).await?;
     let scope = legal_rag_rag::usage::new_scope();
@@ -420,18 +457,7 @@ pub async fn query_stream(
     let ctx = citator_ctx(&body);
     let web = body.web.unwrap_or(false);
     let web_results = body.web_results.unwrap_or(3).clamp(1, 5);
-    let bv = brief_vault_scope(&state, &body, &user)?;
-    let docs = match bv.docs.clone() {
-        Some(d) => Some(d),
-        None => doc_scope(&state, &body.matter_id, &user)?,
-    };
-    let (docs, strict) = filtered_scope(&state, docs, &body);
-    // Brief-vault mode is a hard boundary on the stream too.
-    let strict = strict || bv.label.is_some();
-    let opts = legal_rag_rag::AskOptions {
-        brief_vault: bv.label.clone(),
-        refine_terms: body_terms(&body.refine_terms),
-    };
+    let (docs, strict, opts, bv) = ask_scope(&state, &body, &user)?;
     let matter_id = bv.matter_id.clone();
     let want_private = body.private.unwrap_or(false);
     let extra = private_sources(&state, &user.id, &body.query, want_private).await?;
@@ -570,7 +596,7 @@ pub async fn research(
     let scope = legal_rag_rag::usage::new_scope();
     let ctx = crate::routes::citator_context(body.state.as_deref(), body.applicant.as_deref());
     let report = legal_rag_rag::usage::scope_usage(scope.clone(), async {
-        state.query.research(&body.query, body.web.unwrap_or(false), &body_terms(&body.refine_terms), ctx).await
+        state.query.research(&body.query, body.web.unwrap_or(false), &body_terms(&body.refine_terms), ctx, Some(crate::routes::matters::visible_doc_ids(&state, &user))).await
     })
     .await?;
     crate::routes::billing::settle_with_payload(
@@ -763,7 +789,7 @@ pub async fn workflow_run(
     let result = legal_rag_rag::usage::scope_usage(scope.clone(), async {
         state
             .workflows
-            .run_budgeted(&body.workflow_id, &body.input, &body_terms(&body.refine_terms), body.max_tokens)
+            .run_budgeted(&body.workflow_id, &body.input, &body_terms(&body.refine_terms), body.max_tokens, Some(crate::routes::matters::visible_doc_ids(&state, &user)))
             .await
     })
     .await;
@@ -1138,7 +1164,7 @@ pub async fn tool_agent_run(
         return Err(legal_rag_common::Error::BadRequest("goal is empty".to_string()).into());
     }
     crate::routes::billing::ensure_quota(&state, &user.id)?;
-    let docs = doc_scope(&state, &body.matter_id, &user)?;
+    let docs = workspace_scope(&state, &body.matter_id, &user)?;
     // Piece 97 — name the single Workspace in the scope note.
     let scope_names: Vec<String> = body
         .matter_id
@@ -1149,6 +1175,7 @@ pub async fn tool_agent_run(
         .unwrap_or_default();
     let ctx = legal_rag_rag::ToolRunContext {
         scope_docs: docs,
+        visible_docs: Some(crate::routes::matters::visible_doc_ids(&state, &user)),
         scope_names,
         terms: body_terms(&body.refine_terms),
         citator: crate::routes::citator_context(body.state.as_deref(), body.applicant.as_deref()),
@@ -1371,15 +1398,33 @@ pub struct GraphView {
     pub relations: Vec<Relation>,
 }
 
-/// Full knowledge graph for visualization.
+/// Knowledge graph for visualization, confined to documents the
+/// caller may touch: entities/relations extracted from another
+/// user's uploads must not surface (names included).
 pub async fn graph_view(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
 ) -> Result<Json<GraphView>, ApiError> {
-    Ok(Json(GraphView {
-        entities: state.graph.all_entities().await?,
-        relations: state.graph.all_relations().await?,
-    }))
+    let visible: std::collections::HashSet<String> =
+        crate::routes::matters::visible_doc_ids(&state, &user).into_iter().collect();
+    let visible_chunks: std::collections::HashSet<String> = state
+        .rag
+        .list_documents()
+        .into_iter()
+        .filter(|d| visible.contains(&d.id))
+        .flat_map(|d| d.chunk_ids)
+        .collect();
+    let mut entities = state.graph.all_entities().await?;
+    entities.retain_mut(|e| {
+        e.chunk_ids.retain(|c| visible_chunks.contains(c));
+        !e.chunk_ids.is_empty()
+    });
+    let mut relations = state.graph.all_relations().await?;
+    relations.retain_mut(|r| {
+        r.chunk_ids.retain(|c| visible_chunks.contains(c));
+        !r.chunk_ids.is_empty()
+    });
+    Ok(Json(GraphView { entities, relations }))
 }
 
 #[cfg(test)]

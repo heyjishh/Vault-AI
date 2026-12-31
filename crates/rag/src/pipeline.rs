@@ -865,6 +865,19 @@ impl RagAnything {
         swept
     }
 
+    /// Ids of documents matching `keep`, without cloning every
+    /// DocumentInfo (chunk_ids included) — the per-request
+    /// visibility-scope builder runs this over the whole corpus.
+    pub fn document_ids_matching(&self, keep: impl Fn(&DocumentInfo) -> bool) -> Vec<String> {
+        self.documents
+            .read()
+            .expect("lock poisoned")
+            .values()
+            .filter(|d| keep(d))
+            .map(|d| d.id.clone())
+            .collect()
+    }
+
     pub fn list_documents(&self) -> Vec<DocumentInfo> {
         let mut docs: Vec<DocumentInfo> =
             self.documents.read().expect("lock poisoned").values().cloned().collect();

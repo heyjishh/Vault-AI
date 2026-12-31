@@ -91,16 +91,9 @@ async fn shared_source_text(state: &AppState, doc_id: &str) -> Result<String, Ap
 /// Can this user edit this shared document? The uploader can; so can
 /// an editor of any Workspace the document is filed in.
 pub(crate) fn can_edit_shared(state: &AppState, user: &legal_rag_auth::User, doc_id: &str) -> bool {
-    if let Some(info) = state.rag.doc_info(doc_id) {
-        if info.uploaded_by.as_deref() == Some(user.id.as_str()) {
-            return true;
-        }
-    }
-    state
-        .matters
-        .matters_of_document(doc_id)
-        .into_iter()
-        .any(|m| crate::routes::matters::require_edit(state, user, &m).is_ok())
+    // Owner / admin / Space-editor only. A spaceless (default)
+    // matter filing grants nothing — it holds every user's uploads.
+    crate::routes::matters::doc_editable(state, user, doc_id)
 }
 
 /// POST /api/v1/knowledge/agents/edits/propose — run the edit pass

@@ -51,7 +51,16 @@ pub async fn my_dashboard(
     let usage = state.billing.usage_of(&user.id);
     let mine = state.activity.for_user(&user.id, 500);
     let count = |kind: &str| mine.iter().filter(|e| e.kind == kind).count();
-    let mut documents = state.rag.list_documents();
+    // The caller's own recent Vault documents — never other users'
+    // uploads, never corpus (corpus is not a Vault document).
+    let mut documents: Vec<_> = state
+        .rag
+        .list_documents()
+        .into_iter()
+        .filter(|d| {
+            !d.is_corpus() && crate::routes::matters::doc_visible(&state, &user, &d.id)
+        })
+        .collect();
     documents.sort_by(|a, b| b.ingested_at.cmp(&a.ingested_at));
     documents.truncate(6);
     Json(MyDashboard {

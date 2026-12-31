@@ -583,6 +583,7 @@ impl legal_rag_rag::TeamResearcher for ChatTeamResearcher {
 struct ChatWorkflowRunner {
     state: AppState,
     terms: Vec<String>,
+    scope_docs: Option<Vec<String>>,
 }
 
 #[async_trait]
@@ -598,7 +599,7 @@ impl legal_rag_rag::WorkflowRunner for ChatWorkflowRunner {
         let run = self
             .state
             .workflows
-            .run_budgeted(workflow, input, &self.terms, None)
+            .run_budgeted(workflow, input, &self.terms, None, self.scope_docs.clone())
             .await
             .map_err(|e| e.to_string())?;
         Ok(legal_rag_rag::WorkflowInfo {
@@ -888,6 +889,9 @@ struct Prepared {
     /// direct-answer turn (see `is_direct_answer`).
     has_doc_refs: bool,
     scope_docs: Option<Vec<String>>,
+    /// The caller's visible universe (corpus + own + Space-shared):
+    /// bounds every retrieval/read leg when no Workspace confines it.
+    visible_docs: Vec<String>,
     /// The turn's Workspace (request or thread), for the draft
     /// seam's grounding scope.
     matter_id: Option<String>,
@@ -1215,6 +1219,7 @@ fn prepare_turn(
         goal,
         has_doc_refs,
         scope_docs,
+        visible_docs: crate::routes::matters::visible_doc_ids(state, user),
         matter_id,
         scope_names,
         terms: crate::routes::knowledge::body_terms(&body.refine_terms),
@@ -1367,6 +1372,10 @@ async fn execute_turn(
         workflow_runner: Some(Arc::new(ChatWorkflowRunner {
             state: state.clone(),
             terms: prep.terms.clone(),
+            scope_docs: prep
+                .scope_docs
+                .clone()
+                .or_else(|| Some(prep.visible_docs.clone())),
         })),
         allow_workflow: true,
         team_researcher: Some(Arc::new(ChatTeamResearcher {
@@ -1403,6 +1412,7 @@ async fn execute_turn(
     };
     let ctx = legal_rag_rag::ToolRunContext {
         scope_docs: prep.scope_docs.clone(),
+        visible_docs: Some(prep.visible_docs.clone()),
         scope_names: prep.scope_names.clone(),
         terms: prep.terms.clone(),
         citator: legal_rag_rag::CitatorContext::default(),

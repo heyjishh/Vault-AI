@@ -310,7 +310,7 @@ impl WorkflowEngine {
         input: &str,
         terms: &[String],
     ) -> Result<WorkflowRun> {
-        self.run_budgeted(workflow_id, input, terms, None).await
+        self.run_budgeted(workflow_id, input, terms, None, None).await
     }
 
     /// Run with a per-run token budget (Piece 80). The budget is
@@ -324,6 +324,7 @@ impl WorkflowEngine {
         input: &str,
         terms: &[String],
         max_tokens: Option<u64>,
+        scope_docs: Option<Vec<String>>,
     ) -> Result<WorkflowRun> {
         let def = Self::find(workflow_id)
             .ok_or_else(|| Error::BadRequest(format!("unknown workflow: {workflow_id}")))?;
@@ -355,11 +356,12 @@ impl WorkflowEngine {
             let step_opts = crate::query::AskOptions {
                 brief_vault: None,
                 refine_terms: terms.to_vec(),
+                fallback_scope: None,
             };
             let answer = if step.use_web {
-                self.query.query_with_web(&focused, step.mode, step.top_k, 2, None, false, crate::query::CitatorContext::default(), &step_opts).await?
+                self.query.query_with_web(&focused, step.mode, step.top_k, 2, scope_docs.clone(), scope_docs.is_some(), crate::query::CitatorContext::default(), &step_opts).await?
             } else {
-                self.query.query_opts(&focused, step.mode, step.top_k, None, false, &step_opts, crate::query::CitatorContext::default()).await?
+                self.query.query_opts(&focused, step.mode, step.top_k, scope_docs.clone(), scope_docs.is_some(), &step_opts, crate::query::CitatorContext::default()).await?
             };
             tokens_estimate += crate::usage::estimate_tokens(&focused)
                 + crate::usage::estimate_tokens(&answer.answer);
@@ -501,7 +503,7 @@ mod tests {
         // Budget of 1 estimated token: step 1 always runs, then the
         // run must stop before step 2 of 5 (contract_review).
         let run = e
-            .run_budgeted("contract_review", "a services agreement", &[], Some(1))
+            .run_budgeted("contract_review", "a services agreement", &[], Some(1), None)
             .await
             .unwrap();
         assert_eq!(run.stopped, "budget_tokens");

@@ -125,6 +125,7 @@ pub async fn run_watch_check(state: &AppState, watch: &AlertWatch) -> CheckView 
     let opts = AskOptions {
         brief_vault: None,
         refine_terms: Vec::new(),
+        fallback_scope: None,
     };
     let mut legs_failed: Vec<String> = Vec::new();
     let mut citations: Vec<legal_rag_rag::Citation> = Vec::new();
@@ -135,8 +136,8 @@ pub async fn run_watch_check(state: &AppState, watch: &AlertWatch) -> CheckView 
             &question,
             QueryMode::Mix,
             5,
-            None,
-            false,
+            Some(crate::routes::matters::corpus_doc_ids(state)),
+            true,
             &opts,
             CitatorContext::default(),
         )
@@ -152,8 +153,8 @@ pub async fn run_watch_check(state: &AppState, watch: &AlertWatch) -> CheckView 
             QueryMode::Naive,
             3,
             2,
-            None,
-            false,
+            Some(crate::routes::matters::corpus_doc_ids(state)),
+            true,
             CitatorContext::default(),
             &opts,
         )

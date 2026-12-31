@@ -112,7 +112,7 @@ pub async fn handle(
         "tools/call" => {
             let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = req.params.get("arguments").cloned().unwrap_or(json!({}));
-            match call_tool(&state, &user.id, name, &args).await {
+            match call_tool(&state, &user, name, &args).await {
                 Ok(payload) => Ok(rpc_ok(&id, tool_text(payload))),
                 Err(msg) => Ok(rpc_err(&id, -32602, &msg)),
             }
@@ -129,7 +129,7 @@ pub async fn handle(
 /// already observed the call.
 async fn call_tool(
     state: &AppState,
-    user_id: &str,
+    user: &legal_rag_auth::User,
     name: &str,
     args: &Value,
 ) -> Result<Value, String> {
@@ -139,8 +139,9 @@ async fn call_tool(
             legal_rag_rag::MCP_PLUGINS.join(", ")
         ));
     }
-    crate::routes::billing::ensure_quota(state, user_id).map_err(|e| e.0.to_string())?;
-    let out = state.tool_agent.execute_single(name, args.clone()).await;
+    crate::routes::billing::ensure_quota(state, &user.id).map_err(|e| e.0.to_string())?;
+    let visible = crate::routes::matters::visible_doc_ids(state, user);
+    let out = state.tool_agent.execute_single(name, args.clone(), visible).await;
     tracing::info!(
         tool = name,
         status = %out.status,

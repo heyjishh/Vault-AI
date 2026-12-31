@@ -5,7 +5,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
-use legal_rag_auth::AuthUser;
+use legal_rag_auth::{AdminUser, AuthUser};
 use legal_rag_rag::filter_supported_files;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -439,7 +439,7 @@ pub struct UpdateMetaRequest {
 /// An all-empty body clears the metadata.
 pub async fn update_document_meta(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<UpdateMetaRequest>,
 ) -> Result<Json<legal_rag_rag::DocumentInfo>, ApiError> {
@@ -454,6 +454,9 @@ pub async fn update_document_meta(
         &body.applicant,
     )?
     .unwrap_or_default();
+    if !crate::routes::matters::doc_editable(&state, &user, &id) {
+        return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
+    }
     if !state.rag.set_document_meta(&id, meta) {
         return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
     }
@@ -477,12 +480,14 @@ pub struct IngestQuery {
 }
 
 /// Trigger an S3 ingestion run over the configured bucket/prefix.
+/// Admin-only: corpus ingest (with a caller-chosen bucket) is an
+/// operator action, never a regular user's.
 ///
 /// Mirrors RAG-Anything's batch folder processing: extension filter +
 /// concurrency-capped batch through the full document pipeline.
 pub async fn ingest_s3(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AdminUser(user): AdminUser,
     Query(q): Query<IngestQuery>,
 ) -> Result<Json<IngestReport>, ApiError> {
     crate::routes::billing::ensure_quota(&state, &user.id)?;
@@ -760,7 +765,7 @@ fn match_document(terms: &[String], title_l: &str, text_l: &str) -> Option<DocMa
 /// belong to Ask; this is "find the document that mentions X".)
 pub async fn search_documents(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     Query(q): Query<SearchDocsQuery>,
 ) -> Json<Vec<DocSearchHit>> {
     let terms = search_terms(&q.q);
@@ -782,9 +787,9 @@ pub async fn search_documents(
     };
     let mut hits: Vec<DocSearchHit> = Vec::new();
     for doc in state.rag.list_documents() {
-        // Vault search covers the user's documents only; corpus
-        // documents are found through Knowledge, not the Vault.
-        if doc.is_corpus() {
+        // Vault search covers documents the caller may touch only;
+        // corpus documents are found through Knowledge, not the Vault.
+        if doc.is_corpus() || !crate::routes::matters::doc_visible(&state, &user, &doc.id) {
             continue;
         }
         let text = state
@@ -833,7 +838,7 @@ pub async fn search_documents(
 /// Remove a document from the index.
 pub async fn delete_document(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<HashMap<String, usize>>, ApiError> {
     // Corpus documents are not Vault documents: the Vault delete
@@ -845,6 +850,7 @@ pub async fn delete_document(
         .doc_info(&id)
         .map(|d| d.is_corpus())
         .unwrap_or(false)
+        || !crate::routes::matters::doc_editable(&state, &user, &id)
     {
         return Err(legal_rag_common::Error::NotFound(format!("document {id}")).into());
     }

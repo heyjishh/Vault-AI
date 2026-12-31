@@ -507,6 +507,9 @@ async fn prepare_interact(
     let per_doc = doc_budget(ids.len());
     let mut docs: Vec<(String, String, String, bool)> = Vec::new();
     for id in &ids {
+        if !crate::routes::matters::doc_visible(state, user, id) {
+            return Err(legal_rag_common::Error::NotFound("document not found".into()).into());
+        }
         let title = state
             .rag
             .doc_title(id)
@@ -959,7 +962,7 @@ pub(crate) async fn generate_draft(
         Some(mid) if !mid.trim().is_empty() => {
             Some(crate::routes::matters::scope_docs(state, mid, user).map_err(|e| e.0)?)
         }
-        _ => None,
+        _ => Some(crate::routes::matters::visible_doc_ids(state, user)),
     };
     // Piece 96: Workspace vault mode — the query layer hard-scopes
     // to the workspace's documents and stamps the label, exactly as
@@ -978,6 +981,9 @@ pub(crate) async fn generate_draft(
     let ground_opts = legal_rag_rag::AskOptions {
         brief_vault: bv_label,
         refine_terms: refine_terms.to_vec(),
+        // Soft matter grounding widens only to the caller's visible
+        // universe; brief-vault mode ignores the fallback.
+        fallback_scope: Some(crate::routes::matters::visible_doc_ids(state, user)),
     };
     if use_corpus {
         let answer = state

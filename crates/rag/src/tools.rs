@@ -508,8 +508,13 @@ pub struct ToolChildSummary {
 #[derive(Debug, Clone, Default)]
 pub struct ToolRunContext {
     /// Workspace document ids; `Some` = hard boundary (strict legs,
-    /// read confinement). `None` = the whole vault.
+    /// read confinement). `None` = no Workspace confinement (the
+    /// caller's visible universe below still bounds every leg).
     pub scope_docs: Option<Vec<String>>,
+    /// The caller's visible universe (corpus + own + Space-shared).
+    /// Retrieval/read/list legs are confined to `scope_docs` when
+    /// set, else to this. `None` only for internal/no-user runs.
+    pub visible_docs: Option<Vec<String>>,
     /// Piece 97 — the selected Workspaces' titles, for the scope
     /// note (`["Alpha", "Beta"]`); empty = whole vault or unnamed.
     pub scope_names: Vec<String>,
@@ -525,6 +530,22 @@ pub struct ToolRunContext {
     /// `thinking` field on every reply, and the run collects those
     /// traces for the user to read.
     pub thinking: bool,
+}
+
+impl ToolRunContext {
+    /// Retrieval scope: Workspace confinement wins, else the
+    /// caller's visible universe.
+    pub fn effective_scope(&self) -> Option<Vec<String>> {
+        self.scope_docs.clone().or_else(|| self.visible_docs.clone())
+    }
+
+    /// May this run touch `doc_id` at all?
+    pub fn doc_allowed(&self, doc_id: &str) -> bool {
+        match self.scope_docs.as_ref().or(self.visible_docs.as_ref()) {
+            Some(scope) => scope.iter().any(|d| d == doc_id),
+            None => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1343,7 +1364,7 @@ impl ToolAgent {
                     )
                 }
             }
-            None => "\n\nThis run may use the whole vault.".to_string(),
+            None => "\n\nThis run may use the corpus and the user's own documents.".to_string(),
         };
         // Piece 98 — the Web toggle is a real gate, and the model
         // is told which side of it this run is on, so it neither
@@ -1505,7 +1526,7 @@ impl ToolAgent {
     /// write plugin could not execute even if it were named.
     /// Like every executor path, failures come back as an `error`
     /// outcome; this never returns Err.
-    pub async fn execute_single(&self, tool: &str, args: Value) -> SingleCallOutcome {
+    pub async fn execute_single(&self, tool: &str, args: Value, visible_docs: Vec<String>) -> SingleCallOutcome {
         let started = Instant::now();
         if !crate::harness::registry().mcp_admits(tool) {
             let msg = format!(
@@ -1518,6 +1539,7 @@ impl ToolAgent {
         }
         let ctx = ToolRunContext {
             scope_docs: None,
+            visible_docs: Some(visible_docs),
             scope_names: Vec::new(),
             terms: Vec::new(),
             citator: crate::query::CitatorContext::default(),
@@ -2117,8 +2139,10 @@ impl ToolAgent {
         let opts = AskOptions {
             brief_vault: None,
             refine_terms: ctx.terms.clone(),
+            fallback_scope: None,
         };
-        let strict = ctx.scope_docs.is_some();
+        let effective_scope = ctx.effective_scope();
+        let strict = effective_scope.is_some();
 
         match call.tool.as_str() {
             "vault_search" => {
@@ -2126,7 +2150,7 @@ impl ToolAgent {
                 let top_k = call.args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
                 match self
                     .query
-                    .query_opts(query, QueryMode::Mix, top_k, ctx.scope_docs.clone(), strict, &opts, ctx.citator.clone())
+                    .query_opts(query, QueryMode::Mix, top_k, effective_scope.clone(), strict, &opts, ctx.citator.clone())
                     .await
                 {
                     Ok(ans) => {
@@ -2153,7 +2177,7 @@ impl ToolAgent {
                 } else {
                     match self
                         .query
-                        .query_with_web(query, QueryMode::Mix, 4, web_results, ctx.scope_docs.clone(), strict, ctx.citator.clone(), &opts)
+                        .query_with_web(query, QueryMode::Mix, 4, web_results, effective_scope.clone(), strict, ctx.citator.clone(), &opts)
                         .await
                     {
                         Ok(ans) => {
@@ -2181,7 +2205,7 @@ impl ToolAgent {
                         "deep_research runs over the whole vault and cannot be confined to this run's Workspace — use vault_search or graph_query for a Workspace-scoped question, or run the research from an unscoped chat".to_string(),
                     );
                 } else {
-                    match self.query.research(question, web, &ctx.terms, ctx.citator.clone()).await {
+                    match self.query.research(question, web, &ctx.terms, ctx.citator.clone(), effective_scope.clone()).await {
                         Ok(report) => {
                             out.tokens_estimate = usage::estimate_tokens(question)
                                 + usage::estimate_tokens(&report.conclusion);
@@ -2234,7 +2258,7 @@ impl ToolAgent {
                             started,
                             "analyze_documents is not available in this run — structured document analysis is offered from the Agent Chat".to_string(),
                         ),
-                        Some(analyzer) => match analyzer.analyze_documents(action, question, &document_ids, &ctx.scope_docs).await {
+                        Some(analyzer) => match analyzer.analyze_documents(action, question, &document_ids, &effective_scope).await {
                             Ok(info) => {
                                 out.tokens_estimate = usage::estimate_tokens(&info.text);
                                 out.result_text = info.text.clone();
@@ -2277,7 +2301,7 @@ impl ToolAgent {
                         started,
                         "team_research is not available in this run — the autonomous research team is offered from the agent chat, where its report lands in the conversation".to_string(),
                     ),
-                    Some(team) => match team.run_team(team_goal, &ctx.scope_docs).await {
+                    Some(team) => match team.run_team(team_goal, &effective_scope).await {
                         Ok(info) => {
                             out.tokens_estimate = info.tokens_estimate;
                             let members = if info.members.is_empty() {
@@ -2306,7 +2330,7 @@ impl ToolAgent {
                 };
                 match self
                     .query
-                    .query_opts(query, mode, 5, ctx.scope_docs.clone(), strict, &opts, ctx.citator.clone())
+                    .query_opts(query, mode, 5, effective_scope.clone(), strict, &opts, ctx.citator.clone())
                     .await
                 {
                     Ok(ans) => {
@@ -2319,8 +2343,8 @@ impl ToolAgent {
             }
             "read_document" => {
                 let doc_id = call.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(scope) = &ctx.scope_docs {
-                    if !scope.iter().any(|d| d == doc_id) {
+                if !ctx.doc_allowed(doc_id) {
+                    {
                         fail(
                             &mut out,
                             started,
@@ -2346,12 +2370,13 @@ impl ToolAgent {
             }
             "list_workspace" => {
                 let entries = self.catalog.list_documents();
-                let lines: Vec<String> = match &ctx.scope_docs {
+                let lines: Vec<String> = match &effective_scope {
                     Some(scope) => {
                         let by_id: std::collections::HashMap<&str, &DocListEntry> =
                             entries.iter().map(|e| (e.id.as_str(), e)).collect();
                         scope
                             .iter()
+                            .take(100)
                             .map(|id| match by_id.get(id.as_str()) {
                                 Some(e) => format!("- {} · {} ({} chunks)", e.id, e.title, e.chunks),
                                 None => format!("- {id} · (title unavailable)"),
@@ -2373,8 +2398,8 @@ impl ToolAgent {
             "edit_document" => {
                 let doc_id = call.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
                 let instruction = call.args.get("instruction").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(scope) = &ctx.scope_docs {
-                    if !scope.iter().any(|d| d == doc_id) {
+                if !ctx.doc_allowed(doc_id) {
+                    {
                         fail(
                             &mut out,
                             started,
@@ -2451,8 +2476,8 @@ impl ToolAgent {
             }
             "delete_document" => {
                 let doc_id = call.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(scope) = &ctx.scope_docs {
-                    if !scope.iter().any(|d| d == doc_id) {
+                if !ctx.doc_allowed(doc_id) {
+                    {
                         fail(
                             &mut out,
                             started,
@@ -2491,8 +2516,8 @@ impl ToolAgent {
             "rename_document" => {
                 let doc_id = call.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
                 let new_title = call.args.get("new_title").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(scope) = &ctx.scope_docs {
-                    if !scope.iter().any(|d| d == doc_id) {
+                if !ctx.doc_allowed(doc_id) {
+                    {
                         fail(
                             &mut out,
                             started,
@@ -2521,8 +2546,8 @@ impl ToolAgent {
                 let doc_id = call.args.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
                 let workspace = call.args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
                 let move_doc = call.args.get("move").and_then(|v| v.as_bool()).unwrap_or(false);
-                if let Some(scope) = &ctx.scope_docs {
-                    if !scope.iter().any(|d| d == doc_id) {
+                if !ctx.doc_allowed(doc_id) {
+                    {
                         fail(
                             &mut out,
                             started,
@@ -2556,8 +2581,8 @@ impl ToolAgent {
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "pdf".to_string());
-                if let Some(scope) = &ctx.scope_docs {
-                    if !scope.iter().any(|d| d == doc_id) {
+                if !ctx.doc_allowed(doc_id) {
+                    {
                         fail(
                             &mut out,
                             started,
@@ -4073,20 +4098,20 @@ mod tests {
     async fn execute_single_runs_the_mcp_subset_and_refuses_everything_else() {
         let agent = agent_with(vec![]);
         // A read-only plugin executes through the hook pipeline.
-        let out = agent.execute_single("read_document", json!({ "doc_id": "doc-a" })).await;
+        let out = agent.execute_single("read_document", json!({ "doc_id": "doc-a" }), vec!["doc-a".to_string()]).await;
         assert_eq!(out.status, "ok", "{}", out.result_text);
         assert!(out.result_text.contains("security deposit"), "{}", out.result_text);
-        let out = agent.execute_single("list_workspace", json!({})).await;
+        let out = agent.execute_single("list_workspace", json!({}), vec!["doc-a".to_string()]).await;
         assert_eq!(out.status, "ok", "{}", out.result_text);
         // Schema validation is the pipeline's, not a re-implementation:
         // a missing required argument is rejected pre-execution.
-        let out = agent.execute_single("read_document", json!({})).await;
+        let out = agent.execute_single("read_document", json!({}), vec!["doc-a".to_string()]).await;
         assert_eq!(out.status, "error");
         assert!(out.result_text.contains("doc_id"), "{}", out.result_text);
         // Write + spawn + generative plugins are refused at
         // execution level, before any arm runs.
         for tool in ["edit_document", "create_document", "delete_document", "spawn_subagent", "deep_research"] {
-            let out = agent.execute_single(tool, json!({ "doc_id": "doc-a", "query": "x", "question": "x" })).await;
+            let out = agent.execute_single(tool, json!({ "doc_id": "doc-a", "query": "x", "question": "x" }), vec!["doc-a".to_string()]).await;
             assert_eq!(out.status, "error", "{tool} must be refused");
             assert!(out.result_text.contains("not exposed"), "{tool}: {}", out.result_text);
         }
@@ -4262,7 +4287,7 @@ mod tests {
         // Section order: base, tools, scope.
         let base_at = full.find("autonomous legal-research agent").unwrap();
         let tools_at = full.find("TOOLS:").unwrap();
-        let scope_at = full.find("This run may use the whole vault.").unwrap();
+        let scope_at = full.find("This run may use the corpus").unwrap();
         assert!(base_at < tools_at && tools_at < scope_at);
     }
 
