@@ -335,13 +335,68 @@ env -u LEGAL_RAG_DB_TLS DATABASE_URL="$DATABASE_URL_VALUE" \
   LEGAL_RAG_DATA_DIR="$DATA_DIR" "$MIGRATE_BIN" --schema-only \
   || checklist_fail "migrate-json-to-pg --schema-only failed"
 # Verify the case-management tables (002) actually exist.
+# The migrate binary (tokio-postgres) tolerates DATABASE_URL
+# query params libpq rejects (schema=, pgbouncer=, sslmode
+# variants the nossl RDS cannot satisfy, ...), so a psql
+# failure here does not mean the schema failed. Surface the
+# sanitized psql stderr (never the URL/password) and retry
+# once with the query string stripped and sslmode=disable
+# (prod RDS is nossl, checklist 1c) before aborting.
 command -v psql >/dev/null 2>&1 \
   || checklist_fail "psql not found on this box; cannot verify case tables after schema apply"
-CASE_TABLES="$(PGDATABASE="$DATABASE_URL_VALUE" psql -v ON_ERROR_STOP=1 -tAc \
-  "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('case_parties','hearings','case_tasks')" \
-  2>/dev/null | tr -d '[:space:]')" \
-  || checklist_fail "case-table verification query failed"
-unset DATABASE_URL_VALUE
+PSQL_VERIFY_QUERY="SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('case_parties','hearings','case_tasks')"
+PSQL_ERR_FILE="$(mktemp)" \
+  || checklist_fail "could not create temp file for psql verification stderr"
+# Raw password from the URL userinfo, for literal redaction.
+PSQL_DB_PASSWORD=""
+case "$DATABASE_URL_VALUE" in
+  *://*@*)
+    PSQL_USERINFO="${DATABASE_URL_VALUE#*://}"
+    PSQL_USERINFO="${PSQL_USERINFO%%@*}"
+    case "$PSQL_USERINFO" in
+      *:*) PSQL_DB_PASSWORD="${PSQL_USERINFO#*:}" ;;
+    esac
+    unset PSQL_USERINFO
+    ;;
+esac
+sanitize_psql_error() {
+  local msg
+  msg="$(tr '\n' ' ' < "$PSQL_ERR_FILE" | head -c 500)"
+  # Quoted pattern parts are literal in bash substitution.
+  [ -n "$DATABASE_URL_VALUE" ] && msg="${msg//"$DATABASE_URL_VALUE"/[redacted]}"
+  [ -n "${PSQL_CLEAN_URL:-}" ] && msg="${msg//"$PSQL_CLEAN_URL"/[redacted]}"
+  [ -n "$PSQL_DB_PASSWORD" ] && msg="${msg//"$PSQL_DB_PASSWORD"/[redacted]}"
+  printf '%s' "$msg" | sed -E \
+    -e 's#postgres(ql)?://[^[:space:]]+#postgres://[redacted]#g' \
+    -e 's/password=[^[:space:]]+/password=[redacted]/Ig'
+}
+run_psql_verify() {
+  local conn="$1"; shift
+  env "$@" PGDATABASE="$conn" PGCONNECT_TIMEOUT=10 \
+    psql -w -v ON_ERROR_STOP=1 -tAc "$PSQL_VERIFY_QUERY" \
+    2>"$PSQL_ERR_FILE" | tr -d '[:space:]'
+}
+if CASE_TABLES="$(run_psql_verify "$DATABASE_URL_VALUE")"; then
+  :
+else
+  PSQL_FIRST_ERR="$(sanitize_psql_error)"
+  case "$DATABASE_URL_VALUE" in
+    postgres://*|postgresql://*) PSQL_CLEAN_URL="${DATABASE_URL_VALUE%%\?*}" ;;
+    *) PSQL_CLEAN_URL="$DATABASE_URL_VALUE" ;;
+  esac
+  echo "  ⚠ case-table psql verify failed: ${PSQL_FIRST_ERR:-no stderr}; retrying with cleaned DATABASE_URL (query params stripped, sslmode=disable)"
+  if CASE_TABLES="$(run_psql_verify "$PSQL_CLEAN_URL" PGSSLMODE=disable)"; then
+    echo "  ⚠ cleaned-URL psql retry succeeded; DATABASE_URL carries params libpq rejects — consider cleaning it in .env"
+  else
+    PSQL_RETRY_ERR="$(sanitize_psql_error)"
+    rm -f "$PSQL_ERR_FILE"
+    checklist_fail "case-table verification query failed (psql: ${PSQL_FIRST_ERR:-no stderr}; cleaned retry: ${PSQL_RETRY_ERR:-no stderr})"
+  fi
+  unset PSQL_FIRST_ERR PSQL_CLEAN_URL
+fi
+rm -f "$PSQL_ERR_FILE"
+unset DATABASE_URL_VALUE PSQL_VERIFY_QUERY PSQL_ERR_FILE PSQL_DB_PASSWORD
+unset -f sanitize_psql_error run_psql_verify
 [ "$CASE_TABLES" = "3" ] \
   || checklist_fail "case tables missing after schema apply (found $CASE_TABLES of case_parties/hearings/case_tasks)"
 echo "  ✓ schema applied; case_parties, hearings, case_tasks present"
