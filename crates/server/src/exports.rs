@@ -56,6 +56,11 @@ impl ExportStore {
         }
     }
 
+    /// Re-read the file (standby promotion reload, C1).
+    pub fn reload(&self) {
+        *self.data.write().unwrap() = crate::json_store::load(&self.path);
+    }
+
     fn save(&self) {
         if let Ok(data) = self.data.read() {
             crate::json_store::save(&self.path, &*data, false);

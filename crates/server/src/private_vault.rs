@@ -154,6 +154,14 @@ impl PrivateVault {
         Self { path, inner: RwLock::new(file), keys: RwLock::new(HashMap::new()) }
     }
 
+    /// Re-read the file and drop unlock sessions (standby
+    /// promotion reload, C1): sessions opened against stale
+    /// state must not carry over.
+    pub fn reload(&self) {
+        *self.inner.write().unwrap() = crate::json_store::load(&self.path);
+        self.keys.write().unwrap().clear();
+    }
+
     fn save(&self, file: &VaultFile) -> Result<(), String> {
         let bytes = serde_json::to_vec(file).map_err(|e| e.to_string())?;
         // Confidential vault: 0600 even though contents are ciphertext.

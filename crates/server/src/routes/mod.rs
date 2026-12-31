@@ -280,8 +280,37 @@ pub fn router(state: AppState) -> Router {
         .merge(chunked_uploads)
         .merge(phasec_apply)
         .merge(translate_upload)
-        .with_state(state)
+        .with_state(state.clone())
         .fallback(crate::frontend::fallback)
+        .layer(axum::middleware::from_fn_with_state(state, standby_gate))
+}
+
+/// Standby mutation gate (I3): while this process is standby
+/// (blue-green warm-up, or promotion reload in flight) every
+/// mutation answers a plain 503 — its in-memory state is stale
+/// by definition and must not write. Reads serve normally.
+/// GET callbacks (OIDC / connector OAuth) mutate too, so they
+/// are gated despite being GETs.
+async fn standby_gate(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let read_only = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) && !req.uri().path().ends_with("/callback");
+    if state.is_standby() && !read_only {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "server is in standby (deploy in progress); retry in a few seconds"
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Liveness + corpus-durability surface. `documents_total` counts the
@@ -331,7 +360,7 @@ async fn health(
         "documents_total": documents.len(),
         "documents_hollow": documents_hollow,
         "vector_store_error": vector_error,
-        "standby": crate::json_store::is_standby(),
+        "standby": state.is_standby(),
         // Writer lane counters: bulk drops/coalescing and critical
         // failures must be visible, never only in logs.
         "db": state.db_writer.as_ref().map(|h| h.health_json()),
@@ -343,4 +372,62 @@ async fn health(
         *cache = Some((std::time::Instant::now(), value.clone()));
     }
     Json(value)
+}
+
+#[cfg(test)]
+mod standby_tests {
+    use super::*;
+
+    async fn spawn(state: AppState) -> String {
+        let app = router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        format!("http://{addr}")
+    }
+
+    /// I3: while standby (warming up / reloading after promotion),
+    /// mutations answer a plain 503; reads still serve. Once
+    /// promoted+reloaded, mutations flow again.
+    #[tokio::test]
+    async fn standby_blocks_mutations_with_plain_503_until_promoted() {
+        let (state, _token) = crate::state::test_support::test_state(false);
+        state.set_standby(true);
+        let base = spawn(state.clone()).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .json(&serde_json::json!({"email": "a@test.io", "password": "whatever-123"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let msg = body["error"].as_str().unwrap_or("");
+        assert!(msg.contains("standby"), "plain standby reason: {msg}");
+
+        // Reads serve while standby; health says so.
+        let resp = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["standby"], true);
+
+        // Promoted + reloaded: mutations reach the handler again.
+        state.set_standby(false);
+        let resp = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .json(&serde_json::json!({"email": "a@test.io", "password": "whatever-123"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
 }

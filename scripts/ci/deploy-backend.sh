@@ -21,10 +21,19 @@
 # orchestrator to flip nginx) always take the legacy path.
 # JV_DEPLOY_BLUEGREEN=0 forces the legacy path.
 # Single-writer lock: the warming process starts STANDBY (JSON
-# writes refused, snapshot saver skipped, /health standby:true)
-# while the old prod holds <data_dir>/.writer.lock, and promotes
-# itself within ~1s of the old process exiting. No script action
-# needed; LEGAL_RAG_WRITER_LOCK=off disables the guard.
+# writes refused, snapshot saver skipped, mutations 503,
+# /health standby:true) while the old prod holds
+# <data_dir>/.writer.lock. When the old process exits it takes
+# the lock, reloads JSON + Postgres state, claims the snapshot
+# epoch, and only then serves writes. No script action needed;
+# LEGAL_RAG_WRITER_LOCK=off disables the guard.
+#
+# FIRST DEPLOY OF THE LOCK BINARY MUST BE LEGACY KILL-FIRST
+# (JV_DEPLOY_BLUEGREEN=0, or a standalone run): the currently
+# running old binary holds NO lock, so a blue-green warm-up
+# would take the lock immediately, believe itself the writer,
+# and dual-write against the old prod. Blue-green is safe only
+# once the live prod is a lock-aware binary.
 set -euo pipefail
 
 cd /home/hatch/workspace/legal-rag

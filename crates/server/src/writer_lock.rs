@@ -9,16 +9,17 @@
 //! Now the first process to take `<data_dir>/.writer.lock`
 //! (flock via `File::try_lock`, released by the OS on exit) is the
 //! writer. A second process starts STANDBY: JSON store writes are
-//! refused (json_store) and the periodic snapshot saver is skipped,
-//! so it can warm up and answer /health (`"standby": true`)
-//! without touching shared files. It polls the lock every second
-//! and promotes itself the moment the old process exits — the
-//! deploy flips nginx, stops old, and the new process becomes
-//! writer within ~1s. PG targeted writes are not gated (they are
-//! row-level and generation-guarded); JSON mutations accepted in
-//! the brief standby-with-traffic window persist on the next save
-//! after promotion. `LEGAL_RAG_WRITER_LOCK=off` disables (tests /
-//! deliberate multi-writer setups).
+//! refused (json_store), the periodic snapshot saver is skipped,
+//! and mutations answer a plain 503 (routes::standby_gate) so it
+//! can warm up and answer /health (`"standby": true`) without
+//! touching shared state. It does NOT claim the snapshot epoch
+//! while standby. It polls the lock every second; when the old
+//! process exits it takes the lock, RELOADS JSON + Postgres state
+//! (everything the writer changed during warm-up), claims the
+//! epoch, and only then clears the standby gate and serves
+//! writes (main.rs promotion task, audit C1/I3).
+//! `LEGAL_RAG_WRITER_LOCK=off` disables (tests / deliberate
+//! multi-writer setups).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -96,6 +97,7 @@ mod tests {
 
     #[test]
     fn second_process_is_standby_until_first_exits() {
+        let _guard = crate::json_store::standby_test_lock();
         let dir = std::env::temp_dir().join(format!(
             "writer-lock-test-{}-{}",
             std::process::id(),

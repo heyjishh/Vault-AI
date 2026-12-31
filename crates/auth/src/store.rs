@@ -132,11 +132,15 @@ impl InMemoryUserStore {
             .collect()
     }
 
-    /// Restore users from a disk snapshot.
+    /// Restore users from a disk snapshot. REPLACES current
+    /// state: standby promotion reload (C1) must not resurrect
+    /// users the writer deleted during warm-up.
     pub fn restore(&self, users: Vec<UserSnapshot>) {
         // Same lock order as create/delete: by_email, then by_id.
         let mut by_email = self.by_email.write().expect("lock poisoned");
         let mut by_id = self.by_id.write().expect("lock poisoned");
+        by_email.clear();
+        by_id.clear();
         for u in users {
             by_email.insert(u.email.clone(), u.id.clone());
             by_id.insert(

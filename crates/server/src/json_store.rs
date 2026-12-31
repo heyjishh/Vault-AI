@@ -34,6 +34,13 @@ pub fn is_standby() -> bool {
     STANDBY_DIR.lock().unwrap().is_some()
 }
 
+/// Serializes tests that flip the process-global standby flag.
+#[cfg(test)]
+pub(crate) fn standby_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn standby_refuses(path: &Path) -> bool {
     match &*STANDBY_DIR.lock().unwrap() {
         Some(dir) => path.starts_with(dir),
@@ -51,6 +58,16 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
     };
     match serde_json::from_slice(&bytes) {
         Ok(v) => v,
+        Err(e) if standby_refuses(path) => {
+            // I7: standby load is read-only. The writer owns this
+            // file; renaming it aside would break the writer and
+            // lose the only copy. Fail loud, bytes untouched — the
+            // writer (or the operator) deals with the corruption.
+            panic!(
+                "json store {} is corrupt ({e}); standby process must not                  quarantine the writer's file — refusing to start empty",
+                path.display()
+            );
+        }
         Err(e) => {
             let quarantine = quarantine_path(path);
             let renamed = std::fs::rename(path, &quarantine);
@@ -172,6 +189,37 @@ mod tests {
         assert_eq!(quarantined.len(), 1);
         assert_eq!(std::fs::read(quarantined[0].path()).unwrap(), b"{not json");
         let _ = std::fs::remove_file(quarantined[0].path());
+    }
+
+    #[test]
+    fn standby_load_is_read_only_and_never_quarantines() {
+        // I7: a standby process must not rename the writer's file,
+        // even when it is corrupt — it fails loud, bytes untouched.
+        let _guard = standby_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "json-store-standby-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+        std::fs::write(&path, b"{not json").unwrap();
+        set_standby_dir(Some(dir.clone()));
+        let result = std::panic::catch_unwind(|| load::<Vec<String>>(&path));
+        set_standby_dir(None);
+        assert!(result.is_err(), "corrupt store must still fail loud");
+        assert!(path.exists(), "standby load must not rename the writer's file");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["store.json".to_string()], "no quarantine file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

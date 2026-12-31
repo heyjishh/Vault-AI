@@ -80,12 +80,117 @@ pub struct AppState {
     /// System-DB writer handle for /health lane counters.
     /// `None` in tests / JSON mode.
     pub db_writer: Option<crate::db::DbWriterHandle>,
+    /// Blue-green standby: true while another process holds the
+    /// single-writer lock, and during promotion until state has
+    /// been reloaded + the snapshot epoch claimed (C1/I3).
+    /// Mutations answer 503 while set; reads serve.
+    pub standby: Arc<std::sync::atomic::AtomicBool>,
     /// Set when the configured vector store (SereneDB/HNSW/S3
     /// Vectors) failed at boot and an EMPTY in-memory index is
     /// serving instead (audit finding 13). /health reports
     /// degraded and Ask/research answer 503 rather than empty
     /// success. None = configured store healthy (or memory chosen).
     pub vector_degraded: Option<String>,
+}
+
+impl AppState {
+    pub fn is_standby(&self) -> bool {
+        self.standby.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn set_standby(&self, standby: bool) {
+        self.standby
+            .store(standby, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Re-read every JSON-backed store from disk (C1 promotion
+/// reload): the old writer's changes during warm-up replace this
+/// process's stale in-memory copies before writes are served.
+pub fn reload_json_stores(state: &AppState) {
+    state.feedback.reload();
+    state.templates.reload();
+    state.alerts.reload();
+    state.exports.reload();
+    state.connectors.reload();
+    state.private_vault.reload();
+}
+
+/// Default-matter adoption + corpus unfiling, run at writer boot
+/// and again after promotion reload (never while standby: both
+/// write). Idempotent.
+pub fn ensure_default_and_backfill(
+    rag: &legal_rag_rag::RagAnything,
+    matters: &crate::matters::MatterStore,
+) -> Result<(), String> {
+    let known_docs: Vec<String> = rag
+        .list_documents()
+        .into_iter()
+        .filter(|d| !d.is_corpus())
+        .map(|d| d.id)
+        .collect();
+    let default_matter = matters.ensure_default(&known_docs)?;
+    tracing::info!(default_matter = %default_matter, matters = matters.list().len(), "matters ready");
+    let mut corpus_unfiled = 0usize;
+    let mut corpus_owner_cleared = 0usize;
+    for doc in rag.list_documents() {
+        if doc.is_corpus() {
+            corpus_unfiled += matters.unfile_document_everywhere(&doc.id)?;
+            if rag.clear_document_owner(&doc.id) {
+                corpus_owner_cleared += 1;
+            }
+        }
+    }
+    if corpus_unfiled > 0 || corpus_owner_cleared > 0 {
+        tracing::info!(
+            corpus_unfiled,
+            corpus_owner_cleared,
+            "corpus backfill: corpus documents unfiled and owner stamps cleared"
+        );
+    }
+    Ok(())
+}
+
+/// Full promotion reload (C1): Postgres state, then JSON stores,
+/// then default-matter/corpus backfill. Chunk snapshot restore
+/// stays in main (it owns the mem/external store handles). The
+/// caller claims the snapshot epoch and clears standby only
+/// after this succeeds.
+pub async fn reload_state(
+    state: &AppState,
+    user_store: &legal_rag_auth::InMemoryUserStore,
+    graph_store: &legal_rag_rag::InMemoryGraphStore,
+) -> Result<(), String> {
+    if let Some(db) = &state.db_writer {
+        let loaded = crate::db::load_all(db).await?;
+        user_store.restore(loaded.users);
+        state.settings.restore(loaded.settings);
+        graph_store.restore(loaded.entities, loaded.relations);
+        state.rag.restore_documents(loaded.documents, loaded.doc_status);
+        state.rag.treatments().restore(loaded.citator);
+        state.rag.v2_treatments().restore(loaded.citator_v2);
+        state.billing.restore(
+            loaded.subscriptions,
+            loaded.usage,
+            loaded.payments,
+            loaded.billing_settings,
+        );
+        state.activity.restore(loaded.activity);
+        state.golden.restore(loaded.rules, loaded.last_run);
+        state.prompts.restore(loaded.prompts, loaded.stars);
+        state.runs.restore(loaded.runs);
+        state.edits.restore(loaded.edits);
+        state.agent_chats.restore(loaded.threads);
+        state.annotations.restore(loaded.annotations);
+        state.matters.restore(loaded.matters);
+        state.spaces.restore(loaded.spaces);
+        tracing::info!("promotion reload: Postgres state reloaded");
+    }
+    reload_json_stores(state);
+    if let Err(e) = state.billing.seed_from_env() {
+        tracing::error!(error = %e, "billing settings seed not persisted; env seed will retry next boot");
+    }
+    ensure_default_and_backfill(&state.rag, &state.matters)
 }
 
 impl FromRef<AppState> for Arc<AuthService> {
@@ -227,8 +332,90 @@ pub(crate) fn test_state(phasec_enabled: bool) -> (AppState, String) {
         boot_embedding_model: "mock".to_string(),
         phasec_apply_enabled: phasec_enabled,
         db_writer: None,
+        standby: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         vector_degraded: None,
     };
     (state, tokens.access_token)
 }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    /// C1: promotion reload — JSON stores must pick up everything
+    /// the old writer wrote while this process was standby, so the
+    /// promoted process never serves (or overwrites with) stale
+    /// in-memory state.
+    #[test]
+    fn reload_json_stores_picks_up_writer_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "reload-json-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut state, _token) = test_support::test_state(false);
+        state.feedback = Arc::new(crate::feedback::FeedbackStore::load(dir.join("feedback.json")));
+        state.alerts = Arc::new(crate::alerts::AlertStore::load(dir.join("alerts.json")));
+        state.exports = Arc::new(crate::exports::ExportStore::load(dir.join("exports.json")));
+        state.templates = Arc::new(crate::templates::TemplateStore::load(dir.join("templates.json")));
+        state.private_vault = Arc::new(crate::private_vault::PrivateVault::load(dir.join("private_vault.json")));
+        state.connectors = Arc::new(crate::connectors::ConnectorStore::load(dir.join("connectors.json")));
+
+        // Standby-era state.
+        state.feedback.vote("a@test.io", "q1", "ans", "up");
+        state.alerts.create("a@test.io", "m1", "query", "watch one");
+        state.exports.record("a@test.io", "d1", "Doc", "pdf", "d.pdf");
+        state.private_vault.set_password("user-1", "pw-one-123").unwrap();
+
+        // The writer keeps working on the same files.
+        let w_feedback = crate::feedback::FeedbackStore::load(dir.join("feedback.json"));
+        w_feedback.vote("a@test.io", "q2", "ans", "down");
+        let w_alerts = crate::alerts::AlertStore::load(dir.join("alerts.json"));
+        w_alerts.create("a@test.io", "m1", "query", "watch two");
+        let w_exports = crate::exports::ExportStore::load(dir.join("exports.json"));
+        w_exports.record("a@test.io", "d2", "Doc2", "pdf", "d2.pdf");
+        let w_templates = crate::templates::TemplateStore::load(dir.join("templates.json"));
+        w_templates.create("a@test.io", "Writer template", "body", "custom");
+        let w_vault = crate::private_vault::PrivateVault::load(dir.join("private_vault.json"));
+        w_vault.set_password("user-2", "pw-two-123").unwrap();
+        let w_conn = crate::connectors::ConnectorStore::load(dir.join("connectors.json"));
+        w_conn.set_connection(
+            "a@test.io",
+            "google",
+            crate::connectors::StoredConnection {
+                access_token: "writer-token".to_string(),
+                refresh_token: None,
+                account_email: Some("a@test.io".into()),
+                expires_at: None,
+            },
+        );
+
+        // Stale until reload.
+        assert_eq!(state.feedback.list().len(), 1);
+        assert_eq!(state.alerts.all_watches().len(), 1);
+        assert!(!state.private_vault.has_password("user-2"));
+
+        reload_json_stores(&state);
+
+        assert_eq!(state.feedback.list().len(), 2, "feedback reloaded");
+        assert_eq!(state.alerts.all_watches().len(), 2, "alerts reloaded");
+        assert_eq!(state.exports.list_for("a@test.io").len(), 2, "exports reloaded");
+        assert!(
+            state.templates.list_for("a@test.io").iter().any(|v| v.template.title == "Writer template"),
+            "templates reloaded"
+        );
+        assert!(state.private_vault.has_password("user-1"));
+        assert!(state.private_vault.has_password("user-2"), "private vault reloaded");
+        assert_eq!(
+            state.connectors.connection("a@test.io", "google").unwrap().access_token,
+            "writer-token",
+            "connectors reloaded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

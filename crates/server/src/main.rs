@@ -41,35 +41,25 @@ async fn main() -> anyhow::Result<()> {
     info!("starting legal-rag-server");
     // Single-writer lock (blue-green): a second process sharing
     // this data dir starts standby — JSON writes refused, snapshot
-    // saver skipped — and promotes itself when the writer exits.
+    // saver skipped, mutations 503 — and promotes itself when the
+    // writer exits, reloading state before serving writes (the
+    // promotion task is spawned once AppState exists, below).
     let writer_lock = std::sync::Arc::new(std::sync::Mutex::new(
         legal_rag_server::writer_lock::WriterLock::acquire(
             &legal_rag_rag::persist::data_dir(),
         ),
     ));
-    {
-        let writer_lock = writer_lock.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                let promoted = {
-                    let mut lock = writer_lock.lock().unwrap();
-                    lock.standby && lock.try_promote()
-                };
-                if promoted {
-                    info!("writer lock acquired; promoted from standby to writer");
-                    break;
-                }
-                if !writer_lock.lock().unwrap().standby {
-                    break;
-                }
-            }
-        });
-    }
+    let standby = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        writer_lock.lock().unwrap().standby,
+    ));
+    let is_standby = || standby.load(std::sync::atomic::Ordering::SeqCst);
     // Chunked-upload sessions are in-memory: staged parts from a
     // previous process are orphans. Age-gated sweep before
-    // serving, so a still-live process's sessions survive.
-    routes::uploads::sweep_orphans();
+    // serving, so a still-live process's sessions survive. A
+    // standby process must not sweep the writer's staged parts.
+    if !is_standby() {
+        routes::uploads::sweep_orphans();
+    }
 
     // System DB (RDS PostgreSQL): required. Fail fast when
     // DATABASE_URL is unset or the database is unreachable — the
@@ -112,11 +102,18 @@ async fn main() -> anyhow::Result<()> {
     // Claim this boot's snapshot epoch (migration 003, additive)
     // only AFTER state loaded successfully (C3): a boot that
     // fails to load must not bump the epoch and thereby refuse
-    // the still-running process's snapshots.
-    let snapshot_epoch = legal_rag_server::db::claim_snapshot_epoch(&db_writer)
-        .await
-        .map_err(|e| anyhow::anyhow!("snapshot epoch claim failed: {e}"))?;
-    info!(snapshot_epoch, "snapshot generation claimed");
+    // the still-running process's snapshots. A STANDBY boot never
+    // claims it (C1): the epoch is claimed at promotion, after
+    // the state reload, so the live writer's snapshots keep
+    // landing throughout warm-up.
+    if is_standby() {
+        info!("standby: snapshot epoch claim deferred until promotion + reload");
+    } else {
+        let snapshot_epoch = legal_rag_server::db::claim_snapshot_epoch(&db_writer)
+            .await
+            .map_err(|e| anyhow::anyhow!("snapshot epoch claim failed: {e}"))?;
+        info!(snapshot_epoch, "snapshot generation claimed");
+    }
 
     // Auth: local user store + JWT; OIDC (Auth0-compatible) when configured.
     // Keep a concrete handle for persistence snapshots.
@@ -568,9 +565,10 @@ async fn main() -> anyhow::Result<()> {
         rag.v2_treatments().restore(pg_citator_v2);
         info!(entities = n_entities, relations = n_relations, documents = n_docs, citator = n_citator, citator_v2 = n_v2, "restored rag state from Postgres");
     }
-    restore_snapshots(&data_dir, mem_store.as_ref(), &store, &rag).await;
+    restore_snapshots(&data_dir, mem_store.as_ref(), &store, &rag, is_standby()).await;
 
     let snapshot_handles = SnapshotHandles {
+        standby: standby.clone(),
         data_dir: data_dir.clone(),
         mem_store: mem_store.clone(),
         store: store.clone(),
@@ -596,8 +594,10 @@ async fn main() -> anyhow::Result<()> {
     let billing = std::sync::Arc::new(legal_rag_server::billing::BillingStore::new());
     billing.restore(pg_subscriptions, pg_usage, pg_payments, pg_billing_settings);
     billing.attach_db(db_writer.clone());
-    if let Err(e) = billing.seed_from_env() {
-        tracing::error!(error = %e, "billing settings seed not persisted; env seed will retry next boot");
+    if !is_standby() {
+        if let Err(e) = billing.seed_from_env() {
+            tracing::error!(error = %e, "billing settings seed not persisted; env seed will retry next boot");
+        }
     }
     tracing::info!(provider = %billing.settings().provider, "billing ready");
     let activity = std::sync::Arc::new(legal_rag_server::activity::ActivityStore::new());
@@ -667,44 +667,12 @@ async fn main() -> anyhow::Result<()> {
     let private_vault = std::sync::Arc::new(legal_rag_server::private_vault::PrivateVault::load(
         data_dir.join("private_vault.json"),
     ));
-    // Boot migration: a default matter always exists and adopts every
-    // indexed user document that is not filed anywhere yet. Corpus
-    // documents (S3 batch ingest) are never adopted: they are not
-    // Vault documents and must not surface in the default Workspace.
-    let known_docs: Vec<String> = rag
-        .list_documents()
-        .into_iter()
-        .filter(|d| !d.is_corpus())
-        .map(|d| d.id)
-        .collect();
-    let default_matter = matters
-        .ensure_default(&known_docs)
-        .map_err(|e| anyhow::anyhow!("default matter persist failed: {e}"))?;
-    tracing::info!(default_matter = %default_matter, matters = matters.list().len(), "matters ready");
-    // Corpus backfill (idempotent, every boot): corpus documents
-    // ingested before the corpus/Vault split were filed under the
-    // default matter and stamped with the ingest account. Unfile
-    // them everywhere and clear the owner stamp so they read as
-    // system corpus, never as user data. Retrieval and citations
-    // are unaffected (they do not consult matter filing or owner).
-    let mut corpus_unfiled = 0usize;
-    let mut corpus_owner_cleared = 0usize;
-    for doc in rag.list_documents() {
-        if doc.is_corpus() {
-            corpus_unfiled += matters
-                .unfile_document_everywhere(&doc.id)
-                .map_err(|e| anyhow::anyhow!("corpus unfile persist failed: {e}"))?;
-            if rag.clear_document_owner(&doc.id) {
-                corpus_owner_cleared += 1;
-            }
-        }
-    }
-    if corpus_unfiled > 0 || corpus_owner_cleared > 0 {
-        tracing::info!(
-            corpus_unfiled,
-            corpus_owner_cleared,
-            "corpus backfill: corpus documents unfiled and owner stamps cleared"
-        );
+    // Boot migration: default-matter adoption + corpus unfiling.
+    // Both write, so a standby boot skips them; promotion reload
+    // runs them after taking the lock (C1).
+    if !is_standby() {
+        legal_rag_server::state::ensure_default_and_backfill(&rag, &matters)
+            .map_err(|e| anyhow::anyhow!("default matter / corpus backfill failed: {e}"))?;
     }
 
     let state = AppState {
@@ -751,6 +719,7 @@ async fn main() -> anyhow::Result<()> {
         phasec_apply_enabled: env::var("LEGAL_RAG_PHASEC_APPLY").map(|v| v == "1").unwrap_or(false),
         translate: legal_rag_server::translate::TranslateStore::new(),
         db_writer: Some(db_writer.clone()),
+        standby: standby.clone(),
         vector_degraded,
     };
     if state.phasec_apply_enabled {
@@ -766,6 +735,9 @@ async fn main() -> anyhow::Result<()> {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1800));
             loop {
                 interval.tick().await;
+                if alert_state.is_standby() {
+                    continue;
+                }
                 for watch in alert_state.alerts.all_watches() {
                     let due = watch
                         .last_checked_at
@@ -801,6 +773,9 @@ async fn main() -> anyhow::Result<()> {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1800));
             loop {
                 interval.tick().await;
+                if golden_state.is_standby() {
+                    continue;
+                }
                 if golden_state.golden.list().is_empty() {
                     continue;
                 }
@@ -835,6 +810,88 @@ async fn main() -> anyhow::Result<()> {
         info!("custom prompts applied from settings");
     }
 
+    // Promotion task (C1): a standby process polls the writer
+    // lock; once the old writer exits it takes the lock, reloads
+    // JSON + Postgres state + the chunk snapshot, claims the
+    // snapshot epoch, and only then clears standby so mutations
+    // serve. Reload/epoch failures retry with standby still set
+    // (mutations 503, reads serve) — never serve writes on stale
+    // state. The lock file itself is held from try_promote on.
+    if is_standby() {
+        let writer_lock = writer_lock.clone();
+        let promo_state = state.clone();
+        let promo_user_store = user_store.clone();
+        let promo_graph = graph_store.clone();
+        let promo_mem = mem_store.clone();
+        let promo_store = state.store.clone();
+        let promo_data_dir = data_dir.clone();
+        let promo_db = db_writer.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let acquired = {
+                    let mut lock = writer_lock.lock().unwrap();
+                    lock.standby && lock.try_promote()
+                };
+                if !acquired {
+                    continue;
+                }
+                info!("writer lock acquired; reloading state before serving writes");
+                loop {
+                    let reloaded = legal_rag_server::state::reload_state(
+                        &promo_state,
+                        &promo_user_store,
+                        &promo_graph,
+                    )
+                    .await;
+                    match reloaded {
+                        Ok(()) => {
+                            restore_snapshots(
+                                &promo_data_dir,
+                                promo_mem.as_ref(),
+                                &promo_store,
+                                &promo_state.rag,
+                                false,
+                            )
+                            .await;
+                            legal_rag_server::routes::annotations::sync(&promo_state);
+                            let settings = promo_state.settings.get();
+                            legal_rag_server::routes::settings::apply_prompts(
+                                &promo_state,
+                                &settings,
+                            );
+                            if let Some(dyn_llm) = &promo_state.dyn_llm {
+                                let target = settings
+                                    .llm_model
+                                    .clone()
+                                    .unwrap_or_else(|| promo_state.default_llm_model.clone());
+                                if dyn_llm.model() != target {
+                                    if let Err(e) = dyn_llm.set_model(&target) {
+                                        tracing::warn!(error = %e, "promotion reload: LLM model swap failed");
+                                    }
+                                }
+                            }
+                            match legal_rag_server::db::claim_snapshot_epoch(&promo_db).await {
+                                Ok(epoch) => {
+                                    promo_state.set_standby(false);
+                                    info!(snapshot_epoch = epoch, "promoted from standby to writer; serving writes");
+                                    return;
+                                }
+                                Err(e) => {
+                                    tracing::error!(error = %e, "promotion: snapshot epoch claim failed; staying standby, retrying");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "promotion reload failed; staying standby, retrying");
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }
+        });
+    }
+
     let app = routes::router(state);
     let listener = tokio::net::TcpListener::bind(&config.server_addr).await?;
     info!(addr = %config.server_addr, data_dir = %data_dir.display(), "listening");
@@ -850,7 +907,7 @@ async fn main() -> anyhow::Result<()> {
     // the flush would be lost (or overwrite the final state).
     manifest_flush_task.abort();
     saver_task.abort();
-    {
+    if !is_standby() {
         let mut b = manifest_batcher.lock().unwrap();
         for write in b.drain() {
             db_writer.enqueue_bulk(write);
@@ -892,6 +949,7 @@ use std::path::PathBuf;
 /// Everything the snapshot saver needs; all behind Arcs.
 #[derive(Clone)]
 struct SnapshotHandles {
+    standby: std::sync::Arc<std::sync::atomic::AtomicBool>,
     data_dir: PathBuf,
     mem_store: Option<Arc<InMemoryVectorStore>>,
     store: Arc<dyn VectorStore>,
@@ -920,9 +978,10 @@ impl SnapshotHandles {
     /// (registered, but chunk-less in the store) are recomputed and
     /// re-logged while any exist.
     async fn save_all(&self) -> legal_rag_common::Result<()> {
-        if legal_rag_server::json_store::is_standby() {
-            // Standby (blue-green warm-up): never snapshot over the
-            // writer's state.
+        if self.standby.load(std::sync::atomic::Ordering::SeqCst) {
+            // Standby (blue-green warm-up / promotion reload):
+            // never snapshot over the writer's state, and never
+            // snapshot stale state before the epoch claim.
             return Ok(());
         }
         // Bulk-apply guard (2026-12-04): the 5-minute chunk snapshot
@@ -1058,6 +1117,7 @@ async fn restore_snapshots(
     mem_store: Option<&Arc<InMemoryVectorStore>>,
     store: &Arc<dyn VectorStore>,
     rag: &Arc<RagAnything>,
+    read_only: bool,
 ) {
     use legal_rag_rag::persist;
     // Bulk-apply mode (LEGAL_RAG_SKIP_CHUNK_SNAPSHOT=1): the external
@@ -1078,6 +1138,11 @@ async fn restore_snapshots(
             info!(chunks = chunks.len(), "restored chunk snapshot");
             if let Some(mem) = mem_store {
                 mem.restore(chunks);
+            } else if read_only {
+                // Standby: the external store is the writer's —
+                // upserting a stale snapshot could resurrect
+                // chunks it deleted. Heal runs at promotion.
+                info!("standby: chunk snapshot upsert into external store deferred until promotion");
             } else {
                 // External store (SereneDB): load the snapshot corpus into
                 // it — without this the running corpus is invisible to the
@@ -1099,7 +1164,8 @@ async fn restore_snapshots(
     // upload still marked processing was orphaned by the previous
     // process dying mid-upload — mark it failed instead of leaving
     // it "processing" forever.
-    let swept = rag.sweep_interrupted_uploads();
+    // Standby must not mark the writer's in-flight uploads failed.
+    let swept = if read_only { 0 } else { rag.sweep_interrupted_uploads() };
     if swept > 0 {
         info!(swept, "marked interrupted uploads as failed (server restarted mid-upload)");
     }

@@ -259,6 +259,14 @@ impl ConnectorStore {
         store
     }
 
+    /// Re-read the file, unsealing tokens exactly as load does
+    /// (standby promotion reload, C1). OAuth nonces are kept: a
+    /// connect flow started before promotion may still complete.
+    pub fn reload(&self) {
+        let fresh = Self::load_with_key(self.path.clone(), token_key());
+        *self.data.write().unwrap() = fresh.data.into_inner().unwrap();
+    }
+
     pub fn path(&self) -> &PathBuf {
         &self.path
     }
