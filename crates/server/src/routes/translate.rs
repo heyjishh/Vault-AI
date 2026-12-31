@@ -33,22 +33,30 @@ fn max_jobs_per_user() -> usize {
         .unwrap_or(20)
 }
 
-fn check_job_cap(state: &AppState, email: &str) -> Result<(), ApiError> {
-    if state.translate.count_for(email) >= max_jobs_per_user() {
-        return Err(legal_rag_common::Error::TooManyRequests(format!(
-            "too many translation jobs — delete an old job first (limit {})",
-            max_jobs_per_user()
-        ))
-        .into());
-    }
-    Ok(())
+/// A staging slot held against the per-user cap from before any
+/// bytes are staged until the job is inserted; dropping it
+/// unconverted (any staging failure) releases the slot.
+struct JobReservation<'a> {
+    store: &'a crate::translate::TranslateStore,
+    owner: String,
+    armed: bool,
 }
 
-/// Insert under the per-user cap; on refusal the job dir (source
-/// already staged) is removed by the caller's error cleanup.
-fn insert_capped(state: &AppState, job: TranslateJob) -> Result<(), ApiError> {
-    if state.translate.insert_capped(job, max_jobs_per_user()) {
-        Ok(())
+impl Drop for JobReservation<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.store.release_reservation(&self.owner);
+        }
+    }
+}
+
+fn reserve_job<'a>(state: &'a AppState, email: &str) -> Result<JobReservation<'a>, ApiError> {
+    if state.translate.try_reserve(email, max_jobs_per_user()) {
+        Ok(JobReservation {
+            store: &state.translate,
+            owner: email.to_string(),
+            armed: true,
+        })
     } else {
         Err(legal_rag_common::Error::TooManyRequests(format!(
             "too many translation jobs — delete an old job first (limit {})",
@@ -56,6 +64,12 @@ fn insert_capped(state: &AppState, job: TranslateJob) -> Result<(), ApiError> {
         ))
         .into())
     }
+}
+
+/// Convert the held reservation into the retained job.
+fn insert_reserved(state: &AppState, job: TranslateJob, reservation: &mut JobReservation) {
+    state.translate.insert_reserved(job);
+    reservation.armed = false;
 }
 
 /// Read a small text field with a hard cap (never buffer a whole
@@ -106,11 +120,12 @@ pub async fn create_job(
         ))
         .into());
     }
-    check_job_cap(&state, &user.email)?;
+    let mut reservation = reserve_job(&state, &user.email)?;
     let id = uuid::Uuid::new_v4().to_string();
     let job_dir = state.translate.job_dir(&id);
-    // Any failure after the dir exists removes the partial job.
-    match create_job_inner(&state, &user, multipart, &id, &job_dir).await {
+    // Any failure after the dir exists removes the partial job
+    // and (via the reservation's Drop) releases the cap slot.
+    match create_job_inner(&state, &user, multipart, &id, &job_dir, &mut reservation).await {
         Ok(v) => Ok(v),
         Err(e) => {
             let _ = tokio::fs::remove_dir_all(&job_dir).await;
@@ -125,6 +140,7 @@ async fn create_job_inner(
     mut multipart: Multipart,
     id: &str,
     job_dir: &std::path::Path,
+    reservation: &mut JobReservation<'_>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     tokio::fs::create_dir_all(job_dir)
         .await
@@ -235,7 +251,7 @@ async fn create_job_inner(
         output_choice: output_choice.clone(),
         pages_state: Vec::new(), workers: 0, queue_position: 0, pages_per_min: 0.0,
     };
-    insert_capped(state, job)?;
+    insert_reserved(state, job, reservation);
     let store = state.translate.clone();
     let llm = state.llm_uncached.clone();
     let job_id = id.to_string();
@@ -412,13 +428,18 @@ pub async fn create_job_from_vault(
         ))
         .into());
     }
-    check_job_cap(&state, &user.email)?;
+    let mut reservation = reserve_job(&state, &user.email)?;
     let source = clean_lang(body.source.as_deref().unwrap_or("auto"), "auto");
     let target = clean_lang(body.target.as_deref().unwrap_or("hi"), "hi");
     let output_choice = if body.format.as_deref().unwrap_or("exact").eq_ignore_ascii_case("txt") {
         "txt".to_string()
     } else { "exact".to_string() };
-    let (bytes, filename, source_kind) = if body.vault == "private" {
+    // Exactly one of `bytes` (private-vault text, already in
+    // RAM decrypted) / `file` (vault original, copied from disk)
+    // is set. The original's size is checked from metadata and
+    // only its head is read for format detection — the whole
+    // file never enters RAM.
+    let (bytes, file, filename, source_kind) = if body.vault == "private" {
         if !state.private_vault.is_unlocked(&user.id) {
             return Err(bad("your confidential vault is locked — unlock it first"));
         }
@@ -426,7 +447,13 @@ pub async fn create_job_from_vault(
             .private_vault
             .doc_text(&user.id, &body.doc_id)
             .map_err(|_| not_found())?;
-        (text.into_bytes(), format!("{title}.txt"), "private_vault")
+        if text.is_empty() {
+            return Err(bad("document is empty"));
+        }
+        if text.len() as u64 > MAX_UPLOAD_BYTES {
+            return Err(bad("file over 500 MB"));
+        }
+        (Some(text.into_bytes()), None, format!("{title}.txt"), "private_vault")
     } else if body.vault == "vault" {
         let doc = state.rag.doc_info(&body.doc_id).ok_or_else(not_found)?;
         let own = doc.uploaded_by.as_deref() == Some(user.id.as_str());
@@ -440,28 +467,54 @@ pub async fn create_job_from_vault(
         let (path, name, _) = crate::originals::resolve_original(&doc.id).ok_or_else(|| {
             bad("original file not retained for this document — re-upload it to translate")
         })?;
-        let bytes = tokio::fs::read(&path).await.map_err(|_| not_found())?;
-        (bytes, name, "vault")
+        let len = tokio::fs::metadata(&path)
+            .await
+            .map_err(|_| not_found())?
+            .len();
+        if len == 0 {
+            return Err(bad("document is empty"));
+        }
+        if len > MAX_UPLOAD_BYTES {
+            return Err(bad("file over 500 MB"));
+        }
+        (None, Some(path), name, "vault")
     } else {
         return Err(bad("vault must be 'vault' or 'private'"));
     };
-    if bytes.is_empty() {
-        return Err(bad("document is empty"));
-    }
-    if bytes.len() as u64 > MAX_UPLOAD_BYTES {
-        return Err(bad("file over 500 MB"));
-    }
-    let (fmt, ext) = detect_format(&bytes[..bytes.len().min(65536)], &filename)
-        .map_err(|e| bad(&e))?;
+    let head: Vec<u8> = match (&bytes, &file) {
+        (Some(bytes), _) => bytes[..bytes.len().min(65536)].to_vec(),
+        (None, Some(path)) => {
+            use tokio::io::AsyncReadExt;
+            let mut head = Vec::new();
+            tokio::fs::File::open(path)
+                .await
+                .map_err(|_| not_found())?
+                .take(65536)
+                .read_to_end(&mut head)
+                .await
+                .map_err(|_| not_found())?;
+            head
+        }
+        (None, None) => unreachable!(),
+    };
+    let (fmt, ext) = detect_format(&head, &filename).map_err(|e| bad(&e))?;
     let id = uuid::Uuid::new_v4().to_string();
     let job_dir = state.translate.job_dir(&id);
     let staged = async {
         tokio::fs::create_dir_all(&job_dir)
             .await
             .map_err(|e| bad(&e.to_string()))?;
-        tokio::fs::write(job_dir.join(format!("original.{ext}")), &bytes)
-            .await
-            .map_err(|e| bad(&e.to_string()))
+        let dest = job_dir.join(format!("original.{ext}"));
+        match (&bytes, &file) {
+            (Some(bytes), _) => tokio::fs::write(&dest, bytes)
+                .await
+                .map_err(|e| bad(&e.to_string())),
+            (None, Some(path)) => tokio::fs::copy(path, &dest)
+                .await
+                .map(|_| ())
+                .map_err(|e| bad(&e.to_string())),
+            (None, None) => unreachable!(),
+        }
     }
     .await;
     if let Err(e) = staged {
@@ -492,10 +545,7 @@ pub async fn create_job_from_vault(
         output_choice: output_choice.clone(),
         pages_state: Vec::new(), workers: 0, queue_position: 0, pages_per_min: 0.0,
     };
-    if let Err(e) = insert_capped(&state, job) {
-        let _ = tokio::fs::remove_dir_all(&job_dir).await;
-        return Err(e);
-    }
+    insert_reserved(&state, job, &mut reservation);
     let store = state.translate.clone();
     let llm = state.llm_uncached.clone();
     let job_id = id.clone();
@@ -534,7 +584,7 @@ pub async fn rerun_job(
     Path(id): Path<String>,
     Json(body): Json<Rerun>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    check_job_cap(&state, &user.email)?;
+    let mut reservation = reserve_job(&state, &user.email)?;
     let old = state.translate.get(&user.email, &id).ok_or_else(not_found)?;
     let old_dir = state.translate.job_dir(&id);
     let mut retained: Option<(std::path::PathBuf, String)> = None;
@@ -555,6 +605,17 @@ pub async fn rerun_job(
         Some(_) => "exact".to_string(),
         None => old.output_choice.clone(),
     };
+    // Size-check the retained source before staging the copy.
+    let retained_len = tokio::fs::metadata(&src_path)
+        .await
+        .map_err(|_| not_found())?
+        .len();
+    if retained_len == 0 {
+        return Err(bad("document is empty"));
+    }
+    if retained_len > MAX_UPLOAD_BYTES {
+        return Err(bad("file over 500 MB"));
+    }
     let new_id = uuid::Uuid::new_v4().to_string();
     let job_dir = state.translate.job_dir(&new_id);
     let staged = async {
@@ -594,10 +655,7 @@ pub async fn rerun_job(
         output_choice,
         pages_state: Vec::new(), workers: 0, queue_position: 0, pages_per_min: 0.0,
     };
-    if let Err(e) = insert_capped(&state, job) {
-        let _ = tokio::fs::remove_dir_all(&job_dir).await;
-        return Err(e);
-    }
+    insert_reserved(&state, job, &mut reservation);
     let store = state.translate.clone();
     let llm = state.llm_uncached.clone();
     let job_id = new_id.clone();
