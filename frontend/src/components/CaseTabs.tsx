@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Pencil, Plus, Trash2 } from 'lucide-react'
-import { casesApi, clientsApi, mattersApi, spacesApi, type Party } from '../api/client'
+import { casesApi, clientsApi, courtRegistryApi, mattersApi, spacesApi, type Party } from '../api/client'
 import type { CaseTask, Hearing, HearingProposal, MatterDetail, SpaceMember } from '../api/types'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
@@ -12,6 +12,8 @@ import { clientLinkPatch } from '../lib/clients'
 import { ECOURTS_SMS_NUMBER, ecourtsUrl, normaliseCnr, smsText } from '../lib/cnr'
 import { clientUpdateDraft } from '../lib/clientUpdate'
 import { proposalConfirmBody, proposalEditOutcome } from '../lib/proposal'
+import { CourtCascade } from './CourtCascade'
+import { emptyCascade, matchRegistryOption, matterFieldsFromSelection, type CascadeCodes } from '../lib/courtRegistry'
 
 /** Case tabs inside the Workspace (Phase 1): Overview case fields,
  *  Hearings, Tasks, Parties. Space roles govern: viewer reads,
@@ -20,15 +22,8 @@ import { proposalConfirmBody, proposalEditOutcome } from '../lib/proposal'
  *  authority — hiding a form here is only courtesy. Dates are
  *  entered and shown in Asia/Kolkata with the weekday, stored UTC. */
 
-export const cardCls =
-  'rounded-lex-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0a1a12] px-5 py-4'
-export const inputCls =
-  'mt-1.5 w-full rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2 text-[14px] outline-none focus:border-stone-400 bg-white dark:bg-[#0a1a12] disabled:opacity-60'
-export const labelCls = 'text-[12.5px] text-stone-400 dark:text-stone-500 font-medium'
-export const ghostBtn =
-  'rounded-lex border border-stone-200 dark:border-white/10 px-3 py-1.5 text-[13px] font-medium hover:border-stone-300 transition-colors disabled:opacity-40'
-export const iconBtn =
-  'p-1 rounded-lex text-stone-400 dark:text-stone-500 hover:text-ink transition-colors'
+export { cardCls, ghostBtn, iconBtn, inputCls, labelCls } from './caseStyles'
+import { cardCls, ghostBtn, iconBtn, inputCls, labelCls } from './caseStyles'
 
 /** Weekday check under a date input, so a wrong day is caught
  *  before save, not after. */
@@ -189,6 +184,75 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
   const [form, setForm] = useState(() => serverForm(matter))
   const [expected, setExpected] = useState(matter.updated_at)
   const dirty = useRef(false)
+  // Court/bench/case type: registry dropdowns like New Case.
+  // Existing stored names are matched back to registry codes for
+  // prefill; unmatched text stays untouched (manual mode when the
+  // court itself is unknown to the registry) until the user picks
+  // from the cascade — resolving names never blanks stored text.
+  const [cascade, setCascade] = useState<CascadeCodes>(emptyCascade)
+  const [manualCourt, setManualCourt] = useState(false)
+  const cascadeTouched = useRef(false)
+  const prefilledFor = useRef('')
+  useEffect(() => {
+    const key = `${matter.id}:${matter.updated_at}`
+    if (dirty.current || prefilledFor.current === key) return
+    prefilledFor.current = key
+    cascadeTouched.current = false
+    setCascade(emptyCascade)
+    setManualCourt(false)
+    if (!matter.court?.trim()) return
+    let live = true
+    void (async () => {
+      try {
+        const courts = await courtRegistryApi.courts()
+        const court = matchRegistryOption(
+          courts.map((c) => ({ code: c.code, label: c.name })), matter.court ?? '')
+        if (!live) return
+        if (!court) { setManualCourt(true); return }
+        const row = courts.find((c) => c.code === court.code)
+        const [benches, types] = await Promise.all([
+          courtRegistryApi.benches(court.code),
+          courtRegistryApi.caseTypes({ court: court.code, limit: 500 }),
+        ])
+        if (!live || cascadeTouched.current) return
+        const bench = matchRegistryOption(
+          benches.map((b) => ({ code: b.code, label: b.name })), matter.bench ?? '')
+        // Case types can be per-bench; match against the matched
+        // bench's types when known, else the court-wide list.
+        const scoped = bench
+          ? await courtRegistryApi.caseTypes({ court: court.code, bench: bench.code, limit: 500 })
+          : types
+        if (!live || cascadeTouched.current) return
+        const type = matchRegistryOption(
+          scoped.map((t) => ({ code: t.code, label: t.label })), matter.case_type ?? '')
+        setCascade({
+          family: row?.family ?? '', court: court.code,
+          bench: bench?.code ?? '', caseType: type?.code ?? '',
+        })
+      } catch {
+        // Registry unavailable: stored text must stay visible.
+        if (live && !cascadeTouched.current) setManualCourt(true)
+      }
+    })()
+    return () => { live = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [matter.id, matter.updated_at])
+  const onCascade = (next: CascadeCodes) => {
+    cascadeTouched.current = true
+    dirty.current = true
+    setCascade(next)
+  }
+  const onCnr = async (raw: string) => {
+    dirty.current = true
+    setForm((f) => ({ ...f, cnr: raw }))
+    const normalised = normaliseCnr(raw)
+    if (!normalised || manualCourt || !canWrite) return
+    const hit = await courtRegistryApi.detectCnr(normalised).catch(() => null)
+    if (hit) {
+      cascadeTouched.current = true
+      setCascade({ family: hit.family, court: hit.court, bench: hit.bench ?? '', caseType: '' })
+    }
+  }
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) => {
     dirty.current = true
     setForm((f) => ({ ...f, [k]: e.target.value }))
@@ -293,7 +357,7 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
           <input value={form.case_number} onChange={set('case_number')} disabled={!canWrite} className={inputCls} placeholder="e.g. CS/123/2026" />
         </Field>
         <Field label="CNR (district / High Court only)">
-          <input value={form.cnr} onChange={set('cnr')} disabled={!canWrite} className={inputCls} placeholder="e.g. DLHC010012342027" />
+          <input value={form.cnr} onChange={(e) => void onCnr(e.target.value)} disabled={!canWrite} className={inputCls} placeholder="e.g. DLHC010012342027 — court auto-detected" />
           {form.cnr.trim() && !normaliseCnr(form.cnr) && (
             <span className="block mt-1 text-[12px] text-[#a02c2c]">
               CNR shape is 4 letters then 12 digits — check it before saving.
@@ -307,15 +371,60 @@ export function CaseOverview({ matter }: { matter: MatterDetail }) {
             <option value="high_court">High Court</option>
           </select>
         </Field>
-        <Field label="Court">
-          <input value={form.court} onChange={set('court')} disabled={!canWrite} className={inputCls} placeholder="e.g. Delhi High Court" />
-        </Field>
-        <Field label="Bench">
-          <input value={form.bench} onChange={set('bench')} disabled={!canWrite} className={inputCls} placeholder="e.g. Court 12, Justice …" />
-        </Field>
-        <Field label="Case type">
-          <input value={form.case_type} onChange={set('case_type')} disabled={!canWrite} className={inputCls} placeholder="e.g. Writ petition" />
-        </Field>
+        {!manualCourt && (
+          <div className="sm:col-span-2">
+            <CourtCascade
+              value={cascade}
+              onChange={onCascade}
+              disabled={!canWrite}
+              onResolve={(names) => {
+                // Prefill resolution must not rewrite stored text;
+                // only an actual pick (or CNR detect) syncs fields.
+                if (!cascadeTouched.current || !cascade.court) return
+                setForm((f) => ({ ...f, ...matterFieldsFromSelection(names) }))
+              }}
+            />
+            {((form.bench && !cascade.bench) || (form.case_type && !cascade.caseType)) && cascade.court && (
+              <span className="block mt-1 text-[12px] text-stone-500 dark:text-stone-400">
+                Stored bench/case type ({[form.bench, form.case_type].filter(Boolean).join(' · ')})
+                is not in the registry list — kept as is unless you pick above.
+              </span>
+            )}
+            {canWrite && (
+              <button
+                type="button"
+                onClick={() => setManualCourt(true)}
+                className="mt-2 text-[13px] text-stone-500 dark:text-stone-400 underline underline-offset-2"
+              >
+                Court not listed? Enter manually
+              </button>
+            )}
+          </div>
+        )}
+        {manualCourt && (
+          <>
+            <Field label="Court">
+              <input value={form.court} onChange={set('court')} disabled={!canWrite} className={inputCls} placeholder="e.g. Delhi High Court" />
+            </Field>
+            <Field label="Bench">
+              <input value={form.bench} onChange={set('bench')} disabled={!canWrite} className={inputCls} placeholder="e.g. Court 12, Justice …" />
+            </Field>
+            <Field label="Case type">
+              <input value={form.case_type} onChange={set('case_type')} disabled={!canWrite} className={inputCls} placeholder="e.g. Writ petition" />
+            </Field>
+            {canWrite && (
+              <div className="flex items-end">
+                <button
+                  type="button"
+                  onClick={() => { cascadeTouched.current = false; setManualCourt(false) }}
+                  className="text-[13px] text-stone-500 dark:text-stone-400 underline underline-offset-2"
+                >
+                  Use court dropdowns instead
+                </button>
+              </div>
+            )}
+          </>
+        )}
         <Field label="Stage">
           <input value={form.stage} onChange={set('stage')} disabled={!canWrite} className={inputCls} placeholder="e.g. Arguments, Evidence, Admission" />
         </Field>

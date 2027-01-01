@@ -59,3 +59,21 @@ test('matterFieldsFromSelection: names auto-fill matter fields, blanks stay blan
   assert.deepEqual(matterFieldsFromSelection({}),
     { court: '', bench: '', case_type: '' })
 })
+
+import { matchRegistryOption } from './courtRegistry.ts'
+
+test('matchRegistryOption: exact, code, word-order and case-type label forms', () => {
+  const courts = [
+    { code: 'HC-DELHI', label: 'High Court of Delhi' },
+    { code: 'NCLT', label: 'National Company Law Tribunal' },
+  ]
+  assert.equal(matchRegistryOption(courts, 'High Court of Delhi')?.code, 'HC-DELHI')
+  assert.equal(matchRegistryOption(courts, 'Delhi High Court')?.code, 'HC-DELHI')
+  assert.equal(matchRegistryOption(courts, 'nclt')?.code, 'NCLT')
+  assert.equal(matchRegistryOption(courts, 'Court 12'), undefined)
+  assert.equal(matchRegistryOption(courts, ''), undefined)
+  const types = [{ code: 'WPC', label: 'W.P.(C) — Writ Petition (Civil)' }]
+  assert.equal(matchRegistryOption(types, 'W.P.(C) — Writ Petition (Civil)')?.code, 'WPC')
+  assert.equal(matchRegistryOption(types, 'W.P.(C)')?.code, 'WPC')
+  assert.equal(matchRegistryOption(types, 'Writ Petition (Civil)')?.code, 'WPC')
+})

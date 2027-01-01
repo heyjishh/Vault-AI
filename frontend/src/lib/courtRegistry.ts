@@ -61,3 +61,28 @@ export function matterFieldsFromSelection(names: CourtSelection): {
     case_type: names.caseType ?? '',
   }
 }
+
+/** Normalise a stored display name for registry matching:
+ *  case/punctuation-insensitive, "of/the" dropped, words sorted
+ *  so "Delhi High Court" matches "High Court of Delhi". */
+function nameKey(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').split(' ')
+    .filter((w) => w && w !== 'of' && w !== 'the').sort().join(' ')
+}
+
+/** Match a matter's stored court/bench/case-type text back to a
+ *  registry option (edit-form prefill). Exact label, code, word-
+ *  order variant, or either side of a "CODE — Label" case type.
+ *  No match = undefined; caller keeps the text (manual mode),
+ *  never guesses. */
+export function matchRegistryOption<T extends RegistryOption>(
+  options: T[], value: string,
+): T | undefined {
+  const needle = nameKey(value)
+  if (!needle) return undefined
+  return options.find((o) => {
+    if (nameKey(o.code) === needle || nameKey(o.label) === needle) return true
+    const parts = o.label.split('—')
+    return parts.length > 1 && parts.some((p) => nameKey(p) === needle)
+  })
+}
