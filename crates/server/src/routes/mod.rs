@@ -239,6 +239,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/court-cases/backfill/dry-run", get(court_cases::backfill_dry_run))
         // G1: operator open-data (HC+SC, CC-BY-4.0) ingest, admin only.
         .route("/api/v1/court-cases/open-data/ingest", post(court_cases::open_data_ingest))
+        .route("/api/v1/court-cases/cause-list/adapters", get(court_cases::cause_list_adapters))
+        .route("/api/v1/court-cases/cause-list/ingest", post(court_cases::cause_list_ingest))
         // Phase C: DB-first lookup + public delta, manual import,
         // matter linking (Space editor/owner, no admin bypass).
         .route("/api/v1/court-cases/lookup", post(court_cases::lookup))

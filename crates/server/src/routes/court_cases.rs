@@ -1605,6 +1605,98 @@ pub async fn open_data_ingest(
     })))
 }
 
+
+/// GET /court-cases/cause-list/adapters — G2 P1 adapter registry
+/// (forum/bench/URL template/terms/rate limit; URL templates are
+/// labelled url_verified=false until confirmed live). Admin only.
+pub async fn cause_list_adapters(
+    legal_rag_auth::AdminUser(_admin): legal_rag_auth::AdminUser,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "adapters": crate::cause_list::ADAPTERS }))
+}
+
+#[derive(Deserialize)]
+pub struct CauseListIngestRequest {
+    pub adapter_id: String,
+    /// Default true: match counts only, store untouched.
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    /// YYYY-MM-DD the list is for (wins over a header date;
+    /// required for fetch template substitution).
+    #[serde(default)]
+    pub date: Option<String>,
+    /// Extracted cause-list text (operator took it from the
+    /// public PDF). Preferred path; no fetch needed.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Fetch the adapter URL template (host-pinned, rate-limited,
+    /// size-capped) instead of posting text.
+    #[serde(default)]
+    pub fetch: bool,
+    /// Operator-confirmed URL override; host must still be the
+    /// adapter's official host.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// POST /court-cases/cause-list/ingest — G2 operator ingest,
+/// admin only. Matched entries record a hearing with cause-list
+/// provenance; a next-date change alerts + proposes (pending),
+/// never writes a calendar hearing silently.
+pub async fn cause_list_ingest(
+    legal_rag_auth::AdminUser(_admin): legal_rag_auth::AdminUser,
+    State(state): State<AppState>,
+    Json(req): Json<CauseListIngestRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let adapter = crate::cause_list::adapter(&req.adapter_id).ok_or_else(|| {
+        bad_request(format!("unknown cause-list adapter: {}", req.adapter_id))
+    })?;
+    if let Some(date) = &req.date {
+        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .map_err(|_| bad_request("date must be YYYY-MM-DD".into()))?;
+    }
+    let mut source_url = req.url.clone();
+    let text = match (&req.text, req.fetch) {
+        (Some(text), _) if !text.trim().is_empty() => text.clone(),
+        (_, true) => {
+            let url = match &req.url {
+                Some(url) => url.clone(),
+                None => {
+                    let date = req.date.as_deref().ok_or_else(|| {
+                        bad_request("fetch=true needs date (template) or url".into())
+                    })?;
+                    adapter.url_template.replace("{date}", date)
+                }
+            };
+            source_url = Some(url.clone());
+            crate::cause_list::fetch_cause_list_text(adapter, &url)
+                .await
+                .map_err(bad_request)?
+        }
+        _ => return Err(bad_request("post extracted `text` or set fetch=true".into())),
+    };
+    ensure_grouped(&state);
+    let entries = crate::cause_list::parse_cause_list(&text, req.date.as_deref());
+    if entries.is_empty() {
+        return Err(bad_request("no cause-list entries parsed from text".into()));
+    }
+    let now = chrono::Utc::now();
+    let report = crate::cause_list::ingest(
+        &state.court_cases,
+        adapter,
+        &entries,
+        source_url.as_deref(),
+        req.dry_run,
+        &now.to_rfc3339(),
+        &now.format("%Y-%m-%d").to_string(),
+    );
+    Ok(Json(serde_json::json!({
+        "report": report,
+        "adapter_url_verified": adapter.url_verified,
+        "terms_note": adapter.terms_note,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]

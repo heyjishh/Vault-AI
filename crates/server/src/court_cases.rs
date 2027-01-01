@@ -837,6 +837,10 @@ impl CourtCaseStore {
         hits.into_iter().cloned().collect()
     }
 
+    pub fn all_cases(&self) -> Vec<CourtCase> {
+        self.data.read().unwrap().cases.values().cloned().collect()
+    }
+
     pub fn get(&self, canonical_key: &str) -> Option<CourtCase> {
         self.data.read().unwrap().cases.get(canonical_key).cloned()
     }
