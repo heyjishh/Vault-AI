@@ -237,6 +237,8 @@ pub fn router(state: AppState) -> Router {
         // backfill dry-run counts. Auth; linked matters Space-gated.
         .route("/api/v1/court-cases/search", get(court_cases::search))
         .route("/api/v1/court-cases/backfill/dry-run", get(court_cases::backfill_dry_run))
+        // G1: operator open-data (HC+SC, CC-BY-4.0) ingest, admin only.
+        .route("/api/v1/court-cases/open-data/ingest", post(court_cases::open_data_ingest))
         // Phase C: DB-first lookup + public delta, manual import,
         // matter linking (Space editor/owner, no admin bypass).
         .route("/api/v1/court-cases/lookup", post(court_cases::lookup))

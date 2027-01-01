@@ -1378,6 +1378,25 @@ impl CourtCaseStore {
             .collect()
     }
 
+    /// G1 open-data merge. Dry-run merges into a clone and
+    /// mutates/saves nothing; real run merges + saves once.
+    pub fn apply_open_data(
+        &self,
+        records: &[crate::open_data::OpenDataRecord],
+        withheld: &[String],
+        dry_run: bool,
+        now: &str,
+    ) -> crate::open_data::IngestCounts {
+        if dry_run {
+            let mut cases = self.data.read().unwrap().cases.clone();
+            return crate::open_data::merge_into(&mut cases, records, withheld, now);
+        }
+        let mut data = self.data.write().unwrap();
+        let counts = crate::open_data::merge_into(&mut data.cases, records, withheld, now);
+        self.save(&data);
+        counts
+    }
+
 }
 
 #[derive(Debug, Clone, Default)]

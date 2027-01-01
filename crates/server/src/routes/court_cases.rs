@@ -1539,6 +1539,72 @@ pub async fn backfill_dry_run(
     Json(crate::court_cases::CourtCaseStore::dry_run(&corpus_docs(&state)))
 }
 
+#[derive(Deserialize)]
+pub struct OpenDataIngestRequest {
+    /// Default true: counts only, store untouched. Operator sets
+    /// false explicitly to merge.
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub records: Vec<crate::open_data::OpenDataRecord>,
+    /// JSON array / {"records":[...]} / JSONL text (parquet
+    /// shards converted by the operator; see open_data.rs).
+    #[serde(default)]
+    pub records_text: Option<String>,
+    /// Withheld-order identifiers (CNR / pdf url / key / basename):
+    /// blocked on ingest and removed if already stored.
+    #[serde(default)]
+    pub withheld: Vec<String>,
+    /// Fetch records from this HTTPS JSON/JSONL index (or
+    /// LEGAL_RAG_OPEN_DATA_INDEX_URL) instead of the body.
+    #[serde(default)]
+    pub fetch: bool,
+    #[serde(default)]
+    pub index_url: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// POST /court-cases/open-data/ingest — G1 operator ingest,
+/// admin only (same gate as backfill dry-run / sync run; shared
+/// corpus facts, no Space data, no admin bypass into matters).
+pub async fn open_data_ingest(
+    legal_rag_auth::AdminUser(_admin): legal_rag_auth::AdminUser,
+    State(state): State<AppState>,
+    Json(req): Json<OpenDataIngestRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut records = req.records;
+    if let Some(text) = &req.records_text {
+        records.extend(crate::open_data::parse_records(text).map_err(bad_request)?);
+    }
+    if req.fetch {
+        let url = req
+            .index_url
+            .clone()
+            .or_else(crate::open_data::configured_index_url)
+            .ok_or_else(|| {
+                bad_request("fetch=true needs index_url or LEGAL_RAG_OPEN_DATA_INDEX_URL".into())
+            })?;
+        records.extend(crate::open_data::fetch_index(&url).await.map_err(bad_request)?);
+    }
+    if records.is_empty() && req.withheld.is_empty() {
+        return Err(bad_request("no records and no withheld list".into()));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let counts = state
+        .court_cases
+        .apply_open_data(&records, &req.withheld, req.dry_run, &now);
+    Ok(Json(serde_json::json!({
+        "dry_run": req.dry_run,
+        "counts": counts,
+        "source": crate::open_data::SOURCE,
+        "attribution": crate::open_data::ATTRIBUTION,
+        "license": crate::open_data::LICENSE,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -2211,5 +2277,53 @@ mod tests {
             format!("{base}/api/v1/court-cases/{}/refresh", key.replace(':', "%3A")),
             owner_t.clone(), None).await;
         assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn open_data_ingest_admin_dry_run_then_merge() {
+        let (state, admin_token) = crate::state::test_support::test_state(false);
+        let (_u, user_tokens) =
+            state.auth.register("plain@court.test", "court-test-password").unwrap();
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let payload = serde_json::json!({
+            "records_text": "{\"cnr\":\"DLHC010012342024\",\"court\":\"DLHC\",\"title\":\"A vs B\",\"decision_date\":\"2024-05-01\",\"pdf_url\":\"https://example.test/a.pdf\"}\n{\"cnr\":\"MHHC020056782023\",\"pdf_key\":\"orders/secret.pdf\"}",
+            "withheld": ["secret.pdf"],
+        });
+        // Non-admin: 403, nothing ingested.
+        let resp = client
+            .post(format!("{base}/api/v1/court-cases/open-data/ingest"))
+            .bearer_auth(&user_tokens.access_token)
+            .json(&payload)
+            .send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        // Admin, dry_run defaults true: counts + attribution, no mutation.
+        let resp = client
+            .post(format!("{base}/api/v1/court-cases/open-data/ingest"))
+            .bearer_auth(&admin_token)
+            .json(&payload)
+            .send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["dry_run"], true);
+        assert_eq!(body["counts"]["new_cases"], 1);
+        assert_eq!(body["counts"]["withheld"], 1);
+        assert!(body["attribution"].as_str().unwrap().contains("Dattam Labs"));
+        assert_eq!(body["license"], "CC-BY-4.0");
+        assert!(state.court_cases.get("DLHC010012342024").is_none(), "dry-run mutates nothing");
+        // Real merge, then re-merge is all duplicates.
+        let mut real = payload.clone();
+        real["dry_run"] = serde_json::json!(false);
+        for (new_cases, dup) in [(1, 0), (0, 1)] {
+            let resp = client
+                .post(format!("{base}/api/v1/court-cases/open-data/ingest"))
+                .bearer_auth(&admin_token)
+                .json(&real)
+                .send().await.unwrap();
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["counts"]["new_cases"], new_cases, "{body}");
+            assert_eq!(body["counts"]["duplicate_orders"], dup, "{body}");
+        }
+        assert_eq!(state.court_cases.get("DLHC010012342024").unwrap().documents.len(), 1);
     }
 }
