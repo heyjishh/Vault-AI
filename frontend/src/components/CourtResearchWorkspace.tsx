@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { ExternalLink, FileText, Search, X } from 'lucide-react'
 import { courtCasesApi, openOriginalDocument, ragApi } from '../api/client'
 import type { CourtCaseAnalysis, CourtCaseDetail, CourtCaseOrder, CourtCaseSummary, CourtCoverage, CourtWholeCaseAnalysis } from '../api/types'
-import { caseLabel, deepLinkLabel, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
+import { caseLabel, deepLinkLabel, finalOrderNotice, orderTypeLabel, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
 import {
   FACET_KEYS, citationLabel, coverageHeadline, facetLabel, freshnessLabel,
   inferredFacetLabel, matchReasonLabel, nextSelectionIndex, parseIdentifierQuery,
@@ -333,6 +333,7 @@ function ResultCard({ r, active, onOpen }: {
         <span className={chipCls}>{freshnessLabel(r)}</span>
         {!r.exact && <span className={chipCls}>{matchReasonLabel(r.match_reason)}</span>}
         {r.summary_available && <span className={chipCls}>Summary available</span>}
+        {r.final_order_found === false && <span className={chipCls}>Final order not found</span>}
         {inferredFacetLabel('Practice area', r.practice_area) && (
           <span className={chipCls}>{inferredFacetLabel('Practice area', r.practice_area)}</span>
         )}
@@ -388,6 +389,11 @@ function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary
       <p className="mt-2 rounded-lex bg-stone-50 px-3 py-2 text-[12.5px] dark:bg-white/5">
         {syncStateBanner(d.sync_state, d.sync_reason)}
       </p>
+      {finalOrderNotice(d.final_order_found, d.private_orders_visible) && (
+        <p className="mt-2 rounded-lex bg-amber-50 px-3 py-2 text-[12.5px] text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+          {finalOrderNotice(d.final_order_found, d.private_orders_visible)}
+        </p>
+      )}
       {parties.filter(([, names]) => names.length > 0).map(([label, names]) => (
         <p key={label} className="mt-2 text-[13px]">
           <span className="font-medium">{label}:</span> {names.join(', ')}
@@ -404,7 +410,10 @@ function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary
               {summary.key_facts.map((f, i) => <li key={i}>{f}</li>)}
             </ul>
           )}
-          <p className="mt-1 text-[12px] text-stone-400">{summaryMethodLabel(summary)}</p>
+          <p className="mt-1 text-[12px] text-stone-400">
+            {summaryMethodLabel(summary)}
+            {summary.includes_interim ? ' · includes interim orders (private)' : ''}
+          </p>
         </>
       ) : c.summary ? (
         <p className="mt-1 whitespace-pre-wrap text-[13.5px]">{c.summary}</p>
@@ -441,6 +450,7 @@ function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary
             {analysis.cached ? ' · cached' : ''}
             {analysis.incremental ? ` · updated incrementally (${analysis.new_orders} new order${analysis.new_orders === 1 ? '' : 's'})` : ''}
             {` · ${analysis.order_count} order${analysis.order_count === 1 ? '' : 's'} on record`}
+            {analysis.includes_interim ? ' · includes interim orders (private)' : ''}
           </p>
           <div>
             <h4 className={labelCls}>Procedural history</h4>
@@ -526,6 +536,7 @@ function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary
                   <li key={`${o.content_hash}-${i}`} className="text-[12.5px]">
                     <span className="font-medium">{o.order_date ?? 'Undated'}</span>
                     {o.title ? ` — ${o.title}` : ''}
+                    <span className={chipCls}>{orderTypeLabel(o.order_type)}</span>
                   </li>
                 ))}
               </ol>
@@ -535,7 +546,7 @@ function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary
 
       <h3 className="mt-5 text-[13.5px] font-semibold">Orders</h3>
       {lanes.orders.length === 0 ? (
-        <p className="mt-1 text-[13px] text-stone-400">No orders on record.</p>
+        <p className="mt-1 text-[13px] text-stone-400">{d.final_order_found === false ? 'Final order not found — no final orders on record.' : 'No orders on record.'}</p>
       ) : (
         <ul className="mt-1.5 space-y-1">
           {lanes.orders.map((o, i) => (
@@ -554,6 +565,7 @@ function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary
                 <span className="min-w-0 flex-1 truncate">
                   {o.order_date ?? 'Undated'} — {o.title ?? 'Order'}
                 </span>
+                <span className={chipCls}>{orderTypeLabel(o.order_type)}</span>
                 <span className="shrink-0 text-[11px] uppercase text-stone-400">
                   {o.document_type}
                 </span>

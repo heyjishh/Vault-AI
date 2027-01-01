@@ -14,6 +14,34 @@ live**, what is **built but unverified**, and what is **roadmap**.
 
 ## [Unreleased]
 
+### Added — 2027-01-01: Interim orders stay private, only final orders enter corpus (`feat/interim-order-corpus-gate`; built, not deployed)
+- **Order classification** (`order_type`: final | interim | daily |
+  unknown) on every court-case order, classified from an explicit
+  type (manual import / open-data) or title/source signals
+  (final/judgment/disposal vs interim/daily/procedural); missing or
+  unrecognised is unknown and fail-closed — treated as interim.
+- **Corpus gate:** fetched, manually imported and open-data orders
+  enqueue corpus ingest only when final; interim/daily/unknown are
+  retained on the case record with provenance, counted as
+  `corpus_skipped` / `corpus_skipped_orders` in receipts, and never
+  queued. Legacy grouped corpus orders classify on read.
+- **Visibility:** global court-case search/detail/coverage show
+  final orders only (counts, latest order, document types,
+  summary/analysis availability); a case with only interim orders
+  shows identity + "Final order not found". Interim orders show
+  only to members of a Space whose matter is linked to the case
+  (no admin bypass), labelled "Interim (private)" vs "Final";
+  private view carries "Final order not found — interim shown only
+  to you" when no final order exists.
+- **Summary/analysis:** global generation and cached serving use
+  final orders only (cached interim-derived summaries are not
+  served globally); private linked generation may include interim
+  orders, labelled `includes_interim`. Interim-only + not linked =
+  `insufficient_data` with no interim citations.
+- Manual import form gains one order row (date/title/type/URL;
+  default interim/private). Verified: server + frontend tests
+  (counts in PR), not deployed.
+
 ### Added — 2027-01-01: Fetch-everything v2 G1–G6 (`feat/fetch-everything-v2`; built, not deployed)
 - **G1 — Open-data HC+SC index.** Operator-run, admin-only ingest
   (`POST /court-cases/open-data/ingest`, dry-run by default) merges the

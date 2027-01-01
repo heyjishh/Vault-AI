@@ -108,3 +108,20 @@ export function caseLabel(c: {
   }
   return c.cnr ?? c.canonical_key
 }
+
+/** Order badge: only final orders are public/corpus; interim,
+ *  daily and unknown stay private to the linked workspace. */
+export function orderTypeLabel(orderType: string | null | undefined): string {
+  return orderType === 'final' ? 'Final' : 'Interim (private)'
+}
+
+/** Final-not-found notice; null when a final order is on record. */
+export function finalOrderNotice(
+  finalOrderFound: boolean | undefined,
+  privateOrdersVisible: boolean | undefined,
+): string | null {
+  if (finalOrderFound) return null
+  return privateOrdersVisible
+    ? 'Final order not found — interim shown only to you'
+    : 'Final order not found'
+}

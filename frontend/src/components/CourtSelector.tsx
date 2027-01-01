@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { courtCasesApi, courtRegistryApi, mattersApi } from '../api/client'
 import type { Court, CourtCaseAnalysis, CourtCaseDetail, CourtCaseSummary } from '../api/types'
-import { aliasLines, caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, deepLinkLabel, relationLabel, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
+import { aliasLines, caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, deepLinkLabel, finalOrderNotice, orderTypeLabel, relationLabel, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
 import { emptyCascade, type CascadeCodes } from '../lib/courtRegistry'
 import { AddToWorkspace, FallbackPanel } from './AddToWorkspace'
 import { CourtCascade } from './CourtCascade'
@@ -79,6 +79,10 @@ export default function CourtSelector() {
   const [impAliasValue, setImpAliasValue] = useState('')
   const [impRelation, setImpRelation] = useState('')
   const [impRelationKey, setImpRelationKey] = useState('')
+  const [impOrderDate, setImpOrderDate] = useState('')
+  const [impOrderTitle, setImpOrderTitle] = useState('')
+  const [impOrderType, setImpOrderType] = useState('interim')
+  const [impOrderUrl, setImpOrderUrl] = useState('')
   const [impMsg, setImpMsg] = useState('')
   const onImport = async () => {
     if (!detail) return
@@ -89,7 +93,14 @@ export default function CourtSelector() {
         status: impStatus.trim() || undefined,
         next_hearing_date: impNext || undefined,
         hearings: impHearing ? [{ hearing_date: impHearing, purpose: impPurpose.trim() || undefined }] : [],
-        orders: [],
+        orders: (impOrderDate || impOrderTitle.trim() || impOrderUrl.trim())
+          ? [{
+              order_date: impOrderDate || undefined,
+              title: impOrderTitle.trim() || undefined,
+              order_type: impOrderType,
+              source_url: impOrderUrl.trim() || undefined,
+            }]
+          : [],
         ...(impAliasScheme && impAliasValue.trim()
           ? { aliases: { [impAliasScheme]: impAliasValue.trim() } } : {}),
         ...(impRelation && impRelationKey.trim()
@@ -280,6 +291,7 @@ export default function CourtSelector() {
                   {r.court_code}{r.bench_code ? ` · ${r.bench_code}` : ''} · {r.orders_count} order(s)
                   {r.last_order_date ? ` · last order ${r.last_order_date}` : ''}
                   {r.status ? ` · ${r.status}` : ''}
+                  {r.final_order_found === false ? ' · Final order not found' : ''}
                 </span>
               </button>
             </li>
@@ -309,6 +321,11 @@ export default function CourtSelector() {
           {detail.adapter_note && (
             <p className="mt-1 text-[12.5px] text-stone-500 dark:text-stone-400">{detail.adapter_note}</p>
           )}
+          {finalOrderNotice(detail.final_order_found, detail.private_orders_visible) && (
+            <p className="mt-2 rounded-lex bg-amber-50 px-3 py-2 text-[12.5px] text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+              {finalOrderNotice(detail.final_order_found, detail.private_orders_visible)}
+            </p>
+          )}
           <h4 className="mt-3 text-[13px] font-medium">Orders</h4>
           {detail.orders.length === 0
             ? <p className="text-[13px] text-stone-400">No orders on record.</p>
@@ -316,7 +333,10 @@ export default function CourtSelector() {
               <ol className="mt-1 space-y-1">
                 {detail.orders.map((o, i) => (
                   <li key={`${o.content_hash}-${i}`} className="text-[13px]">
-                    {o.order_date ?? 'Undated'} — {o.title ?? 'Order'}
+                    {o.order_date ?? 'Undated'} — {o.title ?? 'Order'}{' '}
+                    <span className="rounded-full border border-stone-200 px-1.5 py-0.5 text-[11px] dark:border-white/15">
+                      {orderTypeLabel(o.order_type)}
+                    </span>
                   </li>
                 ))}
               </ol>
@@ -351,6 +371,9 @@ export default function CourtSelector() {
                     <li key={i} className="text-[13px]">{f}</li>
                   ))}
                 </ul>
+              )}
+              {analysis.includes_interim && (
+                <p className="mt-1 text-[12.5px] text-stone-500">Includes interim orders (private).</p>
               )}
               {analysis.citations.length > 0 && (
                 <p className="mt-2 text-[12.5px] text-stone-500 dark:text-stone-400">
@@ -469,6 +492,30 @@ export default function CourtSelector() {
               <label className={labelCls}>Hearing purpose</label>
               <input value={impPurpose} onChange={(e) => setImpPurpose(e.target.value)}
                 placeholder="e.g. Arguments" className={inputCls} aria-label="Hearing purpose" />
+            </div>
+            <div>
+              <label className={labelCls}>Order date (optional)</label>
+              <input type="date" value={impOrderDate} onChange={(e) => setImpOrderDate(e.target.value)}
+                className={inputCls} aria-label="Order date" />
+            </div>
+            <div>
+              <label className={labelCls}>Order title (optional)</label>
+              <input value={impOrderTitle} onChange={(e) => setImpOrderTitle(e.target.value)}
+                placeholder="e.g. Final order" className={inputCls} aria-label="Order title" />
+            </div>
+            <div>
+              <label className={labelCls}>Order type</label>
+              <select value={impOrderType} onChange={(e) => setImpOrderType(e.target.value)}
+                className={inputCls} aria-label="Order type">
+                <option value="interim">Interim (private — not in corpus)</option>
+                <option value="daily">Daily / procedural (private)</option>
+                <option value="final">Final order / judgment (enters corpus)</option>
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>Order URL (optional, official https)</label>
+              <input value={impOrderUrl} onChange={(e) => setImpOrderUrl(e.target.value)}
+                placeholder="https://…gov.in/…pdf" className={inputCls} aria-label="Order URL" />
             </div>
           </div>
           <div className="mt-2 grid gap-2 sm:grid-cols-2">

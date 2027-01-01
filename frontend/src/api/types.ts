@@ -946,7 +946,8 @@ export interface CourtCaseSummary extends CourtCase {
   bench_label: string | null
   match_reason: string // exact_cnr | exact_diary | exact_case_number | exact_alias | title | party | ...
   exact: boolean
-  latest_order: { title: string | null; order_date: string | null } | null
+  latest_order: { title: string | null; order_date: string | null; order_type?: string } | null
+  final_order_found?: boolean
   document_types: string[] // pdf | doc | docx | other | none
   summary_available: boolean
   provenance_label: string
@@ -975,6 +976,8 @@ export interface CourtCaseOrder {
   doc_id: string | null
   document_type: string // pdf | doc | docx | other
   source_url: string | null
+  order_type?: string // final | interim | daily | unknown
+  private?: boolean
 }
 
 export interface CourtCaseHearing {
@@ -1002,6 +1005,8 @@ export interface CourtCaseDetail {
   /** G4 prefill + G4b fallback chain (see lib/courtPrefill). */
   prefill: import('../lib/courtPrefill').CourtPrefill
   fallback: import('../lib/courtPrefill').CourtFallbackStep[]
+  final_order_found?: boolean
+  private_orders_visible?: boolean
 }
 
 export interface CourtWorkspaceCheck {
@@ -1049,7 +1054,7 @@ export interface CourtImportInput {
   status?: string
   next_hearing_date?: string
   hearings: { hearing_date?: string; purpose?: string; judge?: string }[]
-  orders: { order_date?: string; source_url?: string; title?: string }[]
+  orders: { order_date?: string; source_url?: string; title?: string; order_type?: string }[]
   aliases?: Record<string, string>
   relations?: { relation: string; case_key: string }[]
 }
@@ -1074,6 +1079,8 @@ export interface CourtCaseAnalysis {
   /** ready | insufficient_data (existing stub, no order text yet) */
   status?: string
   fallback?: import('../lib/courtPrefill').CourtFallbackStep[]
+  final_order_found?: boolean
+  includes_interim?: boolean
 }
 
 /** G5 whole-case analysis: sections + order citations +
@@ -1104,6 +1111,9 @@ export interface CourtWholeCaseAnalysis {
   new_orders: number
   cached: boolean
   latest_order_hash: string | null
+  final_order_found?: boolean
+  includes_interim?: boolean
+  status_label?: string
 }
 
 export interface CourtCoverageBucket {

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { caseLabel, courtCaseSearchParams, courtAlertLabel, aliasLines, courtLookupBody, deepLinkLabel, relationLabel, summaryMethodLabel, syncStateBanner } from './courtCases.ts'
+import { caseLabel, courtCaseSearchParams, courtAlertLabel, aliasLines, courtLookupBody, deepLinkLabel, relationLabel, summaryMethodLabel, syncStateBanner, orderTypeLabel, finalOrderNotice } from './courtCases.ts'
 
 test('courtCaseSearchParams: only set fields, normalised', () => {
   assert.deepEqual(courtCaseSearchParams({}), {})
@@ -75,4 +75,15 @@ test('aliasLines + relationLabel', () => {
   )
   assert.equal(relationLabel({ relation: 'appeal_of', case_key: 'K1' }), 'Appeal of K1')
   assert.equal(relationLabel({ relation: 'ia_of', case_key: 'K2' }), 'IA / application in K2')
+})
+
+test('orderTypeLabel + finalOrderNotice: interim private, final-not-found', () => {
+  assert.equal(orderTypeLabel('final'), 'Final')
+  assert.equal(orderTypeLabel('interim'), 'Interim (private)')
+  assert.equal(orderTypeLabel('daily'), 'Interim (private)')
+  assert.equal(orderTypeLabel('unknown'), 'Interim (private)')
+  assert.equal(finalOrderNotice(true, true), null)
+  assert.match(finalOrderNotice(false, true), /Final order not found — interim shown only to you/)
+  assert.match(finalOrderNotice(false, false), /Final order not found/)
+  assert.doesNotMatch(finalOrderNotice(false, false), /shown only to you/)
 })
