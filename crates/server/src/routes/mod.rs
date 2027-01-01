@@ -245,6 +245,11 @@ pub fn router(state: AppState) -> Router {
             post(court_cases::import_manual),
         )
         .route("/api/v1/court-cases/{canonical_key}", get(court_cases::detail))
+        // Phase E: summary/headnote, cached by latest-order hash.
+        .route(
+            "/api/v1/court-cases/{canonical_key}/summary",
+            get(court_cases::get_summary).post(court_cases::generate_summary),
+        )
         .route(
             "/api/v1/matters/{id}/court-case-link",
             get(court_cases::matter_links)

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { caseLabel, courtCaseSearchParams, courtAlertLabel, courtLookupBody, syncStateBanner } from './courtCases.ts'
+import { caseLabel, courtCaseSearchParams, courtAlertLabel, courtLookupBody, summaryMethodLabel, syncStateBanner } from './courtCases.ts'
 
 test('courtCaseSearchParams: only set fields, normalised', () => {
   assert.deepEqual(courtCaseSearchParams({}), {})
@@ -47,5 +47,16 @@ test('courtAlertLabel', () => {
   assert.equal(
     courtAlertLabel({ field: 'new_order', old_value: null, new_value: '2027-01-10', matter_title: 'Rao' }),
     'Rao: New order — 2027-01-10',
+  )
+})
+
+test('summaryMethodLabel', () => {
+  assert.equal(
+    summaryMethodLabel({ method: 'llm', model: 'm-1', generated_at: '2027-01-01T10:00:00Z', cached: true }),
+    'AI summary (m-1) · generated 2027-01-01 · cached',
+  )
+  assert.match(
+    summaryMethodLabel({ method: 'extractive', model: null, generated_at: null, cached: false }),
+    /Extractive summary — no AI model used/,
   )
 })

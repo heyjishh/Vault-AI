@@ -980,6 +980,25 @@ export interface CourtImportInput {
   orders: { order_date?: string; source_url?: string; title?: string }[]
 }
 
+/** Phase E analysis: summary/headnote/key facts + citations.
+ *  method extractive = labelled no-AI fallback, model null. */
+export interface CourtCaseAnalysis {
+  canonical_key: string
+  summary: string
+  headnote: string | null
+  key_facts: string[]
+  citations: {
+    doc_id: string | null
+    chunk_ids: string[]
+    order_date: string | null
+    title: string | null
+  }[]
+  generated_at: string | null
+  model: string | null
+  method: string // llm | extractive
+  cached: boolean
+}
+
 export interface CnrDetect {
   family: string
   court: string

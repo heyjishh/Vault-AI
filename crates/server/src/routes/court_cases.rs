@@ -581,6 +581,191 @@ pub async fn matter_links(
     Ok(Json(out))
 }
 
+// ------------------------------------------------- Phase E summary ---
+
+/// Competitor-shaped analysis: summary/headnote/key_facts with
+/// order/chunk citations, generated-at, model label and method
+/// (llm | extractive — extractive is labelled, never fake AI).
+#[derive(Serialize)]
+pub struct CaseAnalysis {
+    pub canonical_key: String,
+    pub summary: String,
+    pub headnote: Option<String>,
+    pub key_facts: Vec<String>,
+    pub citations: Vec<crate::court_cases::SummaryCitation>,
+    pub generated_at: Option<String>,
+    /// Model label; null for the extractive fallback.
+    pub model: Option<String>,
+    pub method: String,
+    /// True when served from cache (latest-order hash unchanged).
+    pub cached: bool,
+    pub latest_order_hash: Option<String>,
+}
+
+fn analysis_of(case: &CourtCase, cached: bool) -> Option<CaseAnalysis> {
+    Some(CaseAnalysis {
+        canonical_key: case.canonical_key.clone(),
+        summary: case.summary.clone()?,
+        headnote: case.headnote.clone(),
+        key_facts: case.key_facts.clone(),
+        citations: case.summary_citations.clone(),
+        generated_at: case.summary_generated_at.clone(),
+        model: case.summary_model.clone(),
+        method: case.summary_method.clone().unwrap_or_else(|| "extractive".into()),
+        cached,
+        latest_order_hash: crate::court_cases::latest_order_hash(case),
+    })
+}
+
+/// GET /court-cases/{key}/summary — cached analysis or 404.
+pub async fn get_summary(
+    AuthUser(_user): AuthUser,
+    State(state): State<AppState>,
+    Path(canonical_key): Path<String>,
+) -> Result<Json<CaseAnalysis>, ApiError> {
+    ensure_grouped(&state);
+    let case = state
+        .court_cases
+        .get(&canonical_key)
+        .ok_or_else(|| not_found("court case not found"))?;
+    analysis_of(&case, true)
+        .map(Json)
+        .ok_or_else(|| not_found("no summary generated yet"))
+}
+
+#[derive(Deserialize, Default)]
+pub struct SummaryRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// POST /court-cases/{key}/summary — generate from the latest
+/// orders' chunk text via the configured LLM (quota/usage counted
+/// like the order proposal), cached by latest-order hash;
+/// regenerate only when the hash changed or force=true. No LLM
+/// configured (or an unusable answer) = labelled extractive
+/// fallback from the latest order text.
+pub async fn generate_summary(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(canonical_key): Path<String>,
+    body: Option<Json<SummaryRequest>>,
+) -> Result<Json<CaseAnalysis>, ApiError> {
+    ensure_grouped(&state);
+    let case = state
+        .court_cases
+        .get(&canonical_key)
+        .ok_or_else(|| not_found("court case not found"))?;
+    let force = body.map(|Json(b)| b.force).unwrap_or(false);
+    let hash = crate::court_cases::latest_order_hash(&case);
+    if !force {
+        if let (Some(h), Some(cached)) = (&hash, analysis_of(&case, true)) {
+            if case.summary_hash.as_deref() == Some(h.as_str()) {
+                return Ok(Json(cached));
+            }
+        }
+    }
+    // Latest orders with corpus text first (manual-import orders
+    // carry no doc_id/text until ingest lands them).
+    let mut docs: Vec<_> = case
+        .documents
+        .iter()
+        .filter(|d| d.doc_id.is_some())
+        .collect();
+    docs.sort_by(|a, b| b.order_date.cmp(&a.order_date));
+    let mut texts: Vec<(crate::court_cases::SummaryCitation, String)> = Vec::new();
+    for doc in docs.into_iter().take(3) {
+        let doc_id = doc.doc_id.clone().unwrap();
+        let text = state.rag.document_text(&doc_id, 8_000).await.unwrap_or_default();
+        if text.trim().is_empty() {
+            continue;
+        }
+        let chunk_ids = state
+            .rag
+            .doc_info(&doc_id)
+            .map(|d| d.chunk_ids.into_iter().take(8).collect())
+            .unwrap_or_default();
+        texts.push((
+            crate::court_cases::SummaryCitation {
+                doc_id: Some(doc_id),
+                chunk_ids,
+                order_date: doc.order_date.clone(),
+                title: doc.title.clone(),
+            },
+            text,
+        ));
+    }
+    if texts.is_empty() {
+        return Err(bad_request(
+            "no order text on record yet — sync or import an order first, then generate the summary"
+                .into(),
+        ));
+    }
+    let citations: Vec<_> = texts.iter().map(|(c, _)| c.clone()).collect();
+    let (summary, headnote, key_facts, model, method) = if state.dyn_llm.is_some() {
+        // Metered like the order proposal: quota first, usage
+        // charged whether or not the answer is used.
+        crate::routes::billing::ensure_quota(&state, &user.id)?;
+        let scope = legal_rag_rag::usage::new_scope();
+        let joined = texts
+            .iter()
+            .map(|(c, t)| {
+                format!(
+                    "[Order {}]\n{}",
+                    c.order_date.as_deref().unwrap_or("undated"),
+                    crate::routes::order_proposal::order_excerpt(t)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let llm_result = legal_rag_rag::usage::scope_usage(scope.clone(), async {
+            let system = "You summarise Indian court orders for a lawyer. Reply with one JSON \
+                object only: {\"summary\": string, \"headnote\": string, \"key_facts\": [string]}. \
+                Ground every statement in the order text given; do not invent facts, dates or \
+                outcomes. If the orders only adjourn the matter, say so.";
+            let raw = state.llm_uncached.complete_json(system, &joined).await.ok()?;
+            crate::court_summary::parse_llm_summary(&raw)
+        })
+        .await;
+        let totals = scope.lock().map(|t| *t).unwrap_or_default();
+        if let Err(e) = state.billing.add_usage(&user.id, &totals) {
+            tracing::error!(error = %e, "usage not persisted");
+        }
+        match llm_result {
+            Some((s, h, f)) => (
+                s,
+                h,
+                f,
+                state.dyn_llm.as_ref().map(|d| d.model()),
+                "llm",
+            ),
+            None => {
+                let (s, h, f) = crate::court_summary::extractive_summary(&case, &texts[0].1);
+                (s, h, f, None, "extractive")
+            }
+        }
+    } else {
+        let (s, h, f) = crate::court_summary::extractive_summary(&case, &texts[0].1);
+        (s, h, f, None, "extractive")
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    let updated = state
+        .court_cases
+        .set_summary(
+            &canonical_key,
+            summary,
+            headnote,
+            key_facts,
+            hash.unwrap_or_default(),
+            model,
+            method,
+            citations,
+            &now,
+        )
+        .ok_or_else(|| not_found("court case not found"))?;
+    Ok(Json(analysis_of(&updated, false).unwrap()))
+}
+
 // --------------------------------------------------------- Phase D sync ---
 
 /// Manual refresh: public-delta attempt, rate-limited per
@@ -967,6 +1152,125 @@ mod tests {
         assert_eq!(body["removed"], true);
         assert!(state.activity.for_matter(&matter.id, 10).iter()
             .any(|e| e.title == "Court case linked"));
+    }
+
+    /// Phase E: extractive fallback labelled, cache hit, hash-change
+    /// regen, force regen; LLM path metered + quota refusal.
+    #[tokio::test]
+    async fn summary_cache_fallback_and_llm_quota() {
+        let (mut state, token) = crate::state::test_support::test_state(false);
+        let report = state
+            .rag
+            .process_document_complete_with_password(
+                "order.txt",
+                b"IN THE NATIONAL COMPANY LAW TRIBUNAL\nABC Pvt Ltd vs XYZ Ltd\nArguments heard in part. List on 15.02.2027.",
+                None,
+                None,
+                None,
+                Some("s3://b/NCLT/Delhi/2024/CP-123-2024__ABC_vs_XYZ__2024-05-01__a.pdf".into()),
+            )
+            .await
+            .unwrap();
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let call = |method: &str, path: String, token: String, body: Option<serde_json::Value>| {
+            let client = client.clone();
+            let method = method.to_string();
+            async move {
+                let mut req = match method.as_str() {
+                    "POST" => client.post(path),
+                    _ => client.get(path),
+                }
+                .bearer_auth(token);
+                if let Some(b) = body {
+                    req = req.json(&b);
+                }
+                let resp = req.send().await.unwrap();
+                let status = resp.status().as_u16();
+                (status, resp.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+        // Group + find key.
+        let (status, body) = call("GET", format!("{base}/api/v1/court-cases/search?court=NCLT"),
+            token.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        let key = body[0]["canonical_key"].as_str().unwrap().to_string();
+        let enc = key.replace(':', "%3A");
+        let summary_path = format!("{base}/api/v1/court-cases/{enc}/summary");
+
+        // No summary yet: GET 404. POST with no LLM configured:
+        // labelled extractive, citations carry doc + chunk ids.
+        let (status, _) = call("GET", summary_path.clone(), token.clone(), None).await;
+        assert_eq!(status, 404);
+        let (status, body) = call("POST", summary_path.clone(), token.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["method"], "extractive");
+        assert!(body["model"].is_null());
+        assert_eq!(body["cached"], false);
+        assert!(body["summary"].as_str().unwrap().starts_with("Extractive summary (no AI model)"));
+        assert_eq!(body["citations"][0]["doc_id"], report.doc_id);
+        assert!(!body["citations"][0]["chunk_ids"].as_array().unwrap().is_empty());
+        let generated_at = body["generated_at"].as_str().unwrap().to_string();
+
+        // Cache hit: same generated_at, cached=true. GET serves it.
+        let (status, body) = call("POST", summary_path.clone(), token.clone(),
+            Some(serde_json::json!({}))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["cached"], true);
+        assert_eq!(body["generated_at"], generated_at);
+        let (status, body) = call("GET", summary_path.clone(), token.clone(), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["cached"], true);
+
+        // Newer order (manual import) changes the latest-order hash:
+        // next POST regenerates instead of serving cache.
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/{enc}/import"),
+            token.clone(), Some(serde_json::json!({
+                "source_url": "https://nclt.gov.in/case/123", "status": "Pending",
+                "next_hearing_date": "2027-02-15",
+                "orders": [{"order_date": "2024-06-01", "title": "Order 2"}],
+            }))).await;
+        assert_eq!(status, 200);
+        let (status, body) = call("POST", summary_path.clone(), token.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["cached"], false, "hash change must regenerate");
+        assert!(body["summary"].as_str().unwrap().contains("2027-02-15"));
+        // Force regenerates even with an unchanged hash.
+        let (status, body) = call("POST", summary_path.clone(), token.clone(),
+            Some(serde_json::json!({"force": true}))).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["cached"], false);
+
+        // LLM configured (mock): method=llm, model label, usage charged.
+        let (llm_user, llm_tokens) = state.auth.register("llm@court.test", "court-test-password").unwrap();
+        let mock: std::sync::Arc<dyn legal_rag_rag::LlmClient> = std::sync::Arc::new(
+            legal_rag_rag::MockLlm::new(
+                "{\"summary\": \"Part-heard; listed 15 Feb 2027.\", \
+                 \"headnote\": \"Part-heard.\", \"key_facts\": [\"Next: 2027-02-15\"]}",
+            ),
+        );
+        state.llm_uncached = mock.clone();
+        state.dyn_llm = Some(std::sync::Arc::new(legal_rag_rag::DynamicLlm::new(
+            mock, None, None, "mock-model-1",
+        )));
+        let base2 = crate::routes::spawn_test_server(state.clone()).await;
+        let path2 = format!("{base2}/api/v1/court-cases/{enc}/summary");
+        let before = state.billing.usage_of(&llm_user.id).total();
+        let (status, body) = call("POST", path2.clone(), llm_tokens.access_token.clone(),
+            Some(serde_json::json!({"force": true}))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["method"], "llm");
+        assert_eq!(body["model"], "mock-model-1");
+        assert_eq!(body["summary"], "Part-heard; listed 15 Feb 2027.");
+        assert!(state.billing.usage_of(&llm_user.id).total() > before, "usage charged");
+
+        // Quota exhausted: 402, no generation.
+        state.billing.add_usage(&llm_user.id, &legal_rag_rag::usage::UsageTotals {
+            llm_prompt_tokens: 60_000, ..Default::default()
+        }).unwrap();
+        let (status, _) = call("POST", path2, llm_tokens.access_token,
+            Some(serde_json::json!({"force": true}))).await;
+        assert_eq!(status, 402, "quota refusal");
     }
 
     #[tokio::test]

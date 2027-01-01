@@ -9,7 +9,7 @@ import type {
   AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
   FeeEntry, InvoiceView, OutstandingView, SpaceActivity,
   CnrDetect, Court, CourtBench, CourtCaseDetail, CourtCaseSummary, CourtCaseType, CourtFamily,
-  CourtAlert, CourtHearingProposal, CourtImportInput, CourtLookupInput,
+  CourtAlert, CourtCaseAnalysis, CourtHearingProposal, CourtImportInput, CourtLookupInput,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -1124,6 +1124,25 @@ export const courtCasesApi = {
   async decideProposal(id: string, action: 'confirm' | 'discard'): Promise<void> {
     try { await api.post(`/court-cases/proposals/${id}/${action}`) }
     catch (e) { throw new Error(err(e)) }
+  },
+  /** Phase E: cached summary/headnote; null when none generated. */
+  async getSummary(canonicalKey: string): Promise<CourtCaseAnalysis | null> {
+    try {
+      const r = await api.get<CourtCaseAnalysis>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/summary`)
+      return r.data
+    } catch (e) {
+      if (axios.isAxiosError(e) && e.response?.status === 404) return null
+      throw new Error(err(e))
+    }
+  },
+  /** Generate (cache-aware server-side; force regenerates). */
+  async generateSummary(canonicalKey: string, force = false): Promise<CourtCaseAnalysis> {
+    try {
+      const r = await api.post<CourtCaseAnalysis>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/summary`, { force })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
   },
 }
 

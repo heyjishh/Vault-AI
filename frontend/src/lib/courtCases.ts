@@ -58,6 +58,17 @@ export function courtAlertLabel(a: {
   return `${a.matter_title}: ${what}${change ? ` — ${change}` : ''}`
 }
 
+/** Provenance label for a summary (Phase E): AI model named, or
+ *  the extractive no-AI fallback said plainly. */
+export function summaryMethodLabel(a: {
+  method: string; model: string | null; generated_at: string | null; cached: boolean
+}): string {
+  const when = a.generated_at ? ` · generated ${a.generated_at.slice(0, 10)}` : ''
+  const cache = a.cached ? ' · cached' : ''
+  if (a.method === 'llm') return `AI summary (${a.model ?? 'configured model'})${when}${cache}`
+  return `Extractive summary — no AI model used${when}${cache}`
+}
+
 /** "CP 123/2024" style label; falls back to the canonical key. */
 export function caseLabel(c: {
   canonical_key: string

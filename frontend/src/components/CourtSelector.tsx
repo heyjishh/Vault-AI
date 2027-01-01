@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { courtCasesApi, courtRegistryApi, mattersApi } from '../api/client'
-import type { CourtCaseDetail, CourtCaseSummary } from '../api/types'
-import { caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, syncStateBanner } from '../lib/courtCases'
+import type { CourtCaseAnalysis, CourtCaseDetail, CourtCaseSummary } from '../api/types'
+import { caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
 import { filterOptions, selectionSummary, type RegistryOption } from '../lib/courtRegistry'
 import { normaliseCnr } from '../lib/cnr'
 import { EmptyState, Spinner } from './ui'
@@ -183,6 +183,30 @@ export default function CourtSelector() {
       await courtCasesApi.decideProposal(id, action)
       await proposals.refetch()
     } catch (e) { setRefreshMsg((e as Error).message) }
+  }
+
+  // Phase E: summary/headnote, cached server-side by latest-order
+  // hash; extractive fallback is labelled, never presented as AI.
+  const [analysis, setAnalysis] = useState<CourtCaseAnalysis | null>(null)
+  const [summaryMsg, setSummaryMsg] = useState('')
+  const [generating, setGenerating] = useState(false)
+  useEffect(() => {
+    setAnalysis(null); setSummaryMsg('')
+    if (!detail) return
+    let live = true
+    courtCasesApi.getSummary(detail.case.canonical_key)
+      .then((a) => { if (live) setAnalysis(a) })
+      .catch(() => {})
+    return () => { live = false }
+  }, [detail?.case.canonical_key])
+  const onGenerateSummary = async () => {
+    if (!detail) return
+    setGenerating(true); setSummaryMsg('')
+    try {
+      setAnalysis(await courtCasesApi.generateSummary(
+        detail.case.canonical_key, !!analysis))
+    } catch (e) { setSummaryMsg((e as Error).message) }
+    finally { setGenerating(false) }
   }
 
   const families = useQuery({ queryKey: ['court-registry', 'families'], queryFn: courtRegistryApi.families })
@@ -371,6 +395,42 @@ export default function CourtSelector() {
                 ))}
               </ol>
             )}
+          <h4 className="mt-4 text-[13px] font-medium">Summary &amp; headnote</h4>
+          <p className="text-[12.5px] text-stone-500 dark:text-stone-400">
+            Generated from the latest orders on record and cached until a newer
+            order arrives. Verify against the orders before relying on it.
+          </p>
+          {analysis ? (
+            <div className="mt-2">
+              {analysis.headnote && (
+                <p className="text-[13.5px] font-medium whitespace-pre-wrap">{analysis.headnote}</p>
+              )}
+              <p className="mt-1 text-[13.5px] whitespace-pre-wrap">{analysis.summary}</p>
+              {analysis.key_facts.length > 0 && (
+                <ul className="mt-2 list-disc pl-5 space-y-0.5">
+                  {analysis.key_facts.map((f, i) => (
+                    <li key={i} className="text-[13px]">{f}</li>
+                  ))}
+                </ul>
+              )}
+              {analysis.citations.length > 0 && (
+                <p className="mt-2 text-[12.5px] text-stone-500 dark:text-stone-400">
+                  Sources: {analysis.citations.map((c) =>
+                    `order ${c.order_date ?? 'undated'}${c.title ? ` (${c.title})` : ''}`).join(' · ')}
+                </p>
+              )}
+              <p className="mt-1 text-[12.5px] text-stone-400">{summaryMethodLabel(analysis)}</p>
+            </div>
+          ) : (
+            <p className="mt-1 text-[13px] text-stone-400">No summary generated yet.</p>
+          )}
+          <div className="mt-2 flex items-center gap-2">
+            <button type="button" onClick={() => void onGenerateSummary()} disabled={generating}
+              className="rounded-lex border border-stone-300 dark:border-white/15 px-3 py-1.5 text-[13px] font-medium disabled:opacity-50">
+              {generating ? 'Generating…' : analysis ? 'Regenerate summary' : 'Generate summary'}
+            </button>
+            {summaryMsg && <span className="text-[13px] text-stone-500">{summaryMsg}</span>}
+          </div>
           <p className="mt-3 rounded-lex bg-stone-50 dark:bg-white/5 px-3 py-2 text-[13px]">
             {syncStateBanner(detail.sync_state, detail.sync_reason)}
           </p>

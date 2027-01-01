@@ -72,6 +72,19 @@ pub struct CourtCase {
     pub headnote: Option<String>,
     #[serde(default)]
     pub headnote_generated_at: Option<String>,
+    /// Phase E analysis cache: key facts, the latest-order hash the
+    /// summary was generated from, model label (None = extractive),
+    /// method llm|extractive, and order/chunk citations.
+    #[serde(default)]
+    pub key_facts: Vec<String>,
+    #[serde(default)]
+    pub summary_hash: Option<String>,
+    #[serde(default)]
+    pub summary_model: Option<String>,
+    #[serde(default)]
+    pub summary_method: Option<String>,
+    #[serde(default)]
+    pub summary_citations: Vec<SummaryCitation>,
     #[serde(default)]
     pub documents: Vec<CaseDocument>,
     #[serde(default)]
@@ -91,6 +104,35 @@ pub struct CaseDocument {
     /// as the content hash for the unique(case, order_date, hash).
     pub content_hash: String,
     pub title: Option<String>,
+}
+
+/// One order cited by a generated summary (Phase E): document id
+/// and its chunk ids where the corpus has them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SummaryCitation {
+    pub doc_id: Option<String>,
+    #[serde(default)]
+    pub chunk_ids: Vec<String>,
+    pub order_date: Option<String>,
+    pub title: Option<String>,
+}
+
+/// Cache key for the summary: hash of the latest order (max
+/// order_date, then content_hash). A newer order changes it and
+/// the next generate regenerates; no orders = None.
+pub fn latest_order_hash(case: &CourtCase) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let latest = case
+        .documents
+        .iter()
+        .max_by(|a, b| a.order_date.cmp(&b.order_date).then(a.content_hash.cmp(&b.content_hash)))?;
+    Some(format!(
+        "{:x}",
+        Sha256::digest(
+            format!("{}|{}", latest.content_hash, latest.order_date.as_deref().unwrap_or(""))
+                .as_bytes()
+        )
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -977,6 +1019,36 @@ impl CourtCaseStore {
         Some(out)
     }
 
+    /// Cache a generated summary/headnote on the case (Phase E).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_summary(
+        &self,
+        case_key: &str,
+        summary: String,
+        headnote: Option<String>,
+        key_facts: Vec<String>,
+        hash: String,
+        model: Option<String>,
+        method: &str,
+        citations: Vec<SummaryCitation>,
+        generated_at: &str,
+    ) -> Option<CourtCase> {
+        let mut data = self.data.write().unwrap();
+        let case = data.cases.get_mut(case_key)?;
+        case.summary = Some(summary);
+        case.summary_generated_at = Some(generated_at.to_string());
+        case.headnote = headnote;
+        case.headnote_generated_at = Some(generated_at.to_string());
+        case.key_facts = key_facts;
+        case.summary_hash = Some(hash);
+        case.summary_model = model;
+        case.summary_method = Some(method.to_string());
+        case.summary_citations = citations;
+        let out = case.clone();
+        self.save(&data);
+        Some(out)
+    }
+
     /// All cases (sync candidates / alerts derivation).
     pub fn all_cases(&self) -> Vec<CourtCase> {
         self.data.read().unwrap().cases.values().cloned().collect()
@@ -1023,7 +1095,8 @@ impl CourtCaseStore {
                  status, disposal_nature, filing_number, filing_date, registration_number, \
                  registration_date, first_hearing_date, next_hearing_date, last_order_date, \
                  last_synced_at, source, provenance, summary, summary_generated_at, headnote, \
-                 headnote_generated_at, updated_at) \
+                 headnote_generated_at, key_facts, summary_hash, summary_model, \
+                 summary_method, summary_citations, updated_at) \
                  SELECT x.canonical_key, x.court_code, x.bench_code, x.case_type, x.case_number, \
                  x.case_year, x.cnr, x.title, COALESCE(x.petitioners,'[]'::jsonb), \
                  COALESCE(x.respondents,'[]'::jsonb), COALESCE(x.judges,'[]'::jsonb), \
@@ -1032,7 +1105,9 @@ impl CourtCaseStore {
                  x.first_hearing_date::date, x.next_hearing_date::date, x.last_order_date::date, \
                  x.last_synced_at::timestamptz, COALESCE(x.source,'corpus'), \
                  COALESCE(x.provenance,'{}'::jsonb), x.summary, x.summary_generated_at::timestamptz, \
-                 x.headnote, x.headnote_generated_at::timestamptz, now() \
+                 x.headnote, x.headnote_generated_at::timestamptz, COALESCE(x.key_facts,'[]'::jsonb), \
+                 x.summary_hash, x.summary_model, x.summary_method, \
+                 COALESCE(x.summary_citations,'[]'::jsonb), now() \
                  FROM jsonb_to_recordset($1::jsonb) AS x(canonical_key text, court_code text, \
                  bench_code text, case_type text, case_number text, case_year bigint, cnr text, \
                  title text, petitioners jsonb, respondents jsonb, judges jsonb, advocates jsonb, \
@@ -1040,7 +1115,8 @@ impl CourtCaseStore {
                  registration_number text, registration_date text, first_hearing_date text, \
                  next_hearing_date text, last_order_date text, last_synced_at text, source text, \
                  provenance jsonb, summary text, summary_generated_at text, headnote text, \
-                 headnote_generated_at text) \
+                 headnote_generated_at text, key_facts jsonb, summary_hash text, \
+                 summary_model text, summary_method text, summary_citations jsonb) \
                  ON CONFLICT (canonical_key) DO UPDATE SET court_code=EXCLUDED.court_code, \
                  bench_code=EXCLUDED.bench_code, case_type=EXCLUDED.case_type, \
                  case_number=EXCLUDED.case_number, case_year=EXCLUDED.case_year, cnr=EXCLUDED.cnr, \
@@ -1055,7 +1131,10 @@ impl CourtCaseStore {
                  last_order_date=EXCLUDED.last_order_date, last_synced_at=EXCLUDED.last_synced_at, \
                  source=EXCLUDED.source, provenance=EXCLUDED.provenance, summary=EXCLUDED.summary, \
                  summary_generated_at=EXCLUDED.summary_generated_at, headnote=EXCLUDED.headnote, \
-                 headnote_generated_at=EXCLUDED.headnote_generated_at, updated_at=now()",
+                 headnote_generated_at=EXCLUDED.headnote_generated_at, key_facts=EXCLUDED.key_facts, \
+                 summary_hash=EXCLUDED.summary_hash, summary_model=EXCLUDED.summary_model, \
+                 summary_method=EXCLUDED.summary_method, \
+                 summary_citations=EXCLUDED.summary_citations, updated_at=now()",
                 json(serde_json::to_value(&cases).unwrap()),
             ),
             DbWrite::sql(
