@@ -484,7 +484,7 @@ async fn fetch_public_orders(case: &CourtCase) -> FetchOutcome {
                 source_uri: url,
                 order_date: None,
                 content_hash: hash,
-                title: None,
+                title: None, order_type: None,
             }],
             ..Default::default()
         }));
@@ -525,7 +525,7 @@ pub fn parse_public_html(case: &CourtCase, html: &str, page_url: &str) -> Option
                     order_date: None,
                     // URL hash until the ingest queue fetches bytes.
                     content_hash: format!("{:x}", Sha256::digest(u.as_str().as_bytes())),
-                    title: None,
+                    title: None, order_type: None,
                 });
             }
         }

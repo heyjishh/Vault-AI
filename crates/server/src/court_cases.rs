@@ -138,6 +138,89 @@ pub struct CaseDocument {
     /// as the content hash for the unique(case, order_date, hash).
     pub content_hash: String,
     pub title: Option<String>,
+    /// final | interim | daily | unknown (JISHAN rule: only final
+    /// orders enter the corpus / global search; the rest stay
+    /// private to Space-linked matter members). None on legacy
+    /// records = classify on read, fail-closed.
+    #[serde(default)]
+    pub order_type: Option<String>,
+}
+
+/// Classify one order: explicit type wins; else title/source
+/// signals; missing/unrecognised = "unknown", treated as interim
+/// for every corpus/global gate (fail-closed). Interim signals
+/// beat final ones in free text ("interim order, final hearing").
+pub fn classify_order_type(
+    explicit: Option<&str>,
+    title: Option<&str>,
+    source_uri: &str,
+) -> &'static str {
+    fn scan(text: &str) -> &'static str {
+        let tokens: Vec<String> = text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect();
+        let has = |words: &[&str]| tokens.iter().any(|t| words.contains(&t.as_str()));
+        if has(&["interim", "interlocutory"]) {
+            "interim"
+        } else if has(&["daily", "procedural"]) {
+            "daily"
+        } else if has(&["final", "judgment", "judgement", "disposal", "disposed"]) {
+            "final"
+        } else {
+            "unknown"
+        }
+    }
+    if let Some(e) = explicit.map(str::trim).filter(|e| !e.is_empty()) {
+        return scan(e);
+    }
+    scan(&format!("{} {}", title.unwrap_or(""), source_uri))
+}
+
+pub fn order_type_of(doc: &CaseDocument) -> &'static str {
+    classify_order_type(doc.order_type.as_deref(), doc.title.as_deref(), &doc.source_uri)
+}
+
+pub fn is_final_order(doc: &CaseDocument) -> bool {
+    order_type_of(doc) == "final"
+}
+
+pub fn has_final_order(case: &CourtCase) -> bool {
+    case.documents.iter().any(is_final_order)
+}
+
+/// Orders a viewer may see: all for a Space-linked private
+/// viewer, final only for everyone else (global).
+pub fn visible_documents<'a>(case: &'a CourtCase, private: bool) -> Vec<&'a CaseDocument> {
+    case.documents.iter().filter(|d| private || is_final_order(d)).collect()
+}
+
+/// Cached summary may be served globally only when every cited
+/// order is final (no citations = unknown provenance, fail-closed).
+pub fn summary_is_global(case: &CourtCase) -> bool {
+    !case.summary_citations.is_empty()
+        && case.summary_citations.iter().all(|c| {
+            case.documents.iter().any(|d| {
+                is_final_order(d)
+                    && ((c.doc_id.is_some() && d.doc_id == c.doc_id)
+                        || (c.doc_id.is_none()
+                            && d.order_date == c.order_date
+                            && d.title == c.title))
+            })
+        })
+}
+
+pub fn analysis_is_global(case: &CourtCase) -> bool {
+    case.analysis.as_ref().is_some_and(|a| {
+        !a.citations.is_empty()
+            && a.citations.iter().all(|c| {
+                case.documents.iter().any(|d| {
+                    is_final_order(d) && c.doc_id.is_some() && d.doc_id == c.doc_id
+                })
+            })
+    })
 }
 
 /// One order cited by a generated summary (Phase E): document id
@@ -225,8 +308,14 @@ pub fn normalize_alias(value: &str) -> String {
 /// Orders a summary is generated from: latest 3 with corpus text
 /// (doc_id), newest first. Single source for route + hash.
 pub fn summary_orders(case: &CourtCase) -> Vec<&CaseDocument> {
-    let mut docs: Vec<&CaseDocument> =
-        case.documents.iter().filter(|d| d.doc_id.is_some()).collect();
+    summary_orders_for(case, false)
+}
+
+/// Latest 3 text orders visible to this viewer (private linked
+/// viewers may summarise interim orders, labelled as such).
+pub fn summary_orders_for(case: &CourtCase, private: bool) -> Vec<&CaseDocument> {
+    let mut docs: Vec<&CaseDocument> = visible_documents(case, private)
+        .into_iter().filter(|d| d.doc_id.is_some()).collect();
     docs.sort_by(|a, b| {
         b.order_date.cmp(&a.order_date).then(b.content_hash.cmp(&a.content_hash))
     });
@@ -238,8 +327,12 @@ pub fn summary_orders(case: &CourtCase) -> Vec<&CaseDocument> {
 /// latest-3 set above), so replacing any summarised order — not
 /// just the newest — regenerates. No text orders = None.
 pub fn summary_orders_hash(case: &CourtCase) -> Option<String> {
+    summary_orders_hash_for(case, false)
+}
+
+pub fn summary_orders_hash_for(case: &CourtCase, private: bool) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let docs = summary_orders(case);
+    let docs = summary_orders_for(case, private);
     if docs.is_empty() {
         return None;
     }
@@ -250,12 +343,13 @@ pub fn summary_orders_hash(case: &CourtCase) -> Option<String> {
         .join(";");
     // A newly imported order (no corpus text yet) still
     // invalidates: order count + latest order overall.
-    if let Some(latest) = case.documents.iter().max_by(|a, b| {
+    let visible = visible_documents(case, private);
+    if let Some(latest) = visible.iter().max_by(|a, b| {
         a.order_date.cmp(&b.order_date).then(a.content_hash.cmp(&b.content_hash))
     }) {
         joined.push_str(&format!(
             "|all:{}:{}|{}",
-            case.documents.len(),
+            visible.len(),
             latest.content_hash,
             latest.order_date.as_deref().unwrap_or("")
         ));
@@ -267,8 +361,12 @@ pub fn summary_orders_hash(case: &CourtCase) -> Option<String> {
 /// corpus text (doc_id), newest first. Older text orders are
 /// listed unavailable (reason stated), never silently dropped.
 pub fn analysis_orders(case: &CourtCase) -> Vec<&CaseDocument> {
-    let mut docs: Vec<&CaseDocument> =
-        case.documents.iter().filter(|d| d.doc_id.is_some()).collect();
+    analysis_orders_for(case, false)
+}
+
+pub fn analysis_orders_for(case: &CourtCase, private: bool) -> Vec<&CaseDocument> {
+    let mut docs: Vec<&CaseDocument> = visible_documents(case, private)
+        .into_iter().filter(|d| d.doc_id.is_some()).collect();
     docs.sort_by(|a, b| {
         b.order_date.cmp(&a.order_date).then(b.content_hash.cmp(&a.content_hash))
     });
@@ -282,9 +380,14 @@ pub fn analysis_orders(case: &CourtCase) -> Vec<&CaseDocument> {
 /// without text yet — regenerates. No text orders: hash of the
 /// latest order overall + status/next date (metadata analysis).
 pub fn analysis_cache_key(case: &CourtCase) -> String {
+    analysis_cache_key_for(case, false)
+}
+
+pub fn analysis_cache_key_for(case: &CourtCase, private: bool) -> String {
     use sha2::{Digest, Sha256};
-    let base = summary_orders_hash(case).unwrap_or_else(|| {
-        let latest = case.documents.iter().max_by(|a, b| {
+    let visible = visible_documents(case, private);
+    let base = summary_orders_hash_for(case, private).unwrap_or_else(|| {
+        let latest = visible.iter().max_by(|a, b| {
             a.order_date.cmp(&b.order_date).then(a.content_hash.cmp(&b.content_hash))
         });
         let joined = format!(
@@ -299,7 +402,7 @@ pub fn analysis_cache_key(case: &CourtCase) -> String {
     });
     // Status/next/hearings feed the status + next-steps
     // sections, so they invalidate even with text orders present.
-    format!("{base}:{}:{}:{}:{}", case.documents.len(),
+    format!("{base}:{}:{}:{}:{}", visible.len(),
         case.status.as_deref().unwrap_or(""),
         case.next_hearing_date.as_deref().unwrap_or(""),
         case.hearings.len())
@@ -711,6 +814,8 @@ pub struct MergeReport {
     pub new_orders: usize,
     pub new_hearings: usize,
     pub ingest_queued: usize,
+    /// Non-final orders kept private, NOT queued for corpus ingest.
+    pub corpus_skipped: usize,
 }
 
 /// Canonical key for a lookup: CNR itself, else
@@ -928,6 +1033,8 @@ impl CourtCaseStore {
                 order_date: p.order_date.clone(),
                 content_hash: doc.id.clone(),
                 title: Some(doc.title.clone()),
+                order_type: Some(classify_order_type(
+                    None, Some(&doc.title), &doc.source_uri).to_string()),
             };
             if !entry.documents.iter().any(|d| {
                 d.order_date == case_doc.order_date && d.content_hash == case_doc.content_hash
@@ -983,9 +1090,11 @@ impl CourtCaseStore {
             .filter(|c| matches_query(c, q, None))
             .filter_map(|c| match_reason(c, q).map(|(r, exact)| (*c, r, exact)))
             .collect();
+        let latest_final = |c: &CourtCase| c.documents.iter()
+            .filter(|d| is_final_order(d)).filter_map(|d| d.order_date.clone()).max();
         hits.sort_by(|a, b| {
             b.2.cmp(&a.2)
-                .then(b.0.last_order_date.cmp(&a.0.last_order_date))
+                .then(latest_final(b.0).cmp(&latest_final(a.0)))
                 .then(a.0.canonical_key.cmp(&b.0.canonical_key))
         });
         let total = hits.len();
@@ -1222,8 +1331,19 @@ impl CourtCaseStore {
                     .documents
                     .iter()
                     .any(|e| e.order_date == o.order_date && e.content_hash == o.content_hash);
+                if dup {
+                    // Re-import may classify a stored unknown order
+                    // as final (or interim): upgrade the record.
+                    if let Some(e) = case.documents.iter_mut().find(|e| {
+                        e.order_date == o.order_date && e.content_hash == o.content_hash
+                    }) {
+                        e.order_type = Some(order_type_of(o).to_string());
+                    }
+                }
                 if !dup {
-                    case.documents.push(o.clone());
+                    let mut doc = o.clone();
+                    doc.order_type = Some(order_type_of(o).to_string());
+                    case.documents.push(doc);
                     case.facets_checked = false;
                     report.new_orders += 1;
                     event(
@@ -1237,7 +1357,12 @@ impl CourtCaseStore {
                         }
                     }
                 }
-                if o.source_uri.starts_with("http") {
+                if o.source_uri.starts_with("http") && !is_final_order(o) {
+                    // JISHAN rule: interim/daily/unknown never
+                    // enter the corpus pipeline; the order stays
+                    // on the private case record above.
+                    report.corpus_skipped += 1;
+                } else if o.source_uri.starts_with("http") {
                     queue.push(IngestQueueEntry {
                         id: legal_rag_common::new_id(),
                         case_key: case_key.to_string(),
@@ -1246,6 +1371,7 @@ impl CourtCaseStore {
                         order_date: o.order_date.clone(),
                         meta: serde_json::json!({
                             "source": delta.source, "title": o.title,
+                            "order_type": order_type_of(o),
                         }),
                         queued_at: fetched_at.to_string(),
                         status: "queued".to_string(),
@@ -1833,12 +1959,15 @@ fn coverage_of<'a>(
 ) -> Coverage {
     fn bump(b: &mut CoverageBucket, c: &CourtCase, stale: bool) {
         b.cases += 1;
-        b.orders += c.documents.len();
-        b.documents += c.documents.iter().filter(|d| d.doc_id.is_some()).count();
+        // Global counts: final orders only (interim stays private).
+        let finals: Vec<&CaseDocument> =
+            c.documents.iter().filter(|d| is_final_order(d)).collect();
+        b.orders += finals.len();
+        b.documents += finals.iter().filter(|d| d.doc_id.is_some()).count();
         b.documents_unavailable +=
-            c.documents.iter().filter(|d| d.doc_id.is_none()).count();
+            finals.iter().filter(|d| d.doc_id.is_none()).count();
         b.summary_available += summary_available(c) as usize;
-        b.analysis_available += c.analysis.is_some() as usize;
+        b.analysis_available += analysis_is_global(c) as usize;
         b.needs_manual +=
             (c.last_attempt_outcome.as_deref() == Some("needs_manual")) as usize;
         b.stale += stale as usize;
@@ -1853,8 +1982,8 @@ fn coverage_of<'a>(
         // Latest order date from the case field or its documents,
         // whichever is newer (imported orders may not update it).
         let latest = c.documents.iter()
+            .filter(|d| is_final_order(d))
             .filter_map(|d| d.order_date.as_deref())
-            .chain(c.last_order_date.as_deref())
             .max();
         if latest.is_some_and(|t| {
             b.latest_order_date.as_deref().is_none_or(|cur| t > cur)
@@ -1920,6 +2049,7 @@ fn coverage_of<'a>(
     cov.notes = vec![
         "Counts cover cases in our records only — not every case filed in these courts.".into(),
         "Documents = orders with text in our corpus; orders without text are counted unavailable.".into(),
+        "Order counts cover final orders/judgments only; interim orders stay private to the workspace that added the case.".into(),
         "Practice area and precedent value are inferred from titles/order text, with confidence — not official classifications.".into(),
         "Needs manual = the official portal could not be read automatically (e.g. captcha); stale = not synced within the sync cadence.".into(),
     ];
@@ -2006,18 +2136,20 @@ pub fn document_type_of(source_uri: &str) -> &'static str {
 }
 
 fn case_document_types(c: &CourtCase) -> Vec<&'static str> {
-    if c.documents.is_empty() {
+    let finals: Vec<&CaseDocument> =
+        c.documents.iter().filter(|d| is_final_order(d)).collect();
+    if finals.is_empty() {
         return vec!["none"];
     }
     let mut v: Vec<&'static str> =
-        c.documents.iter().map(|d| document_type_of(&d.source_uri)).collect();
+        finals.iter().map(|d| document_type_of(&d.source_uri)).collect();
     v.sort_unstable();
     v.dedup();
     v
 }
 
 fn summary_available(c: &CourtCase) -> bool {
-    c.summary.is_some() || c.headnote.is_some()
+    (c.summary.is_some() || c.headnote.is_some()) && summary_is_global(c)
 }
 
 fn facet_values(
@@ -2038,8 +2170,12 @@ fn facet_values(
         "summary_available" => {
             vec![if summary_available(c) { "available" } else { "unavailable" }.to_string()]
         }
-        "practice_area" => c.practice_area.iter().map(|f| f.value.clone()).collect(),
-        "precedent" => c.precedent_value.iter().map(|f| f.value.clone()).collect(),
+        // Inferred facets may derive from interim titles: global
+        // facets only for cases with a final order on record.
+        "practice_area" if has_final_order(c) =>
+            c.practice_area.iter().map(|f| f.value.clone()).collect(),
+        "precedent" if has_final_order(c) =>
+            c.precedent_value.iter().map(|f| f.value.clone()).collect(),
         _ => vec![],
     }
 }
@@ -2606,7 +2742,7 @@ mod tests {
                 source_uri: "https://nclt.gov.in/orders/1.pdf".into(),
                 order_date: Some("2027-01-10".into()),
                 content_hash: "hash1".into(),
-                title: Some("Order".into()),
+                title: Some("Final order".into()), order_type: None,
             }],
             petitioners: vec!["M/s. ABC Pvt. Ltd.".into()],
             respondents: vec!["XYZ Ltd".into()],
@@ -2708,6 +2844,7 @@ mod tests {
         let mk = |hash: &str, date: &str| CaseDocument {
             doc_id: Some(hash.into()), source_uri: "s3://b/x".into(),
             order_date: Some(date.into()), content_hash: hash.into(), title: None,
+            order_type: Some("final".into()),
         };
         let mut case = CourtCase {
             canonical_key: "K".into(), court_code: "NCLT".into(),
@@ -2827,7 +2964,7 @@ mod tests {
         let store = CourtCaseStore::new();
         let doc = |uri: &str, date: &str| CaseDocument {
             doc_id: Some("d".into()), source_uri: uri.into(),
-            order_date: Some(date.into()), content_hash: uri.into(), title: Some("Order".into()),
+            order_date: Some(date.into()), content_hash: uri.into(), title: Some("Final order".into()), order_type: None,
         };
         store.upsert_shell(CourtCase {
             canonical_key: "NCLT:NCLT:DELHI:CP:123:2024".into(), court_code: "NCLT".into(),
@@ -2836,6 +2973,7 @@ mod tests {
             title: Some("Alpha vs Beta DLHC010012342027".into()),
             status: Some("Pending".into()), judges: vec!["Justice Rao".into()],
             advocates: vec!["Meera Shah".into()], summary: Some("s".into()),
+            summary_citations: vec![SummaryCitation { doc_id: Some("d".into()), chunk_ids: vec![], order_date: Some("2024-06-01".into()), title: Some("Final order".into()) }],
             filing_number: Some("991/2024".into()),
             registration_date: Some("2024-02-01".into()),
             last_order_date: Some("2024-06-01".into()),
@@ -2921,13 +3059,14 @@ mod tests {
             source_uri: format!("s3://b/{title}.pdf"),
             order_date: Some(date.into()),
             content_hash: id.unwrap_or(title).into(),
-            title: Some(title.into()),
+            title: Some(title.into()), order_type: Some("final".into()),
         };
         store.upsert_shell(CourtCase {
             canonical_key: "ITAT:1".into(), court_code: "ITAT".into(),
             bench_code: Some("ITAT:DELHI".into()),
             title: Some("Alpha vs Commissioner of Income Tax".into()),
             status: Some("Disposed".into()), summary: Some("s".into()),
+            summary_citations: vec![SummaryCitation { doc_id: Some("d1".into()), chunk_ids: vec![], order_date: Some("2024-05-01".into()), title: Some("Income-tax appeal".into()) }],
             source: "aws-open-data-dattam-labs".into(),
             last_synced_at: Some("2027-01-01T00:00:00Z".into()),
             last_order_date: Some("2024-05-01".into()),
@@ -3032,5 +3171,58 @@ mod tests {
         assert_eq!(case.provenance["open_data"]["license"], "CC-BY-4.0",
             "cause-list delta must not wipe CC-BY attribution: {}", case.provenance);
         assert_eq!(case.provenance["last_source"], "cause-list:hc-delhi");
+    }
+
+    #[test]
+    fn interim_orders_fail_closed_for_corpus_and_summary() {
+        // Classifier: explicit wins; text signals; missing = unknown.
+        assert_eq!(classify_order_type(Some("final"), Some("Interim order"), "x.pdf"), "final");
+        assert_eq!(classify_order_type(None, Some("Final order"), "x.pdf"), "final");
+        assert_eq!(classify_order_type(None, Some("Judgment"), "x.pdf"), "final");
+        assert_eq!(classify_order_type(None, Some("Disposed"), "x.pdf"), "final");
+        assert_eq!(classify_order_type(None, Some("Interim order"), "x.pdf"), "interim");
+        assert_eq!(classify_order_type(None, Some("Daily order"), "x.pdf"), "daily");
+        assert_eq!(classify_order_type(None, Some("Procedural order"), "x.pdf"), "daily");
+        assert_eq!(classify_order_type(None, Some("Order"), "x.pdf"), "unknown");
+        assert_eq!(classify_order_type(Some("bogus"), None, "x.pdf"), "unknown");
+
+        // Ingest gate: only final enqueues corpus ingest; interim/
+        // unknown retained on the case record with provenance.
+        let store = CourtCaseStore::new();
+        store.upsert_shell(CourtCase {
+            canonical_key: "K1".into(), court_code: "NCLT".into(),
+            source: "user-lookup".into(), ..Default::default()
+        });
+        let mk = |hash: &str, title: &str, ty: Option<&str>| CaseDocument {
+            doc_id: Some(hash.into()),
+            source_uri: format!("https://nclt.gov.in/{hash}.pdf"),
+            order_date: Some("2027-01-10".into()),
+            content_hash: hash.into(), title: Some(title.into()),
+            order_type: ty.map(str::to_string),
+        };
+        let delta = crate::court_sync::CaseDelta {
+            source: "official-manual".into(),
+            orders: vec![
+                mk("f1", "Final order", None),
+                mk("i1", "Interim order", None),
+                mk("u1", "Order", None),
+            ],
+            actor: Some("user-1".into()),
+            ..Default::default()
+        };
+        let r = store.apply_delta("K1", &delta, "2027-01-11T00:00:00Z", "2027-01-11").unwrap();
+        assert_eq!((r.new_orders, r.ingest_queued, r.corpus_skipped), (3, 1, 2));
+        assert_eq!(store.ingest_queue().len(), 1);
+        assert_eq!(store.ingest_queue()[0].content_hash, "f1");
+        let case = store.get("K1").unwrap();
+        assert_eq!(case.documents.len(), 3, "interim/unknown retained, not deleted");
+        assert_eq!(case.provenance["imported_by"], "user-1");
+        // Global summary/analysis read final only; private reads all.
+        let global: Vec<&str> = summary_orders(&case).iter().map(|d| d.content_hash.as_str()).collect();
+        assert_eq!(global, ["f1"]);
+        assert_eq!(summary_orders_for(&case, true).len(), 3);
+        assert_eq!(analysis_orders(&case).len(), 1);
+        assert!(has_final_order(&case));
+        assert_eq!(order_type_of(&case.documents[1]), "interim");
     }
 }

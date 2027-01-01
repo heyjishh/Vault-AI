@@ -3,7 +3,7 @@
 //! extractive fallback. Generation/cache/quota live in
 //! routes/court_cases.rs, following the order-proposal pattern.
 
-use crate::court_cases::{CourtCase, InferredFacet, SummaryCitation};
+use crate::court_cases::{is_final_order, CourtCase, InferredFacet, SummaryCitation};
 
 /// Parse + sanitise the LLM's JSON answer
 /// {summary, headnote, key_facts[]}: caps applied, empty summary
@@ -148,7 +148,8 @@ pub fn classify_case_facets(
 ) -> (Option<InferredFacet>, Option<InferredFacet>) {
     let mut hay = String::new();
     if let Some(t) = &case.title { hay.push_str(t); hay.push('\n'); }
-    for d in &case.documents {
+    // Global facets: final order titles only (interim is private).
+    for d in case.documents.iter().filter(|d| is_final_order(d)) {
         if let Some(t) = &d.title { hay.push_str(t); hay.push('\n'); }
     }
     for t in order_texts { hay.push_str(t); hay.push('\n'); }
@@ -454,7 +455,7 @@ mod tests {
             documents: vec![crate::court_cases::CaseDocument {
                 doc_id: Some("d1".into()), source_uri: "s3://b/a.pdf".into(),
                 order_date: Some("2024-05-01".into()), content_hash: "d1".into(),
-                title: Some("Income-tax appeal order".into()),
+                title: Some("Income-tax appeal order".into()), order_type: Some("final".into()),
             }],
             ..Default::default()
         };

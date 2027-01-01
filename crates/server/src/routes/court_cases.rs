@@ -23,8 +23,53 @@ use legal_rag_auth::AuthUser;
 use serde::{Deserialize, Serialize};
 
 use crate::court_cases::{
-    document_type_of, CourtCase, DocInput, FacetCount, GroupingCounts, SearchHit, SearchQuery,
+    analysis_is_global, document_type_of, has_final_order, is_final_order, order_type_of,
+    summary_is_global, CourtCase, DocInput, FacetCount, GroupingCounts, SearchHit, SearchQuery,
 };
+
+/// Private viewer = member of a Space whose matter is linked to
+/// this case. No admin bypass, importer alone is not enough:
+/// interim orders show only to the workspace that added the case.
+fn is_private_viewer(state: &AppState, user: &legal_rag_auth::User, case_key: &str) -> bool {
+    let roles = state.spaces.roles_for(&user.id);
+    state.court_cases.links_for(case_key).iter().any(|link| {
+        state.matters.get(&link.matter_id)
+            .and_then(|m| m.space_id)
+            .is_some_and(|sid| roles.contains_key(&sid))
+    })
+}
+
+/// Case as this viewer may see it: interim/daily/unknown orders
+/// (and anything derived from them) stripped for global viewers.
+fn visible_case(case: &CourtCase, private: bool) -> CourtCase {
+    let mut case = case.clone();
+    if !private {
+        case.documents.retain(is_final_order);
+        if !summary_is_global(&case) {
+            case.summary = None;
+            case.headnote = None;
+            case.key_facts.clear();
+            case.summary_citations.clear();
+        }
+        if !has_final_order(&case) {
+            case.practice_area = None;
+            case.precedent_value = None;
+        }
+        case.analysis = None;
+    }
+    case.last_order_date = case.documents.iter()
+        .filter_map(|d| d.order_date.clone()).max()
+        .or_else(|| private.then(|| case.last_order_date.clone()).flatten());
+    case
+}
+
+fn summary_includes_interim(case: &CourtCase) -> bool {
+    case.summary_citations.iter().any(|c| {
+        !case.documents.iter().any(|d| {
+            is_final_order(d) && c.doc_id.is_some() && d.doc_id == c.doc_id
+        })
+    })
+}
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -172,6 +217,7 @@ pub struct SearchParams {
 pub struct LatestOrder {
     pub title: Option<String>,
     pub order_date: Option<String>,
+    pub order_type: String,
 }
 
 #[derive(Serialize)]
@@ -196,6 +242,8 @@ pub struct CaseSummary {
     pub provenance_label: String,
     /// fresh | stale | not_synced
     pub freshness: String,
+    /// False = final order not found (interim, if any, is private).
+    pub final_order_found: bool,
 }
 
 #[derive(Serialize)]
@@ -282,13 +330,18 @@ fn deep_link(case: &CourtCase) -> Option<(String, &'static str)> {
 }
 
 fn summary(hit: SearchHit) -> CaseSummary {
-    let mut case = hit.case;
+    // Global search: final orders only, whoever is searching.
+    let mut case = visible_case(&hit.case, false);
+    let final_order_found = has_final_order(&case);
     let orders_count = case.documents.len();
     let latest_order = case
         .documents
         .iter()
         .max_by(|a, b| a.order_date.cmp(&b.order_date).then(a.content_hash.cmp(&b.content_hash)))
-        .map(|d| LatestOrder { title: d.title.clone(), order_date: d.order_date.clone() });
+        .map(|d| LatestOrder {
+            title: d.title.clone(), order_date: d.order_date.clone(),
+            order_type: order_type_of(d).to_string(),
+        });
     let mut document_types: Vec<String> = case
         .documents
         .iter()
@@ -299,7 +352,8 @@ fn summary(hit: SearchHit) -> CaseSummary {
     if document_types.is_empty() {
         document_types.push("none".into());
     }
-    let summary_available = case.summary.is_some() || case.headnote.is_some();
+    let summary_available = (case.summary.is_some() || case.headnote.is_some())
+        && summary_is_global(&case);
     let freshness = if case.last_synced_at.is_none() {
         "not_synced".to_string()
     } else {
@@ -349,6 +403,7 @@ fn summary(hit: SearchHit) -> CaseSummary {
         summary_available,
         provenance_label,
         freshness,
+        final_order_found,
     }
 }
 
@@ -506,6 +561,10 @@ pub struct OrderView {
     pub document_type: String,
     /// Official https link only — never an s3:// corpus key.
     pub source_url: Option<String>,
+    /// final | interim | daily | unknown
+    pub order_type: String,
+    /// True for non-final orders (private to linked Space members).
+    pub private: bool,
 }
 
 #[derive(Serialize)]
@@ -532,6 +591,9 @@ pub struct CaseDetail {
     /// G4b: the 6-step fallback chain (found/missing/action per
     /// step) so a lookup miss is never a blank dead-end.
     pub fallback: Vec<FallbackStep>,
+    pub final_order_found: bool,
+    /// Caller is a linked-Space member and sees interim orders.
+    pub private_orders_visible: bool,
 }
 
 /// One prefill field with where it came from (or that it is
@@ -853,6 +915,9 @@ pub(crate) fn build_detail(
 ) -> CaseDetail {
     let canonical_key = case.canonical_key.clone();
     let sync_state = sync_state.unwrap_or_else(|| sync_state_of(&case)).to_string();
+    let private = is_private_viewer(state, user, &canonical_key);
+    let final_order_found = has_final_order(&case);
+    let mut case = visible_case(&case, private);
     // G4/G4b before documents/hearings are taken out of the case.
     let prefill = prefill_of(&case);
     let fallback = fallback_chain(state, &case);
@@ -862,6 +927,8 @@ pub(crate) fn build_detail(
             document_type: document_type_of(&d.source_uri).to_string(),
             source_url: crate::court_sync::public_https_url(&d.source_uri)
                 .then(|| d.source_uri.clone()),
+            order_type: order_type_of(&d).to_string(),
+            private: !is_final_order(&d),
             title: d.title,
             order_date: d.order_date,
             content_hash: d.content_hash,
@@ -922,6 +989,8 @@ pub(crate) fn build_detail(
         sync_reason,
         prefill,
         fallback,
+        final_order_found,
+        private_orders_visible: private,
     }
 }
 
@@ -1364,6 +1433,9 @@ pub struct ImportOrder {
     pub order_date: Option<String>,
     pub source_url: Option<String>,
     pub title: Option<String>,
+    /// final | interim | daily; absent = classify, fail-closed.
+    #[serde(default)]
+    pub order_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1468,12 +1540,16 @@ pub async fn import_manual(
             "{:x}",
             Sha256::digest(format!("{source_uri}|{}", order_date.as_deref().unwrap_or("")).as_bytes())
         );
+        let title = o.title.clone().map(|t| t.trim().chars().take(300).collect::<String>());
+        let order_type = crate::court_cases::classify_order_type(
+            o.order_type.as_deref(), title.as_deref(), &source_uri);
         orders.push(crate::court_cases::CaseDocument {
             doc_id: None,
             source_uri,
             order_date,
             content_hash: hash,
-            title: o.title.clone().map(|t| t.trim().chars().take(300).collect()),
+            title,
+            order_type: Some(order_type.to_string()),
         });
     }
     let delta = crate::court_sync::CaseDelta {
@@ -1490,20 +1566,26 @@ pub async fn import_manual(
     };
     let relations = validate_aliases_relations(&case.court_code, &body.aliases, &body.relations)?;
     let now = chrono::Utc::now();
-    state.court_cases.apply_delta(
+    let report = state.court_cases.apply_delta(
         &canonical_key,
         &delta,
         &now.to_rfc3339(),
         &crate::cases::ist_date(now).format("%Y-%m-%d").to_string(),
     );
-    let mut note = None;
+    let mut note = report.filter(|r| r.corpus_skipped > 0).map(|r| format!(
+        "{} non-final order(s) kept private to the linked workspace — \
+         not added to the corpus (only final orders/judgments enter it)",
+        r.corpus_skipped));
     if !body.aliases.is_empty() {
         if let Some((_, conflicts)) = state.court_cases.set_aliases(&canonical_key, &body.aliases) {
             if !conflicts.is_empty() {
-                note = Some(format!(
+                let alias_note = format!(
                     "alias {} already on record with a different value; kept existing",
-                    conflicts.join(", ")
-                ));
+                    conflicts.join(", "));
+                note = Some(match note {
+                    Some(n) => format!("{n}; {alias_note}"),
+                    None => alias_note,
+                });
             }
         }
     }
@@ -1684,10 +1766,16 @@ pub async fn workspace_check(
     let case = state.court_cases.get(&canonical_key)
         .ok_or_else(|| not_found("court case not found"))?;
     require_space_editor(&state, &user, body.space_id.trim())?;
+    // Not linked yet: final-order view only, unless this Space
+    // already holds the link (duplicate in this Space).
+    let private = duplicate_in_space(&state, &case, body.space_id.trim()).is_some()
+        && is_private_viewer(&state, &user, &canonical_key);
+    let visible = visible_case(&case, private);
     Ok(Json(serde_json::json!({
         "duplicate": duplicate_in_space(&state, &case, body.space_id.trim()),
-        "prefill": prefill_of(&case),
-        "fallback": fallback_chain(&state, &case),
+        "prefill": prefill_of(&visible),
+        "fallback": fallback_chain(&state, &visible),
+        "final_order_found": has_final_order(&case),
     })))
 }
 
@@ -1961,9 +2049,18 @@ pub struct CaseAnalysis {
     pub status: String,
     /// Fallback steps when insufficient_data; empty when ready.
     pub fallback: Vec<FallbackStep>,
+    pub final_order_found: bool,
+    /// Summary used interim orders (private linked view only).
+    pub includes_interim: bool,
 }
 
-fn analysis_of(case: &CourtCase, cached: bool) -> Option<CaseAnalysis> {
+/// Cached summary for this viewer: global viewers only ever get
+/// a final-order summary; private linked viewers may get one
+/// that includes interim orders, labelled includes_interim.
+fn analysis_of_for(case: &CourtCase, cached: bool, private: bool) -> Option<CaseAnalysis> {
+    if !private && !summary_is_global(case) {
+        return None;
+    }
     Some(CaseAnalysis {
         canonical_key: case.canonical_key.clone(),
         summary: case.summary.clone()?,
@@ -1974,19 +2071,28 @@ fn analysis_of(case: &CourtCase, cached: bool) -> Option<CaseAnalysis> {
         model: case.summary_model.clone(),
         method: case.summary_method.clone().unwrap_or_else(|| "extractive".into()),
         cached,
-        latest_order_hash: crate::court_cases::summary_orders_hash(case),
+        latest_order_hash: crate::court_cases::summary_orders_hash_for(case, private),
         status: "ready".to_string(),
         fallback: vec![],
+        final_order_found: has_final_order(case),
+        includes_interim: summary_includes_interim(case),
     })
 }
 
 /// Existing case with no summary/order text: 200 labelled
 /// insufficient_data + fallback steps, never a bare 404.
-fn insufficient_summary(state: &AppState, case: &CourtCase) -> CaseAnalysis {
+fn insufficient_summary_for(state: &AppState, case: &CourtCase, private: bool) -> CaseAnalysis {
+    let visible = visible_case(case, private);
     CaseAnalysis {
         canonical_key: case.canonical_key.clone(),
-        summary: "Not enough data yet: no order text on record for this case.                   Sync, import an order from the official portal, or add it to a                   Workspace with sync watch — the summary generates once an order lands."
-            .to_string(),
+        summary: if !private && !has_final_order(case) && !case.documents.is_empty() {
+            "Final order not found — no final order/judgment on record yet, \
+             so there is no public summary. Interim orders, if any, stay \
+             private to the workspace that added this case.".to_string()
+        } else {
+        "Not enough data yet: no order text on record for this case.                   Sync, import an order from the official portal, or add it to a                   Workspace with sync watch — the summary generates once an order lands."
+            .to_string()
+        },
         headnote: None,
         key_facts: vec![],
         citations: vec![],
@@ -1994,16 +2100,18 @@ fn insufficient_summary(state: &AppState, case: &CourtCase) -> CaseAnalysis {
         model: None,
         method: "none".to_string(),
         cached: false,
-        latest_order_hash: crate::court_cases::summary_orders_hash(case),
+        latest_order_hash: crate::court_cases::summary_orders_hash_for(case, private),
         status: "insufficient_data".to_string(),
-        fallback: fallback_chain(state, case),
+        fallback: fallback_chain(state, &visible),
+        final_order_found: has_final_order(case),
+        includes_interim: false,
     }
 }
 
 /// GET /court-cases/{key}/summary — cached analysis, or 200
 /// insufficient_data for an existing stub; 404 only unknown key.
 pub async fn get_summary(
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path(canonical_key): Path<String>,
 ) -> Result<Json<CaseAnalysis>, ApiError> {
@@ -2013,8 +2121,9 @@ pub async fn get_summary(
         .get(&canonical_key)
         .ok_or_else(|| not_found("court case not found"))?;
     let case = merge_corpus_on_demand(&state, case);
-    Ok(Json(analysis_of(&case, true)
-        .unwrap_or_else(|| insufficient_summary(&state, &case))))
+    let private = is_private_viewer(&state, &user, &canonical_key);
+    Ok(Json(analysis_of_for(&case, true, private)
+        .unwrap_or_else(|| insufficient_summary_for(&state, &case, private))))
 }
 
 #[derive(Deserialize, Default)]
@@ -2061,9 +2170,10 @@ pub async fn generate_summary(
         }
         Ok::<(), ApiError>(())
     };
-    let hash = crate::court_cases::summary_orders_hash(&case);
+    let private = is_private_viewer(&state, &user, &canonical_key);
+    let hash = crate::court_cases::summary_orders_hash_for(&case, private);
     if !force {
-        if let (Some(h), Some(cached)) = (&hash, analysis_of(&case, true)) {
+        if let (Some(h), Some(cached)) = (&hash, analysis_of_for(&case, true, private)) {
             if case.summary_hash.as_deref() == Some(h.as_str()) {
                 return Ok(Json(cached));
             }
@@ -2072,7 +2182,7 @@ pub async fn generate_summary(
     // Latest orders with corpus text first (manual-import orders
     // carry no doc_id/text until ingest lands them) — the same
     // set the cache hash covers.
-    let docs = crate::court_cases::summary_orders(&case);
+    let docs = crate::court_cases::summary_orders_for(&case, private);
     let mut texts: Vec<(crate::court_cases::SummaryCitation, String)> = Vec::new();
     for doc in docs {
         let doc_id = doc.doc_id.clone().unwrap();
@@ -2096,7 +2206,7 @@ pub async fn generate_summary(
         ));
     }
     if texts.is_empty() {
-        return Ok(Json(insufficient_summary(&state, &case)));
+        return Ok(Json(insufficient_summary_for(&state, &case, private)));
     }
     let citations: Vec<_> = texts.iter().map(|(c, _)| c.clone()).collect();
     let (summary, headnote, key_facts, model, method) = if state.dyn_llm.is_some() {
@@ -2142,20 +2252,20 @@ pub async fn generate_summary(
                 "llm",
             ),
             None => {
-                let (s, h, f) = crate::court_summary::extractive_summary(&case, &texts[0].1);
+                let (s, h, f) = crate::court_summary::extractive_summary(&visible_case(&case, private), &texts[0].1);
                 (s, h, f, None, "extractive")
             }
         }
     } else {
         check_force_limit(&user)?;
-        let (s, h, f) = crate::court_summary::extractive_summary(&case, &texts[0].1);
+        let (s, h, f) = crate::court_summary::extractive_summary(&visible_case(&case, private), &texts[0].1);
         (s, h, f, None, "extractive")
     };
     let now = chrono::Utc::now().to_rfc3339();
     // Extractive fallback never replaces an LLM summary: serve
     // the cached LLM analysis instead of writing over it.
     if method == "extractive" && case.summary_method.as_deref() == Some("llm") {
-        if let Some(cached) = analysis_of(&case, true) {
+        if let Some(cached) = analysis_of_for(&case, true, private) {
             return Ok(Json(cached));
         }
     }
@@ -2174,14 +2284,20 @@ pub async fn generate_summary(
         )
         .ok_or_else(|| not_found("court case not found"))?;
     // G5: order text is the richest classifier input we have.
-    let (area, precedent) = crate::court_summary::classify_case_facets(
-        &case, &texts.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
+    // Global facets from final-order text only, even when a
+    // private summary used interim orders.
+    let final_texts: Vec<String> = texts.iter()
+        .filter(|(c, _)| case.documents.iter().any(|d| {
+            is_final_order(d) && d.doc_id == c.doc_id
+        }))
+        .map(|(_, t)| t.clone()).collect();
+    let (area, precedent) = crate::court_summary::classify_case_facets(&case, &final_texts);
     state.court_cases.set_facets(&canonical_key, area, precedent);
     if force {
         state.court_cases.note_provenance(&canonical_key, "summary_by", &user.id);
         audit_shared(&state, &user, "Court case summary regenerated", &canonical_key);
     }
-    Ok(Json(analysis_of(&updated, false).unwrap()))
+    Ok(Json(analysis_of_for(&updated, false, private).unwrap()))
 }
 
 
@@ -2195,19 +2311,60 @@ pub struct WholeCaseAnalysisResponse {
     pub analysis: crate::court_cases::WholeCaseAnalysis,
     pub cached: bool,
     pub latest_order_hash: Option<String>,
+    pub final_order_found: bool,
+    pub includes_interim: bool,
+    /// ready | insufficient_data (final order not found, global view)
+    pub status_label: String,
 }
 
-fn whole_analysis_of(case: &CourtCase, cached: bool) -> Option<WholeCaseAnalysisResponse> {
+fn whole_analysis_of_for(
+    case: &CourtCase, cached: bool, private: bool,
+) -> Option<WholeCaseAnalysisResponse> {
+    if !private && !analysis_is_global(case) {
+        return None;
+    }
+    let analysis = case.analysis.clone()?;
+    let includes_interim = analysis.citations.iter().any(|c| {
+        !case.documents.iter().any(|d| {
+            is_final_order(d) && c.doc_id.is_some() && d.doc_id == c.doc_id
+        })
+    });
     Some(WholeCaseAnalysisResponse {
-        analysis: case.analysis.clone()?,
+        analysis,
         cached,
-        latest_order_hash: crate::court_cases::summary_orders_hash(case),
+        latest_order_hash: crate::court_cases::summary_orders_hash_for(case, private),
+        final_order_found: has_final_order(case),
+        includes_interim,
+        status_label: "ready".to_string(),
     })
+}
+
+/// Global view of an interim-only case: labelled stub, no
+/// interim sections/citations/document titles.
+fn insufficient_analysis(_case: &CourtCase) -> WholeCaseAnalysisResponse {
+    WholeCaseAnalysisResponse {
+        analysis: crate::court_cases::WholeCaseAnalysis {
+            procedural_history: "Final order not found — no final order/judgment \
+                on record yet, so there is no public analysis. Interim orders, \
+                if any, stay private to the workspace that added this case.".into(),
+            issues: vec![], arguments: vec![], orders: vec![],
+            status: "insufficient_data".into(), next_steps: vec![],
+            citations: vec![], documents_included: vec![],
+            documents_unavailable: vec![], generated_at: None,
+            model: None, method: "none".into(), hash: String::new(),
+            order_count: 0, incremental: false, new_orders: 0,
+        },
+        cached: false,
+        latest_order_hash: None,
+        final_order_found: false,
+        includes_interim: false,
+        status_label: "insufficient_data".to_string(),
+    }
 }
 
 /// GET /court-cases/{key}/analysis — cached whole-case analysis or 404.
 pub async fn get_analysis(
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path(canonical_key): Path<String>,
 ) -> Result<Json<WholeCaseAnalysisResponse>, ApiError> {
@@ -2216,9 +2373,14 @@ pub async fn get_analysis(
         .court_cases
         .get(&canonical_key)
         .ok_or_else(|| not_found("court case not found"))?;
-    whole_analysis_of(&case, true)
-        .map(Json)
-        .ok_or_else(|| not_found("no whole-case analysis generated yet"))
+    let private = is_private_viewer(&state, &user, &canonical_key);
+    if let Some(a) = whole_analysis_of_for(&case, true, private) {
+        return Ok(Json(a));
+    }
+    if !private && !has_final_order(&case) && !case.documents.is_empty() {
+        return Ok(Json(insufficient_analysis(&case)));
+    }
+    Err(not_found("no whole-case analysis generated yet"))
 }
 
 /// POST /court-cases/{key}/analysis — consolidated whole-case
@@ -2257,13 +2419,17 @@ pub async fn generate_analysis(
         }
         Ok::<(), ApiError>(())
     };
-    let cache_key = crate::court_cases::analysis_cache_key(&case);
+    let private = is_private_viewer(&state, &user, &canonical_key);
+    let cache_key = crate::court_cases::analysis_cache_key_for(&case, private);
     if !force {
-        if let Some(cached) = whole_analysis_of(&case, true) {
+        if let Some(cached) = whole_analysis_of_for(&case, true, private) {
             if cached.analysis.hash == cache_key {
                 return Ok(Json(cached));
             }
         }
+    }
+    if !private && !has_final_order(&case) && !case.documents.is_empty() {
+        return Ok(Json(insufficient_analysis(&case)));
     }
     if case.documents.is_empty() && case.hearings.is_empty() && case.status.is_none() {
         return Err(bad_request(
@@ -2274,11 +2440,15 @@ pub async fn generate_analysis(
     // actually returns text. Everything else is listed
     // unavailable with its reason — never silently dropped.
     let selected: std::collections::HashSet<String> =
-        crate::court_cases::analysis_orders(&case)
+        crate::court_cases::analysis_orders_for(&case, private)
             .iter().map(|d| d.content_hash.clone()).collect();
     let mut texts: Vec<(crate::court_cases::SummaryCitation, String)> = Vec::new();
     let mut unavailable: Vec<crate::court_cases::AnalysisDocument> = Vec::new();
-    for doc in &case.documents {
+    // Global analysis lists final orders only; interim titles
+    // never appear even as "unavailable".
+    let visible_docs: Vec<_> = case.documents.iter()
+        .filter(|d| private || is_final_order(d)).collect();
+    for doc in visible_docs {
         let listed = |reason: &str| crate::court_cases::AnalysisDocument {
             doc_id: doc.doc_id.clone(),
             order_date: doc.order_date.clone(),
@@ -2326,7 +2496,11 @@ pub async fn generate_analysis(
         }
     }).collect();
     // Incremental: previous analysis + only orders not cited before.
-    let previous = case.analysis.clone();
+    let previous = if private || analysis_is_global(&case) {
+        case.analysis.clone()
+    } else {
+        None
+    };
     let previously_cited: std::collections::HashSet<&str> = previous
         .as_ref()
         .map(|a| a.citations.iter().filter_map(|c| c.doc_id.as_deref()).collect())
@@ -2388,17 +2562,17 @@ pub async fn generate_analysis(
             Some(sections) => {
                 (sections, state.dyn_llm.as_ref().map(|d| d.model()), "llm")
             }
-            None => (crate::court_summary::extractive_analysis(&case, &texts), None, "extractive"),
+            None => (crate::court_summary::extractive_analysis(&visible_case(&case, private), &texts), None, "extractive"),
         }
     } else {
         check_force_limit(&user)?;
-        (crate::court_summary::extractive_analysis(&case, &texts), None, "extractive")
+        (crate::court_summary::extractive_analysis(&visible_case(&case, private), &texts), None, "extractive")
     };
     // Extractive fallback never replaces an LLM analysis.
     if method == "extractive"
         && case.analysis.as_ref().is_some_and(|a| a.method == "llm")
     {
-        if let Some(cached) = whole_analysis_of(&case, true) {
+        if let Some(cached) = whole_analysis_of_for(&case, true, private) {
             return Ok(Json(cached));
         }
     }
@@ -2421,7 +2595,7 @@ pub async fn generate_analysis(
         model,
         method: method.to_string(),
         hash: cache_key,
-        order_count: case.documents.len(),
+        order_count: crate::court_cases::visible_documents(&case, private).len(),
         incremental: incremental && method == "llm",
         new_orders,
     };
@@ -2429,14 +2603,18 @@ pub async fn generate_analysis(
         .court_cases
         .set_analysis(&canonical_key, analysis)
         .ok_or_else(|| not_found("court case not found"))?;
-    let (area, precedent) = crate::court_summary::classify_case_facets(
-        &case, &texts.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
+    let final_texts: Vec<String> = texts.iter()
+        .filter(|(c, _)| case.documents.iter().any(|d| {
+            is_final_order(d) && d.doc_id == c.doc_id
+        }))
+        .map(|(_, t)| t.clone()).collect();
+    let (area, precedent) = crate::court_summary::classify_case_facets(&case, &final_texts);
     state.court_cases.set_facets(&canonical_key, area, precedent);
     if force {
         state.court_cases.note_provenance(&canonical_key, "analysis_by", &user.id);
         audit_shared(&state, &user, "Court case analysis regenerated", &canonical_key);
     }
-    Ok(Json(whole_analysis_of(&updated, false).unwrap()))
+    Ok(Json(whole_analysis_of_for(&updated, false, private).unwrap()))
 }
 
 /// GET /court-cases/coverage — G5 coverage dashboard counts over
@@ -2953,8 +3131,8 @@ mod tests {
         let (state, token) = crate::state::test_support::test_state(false);
         let mut docs = std::collections::HashMap::new();
         for (id, uri, title) in [
-            ("d1", "s3://b/NCLT/Delhi/2024/CP-123-2024__ABC_vs_XYZ__2024-05-01__a.pdf", "order 1"),
-            ("d2", "s3://b/NCLT/Delhi/2024/CP-123-2024__ABC_vs_XYZ__2024-06-01__b.pdf", "order 2"),
+            ("d1", "s3://b/NCLT/Delhi/2024/CP-123-2024__ABC_vs_XYZ__2024-05-01__a.pdf", "Final order 1"),
+            ("d2", "s3://b/NCLT/Delhi/2024/CP-123-2024__ABC_vs_XYZ__2024-06-01__b.pdf", "Final order 2"),
         ] {
             docs.insert(id.to_string(), legal_rag_rag::DocumentInfo {
                 id: id.to_string(),
@@ -3175,7 +3353,7 @@ mod tests {
         let report = state
             .rag
             .process_document_complete_with_password(
-                "order.txt",
+                "final-order.txt",
                 b"IN THE NATIONAL COMPANY LAW TRIBUNAL\nABC Pvt Ltd vs XYZ Ltd\nArguments heard in part. List on 15.02.2027.",
                 None,
                 None,
@@ -3244,7 +3422,7 @@ mod tests {
             token.clone(), Some(serde_json::json!({
                 "source_url": "https://nclt.gov.in/case/123", "status": "Pending",
                 "next_hearing_date": "2027-02-15",
-                "orders": [{"order_date": "2024-06-01", "title": "Order 2"}],
+                "orders": [{"order_date": "2024-06-01", "title": "Final order 2", "order_type": "final"}],
             }))).await;
         assert_eq!(status, 200);
         let (status, body) = call("POST", summary_path.clone(), token.clone(), None).await;
@@ -3305,7 +3483,7 @@ mod tests {
     async fn g5_analysis_facets_coverage() {
         let (mut state, token) = crate::state::test_support::test_state(false);
         let report = state.rag.process_document_complete_with_password(
-            "order.txt",
+            "final-order.txt",
             b"INCOME TAX APPEAL\nAlpha vs Commissioner of Income Tax\n              The issue is whether the addition under the Income Tax Act can stand.\n              Learned counsel submitted that it cannot. Question of law framed.",
             None, None, None,
             Some("s3://b/NCLT/Delhi/2024/CP-123-2024__ABC_vs_XYZ__2024-05-01__a.pdf".into()),
@@ -3384,7 +3562,7 @@ mod tests {
             token.clone(), Some(serde_json::json!({
                 "source_url": "https://nclt.gov.in/case/123", "status": "Pending",
                 "next_hearing_date": "2027-02-15",
-                "orders": [{"order_date": "2024-06-01", "title": "Order 2"}],
+                "orders": [{"order_date": "2024-06-01", "title": "Final order 2", "order_type": "final"}],
             }))).await;
         assert_eq!(status, 200);
         let (status, body) = call("POST", analysis_path.clone(), token.clone(), None).await;
@@ -3440,7 +3618,7 @@ mod tests {
         assert!(state.billing.usage_of(&llm_user.id).total() > before, "usage charged");
 
         state.rag.process_document_complete_with_password(
-            "order2.txt",
+            "final-order2.txt",
             b"INCOME TAX APPEAL\nHeld that the addition cannot stand. Appeal allowed.",
             None, None, None,
             Some("s3://b/NCLT/Delhi/2024/CP-123-2024__ABC_vs_XYZ__2024-07-01__b.pdf".into()),
@@ -3905,7 +4083,7 @@ mod tests {
                     source_uri: "s3://b/x.pdf".into(),
                     order_date: Some("2024-06-01".into()),
                     content_hash: "h1".into(),
-                    title: Some("Order".into()),
+                    title: Some("Final order".into()), order_type: None,
                 }],
                 ..Default::default()
             });
@@ -4075,7 +4253,7 @@ mod tests {
         // SC corpus doc under Civil Appeal naming must group onto
         // the lookup key and fill the stub on demand.
         state.rag.process_document_complete_with_password(
-            "order.txt",
+            "final-order.txt",
             b"Civil Appeal No. 1926 of 2010\nA vs B\nAppeal dismissed.",
             None, None, None,
             Some("s3://b/Supreme Court/2010/Civil Appeal No. 1926 of 2010__A_vs_B__2010-05-01__x.pdf".into()),
@@ -4106,5 +4284,95 @@ mod tests {
         let resp = client.get(format!("{base}/api/v1/court-cases/NOPE%3A1/summary"))
             .bearer_auth(&token).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn interim_orders_private_to_linked_space_only() {
+        let (state, admin_token) = crate::state::test_support::test_state(false);
+        let (owner, owner_tokens) = state.auth.register("owner@interim.test", "court-test-password").unwrap();
+        let (_outsider, outsider_tokens) = state.auth.register("outsider@interim.test", "court-test-password").unwrap();
+        let space = state.spaces.create("Chamber", &owner.id, "owner@interim.test").unwrap();
+        let matter = state.matters.create("Rao v State", "", "General", "", "owner@interim.test", Some(space.id.clone())).unwrap();
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let call = |method: &str, path: String, token: String, body: Option<serde_json::Value>| {
+            let client = client.clone(); let method = method.to_string();
+            async move {
+                let mut req = match method.as_str() {
+                    "POST" => client.post(path), _ => client.get(path),
+                }.bearer_auth(token);
+                if let Some(b) = body { req = req.json(&b); }
+                let resp = req.send().await.unwrap();
+                (resp.status().as_u16(), resp.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+        let owner_t = owner_tokens.access_token;
+        let outsider_t = outsider_tokens.access_token;
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/lookup"), owner_t.clone(),
+            Some(serde_json::json!({"court": "GSTAT", "bench": "GSTAT:DELHI", "case_type": "Appeal", "number": "9", "year": 2026}))).await;
+        assert_eq!(status, 200, "{body}");
+        let key = body["case"]["canonical_key"].as_str().unwrap().to_string();
+        let enc = key.replace(':', "%3A");
+        // Import one interim + one unknown (no type) order.
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/{enc}/import"), owner_t.clone(),
+            Some(serde_json::json!({
+                "source_url": "https://gst.gov.in/case/9", "status": "Pending",
+                "orders": [
+                    {"order_date": "2027-01-10", "title": "Interim stay order", "order_type": "interim",
+                     "source_url": "https://gst.gov.in/orders/interim.pdf"},
+                    {"order_date": "2027-01-12", "title": "Order",
+                     "source_url": "https://gst.gov.in/orders/plain.pdf"},
+                ],
+            }))).await;
+        assert_eq!(status, 200, "{body}");
+        // Not linked yet: even the importer gets the global view.
+        assert_eq!(body["orders"].as_array().unwrap().len(), 0, "interim hidden pre-link: {body}");
+        assert_eq!(body["final_order_found"], false);
+        assert_eq!(body["private_orders_visible"], false);
+        assert!(body["sync_reason"].as_str().unwrap_or("").contains("corpus"),
+            "skipped-from-corpus receipt: {body}");
+        assert_eq!(state.court_cases.ingest_queue().len(), 0, "no corpus enqueue");
+
+        // Global search/detail/summary for outsider + admin: identity
+        // + final-not-found only, no interim titles/counts/citations.
+        for token in [outsider_t.clone(), admin_token.clone()] {
+            let (status, body) = call("GET", format!("{base}/api/v1/court-cases/{enc}"), token.clone(), None).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["orders"].as_array().unwrap().len(), 0, "{body}");
+            assert_eq!(body["final_order_found"], false);
+            assert!(!body.to_string().contains("Interim stay"), "no interim leak: {body}");
+            let (status, body) = call("GET", format!("{base}/api/v1/court-cases/{enc}/summary"), token.clone(), None).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["status"], "insufficient_data", "{body}");
+            assert_eq!(body["final_order_found"], false);
+            assert_eq!(body["includes_interim"], false);
+            assert!(body["citations"].as_array().unwrap().is_empty());
+            assert!(!body.to_string().contains("Interim stay"), "{body}");
+        }
+        let (status, body) = call("GET",
+            format!("{base}/api/v1/court-cases/search?court=GSTAT&case_type=Appeal&number=9&year=2026"),
+            outsider_t.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["results"][0]["orders_count"], 0, "{body}");
+        assert_eq!(body["results"][0]["final_order_found"], false);
+        assert!(body["results"][0]["latest_order"].is_null(), "{body}");
+        assert!(!body.to_string().contains("Interim stay"), "{body}");
+
+        // Link to the owner's Space matter: owner now sees both,
+        // labelled interim/private; outsider still does not.
+        let (status, body) = call("POST",
+            format!("{base}/api/v1/matters/{}/court-case-link", matter.id), owner_t.clone(),
+            Some(serde_json::json!({"canonical_key": key}))).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = call("GET", format!("{base}/api/v1/court-cases/{enc}"), owner_t.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["orders"].as_array().unwrap().len(), 2, "{body}");
+        assert_eq!(body["private_orders_visible"], true);
+        assert_eq!(body["final_order_found"], false);
+        assert!(body["orders"].as_array().unwrap().iter()
+            .all(|o| o["private"] == true && o["order_type"] != "final"), "{body}");
+        let (status, body) = call("GET", format!("{base}/api/v1/court-cases/{enc}"), outsider_t.clone(), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["orders"].as_array().unwrap().len(), 0, "outsider after link: {body}");
     }
 }

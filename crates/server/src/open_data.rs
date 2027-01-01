@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::court_cases::{canonical_key, dedupe_names, CaseDocument, CourtCase};
+use crate::court_cases::{
+    canonical_key, classify_order_type, dedupe_names, CaseDocument, CourtCase,
+};
 
 pub const SOURCE: &str = "aws-open-data-dattam-labs";
 pub const LICENSE: &str = "CC-BY-4.0";
@@ -65,6 +67,10 @@ pub struct OpenDataRecord {
     pub pdf_key: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    /// final | interim | daily; absent = classify from
+    /// disposal/status/title, fail-closed unknown.
+    #[serde(default)]
+    pub order_type: Option<String>,
 }
 
 fn de_opt_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -102,6 +108,8 @@ pub struct IngestCounts {
     pub withheld: usize,
     pub withheld_removed: usize,
     pub skipped: usize,
+    /// Non-final orders retained private, kept out of corpus/global.
+    pub corpus_skipped_orders: usize,
 }
 
 /// Parse a JSON array, `{"records": [...]}`, or JSONL index.
@@ -359,11 +367,30 @@ pub fn merge_into(
         if let Some(pdf) = pdf {
             let order_date = norm_date(r.decision_date.as_deref());
             let hash = format!("{:x}", Sha256::digest(pdf.as_bytes()));
+            // JISHAN rule: only final orders are corpus/global.
+            // A disposed open-data judgment record is final;
+            // anything unclassified stays private (fail-closed).
+            let mut order_type = classify_order_type(
+                clean(&r.order_type).as_deref(), clean(&r.title).as_deref(), &pdf);
+            if order_type == "unknown"
+                && (clean(&r.disposal_nature).is_some()
+                    || clean(&r.status).is_some_and(|v| {
+                        v.to_lowercase().contains("dispos")
+                    }))
+            {
+                order_type = "final";
+            }
             let dup = case.documents.iter().any(|d| {
                 d.source_uri == pdf || (d.order_date == order_date && d.content_hash == hash)
             });
             if dup {
                 counts.duplicate_orders += 1;
+                if let Some(d) = case.documents.iter_mut().find(|d| {
+                    d.source_uri == pdf
+                        || (d.order_date == order_date && d.content_hash == hash)
+                }) {
+                    d.order_type = Some(order_type.to_string());
+                }
             } else {
                 if let Some(d) = &order_date {
                     if case.last_order_date.as_deref().is_none_or(|cur| d.as_str() > cur) {
@@ -376,7 +403,11 @@ pub fn merge_into(
                     order_date,
                     content_hash: hash,
                     title: clean(&r.title),
+                    order_type: Some(order_type.to_string()),
                 });
+                if order_type != "final" {
+                    counts.corpus_skipped_orders += 1;
+                }
                 case.documents.sort_by(|a, b| {
                     a.order_date.cmp(&b.order_date).then(a.source_uri.cmp(&b.source_uri))
                 });
@@ -419,7 +450,7 @@ mod tests {
                     source_uri: "orders/secret.pdf".into(),
                     order_date: None,
                     content_hash: "h".into(),
-                    title: None,
+                    title: None, order_type: None,
                 }],
                 ..Default::default()
             },
@@ -427,7 +458,7 @@ mod tests {
         let counts = merge_into(&mut cases, &fixture(), &["secret.pdf".into()], "2027-01-01T00:00:00Z");
         assert_eq!(counts, IngestCounts {
             seen: 4, new_cases: 1, merged_cases: 1, new_orders: 1,
-            duplicate_orders: 1, withheld: 1, withheld_removed: 1, skipped: 1,
+            duplicate_orders: 1, withheld: 1, withheld_removed: 1, skipped: 1, corpus_skipped_orders: 0,
         });
         assert!(cases["MHHC020056782023"].documents.is_empty(), "withheld order removed, case kept");
         let case = &cases["DLHC010012342024"];
@@ -480,5 +511,17 @@ mod tests {
         let c = merge_into(&mut cases, &[rec(serde_json::json!({"court":"SC","case_type":"SLP(C)","case_number":"0078","case_year":2022,"pdf_url":"https://x.test/s.pdf"}))], &[], "t");
         assert_eq!(c.new_cases, 1);
         assert!(cases.contains_key("SC:-:SLPC:78:2022"));
+    }
+
+    #[test]
+    fn interim_open_data_order_retained_private_not_corpus() {
+        let mut cases = BTreeMap::new();
+        let counts = merge_into(&mut cases, &[rec(serde_json::json!({
+            "cnr": "DLHC010012342024", "court": "DLHC",
+            "title": "Interim order", "order_type": "interim",
+            "pdf_url": "https://example.test/interim.pdf"}))], &[], "t");
+        assert_eq!((counts.new_orders, counts.corpus_skipped_orders), (1, 1));
+        let doc = &cases["DLHC010012342024"].documents[0];
+        assert_eq!(doc.order_type.as_deref(), Some("interim"));
     }
 }
