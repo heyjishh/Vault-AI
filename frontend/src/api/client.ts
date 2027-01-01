@@ -8,7 +8,7 @@ import type {
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
   AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
   FeeEntry, InvoiceView, OutstandingView, SpaceActivity,
-  CnrDetect, Court, CourtBench, CourtCaseDetail, CourtCaseSummary, CourtCaseType, CourtFamily,
+  CnrDetect, Court, CourtBench, CourtCaseDetail, CourtCaseSearchResponse, CourtCaseType, CourtFamily,
   CourtAlert, CourtCaseAnalysis, CourtHearingProposal, CourtImportInput, CourtLookupInput,
 } from './types'
 import {
@@ -1070,8 +1070,9 @@ export const courtRegistryApi = {
 
 /** Court cases (Phase B search/detail; Phase C lookup/import/link). */
 export const courtCasesApi = {
-  async search(params: Record<string, string | number>): Promise<CourtCaseSummary[]> {
-    try { const r = await api.get<CourtCaseSummary[]>('/court-cases/search', { params }); return r.data }
+  /** G3 research search: exact identifier first + facet counts. */
+  async search(params: Record<string, string | number | boolean>): Promise<CourtCaseSearchResponse> {
+    try { const r = await api.get<CourtCaseSearchResponse>('/court-cases/search', { params }); return r.data }
     catch (e) { throw new Error(err(e)) }
   },
   async detail(canonicalKey: string): Promise<CourtCaseDetail> {

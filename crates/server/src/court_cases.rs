@@ -784,57 +784,66 @@ impl CourtCaseStore {
     }
 
     pub fn search(&self, q: &SearchQuery) -> Vec<CourtCase> {
-        let needle = q.q.as_ref().map(|s| s.to_lowercase());
+        self.search_page(q, &|_| None).hits.into_iter().map(|h| h.case).collect()
+    }
+
+    /// Research search (G3): exact identifier hits first, then
+    /// newest order; facet counts per dimension over the set
+    /// filtered by every OTHER dimension. `family_of` maps a
+    /// court code to its registry family (court type) — the store
+    /// itself stays registry-free. Filter/sort/count on
+    /// references; clone only the page returned.
+    pub fn search_page(
+        &self,
+        q: &SearchQuery,
+        family_of: &dyn Fn(&str) -> Option<String>,
+    ) -> SearchPage {
         let data = self.data.read().unwrap();
-        // Filter + sort + truncate on references; clone only the
-        // page returned (cases carry documents/hearings).
-        let mut hits: Vec<&CourtCase> = data
-            .cases
-            .values()
-            .filter(|c| q.court.as_deref().is_none_or(|v| c.court_code == v))
-            .filter(|c| q.bench.as_deref().is_none_or(|v| c.bench_code.as_deref() == Some(v)))
-            .filter(|c| {
-                q.case_type.as_deref().is_none_or(|v| {
-                    c.case_type
-                        .as_deref()
-                        .is_some_and(|t| normalize_case_type(t) == normalize_case_type(v))
-                })
-            })
-            .filter(|c| {
-                q.number.as_deref().is_none_or(|v| {
-                    c.case_number.as_deref().is_some_and(|n| {
-                        n.trim_start_matches('0') == v.trim().trim_start_matches('0')
-                    })
-                })
-            })
-            .filter(|c| q.year.is_none_or(|y| c.case_year == Some(y)))
-            .filter(|c| {
-                q.cnr.as_deref().is_none_or(|v| {
-                    c.cnr.as_deref().is_some_and(|cnr| cnr.eq_ignore_ascii_case(v.trim()))
-                })
-            })
-            .filter(|c| {
-                q.alias.as_deref().is_none_or(|v| {
-                    let want = normalize_alias(v);
-                    !want.is_empty()
-                        && c.aliases.values().any(|a| normalize_alias(a) == want)
-                })
-            })
-            .filter(|c| {
-                needle.as_ref().is_none_or(|n| {
-                    c.canonical_key.to_lowercase().contains(n)
-                        || c.title.as_deref().is_some_and(|t| t.to_lowercase().contains(n))
-                        || c.petitioners.iter().chain(&c.respondents)
-                            .any(|p| p.to_lowercase().contains(n))
-                })
-            })
+        let all: Vec<&CourtCase> = data.cases.values().collect();
+        let mut hits: Vec<(&CourtCase, &'static str, bool)> = all
+            .iter()
+            .filter(|c| matches_query(c, q, None))
+            .filter_map(|c| match_reason(c, q).map(|(r, exact)| (*c, r, exact)))
             .collect();
         hits.sort_by(|a, b| {
-            b.last_order_date.cmp(&a.last_order_date)
-                .then(a.canonical_key.cmp(&b.canonical_key))
+            b.2.cmp(&a.2)
+                .then(b.0.last_order_date.cmp(&a.0.last_order_date))
+                .then(a.0.canonical_key.cmp(&b.0.canonical_key))
         });
+        let total = hits.len();
         hits.truncate(q.limit.clamp(1, 200));
-        hits.into_iter().cloned().collect()
+        let facets = FACET_DIMS
+            .iter()
+            .map(|dim| {
+                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                for c in all.iter().filter(|c| {
+                    matches_query(c, q, Some(dim)) && match_reason(c, q).is_some()
+                }) {
+                    for v in facet_values(c, dim, family_of) {
+                        *counts.entry(v).or_default() += 1;
+                    }
+                }
+                let mut list: Vec<FacetCount> = counts
+                    .into_iter()
+                    .map(|(value, count)| FacetCount { label: value.clone(), value, count })
+                    .collect();
+                list.sort_by(|a, b| b.count.cmp(&a.count).then(a.value.cmp(&b.value)));
+                list.truncate(100);
+                (dim.to_string(), list)
+            })
+            .collect();
+        SearchPage {
+            hits: hits
+                .into_iter()
+                .map(|(c, r, exact)| SearchHit {
+                    case: c.clone(),
+                    match_reason: r.to_string(),
+                    exact,
+                })
+                .collect(),
+            total,
+            facets,
+        }
     }
 
     pub fn all_cases(&self) -> Vec<CourtCase> {
@@ -1406,15 +1415,324 @@ impl CourtCaseStore {
 #[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
     pub court: Option<String>,
+    /// Court-type (registry family) resolved by the caller to its
+    /// court codes; None = all courts.
+    pub courts: Option<Vec<String>>,
     pub bench: Option<String>,
     pub case_type: Option<String>,
     pub number: Option<String>,
     pub year: Option<i64>,
     pub cnr: Option<String>,
+    /// Diary / filing number (filing_number field or diary alias).
+    pub diary: Option<String>,
     /// Alias identifier value (any scheme), normalised match.
     pub alias: Option<String>,
+    pub status: Option<String>,
+    pub judge: Option<String>,
+    pub advocate: Option<String>,
+    /// pdf | doc | docx | other | none (file type of its orders).
+    pub document_type: Option<String>,
+    pub summary_available: Option<bool>,
     pub q: Option<String>,
     pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FacetCount {
+    pub value: String,
+    pub label: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub case: CourtCase,
+    /// exact_cnr | exact_diary | exact_case_number | exact_alias |
+    /// title | party | judge | advocate | identifier_text | filter
+    pub match_reason: String,
+    pub exact: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    pub total: usize,
+    pub facets: BTreeMap<String, Vec<FacetCount>>,
+}
+
+/// Facet dimensions with real data behind them. Practice area /
+/// precedent have no field on a case — the route names them
+/// unavailable instead of inventing counts.
+pub const FACET_DIMS: [&str; 10] = [
+    "court_type", "court", "bench", "case_type", "status", "year",
+    "judge", "advocate", "document_type", "summary_available",
+];
+
+/// File type of one order document, from its source extension.
+pub fn document_type_of(source_uri: &str) -> &'static str {
+    let ext = source_uri
+        .rsplit(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "pdf" => "pdf",
+        "doc" => "doc",
+        "docx" => "docx",
+        _ => "other",
+    }
+}
+
+fn case_document_types(c: &CourtCase) -> Vec<&'static str> {
+    if c.documents.is_empty() {
+        return vec!["none"];
+    }
+    let mut v: Vec<&'static str> =
+        c.documents.iter().map(|d| document_type_of(&d.source_uri)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+fn summary_available(c: &CourtCase) -> bool {
+    c.summary.is_some() || c.headnote.is_some()
+}
+
+fn facet_values(
+    c: &CourtCase,
+    dim: &str,
+    family_of: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    match dim {
+        "court_type" => family_of(&c.court_code).into_iter().collect(),
+        "court" => vec![c.court_code.clone()],
+        "bench" => c.bench_code.iter().cloned().collect(),
+        "case_type" => c.case_type.iter().cloned().collect(),
+        "status" => c.status.iter().cloned().collect(),
+        "year" => c.case_year.map(|y| y.to_string()).into_iter().collect(),
+        "judge" => dedupe_names(c.judges.iter().cloned()),
+        "advocate" => dedupe_names(c.advocates.iter().cloned()),
+        "document_type" => case_document_types(c).into_iter().map(str::to_string).collect(),
+        "summary_available" => {
+            vec![if summary_available(c) { "available" } else { "unavailable" }.to_string()]
+        }
+        _ => vec![],
+    }
+}
+
+/// Diary/filing values on a case, normalised for matching.
+fn diary_values(c: &CourtCase) -> Vec<String> {
+    let mut v: Vec<String> = c.filing_number.iter().map(|f| normalize_alias(f)).collect();
+    for (scheme, value) in &c.aliases {
+        if matches!(scheme.as_str(), "diary_number" | "diary" | "filing_number") {
+            v.push(normalize_alias(value));
+        }
+    }
+    v.retain(|x| !x.is_empty());
+    v
+}
+
+/// "Diary No. 991/2024" / "991/2024" -> normalised diary value.
+fn normalize_diary(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    let stripped = ["diary", "filing"]
+        .iter()
+        .find_map(|w| lower.strip_prefix(w))
+        .map(|rest| rest.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric()))
+        .map(|rest| match rest.strip_prefix("no") {
+            Some(tail) if tail.starts_with(|ch: char| !ch.is_ascii_alphanumeric()) => tail,
+            _ => rest,
+        })
+        .unwrap_or(raw);
+    normalize_alias(stripped)
+}
+
+fn number_eq(a: &str, b: &str) -> bool {
+    a.trim().trim_start_matches('0') == b.trim().trim_start_matches('0')
+        && !a.trim().trim_start_matches('0').is_empty()
+}
+
+/// Parse "CP 123/2024" / "123/2024" out of free text.
+fn parse_case_number_query(q: &str) -> Option<(Option<String>, String, i64)> {
+    let (num_part, year_part) = q.rsplit_once('/')?;
+    let year: i64 = year_part.trim().parse().ok()?;
+    if !(1900..=2100).contains(&year) {
+        return None;
+    }
+    let mut tokens = num_part.split_whitespace().collect::<Vec<_>>();
+    let number = tokens.pop()?;
+    if number.is_empty() || !number.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let case_type = if tokens.is_empty() {
+        None
+    } else {
+        Some(normalize_case_type(&tokens.join(" ")))
+    };
+    Some((case_type, number.to_string(), year))
+}
+
+fn is_cnr_query(q: &str) -> Option<String> {
+    let v: String = q.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect::<String>()
+        .to_uppercase();
+    (v.len() == 16
+        && v[..4].chars().all(|ch| ch.is_ascii_alphabetic())
+        && v[4..].chars().all(|ch| ch.is_ascii_digit()))
+    .then_some(v)
+}
+
+/// Why a case matches the free-text/identifier part, exact
+/// identifiers first. None = no match. Explicit identifier
+/// params (cnr/diary/alias/number) are exact by construction —
+/// they already filtered in matches_query.
+fn match_reason(c: &CourtCase, q: &SearchQuery) -> Option<(&'static str, bool)> {
+    if q.cnr.is_some() {
+        return Some(("exact_cnr", true));
+    }
+    if q.diary.is_some() {
+        return Some(("exact_diary", true));
+    }
+    if q.alias.is_some() {
+        return Some(("exact_alias", true));
+    }
+    if q.number.is_some() {
+        return Some(("exact_case_number", true));
+    }
+    let Some(raw) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(("filter", false));
+    };
+    if let Some(cnr) = is_cnr_query(raw) {
+        if c.cnr.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&cnr)) {
+            return Some(("exact_cnr", true));
+        }
+    }
+    let diary = normalize_diary(raw);
+    if raw.to_lowercase().starts_with("diary") || raw.to_lowercase().starts_with("filing") {
+        if diary_values(c).contains(&diary) {
+            return Some(("exact_diary", true));
+        }
+    }
+    if let Some((case_type, number, year)) = parse_case_number_query(raw) {
+        let type_ok = case_type.as_deref().is_none_or(|t| {
+            c.case_type.as_deref().is_some_and(|ct| normalize_case_type(ct) == t)
+        });
+        if type_ok
+            && c.case_year == Some(year)
+            && c.case_number.as_deref().is_some_and(|n| number_eq(n, &number))
+        {
+            return Some(("exact_case_number", true));
+        }
+        // A bare number/year is also a diary number in SC/HC use.
+        if diary_values(c).contains(&normalize_alias(raw)) {
+            return Some(("exact_diary", true));
+        }
+    }
+    let alias = normalize_alias(raw);
+    if alias.len() >= 4 && c.aliases.values().any(|a| normalize_alias(a) == alias) {
+        return Some(("exact_alias", true));
+    }
+    let needle = raw.to_lowercase();
+    let contains = |s: &str| s.to_lowercase().contains(&needle);
+    if c.title.as_deref().is_some_and(contains) {
+        return Some(("title", false));
+    }
+    if c.petitioners.iter().chain(&c.respondents).any(|p| contains(p)) {
+        return Some(("party", false));
+    }
+    if c.judges.iter().any(|p| contains(p)) {
+        return Some(("judge", false));
+    }
+    if c.advocates.iter().any(|p| contains(p)) {
+        return Some(("advocate", false));
+    }
+    if contains(&c.canonical_key)
+        || c.cnr.as_deref().is_some_and(contains)
+        || c.case_number.as_deref().is_some_and(|n| n == raw)
+    {
+        return Some(("identifier_text", false));
+    }
+    None
+}
+
+/// Structured filters; `except` skips one facet dimension (its
+/// counts are computed over the rest). Free text is match_reason.
+fn matches_query(c: &CourtCase, q: &SearchQuery, except: Option<&str>) -> bool {
+    let on = |dim: &str| except != Some(dim);
+    if on("court") && q.court.as_deref().is_some_and(|v| c.court_code != v) {
+        return false;
+    }
+    if on("court_type")
+        && q.courts.as_ref().is_some_and(|v| !v.iter().any(|x| x == &c.court_code))
+    {
+        return false;
+    }
+    if on("bench") && q.bench.as_deref().is_some_and(|v| c.bench_code.as_deref() != Some(v)) {
+        return false;
+    }
+    if on("case_type")
+        && q.case_type.as_deref().is_some_and(|v| {
+            !c.case_type
+                .as_deref()
+                .is_some_and(|t| normalize_case_type(t) == normalize_case_type(v))
+        })
+    {
+        return false;
+    }
+    if q.number.as_deref().is_some_and(|v| {
+        !c.case_number.as_deref().is_some_and(|n| number_eq(n, v))
+    }) {
+        return false;
+    }
+    if on("year") && q.year.is_some_and(|y| c.case_year != Some(y)) {
+        return false;
+    }
+    if q.cnr.as_deref().is_some_and(|v| {
+        !c.cnr.as_deref().is_some_and(|cnr| cnr.eq_ignore_ascii_case(v.trim()))
+    }) {
+        return false;
+    }
+    if q.diary.as_deref().is_some_and(|v| !diary_values(c).contains(&normalize_diary(v))) {
+        return false;
+    }
+    if q.alias.as_deref().is_some_and(|v| {
+        let want = normalize_alias(v);
+        want.is_empty() || !c.aliases.values().any(|a| normalize_alias(a) == want)
+    }) {
+        return false;
+    }
+    if on("status")
+        && q.status.as_deref().is_some_and(|v| {
+            !c.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(v.trim()))
+        })
+    {
+        return false;
+    }
+    let name_hit = |names: &[String], v: &str| {
+        let want = normalize_name(v);
+        !want.is_empty() && names.iter().any(|n| normalize_name(n).contains(&want))
+    };
+    if on("judge") && q.judge.as_deref().is_some_and(|v| !name_hit(&c.judges, v)) {
+        return false;
+    }
+    if on("advocate") && q.advocate.as_deref().is_some_and(|v| !name_hit(&c.advocates, v)) {
+        return false;
+    }
+    if on("document_type")
+        && q.document_type.as_deref().is_some_and(|v| {
+            !case_document_types(c).iter().any(|t| *t == v.trim().to_lowercase())
+        })
+    {
+        return false;
+    }
+    if on("summary_available")
+        && q.summary_available.is_some_and(|v| summary_available(c) != v)
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1834,5 +2152,96 @@ mod tests {
         };
         store.apply_delta("K", &delta, "2027-01-01T00:00:00Z", "2027-01-01");
         assert_eq!(store.get("K").unwrap().next_hearing_date.as_deref(), Some("2027-03-01"));
+    }
+
+    #[test]
+    fn search_page_exact_first_facets_and_filters() {
+        let store = CourtCaseStore::new();
+        let doc = |uri: &str, date: &str| CaseDocument {
+            doc_id: Some("d".into()), source_uri: uri.into(),
+            order_date: Some(date.into()), content_hash: uri.into(), title: Some("Order".into()),
+        };
+        store.upsert_shell(CourtCase {
+            canonical_key: "NCLT:NCLT:DELHI:CP:123:2024".into(), court_code: "NCLT".into(),
+            bench_code: Some("NCLT:DELHI".into()), case_type: Some("CP".into()),
+            case_number: Some("123".into()), case_year: Some(2024),
+            title: Some("Alpha vs Beta DLHC010012342027".into()),
+            status: Some("Pending".into()), judges: vec!["Justice Rao".into()],
+            advocates: vec!["Meera Shah".into()], summary: Some("s".into()),
+            filing_number: Some("991/2024".into()),
+            registration_date: Some("2024-02-01".into()),
+            last_order_date: Some("2024-06-01".into()),
+            documents: vec![doc("s3://b/a.pdf", "2024-06-01")],
+            ..Default::default()
+        });
+        store.upsert_shell(CourtCase {
+            canonical_key: "DLHC010012342027".into(), court_code: "HC-DELHI".into(),
+            cnr: Some("DLHC010012342027".into()),
+            title: Some("CP 123/2024 mentioned in Gamma vs Delta".into()),
+            status: Some("Disposed".into()), judges: vec!["Justice Rao".into()],
+            last_order_date: Some("2025-01-01".into()),
+            documents: vec![doc("s3://b/b.docx", "2025-01-01")],
+            ..Default::default()
+        });
+        store.upsert_shell(CourtCase {
+            canonical_key: "NCLT:NCLT:MUMBAI:CP:124:2024".into(), court_code: "NCLT".into(),
+            bench_code: Some("NCLT:MUMBAI".into()), case_type: Some("CP".into()),
+            case_number: Some("124".into()), case_year: Some(2024),
+            title: Some("Alpha vs Epsilon".into()), status: Some("Pending".into()),
+            last_order_date: Some("2024-07-01".into()),
+            documents: vec![doc("s3://b/c.pdf", "2024-07-01")],
+            ..Default::default()
+        });
+        let family = |c: &str| match c {
+            "NCLT" => Some("tribunal".to_string()),
+            "HC-DELHI" => Some("high_court".to_string()),
+            _ => None,
+        };
+        // Exact case number beats a newer text match.
+        let page = store.search_page(&SearchQuery {
+            q: Some("CP 123/2024".into()), limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.hits[0].case.court_code, "NCLT");
+        assert!(page.hits[0].exact);
+        assert_eq!(page.hits[0].match_reason, "exact_case_number");
+        assert!(!page.hits[1].exact);
+        // Exact CNR beats a title mention; diary resolves filing no.
+        let page = store.search_page(&SearchQuery {
+            q: Some("dlhc010012342027".into()), limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.hits[0].match_reason, "exact_cnr");
+        let page = store.search_page(&SearchQuery {
+            diary: Some("Diary 991/2024".into()), limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.hits[0].match_reason, "exact_diary");
+        // Facet counts ignore their own dimension, respect others.
+        let page = store.search_page(&SearchQuery {
+            court: Some("NCLT".into()), limit: 50, ..Default::default()
+        }, &family);
+        let count = |dim: &str, v: &str| page.facets[dim].iter()
+            .find(|f| f.value == v).map(|f| f.count);
+        assert_eq!(count("court", "NCLT"), Some(2));
+        assert_eq!(count("court", "HC-DELHI"), Some(1));
+        assert_eq!(count("court_type", "tribunal"), Some(2));
+        assert_eq!(count("status", "Pending"), Some(2));
+        assert_eq!(count("status", "Disposed"), None);
+        assert_eq!(count("document_type", "pdf"), Some(2));
+        assert_eq!(count("summary_available", "available"), Some(1));
+        assert_eq!(count("judge", "Justice Rao"), Some(1));
+        // Combined facet filters.
+        let page = store.search_page(&SearchQuery {
+            judge: Some("rao".into()), summary_available: Some(true),
+            document_type: Some("pdf".into()), status: Some("pending".into()),
+            limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.hits[0].case.case_number.as_deref(), Some("123"));
+        // Court-type resolved to a court set by the caller.
+        let page = store.search_page(&SearchQuery {
+            courts: Some(vec!["HC-DELHI".into()]), limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.total, 1);
     }
 }

@@ -22,7 +22,9 @@ use axum::Json;
 use legal_rag_auth::AuthUser;
 use serde::{Deserialize, Serialize};
 
-use crate::court_cases::{CourtCase, DocInput, GroupingCounts, SearchQuery};
+use crate::court_cases::{
+    document_type_of, CourtCase, DocInput, FacetCount, GroupingCounts, SearchHit, SearchQuery,
+};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -108,15 +110,29 @@ fn audit_shared(state: &AppState, user: &legal_rag_auth::User, title: &str, key:
 
 #[derive(Deserialize)]
 pub struct SearchParams {
+    /// Registry family code (court type), e.g. high_court.
+    pub court_type: Option<String>,
     pub court: Option<String>,
     pub bench: Option<String>,
     pub case_type: Option<String>,
     pub number: Option<String>,
     pub year: Option<i64>,
     pub cnr: Option<String>,
+    pub diary: Option<String>,
     pub alias: Option<String>,
+    pub status: Option<String>,
+    pub judge: Option<String>,
+    pub advocate: Option<String>,
+    pub document_type: Option<String>,
+    pub summary_available: Option<bool>,
     pub q: Option<String>,
     pub limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct LatestOrder {
+    pub title: Option<String>,
+    pub order_date: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -126,6 +142,49 @@ pub struct CaseSummary {
     pub orders_count: usize,
     pub official_deep_link: Option<String>,
     pub official_deep_link_kind: Option<String>,
+    /// Registry family (court type) code + display name.
+    pub court_type: Option<String>,
+    pub court_type_label: Option<String>,
+    pub court_label: Option<String>,
+    pub bench_label: Option<String>,
+    /// Why this hit matched; exact identifier hits sort first.
+    pub match_reason: String,
+    pub exact: bool,
+    pub latest_order: Option<LatestOrder>,
+    pub document_types: Vec<String>,
+    pub summary_available: bool,
+    /// Where the case facts came from (source, never importer ids).
+    pub provenance_label: String,
+    /// fresh | stale | not_synced
+    pub freshness: String,
+}
+
+#[derive(Serialize)]
+pub struct SearchResponse {
+    pub results: Vec<CaseSummary>,
+    pub total: usize,
+    pub facets: std::collections::BTreeMap<String, Vec<FacetCount>>,
+    /// Facets with no data behind them — named, never faked.
+    pub unavailable_facets: Vec<&'static str>,
+}
+
+/// Human provenance from the case source tag.
+fn provenance_label(source: &str) -> String {
+    if source == "corpus" {
+        "Corpus records".into()
+    } else if source.starts_with("aws-open-data") {
+        "Open data (AWS / Dattam Labs)".into()
+    } else if source.starts_with("cause-list") {
+        "Cause list".into()
+    } else if source == "official-manual" {
+        "Official portal (manual import)".into()
+    } else if source == "public-orders" {
+        "Official public orders".into()
+    } else if source == "user-lookup" {
+        "User lookup".into()
+    } else {
+        source.to_string()
+    }
 }
 
 /// (url, kind): kind is `portal_search_unverified` for a
@@ -171,8 +230,41 @@ fn deep_link(case: &CourtCase) -> Option<(String, &'static str)> {
         .map(|u| (u, "portal_home"))
 }
 
-fn summary(mut case: CourtCase) -> CaseSummary {
+fn summary(hit: SearchHit) -> CaseSummary {
+    let mut case = hit.case;
     let orders_count = case.documents.len();
+    let latest_order = case
+        .documents
+        .iter()
+        .max_by(|a, b| a.order_date.cmp(&b.order_date).then(a.content_hash.cmp(&b.content_hash)))
+        .map(|d| LatestOrder { title: d.title.clone(), order_date: d.order_date.clone() });
+    let mut document_types: Vec<String> = case
+        .documents
+        .iter()
+        .map(|d| document_type_of(&d.source_uri).to_string())
+        .collect();
+    document_types.sort();
+    document_types.dedup();
+    if document_types.is_empty() {
+        document_types.push("none".into());
+    }
+    let summary_available = case.summary.is_some() || case.headnote.is_some();
+    let freshness = if case.last_synced_at.is_none() {
+        "not_synced".to_string()
+    } else {
+        sync_state_of(&case).to_string()
+    };
+    let provenance_label = provenance_label(&case.source);
+    let reg = crate::court_registry::registry();
+    let court_row = reg.court(&case.court_code);
+    let court_type = court_row.map(|c| c.family.clone());
+    let court_type_label = court_type.as_ref().and_then(|f| {
+        reg.families().into_iter().find(|x| &x.code == f).map(|x| x.name.clone())
+    });
+    let court_label = court_row.map(|c| c.name.clone());
+    let bench_label = case.bench_code.as_ref().and_then(|b| {
+        reg.benches.iter().find(|x| &x.code == b).map(|x| x.name.clone())
+    });
     let (official_deep_link, kind) = match deep_link(&case) {
         Some((u, k)) => (Some(u), Some(k.to_string())),
         None => (None, None),
@@ -180,31 +272,102 @@ fn summary(mut case: CourtCase) -> CaseSummary {
     case.documents.clear();
     case.hearings.clear();
     // Search results never carry aliases (GSTIN etc.),
-    // provenance (importer ids, source URLs) or S3 URIs
-    // (documents cleared above).
+    // provenance (importer ids, source URLs), S3 URIs
+    // (documents cleared above) or summary text (preview loads
+    // it from the summary endpoint).
     case.aliases.clear();
     case.provenance = serde_json::json!({});
-    CaseSummary { case, orders_count, official_deep_link, official_deep_link_kind: kind }
+    case.summary = None;
+    case.headnote = None;
+    case.key_facts.clear();
+    case.summary_citations.clear();
+    CaseSummary {
+        case,
+        orders_count,
+        official_deep_link,
+        official_deep_link_kind: kind,
+        court_type,
+        court_type_label,
+        court_label,
+        bench_label,
+        match_reason: hit.match_reason,
+        exact: hit.exact,
+        latest_order,
+        document_types,
+        summary_available,
+        provenance_label,
+        freshness,
+    }
 }
 
 pub async fn search(
     AuthUser(_user): AuthUser,
     State(state): State<AppState>,
     Query(p): Query<SearchParams>,
-) -> Json<Vec<CaseSummary>> {
+) -> Json<SearchResponse> {
     ensure_grouped(&state);
-    let hits = state.court_cases.search(&SearchQuery {
-        court: p.court,
-        bench: p.bench,
-        case_type: p.case_type,
-        number: p.number,
-        year: p.year,
-        cnr: p.cnr,
-        alias: p.alias,
-        q: p.q.map(|q| q.chars().take(200).collect()),
-        limit: p.limit.unwrap_or(50),
+    let reg = crate::court_registry::registry();
+    // Court type = registry family, resolved to its court codes;
+    // an unknown family matches nothing, never everything.
+    let courts = p.court_type.as_ref().map(|family| {
+        reg.courts(Some(family), None).into_iter().map(|c| c.code.clone()).collect()
     });
-    Json(hits.into_iter().map(summary).collect())
+    let cap = |v: Option<String>| v.map(|s| s.chars().take(200).collect::<String>());
+    let page = state.court_cases.search_page(
+        &SearchQuery {
+            court: p.court,
+            courts,
+            bench: p.bench,
+            case_type: p.case_type,
+            number: p.number,
+            year: p.year,
+            cnr: p.cnr,
+            diary: cap(p.diary),
+            alias: p.alias,
+            status: cap(p.status),
+            judge: cap(p.judge),
+            advocate: cap(p.advocate),
+            document_type: p.document_type,
+            summary_available: p.summary_available,
+            q: cap(p.q),
+            limit: p.limit.unwrap_or(50),
+        },
+        &|code| reg.court(code).map(|c| c.family.clone()),
+    );
+    // Facet labels from the registry where codes are not readable.
+    let mut facets = page.facets;
+    for (dim, list) in facets.iter_mut() {
+        for f in list.iter_mut() {
+            f.label = match dim.as_str() {
+                "court_type" => reg
+                    .families()
+                    .into_iter()
+                    .find(|x| x.code == f.value)
+                    .map(|x| x.name.clone())
+                    .unwrap_or_else(|| f.value.clone()),
+                "court" => reg
+                    .court(&f.value)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| f.value.clone()),
+                "bench" => reg
+                    .benches
+                    .iter()
+                    .find(|b| b.code == f.value)
+                    .map(|b| b.name.clone())
+                    .unwrap_or_else(|| f.value.clone()),
+                "summary_available" => {
+                    if f.value == "available" { "Summary available".into() } else { "No summary".into() }
+                }
+                _ => f.value.clone(),
+            };
+        }
+    }
+    Json(SearchResponse {
+        results: page.hits.into_iter().map(summary).collect(),
+        total: page.total,
+        facets,
+        unavailable_facets: vec!["practice_area", "precedent"],
+    })
 }
 
 #[derive(Serialize)]
@@ -223,6 +386,12 @@ pub struct OrderView {
     pub title: Option<String>,
     pub order_date: Option<String>,
     pub content_hash: String,
+    /// Corpus document id for the in-app viewer; None for
+    /// imported orders that only have an official link.
+    pub doc_id: Option<String>,
+    pub document_type: String,
+    /// Official https link only — never an s3:// corpus key.
+    pub source_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -279,9 +448,15 @@ pub(crate) fn build_detail(
     let orders: Vec<OrderView> = std::mem::take(&mut case.documents)
         .into_iter()
         .map(|d| OrderView {
+            document_type: document_type_of(&d.source_uri).to_string(),
+            source_url: d
+                .source_uri
+                .starts_with("https://")
+                .then(|| d.source_uri.clone()),
             title: d.title,
             order_date: d.order_date,
             content_hash: d.content_hash,
+            doc_id: d.doc_id,
         })
         .collect();
     let hearing_history = std::mem::take(&mut case.hearings);
@@ -644,9 +819,8 @@ fn resolve_lookup(
         number: number.clone(),
         year: body.year,
         cnr: cnr.clone(),
-        alias: None,
-        q: None,
         limit: 1,
+        ..Default::default()
     });
     if let Some(hit) = hits.into_iter().next() {
         return Ok(apply(state, hit));
@@ -1733,7 +1907,8 @@ mod tests {
         state.set_standby(true);
         let resp = get(format!("{base}/api/v1/court-cases/search?court=NCLT")).await;
         let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body.as_array().unwrap().len(), 0, "standby must not group");
+        assert_eq!(body["results"].as_array().unwrap().len(), 0, "standby must not group");
+        assert_eq!(body["total"], 0);
         state.set_standby(false);
 
         // Unauthenticated: 401.
@@ -1745,13 +1920,25 @@ mod tests {
         )).await;
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body.as_array().unwrap().len(), 1);
-        assert_eq!(body[0]["orders_count"], 2);
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["results"].as_array().unwrap().len(), 1);
+        assert_eq!(body["results"][0]["orders_count"], 2);
+        // G3: exact identifier first, facets + provenance/freshness.
+        assert_eq!(body["results"][0]["exact"], true);
+        assert_eq!(body["results"][0]["match_reason"], "exact_case_number");
+        assert_eq!(body["results"][0]["provenance_label"], "Corpus records");
+        assert_eq!(body["results"][0]["freshness"], "not_synced");
+        assert_eq!(body["results"][0]["document_types"], serde_json::json!(["pdf"]));
+        assert_eq!(body["results"][0]["latest_order"]["order_date"], "2024-06-01");
+        assert!(body["facets"]["court"].as_array().unwrap().iter()
+            .any(|f| f["value"] == "NCLT" && f["count"] == 1));
+        assert_eq!(body["unavailable_facets"],
+            serde_json::json!(["practice_area", "precedent"]));
         // Search strips aliases/provenance/S3 URIs.
-        assert_eq!(body[0]["aliases"], serde_json::json!({}));
-        assert_eq!(body[0]["provenance"], serde_json::json!({}));
+        assert_eq!(body["results"][0]["aliases"], serde_json::json!({}));
+        assert_eq!(body["results"][0]["provenance"], serde_json::json!({}));
         assert!(!body.to_string().contains("s3://"), "no s3 uri in search: {body}");
-        let key = body[0]["canonical_key"].as_str().unwrap().to_string();
+        let key = body["results"][0]["canonical_key"].as_str().unwrap().to_string();
 
         let resp = get(format!(
             "{base}/api/v1/court-cases/{}",
@@ -1764,6 +1951,9 @@ mod tests {
         assert_eq!(body["orders"][0]["order_date"], "2024-05-01");
         assert!(body["orders"][0].get("source_uri").is_none(), "detail orders: no raw s3 key");
         assert!(body["orders"][0]["content_hash"].is_string());
+        assert_eq!(body["orders"][0]["doc_id"], "d1");
+        assert_eq!(body["orders"][0]["document_type"], "pdf");
+        assert!(body["orders"][0]["source_url"].is_null(), "no s3 link: {body}");
         assert!(body["hearingHistory"].as_array().unwrap().is_empty());
         assert!(body["linked_matters"].as_array().unwrap().is_empty());
 
@@ -1925,7 +2115,7 @@ mod tests {
         let (status, body) = call("GET", format!("{base}/api/v1/court-cases/search?court=NCLT"),
             token.clone(), None).await;
         assert_eq!(status, 200, "{body}");
-        let key = body[0]["canonical_key"].as_str().unwrap().to_string();
+        let key = body["results"][0]["canonical_key"].as_str().unwrap().to_string();
         let enc = key.replace(':', "%3A");
         let summary_path = format!("{base}/api/v1/court-cases/{enc}/summary");
 
@@ -2059,7 +2249,7 @@ mod tests {
         let (status, body) = call("GET",
             format!("{base}/api/v1/court-cases/search?court=ITAT&alias=12345678"), None).await;
         assert_eq!(status, 200);
-        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body["results"].as_array().unwrap().len(), 1);
         let (status, body) = call("POST", format!("{base}/api/v1/court-cases/lookup"),
             Some(serde_json::json!({
                 "court": "ITAT", "bench": "ITAT:DELHI", "case_type": "ITA",

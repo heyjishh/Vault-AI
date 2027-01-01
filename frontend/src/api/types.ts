@@ -915,6 +915,11 @@ export interface CourtCase {
   advocates: string[]
   status: string | null
   disposal_nature: string | null
+  filing_number: string | null
+  filing_date: string | null
+  registration_number: string | null
+  registration_date: string | null
+  first_hearing_date: string | null
   next_hearing_date: string | null
   last_order_date: string | null
   last_synced_at: string | null
@@ -922,19 +927,51 @@ export interface CourtCase {
   /** Phase F alias identifiers by scheme code. */
   aliases: Record<string, string>
   relations: { relation: string; case_key: string }[] // appeal_of | ia_of
+  summary?: string | null
+  headnote?: string | null
 }
 
 export interface CourtCaseSummary extends CourtCase {
   orders_count: number
   official_deep_link: string | null
   official_deep_link_kind: string | null // portal_search_unverified | portal_home
+  /** G3 research search: court type (registry family), labels,
+   *  match reason, provenance/freshness chips. */
+  court_type: string | null
+  court_type_label: string | null
+  court_label: string | null
+  bench_label: string | null
+  match_reason: string // exact_cnr | exact_diary | exact_case_number | exact_alias | title | party | ...
+  exact: boolean
+  latest_order: { title: string | null; order_date: string | null } | null
+  document_types: string[] // pdf | doc | docx | other | none
+  summary_available: boolean
+  provenance_label: string
+  freshness: string // fresh | stale | not_synced
+}
+
+export interface CourtFacetCount {
+  value: string
+  label: string
+  count: number
+}
+
+export interface CourtCaseSearchResponse {
+  results: CourtCaseSummary[]
+  total: number
+  facets: Record<string, CourtFacetCount[]>
+  /** Facets with no data behind them (practice_area, precedent). */
+  unavailable_facets: string[]
 }
 
 export interface CourtCaseOrder {
-  // Title/date/hash only — server never sends the raw S3 key.
+  // Server never sends the raw S3 key; source_url is https-only.
   order_date: string | null
   title: string | null
   content_hash: string
+  doc_id: string | null
+  document_type: string // pdf | doc | docx | other
+  source_url: string | null
 }
 
 export interface CourtCaseHearing {

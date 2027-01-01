@@ -29,7 +29,7 @@ export default function CourtSelector() {
   const onSearch = async () => {
     setSearching(true); setSearchMsg(''); setDetail(null)
     try {
-      const hits = await courtCasesApi.search(courtCaseSearchParams({
+      const { results: hits } = await courtCasesApi.search(courtCaseSearchParams({
         court: court || undefined, bench: bench || undefined,
         caseType: caseType || undefined, number, year, cnr,
       }))

@@ -8,6 +8,7 @@ import type { DocumentInfo, PrivateDocMeta, QueryAnswer, QueryMode } from '../ap
 import { useSession } from '../stores/session'
 import { useMatter } from '../stores/matter'
 import { RefineControls, useRefine } from './RefineControls'
+import CourtResearchWorkspace from './CourtResearchWorkspace'
 import { ComposerLibraryButtons, promptInsert } from './PromptPicker'
 import type { ResearchReport } from '../api/types'
 import { CitationCard, Spinner, StatusBadge } from './ui'
@@ -59,6 +60,7 @@ export default function ResearchPage({ go, matterId: matterIdProp }: { go?: (vie
   const toast = useSession((st) => st.toast)
   const currentMatterId = useMatter((st) => st.currentMatterId)
   const matterId = matterIdProp ?? currentMatterId
+  const [mode, setMode] = useState<'ask' | 'cases'>('ask')
   const [q, setQ] = useState('')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const [web, setWeb] = useState(false)
@@ -232,6 +234,27 @@ export default function ResearchPage({ go, matterId: matterIdProp }: { go?: (vie
         </button>
       </header>
 
+      <div className="mt-4 inline-flex rounded-xl border border-emerald-200 bg-white/70 p-1 dark:border-emerald-900 dark:bg-[#0a1a12]" role="tablist" aria-label="Research mode">
+        {([['ask', 'Ask a question'], ['cases', 'Case research']] as const).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            role="tab"
+            aria-selected={mode === value}
+            onClick={() => setMode(value)}
+            className={`rounded-lg px-3.5 py-1.5 text-[13px] font-medium transition-colors ${
+              mode === value
+                ? 'bg-emerald-800 text-white dark:bg-emerald-700'
+                : 'text-slate-600 hover:text-slate-900 dark:text-stone-300 dark:hover:text-stone-100'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {mode === 'cases' && <CourtResearchWorkspace />}
+      {mode === 'ask' && (<>
+
       <div className="mt-2 rounded-2xl border border-emerald-200 bg-white shadow-[0_8px_28px_-14px_rgba(33,192,99,0.3)] transition-colors focus-within:border-emerald-400 focus-within:shadow-[0_10px_30px_-14px_rgba(33,192,99,0.4)] dark:border-emerald-950 dark:bg-[#0a1a12] dark:shadow-[0_8px_28px_-14px_rgba(0,0,0,0.5)]">
         <textarea
           id="research-input"
@@ -403,6 +426,7 @@ export default function ResearchPage({ go, matterId: matterIdProp }: { go?: (vie
       {modalCitation && (
         <SourceModal citation={modalCitation} onClose={() => setModalCitation(null)} go={go} />
       )}
+      </>)}
     </div>
   )
 }
