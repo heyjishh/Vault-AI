@@ -143,17 +143,35 @@ async fn merge_corpus_on_demand(state: &AppState, case: CourtCase) -> CourtCase 
     }).cloned().collect();
     if matching.is_empty() {
         // Header extraction: party-named SC/HC docs carry the
-        // case number only in first-page text. Scan candidates
-        // from the case year (bounded), parse header, keep hits.
-        let mut scanned = 0;
-        for mut d in docs {
-            if scanned >= 500 { break; }
+        // case number only in first-page text. Candidates are
+        // same-court docs decided in/after the filing year
+        // (CA 1926/2010 was decided 2025 — filing-year-only
+        // filtering excluded its judgment), newest first so
+        // the bounded scan hits recent decisions before cap.
+        let decision_year = |d: &DocInput| -> Option<i64> {
+            d.decided_on.as_deref().and_then(|x| x.get(..4)).and_then(|y| y.parse().ok())
+                .or_else(|| d.source_uri.split('/').find_map(|seg| {
+                    let y: i64 = seg.get(..4)?.parse().ok()?;
+                    (1900..=2100).contains(&y).then_some(y)
+                }))
+        };
+        let mut candidates: Vec<DocInput> = docs.into_iter().filter(|d| {
             let uri = d.source_uri.to_uppercase();
-            let candidate = (uri.contains("/SC/") || uri.contains("SUPREME")
-                || uri.contains("/HC") || uri.contains("HIGH"))
-                && (uri.contains(&format!("/{year}/"))
-                    || d.decided_on.as_deref().is_some_and(|x| x.starts_with(&year.to_string())));
-            if !candidate { continue; }
+            let court_ok = if case.court_code == "SC" {
+                uri.contains("/SC/") || uri.contains("SUPREME")
+            } else if case.court_code.starts_with("HC") {
+                uri.contains("/HC") || uri.contains("HIGH")
+            } else {
+                uri.contains("/SC/") || uri.contains("SUPREME")
+                    || uri.contains("/HC") || uri.contains("HIGH")
+            };
+            court_ok && decision_year(d).is_none_or(|y| y >= year)
+        }).collect();
+        candidates.sort_by(|a, b| decision_year(b).cmp(&decision_year(a))
+            .then_with(|| a.source_uri.cmp(&b.source_uri)));
+        let mut scanned = 0;
+        for mut d in candidates {
+            if scanned >= 500 { break; }
             scanned += 1;
             d.header_text = state.rag.document_text(&d.id, 4000).await.ok()
                 .filter(|t| !t.trim().is_empty());
@@ -504,6 +522,20 @@ pub async fn search(
                 &|code| reg.court(code).map(|c| c.family.clone()),
             );
         }
+    }
+    // Existing stub with no orders: search must also merge
+    // corpus on demand (lookup/summary did; search showed the
+    // empty stub forever).
+    if identifier && page.hits.iter().any(|h| h.case.documents.is_empty()) {
+        for hit in &page.hits {
+            if hit.case.documents.is_empty() {
+                merge_corpus_on_demand(&state, hit.case.clone()).await;
+            }
+        }
+        page = state.court_cases.search_page(
+            &query,
+            &|code| reg.court(code).map(|c| c.family.clone()),
+        );
     }
     let miss = if identifier && page.total > 0
         && page.hits.iter().all(|h| h.case.documents.is_empty()
@@ -4323,6 +4355,31 @@ mod tests {
         let resp = client.get(format!("{base}/api/v1/court-cases/NOPE%3A1/summary"))
             .bearer_auth(&token).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn ca1926_decided_2025_found_via_search_header_scan() {
+        // Real case: filed 2010, decided 26 Nov 2025. Party-named
+        // INSC key carries no case number; header text does.
+        // Search (not just lookup/summary) must merge on demand,
+        // and candidates are decision-year >= filing year.
+        let (state, token) = crate::state::test_support::test_state(false);
+        state.rag.process_document_complete_with_password(
+            "final-order.txt",
+            b"2025 INSC 1234\nIN THE SUPREME COURT OF INDIA\nCIVIL APPELLATE JURISDICTION\nCivil Appeal No. 1926 of 2010\nSri Sivanmalai Subramania Swamy Devasthanam vs Others\nJUDGMENT\nAppeal allowed.",
+            None, None, None,
+            Some("s3://supreme-court-order-lex/SC/2025/2025-11-26_SRI_SIVANMALAI_v_OTHERS_2025_INSC_1234.pdf".into()),
+        ).await.unwrap();
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let resp = reqwest::Client::new()
+            .get(format!("{base}/api/v1/court-cases/search?court=SC&bench=SC:PB&case_type=C.A.&number=1926&year=2010"))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body["total"].as_u64().unwrap() >= 1, "{body}");
+        assert!(body.to_string().contains("1926"), "{body}");
+        let orders = body["results"][0]["orders_count"].as_u64().unwrap_or(0);
+        assert!(orders >= 1, "final order must merge into stub: {body}");
     }
 
     #[tokio::test]
