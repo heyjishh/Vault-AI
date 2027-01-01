@@ -2174,17 +2174,34 @@ fn match_reason(c: &CourtCase, q: &SearchQuery) -> Option<(&'static str, bool)> 
 
 /// Structured filters; `except` skips one facet dimension (its
 /// counts are computed over the rest). Free text is match_reason.
+pub fn court_alias_eq(stored: &str, want: &str) -> bool {
+    let norm = |v: &str| v.trim().to_uppercase().replace(['_', ' '], "-");
+    let (a, b) = (norm(stored), norm(want));
+    a == b
+        || a.strip_prefix("HC-") == Some(b.as_str())
+        || b.strip_prefix("HC-") == Some(a.as_str())
+        || (a == "SC" && matches!(b.as_str(), "SUPREME-COURT" | "SUPREMECOURT" | "SCI"))
+        || (b == "SC" && matches!(a.as_str(), "SUPREME-COURT" | "SUPREMECOURT" | "SCI"))
+}
+
 fn matches_query(c: &CourtCase, q: &SearchQuery, except: Option<&str>) -> bool {
     let on = |dim: &str| except != Some(dim);
-    if on("court") && q.court.as_deref().is_some_and(|v| c.court_code != v) {
-        return false;
-    }
-    if on("court_type")
-        && q.courts.as_ref().is_some_and(|v| !v.iter().any(|x| x == &c.court_code))
+    // CNR is authoritative: a mismatched court/bench filter
+    // must never hide the case the CNR identifies.
+    let cnr_given = q.cnr.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if !cnr_given && on("court")
+        && q.court.as_deref().is_some_and(|v| !court_alias_eq(&c.court_code, v))
     {
         return false;
     }
-    if on("bench") && q.bench.as_deref().is_some_and(|v| c.bench_code.as_deref() != Some(v)) {
+    if !cnr_given && on("court_type")
+        && q.courts.as_ref().is_some_and(|v| !v.iter().any(|x| court_alias_eq(&c.court_code, x)))
+    {
+        return false;
+    }
+    if !cnr_given && on("bench")
+        && q.bench.as_deref().is_some_and(|v| c.bench_code.as_deref() != Some(v))
+    {
         return false;
     }
     if on("case_type")
@@ -2196,16 +2213,35 @@ fn matches_query(c: &CourtCase, q: &SearchQuery, except: Option<&str>) -> bool {
     {
         return false;
     }
-    if q.number.as_deref().is_some_and(|v| {
-        !c.case_number.as_deref().is_some_and(|n| number_eq(n, v))
-    }) {
-        return false;
+    if let Some(v) = q.number.as_deref() {
+        // Messy citation in number field parses to type/number/year.
+        let parsed = parse_case_number_input(v);
+        let want_num = parsed.as_ref().map(|(_, n, _)| n.as_str()).unwrap_or(v);
+        if !c.case_number.as_deref().is_some_and(|n| number_eq(n, want_num)) {
+            return false;
+        }
+        if q.case_type.is_none() {
+            if let Some((Some(t), _, _)) = &parsed {
+                if !c.case_type.as_deref()
+                    .is_some_and(|ct| normalize_case_type(ct) == *t)
+                {
+                    return false;
+                }
+            }
+        }
+        if q.year.is_none() {
+            if let Some((_, _, Some(y))) = &parsed {
+                if c.case_year != Some(*y) {
+                    return false;
+                }
+            }
+        }
     }
     if on("year") && q.year.is_some_and(|y| c.case_year != Some(y)) {
         return false;
     }
     if q.cnr.as_deref().is_some_and(|v| {
-        !c.cnr.as_deref().is_some_and(|cnr| cnr.eq_ignore_ascii_case(v.trim()))
+        !c.cnr.as_deref().is_some_and(|cnr| cnr.eq_ignore_ascii_case(&v.chars().filter(|ch| !ch.is_whitespace() && *ch != '-').collect::<String>()))
     }) {
         return false;
     }
