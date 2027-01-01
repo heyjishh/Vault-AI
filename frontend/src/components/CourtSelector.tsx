@@ -24,7 +24,7 @@ function SearchableSelect({
   const [q, setQ] = useState('')
   const ref = useRef<HTMLDivElement>(null)
   const selected = options.find((o) => o.code === value)
-  const shown = filterOptions(options, q).slice(0, 100)
+  const shown = filterOptions(options, q).slice(0, 500)
 
   useEffect(() => {
     const close = (e: MouseEvent) => {

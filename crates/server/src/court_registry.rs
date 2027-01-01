@@ -169,7 +169,10 @@ impl Registry {
             .filter(|c| !c.is_whitespace() && *c != '-')
             .collect::<String>()
             .to_uppercase();
-        let shape_ok = cnr.len() == 16
+        // ASCII first: slicing [..4] on a non-ASCII string can
+        // panic on a char boundary (e.g. a pasted 'é').
+        let shape_ok = cnr.is_ascii()
+            && cnr.len() == 16
             && cnr[..4].chars().all(|c| c.is_ascii_alphabetic())
             && cnr[4..].chars().all(|c| c.is_ascii_digit());
         if !shape_ok {
@@ -271,6 +274,25 @@ pub fn seed_writes() -> crate::db::DbWrite {
                label=EXCLUDED.label, sort=EXCLUDED.sort, active=EXCLUDED.active",
             json(serde_json::to_value(&r.case_types).unwrap()),
         ),
+        // Deactivate stale rows absent from this seed, same batch,
+        // so a renamed/removed court/bench/type stops serving
+        // from PG joins instead of lingering active forever.
+        DbWrite::sql(
+            "UPDATE court_families SET active=false WHERE active AND code NOT IN              (SELECT x.code FROM jsonb_to_recordset($1::jsonb) AS x(code text))",
+            json(serde_json::to_value(&r.families).unwrap()),
+        ),
+        DbWrite::sql(
+            "UPDATE courts SET active=false WHERE active AND code NOT IN              (SELECT x.code FROM jsonb_to_recordset($1::jsonb) AS x(code text))",
+            json(serde_json::to_value(&r.courts).unwrap()),
+        ),
+        DbWrite::sql(
+            "UPDATE court_benches SET active=false WHERE active AND code NOT IN              (SELECT x.code FROM jsonb_to_recordset($1::jsonb) AS x(code text))",
+            json(serde_json::to_value(&r.benches).unwrap()),
+        ),
+        DbWrite::sql(
+            "UPDATE court_case_types t SET active=false WHERE t.active AND NOT EXISTS              (SELECT 1 FROM jsonb_to_recordset($1::jsonb) AS x(court text, bench text, code text)               WHERE x.court=t.court_code AND COALESCE(x.bench,'')=t.bench_code AND x.code=t.code)",
+            json(serde_json::to_value(&r.case_types).unwrap()),
+        ),
     ])
 }
 
@@ -329,6 +351,35 @@ mod tests {
     }
 
     #[test]
+    fn seed_uniqueness() {
+        use std::collections::HashSet;
+        let r = registry();
+        let uniq = |v: Vec<String>| {
+            let n = v.len();
+            assert_eq!(v.into_iter().collect::<HashSet<_>>().len(), n);
+        };
+        uniq(r.families.iter().map(|f| f.code.clone()).collect());
+        uniq(r.courts.iter().map(|c| c.code.clone()).collect());
+        uniq(r.benches.iter().map(|b| b.code.clone()).collect());
+        uniq(r.case_types.iter()
+            .map(|t| format!("{}|{}|{}", t.court, t.bench.as_deref().unwrap_or(""), t.code))
+            .collect());
+        // CNR prefixes: unique within courts and within benches; a
+        // prefix shared court+bench (SCIN) must be the same court.
+        uniq(r.courts.iter().flat_map(|c| c.cnr_prefixes.clone()).collect());
+        uniq(r.benches.iter().flat_map(|b| b.cnr_prefixes.clone()).collect());
+        for b in &r.benches {
+            for p in &b.cnr_prefixes {
+                for c in &r.courts {
+                    if c.cnr_prefixes.contains(p) {
+                        assert_eq!(c.code, b.court, "prefix {p} claimed by two courts");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cascade_filtering() {
         let r = registry();
         assert_eq!(count(r.courts(Some("high_court"), Some("delhi"))), 1);
@@ -368,5 +419,8 @@ mod tests {
         // Unknown prefix / bad shape: no guess.
         assert!(r.detect_cnr("ZZZZ010012342027").is_none());
         assert!(r.detect_cnr("DLHC123").is_none());
+        // Non-ASCII paste must not panic on the [..4] slice.
+        assert!(r.detect_cnr("DLH\u{e9}010012342027").is_none());
+        assert!(r.detect_cnr("\u{e9}\u{e9}\u{e9}\u{e9}010012342027").is_none());
     }
 }

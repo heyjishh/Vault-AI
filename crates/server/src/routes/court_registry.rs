@@ -73,8 +73,16 @@ pub async fn case_types(
         }
     }
     if let Some(bench) = &q.bench {
-        if !r.benches.iter().any(|b| &b.code == bench) {
-            return Err(not_found("bench not found"));
+        // Active lookup, and the bench must belong to the court
+        // asked for — a bench of another court is a 404, not an
+        // empty/mixed type list.
+        let found = r.benches.iter().find(|b| b.active && &b.code == bench);
+        match found {
+            None => return Err(not_found("bench not found")),
+            Some(b) if q.court.as_deref().is_some_and(|c| b.court != c) => {
+                return Err(not_found("bench not found for court"));
+            }
+            Some(_) => {}
         }
     }
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
