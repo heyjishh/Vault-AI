@@ -448,6 +448,9 @@ pub struct ScMetadata {
     #[serde(default)] pub disposal_nature: Option<String>,
     #[serde(default)] pub path: Option<String>,
     #[serde(default)] pub nc_display: Option<String>,
+    /// Any other string fields the dataset carries (case_no etc.)
+    /// are searched for the citation too — field names drift.
+    #[serde(flatten)] pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// Minimal ustar reader: JSON entries only, no tar dep.
@@ -488,9 +491,11 @@ pub fn match_sc_metadata(
 ) -> Option<OpenDataRecord> {
     let want_ty = crate::court_cases::normalize_case_type(case_type);
     metas.iter().find_map(|m| {
-        let text = [m.description.as_deref(), m.title.as_deref(),
+        let mut parts: Vec<&str> = [m.description.as_deref(), m.title.as_deref(),
                     m.citation.as_deref(), m.case_id.as_deref()]
-            .into_iter().flatten().collect::<Vec<_>>().join(" ");
+            .into_iter().flatten().collect();
+        parts.extend(m.extra.values().filter_map(|v| v.as_str()));
+        let text = parts.join(" ");
         let by_citation = crate::court_cases::extract_header_citation(&text)
             .is_some_and(|h| h.case_type.as_deref() == Some(want_ty.as_str())
                 && h.number.as_deref() == Some(number.trim_start_matches('0'))
