@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { courtCasesApi, courtRegistryApi, mattersApi } from '../api/client'
-import type { CourtCaseAnalysis, CourtCaseDetail, CourtCaseSummary } from '../api/types'
+import type { Court, CourtCaseAnalysis, CourtCaseDetail, CourtCaseSummary } from '../api/types'
 import { aliasLines, caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, deepLinkLabel, relationLabel, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
-import { filterOptions, selectionSummary, type RegistryOption } from '../lib/courtRegistry'
+import { cascadeNext, emptyCascade, filterOptions, selectionSummary, type CascadeCodes, type CourtSelection, type RegistryOption } from '../lib/courtRegistry'
 import { normaliseCnr } from '../lib/cnr'
-import { EmptyState, Spinner } from './ui'
 import { cardCls, inputCls, labelCls } from './CaseTabs'
 
 /** One searchable dropdown: type to filter, click (or arrow keys
@@ -74,16 +73,107 @@ function SearchableSelect({
   )
 }
 
+/** Registry cascade: court type → court → bench → case type,
+ *  searchable selects only — the user selects, never types a
+ *  court/bench/case-type name. Shared by Court lookup and the
+ *  New Case form. onResolve reports the selected display names
+ *  (and court row) once registry data lands, e.g. after a CNR
+ *  detect prefilled the codes. */
+export function CourtCascade({ value, onChange, onResolve }: {
+  value: CascadeCodes
+  onChange: (next: CascadeCodes) => void
+  onResolve?: (names: CourtSelection, courtRow: Court | null) => void
+}) {
+  const { family, court, bench, caseType } = value
+  const families = useQuery({ queryKey: ['court-registry', 'families'], queryFn: courtRegistryApi.families })
+  const courts = useQuery({
+    queryKey: ['court-registry', 'courts', family],
+    queryFn: () => courtRegistryApi.courts(family),
+    enabled: !!family,
+  })
+  const benches = useQuery({
+    queryKey: ['court-registry', 'benches', court],
+    queryFn: () => courtRegistryApi.benches(court),
+    enabled: !!court,
+  })
+  // Bench step only when numbers repeat across benches: courts
+  // with 0 benches (IPAB legacy) or 1 bench enable case types
+  // directly.
+  const benchRequired = (benches.data?.length ?? 0) > 1
+  const caseTypes = useQuery({
+    queryKey: ['court-registry', 'case-types', court, bench],
+    queryFn: () => courtRegistryApi.caseTypes({ court, bench: bench || undefined, limit: 500 }),
+    enabled: !!court && benches.isSuccess && (!benchRequired || !!bench),
+  })
+
+  const courtRow = courts.data?.find((c) => c.code === court) ?? null
+  const names: CourtSelection = {
+    family: families.data?.find((f) => f.code === family)?.name,
+    court: courtRow?.name,
+    bench: benches.data?.find((b) => b.code === bench)?.name,
+    caseType: caseTypes.data?.find((t) => t.code === caseType)?.label,
+  }
+  const resolved = useRef('')
+  useEffect(() => {
+    const key = JSON.stringify([names, courtRow?.code ?? null])
+    if (key === resolved.current) return
+    resolved.current = key
+    onResolve?.(names, courtRow)
+  })
+
+  if (families.isLoading) return <p className="text-[13px] text-stone-500">Loading court registry…</p>
+  if (families.error) {
+    return (
+      <p className="text-[13px] text-stone-500">
+        Court registry unavailable: {(families.error as Error).message}
+      </p>
+    )
+  }
+  const summary = selectionSummary(names)
+  return (
+    <div>
+      <div className="flex flex-wrap gap-3">
+        <SearchableSelect
+          label="Court type" placeholder="Supreme Court / High Court / Tribunal"
+          options={(families.data ?? []).map((f) => ({ code: f.code, label: f.name }))}
+          value={family} onChange={(v) => onChange(cascadeNext(value, 'family', v))}
+        />
+        <SearchableSelect
+          label="Court" placeholder="Select court"
+          options={(courts.data ?? []).map((c) => ({ code: c.code, label: c.name }))}
+          value={court} onChange={(v) => onChange(cascadeNext(value, 'court', v))}
+          disabled={!family} loading={courts.isLoading}
+        />
+        <SearchableSelect
+          label="Bench" placeholder="Select bench"
+          options={(benches.data ?? []).map((b) => ({
+            code: b.code,
+            label: b.live_status === 'live' ? b.name : `${b.name} (${b.live_status.replace('_', ' ')})`,
+          }))}
+          value={bench} onChange={(v) => onChange(cascadeNext(value, 'bench', v))}
+          disabled={!court} loading={benches.isLoading}
+        />
+        <SearchableSelect
+          label="Case type" placeholder="Select case type"
+          options={(caseTypes.data ?? []).map((t) => ({ code: t.code, label: t.label }))}
+          value={caseType} onChange={(v) => onChange(cascadeNext(value, 'caseType', v))}
+          disabled={benchRequired && !bench} loading={caseTypes.isLoading}
+        />
+      </div>
+      {summary && <p className="mt-3 text-[14px] font-medium">{summary}</p>}
+    </div>
+  )
+}
+
 /** Court lookup (Phase A): court type → court → bench → case
  *  type cascade from the server registry, or paste a CNR to
  *  prefill, then search corpus-grouped cases by number/year
  *  (Phase B) and open the detail panel. Live fetch/sync lands in
  *  later phases; the official portal deep-link is shown when known. */
 export default function CourtSelector() {
-  const [family, setFamily] = useState('')
-  const [court, setCourt] = useState('')
-  const [bench, setBench] = useState('')
-  const [caseType, setCaseType] = useState('')
+  const [cascade, setCascade] = useState<CascadeCodes>(emptyCascade)
+  const { court, bench, caseType } = cascade
+  const [courtRow, setCourtRow] = useState<Court | null>(null)
   const [cnr, setCnr] = useState('')
   const [detectMsg, setDetectMsg] = useState('')
   const [number, setNumber] = useState('')
@@ -234,31 +324,6 @@ export default function CourtSelector() {
     finally { setGenerating(false) }
   }
 
-  const families = useQuery({ queryKey: ['court-registry', 'families'], queryFn: courtRegistryApi.families })
-  const courts = useQuery({
-    queryKey: ['court-registry', 'courts', family],
-    queryFn: () => courtRegistryApi.courts(family),
-    enabled: !!family,
-  })
-  const benches = useQuery({
-    queryKey: ['court-registry', 'benches', court],
-    queryFn: () => courtRegistryApi.benches(court),
-    enabled: !!court,
-  })
-  // Bench step only when numbers repeat across benches: courts
-  // with 0 benches (IPAB legacy) or 1 bench enable case types
-  // directly.
-  const benchRequired = (benches.data?.length ?? 0) > 1
-  const caseTypes = useQuery({
-    queryKey: ['court-registry', 'case-types', court, bench],
-    queryFn: () => courtRegistryApi.caseTypes({ court, bench: bench || undefined, limit: 500 }),
-    enabled: !!court && benches.isSuccess && (!benchRequired || !!bench),
-  })
-
-  const pickFamily = (v: string) => { setFamily(v); setCourt(''); setBench(''); setCaseType('') }
-  const pickCourt = (v: string) => { setCourt(v); setBench(''); setCaseType('') }
-  const pickBench = (v: string) => { setBench(v); setCaseType('') }
-
   const onCnr = async (raw: string) => {
     setCnr(raw)
     setDetectMsg('')
@@ -269,24 +334,8 @@ export default function CourtSelector() {
       setDetectMsg('CNR prefix not recognised — select the court below.')
       return
     }
-    setFamily(hit.family)
-    setCourt(hit.court)
-    setBench(hit.bench ?? '')
-    setCaseType('')
+    setCascade({ family: hit.family, court: hit.court, bench: hit.bench ?? '', caseType: '' })
     setDetectMsg('Court detected from CNR prefix.')
-  }
-
-  const courtRow = courts.data?.find((c) => c.code === court)
-  const summary = selectionSummary({
-    family: families.data?.find((f) => f.code === family)?.name,
-    court: courtRow?.name,
-    bench: benches.data?.find((b) => b.code === bench)?.name,
-    caseType: caseTypes.data?.find((t) => t.code === caseType)?.label,
-  })
-
-  if (families.isLoading) return <Spinner label="Loading court registry…" />
-  if (families.error) {
-    return <EmptyState title="Court registry unavailable" hint={(families.error as Error).message} />
   }
 
   return (
@@ -325,32 +374,13 @@ export default function CourtSelector() {
         />
         {detectMsg && <p className="mt-1 text-[12.5px] text-stone-500 dark:text-stone-400">{detectMsg}</p>}
       </div>
-      <div className="mt-4 flex flex-wrap gap-3">
-        <SearchableSelect
-          label="Court type" placeholder="Supreme Court / High Court / Tribunal"
-          options={(families.data ?? []).map((f) => ({ code: f.code, label: f.name }))}
-          value={family} onChange={pickFamily}
-        />
-        <SearchableSelect
-          label="Court" placeholder="Select court"
-          options={(courts.data ?? []).map((c) => ({ code: c.code, label: c.name }))}
-          value={court} onChange={pickCourt} disabled={!family} loading={courts.isLoading}
-        />
-        <SearchableSelect
-          label="Bench" placeholder="Select bench"
-          options={(benches.data ?? []).map((b) => ({
-            code: b.code,
-            label: b.live_status === 'live' ? b.name : `${b.name} (${b.live_status.replace('_', ' ')})`,
-          }))}
-          value={bench} onChange={pickBench} disabled={!court} loading={benches.isLoading}
-        />
-        <SearchableSelect
-          label="Case type" placeholder="Select case type"
-          options={(caseTypes.data ?? []).map((t) => ({ code: t.code, label: t.label }))}
-          value={caseType} onChange={setCaseType} disabled={benchRequired && !bench} loading={caseTypes.isLoading}
+      <div className="mt-4">
+        <CourtCascade
+          value={cascade}
+          onChange={setCascade}
+          onResolve={(_names, row) => setCourtRow(row)}
         />
       </div>
-      {summary && <p className="mt-4 text-[14px] font-medium">{summary}</p>}
       <div className="mt-4 flex flex-wrap items-end gap-3">
         <div className="w-36">
           <label className={labelCls}>Case number</label>

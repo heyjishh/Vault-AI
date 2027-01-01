@@ -32,3 +32,30 @@ test('selectionSummary: only the steps chosen so far, in cascade order', () => {
     'Tribunal → National Company Law Tribunal → Mumbai → CP — Company Petition',
   )
 })
+
+import { cascadeNext, matterFieldsFromSelection } from './courtRegistry.ts'
+
+test('cascadeNext: changing a level clears everything below it', () => {
+  const sel = { family: 'high_court', court: 'HC-DELHI', bench: 'MAIN', caseType: 'WP' }
+  assert.deepEqual(cascadeNext(sel, 'family', 'tribunal'),
+    { family: 'tribunal', court: '', bench: '', caseType: '' })
+  assert.deepEqual(cascadeNext(sel, 'court', 'HC-BOMBAY'),
+    { family: 'high_court', court: 'HC-BOMBAY', bench: '', caseType: '' })
+  assert.deepEqual(cascadeNext(sel, 'bench', 'NAGPUR'),
+    { ...sel, bench: 'NAGPUR', caseType: '' })
+  assert.deepEqual(cascadeNext(sel, 'caseType', 'CS'),
+    { ...sel, caseType: 'CS' })
+})
+
+test('matterFieldsFromSelection: names auto-fill matter fields, blanks stay blank', () => {
+  assert.deepEqual(
+    matterFieldsFromSelection({
+      court: 'High Court of Delhi', bench: 'Main Bench', caseType: 'W.P.(C) — Writ Petition',
+    }),
+    { court: 'High Court of Delhi', bench: 'Main Bench', case_type: 'W.P.(C) — Writ Petition' },
+  )
+  assert.deepEqual(matterFieldsFromSelection({ court: 'Supreme Court of India' }),
+    { court: 'Supreme Court of India', bench: '', case_type: '' })
+  assert.deepEqual(matterFieldsFromSelection({}),
+    { court: '', bench: '', case_type: '' })
+})
