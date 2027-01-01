@@ -103,6 +103,7 @@ fn corpus_docs(state: &AppState) -> Vec<DocInput> {
             title,
             source_uri,
             decided_on,
+            header_text: None,
         })
         .collect()
 }
@@ -126,19 +127,43 @@ fn ensure_grouped(state: &AppState) {
 /// for this canonical identity and group matching ones in, even
 /// when the grouping watermark says unchanged (parser fixes and
 /// pre-existing stubs must not stay empty beside a full corpus).
-fn merge_corpus_on_demand(state: &AppState, case: CourtCase) -> CourtCase {
+async fn merge_corpus_on_demand(state: &AppState, case: CourtCase) -> CourtCase {
     if !case.documents.is_empty() || state.is_standby() {
         return case;
     }
     let (Some(number), Some(year)) = (&case.case_number, case.case_year) else {
         return case;
     };
-    let matching: Vec<DocInput> = corpus_docs(state).into_iter().filter(|d| {
+    let docs = corpus_docs(state);
+    let mut matching: Vec<DocInput> = docs.iter().filter(|d| {
         let hay = format!("{} {}", d.source_uri, d.title);
         hay.contains(number.as_str()) && hay.contains(&year.to_string())
             && crate::court_cases::parse_document(d)
                 .is_some_and(|p| p.canonical_key == case.canonical_key)
-    }).collect();
+    }).cloned().collect();
+    if matching.is_empty() {
+        // Header extraction: party-named SC/HC docs carry the
+        // case number only in first-page text. Scan candidates
+        // from the case year (bounded), parse header, keep hits.
+        let mut scanned = 0;
+        for mut d in docs {
+            if scanned >= 500 { break; }
+            let uri = d.source_uri.to_uppercase();
+            let candidate = (uri.contains("/SC/") || uri.contains("SUPREME")
+                || uri.contains("/HC") || uri.contains("HIGH"))
+                && (uri.contains(&format!("/{year}/"))
+                    || d.decided_on.as_deref().is_some_and(|x| x.starts_with(&year.to_string())));
+            if !candidate { continue; }
+            scanned += 1;
+            d.header_text = state.rag.document_text(&d.id, 4000).await.ok()
+                .filter(|t| !t.trim().is_empty());
+            if d.header_text.is_some()
+                && crate::court_cases::parse_document(&d)
+                    .is_some_and(|p| p.canonical_key == case.canonical_key) {
+                matching.push(d);
+            }
+        }
+    }
     if matching.is_empty() {
         return case;
     }
@@ -1080,7 +1105,7 @@ pub async fn lookup(
         .into());
     }
     let (case, note) = resolve_lookup(&state, &user, &body)?;
-    let case = merge_corpus_on_demand(&state, case);
+    let case = merge_corpus_on_demand(&state, case).await;
     let now = chrono::Utc::now();
     if !crate::court_sync::is_stale(&case, now, crate::cases::ist_date(now)) {
         return Ok(Json(build_detail(&state, &user, case, Some("fresh"), note)));
@@ -2120,7 +2145,7 @@ pub async fn get_summary(
         .court_cases
         .get(&canonical_key)
         .ok_or_else(|| not_found("court case not found"))?;
-    let case = merge_corpus_on_demand(&state, case);
+    let case = merge_corpus_on_demand(&state, case).await;
     let private = is_private_viewer(&state, &user, &canonical_key);
     Ok(Json(analysis_of_for(&case, true, private)
         .unwrap_or_else(|| insufficient_summary_for(&state, &case, private))))
@@ -2149,7 +2174,7 @@ pub async fn generate_summary(
         .court_cases
         .get(&canonical_key)
         .ok_or_else(|| not_found("court case not found"))?;
-    let case = merge_corpus_on_demand(&state, case);
+    let case = merge_corpus_on_demand(&state, case).await;
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
     if force {
         // Forced regen rewrites shared facts + burns quota:
@@ -2957,7 +2982,21 @@ pub async fn backfill_dry_run(
     legal_rag_auth::AdminUser(_admin): legal_rag_auth::AdminUser,
     State(state): State<AppState>,
 ) -> Json<GroupingCounts> {
-    Json(crate::court_cases::CourtCaseStore::dry_run(&corpus_docs(&state)))
+    let mut docs = corpus_docs(&state);
+    // Bounded header scan for INSC-only/skipped candidates so
+    // counts show extraction yield; mutates nothing.
+    let mut scanned = 0;
+    for d in docs.iter_mut() {
+        if scanned >= 500 { break; }
+        let needs = crate::court_cases::parse_document(d)
+            .is_none_or(|p| p.case_type.as_deref() == Some("INSC"));
+        if needs && d.source_uri.starts_with("s3://") {
+            scanned += 1;
+            d.header_text = state.rag.document_text(&d.id, 4000).await.ok()
+                .filter(|t| !t.trim().is_empty());
+        }
+    }
+    Json(crate::court_cases::CourtCaseStore::dry_run(&docs))
 }
 
 #[derive(Deserialize)]
