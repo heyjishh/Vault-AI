@@ -175,9 +175,21 @@ pub struct CaseSummary {
 }
 
 #[derive(Serialize)]
+pub struct SearchMiss {
+    pub needs_manual: bool,
+    pub stub: bool,
+    pub canonical_key: Option<String>,
+    pub fallback: Vec<FallbackStep>,
+}
+
+#[derive(Serialize)]
 pub struct SearchResponse {
     pub results: Vec<CaseSummary>,
     pub total: usize,
+    /// Present when only a tracked stub shell is known: search
+    /// miss is never an empty dead-end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub miss: Option<SearchMiss>,
     pub facets: std::collections::BTreeMap<String, Vec<FacetCount>>,
     /// Facets with no data behind them — named, never faked.
     pub unavailable_facets: Vec<&'static str>,
@@ -317,7 +329,7 @@ fn summary(hit: SearchHit) -> CaseSummary {
 }
 
 pub async fn search(
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Query(p): Query<SearchParams>,
 ) -> Json<SearchResponse> {
@@ -329,15 +341,28 @@ pub async fn search(
         reg.courts(Some(family), None).into_iter().map(|c| c.code.clone()).collect()
     });
     let cap = |v: Option<String>| v.map(|s| s.chars().take(200).collect::<String>());
-    let page = state.court_cases.search_page(
-        &SearchQuery {
-            court: p.court,
+    // Normalise: court alias -> registry code, CNR stripped,
+    // messy number -> type/number/year.
+    let cnr_norm = p.cnr.as_ref()
+        .map(|c| c.chars().filter(|ch| !ch.is_whitespace() && *ch != '-')
+            .collect::<String>().to_uppercase())
+        .filter(|c| !c.is_empty());
+    let court_norm = p.court.as_ref().map(|c| {
+        reg.courts(None, None).into_iter()
+            .find(|r| crate::court_cases::court_alias_eq(&r.code, c))
+            .map(|r| r.code.clone()).unwrap_or_else(|| c.trim().to_uppercase())
+    });
+    let parsed_num = p.number.as_deref()
+        .and_then(crate::court_cases::parse_case_number_input);
+    let query = SearchQuery {
+            court: court_norm.clone(),
             courts,
-            bench: p.bench,
-            case_type: p.case_type,
-            number: p.number,
-            year: p.year,
-            cnr: p.cnr,
+            bench: p.bench.clone(),
+            case_type: p.case_type.clone()
+                .or_else(|| parsed_num.as_ref().and_then(|(t, _, _)| t.clone())),
+            number: parsed_num.as_ref().map(|(_, n, _)| n.clone()).or_else(|| p.number.clone()),
+            year: p.year.or_else(|| parsed_num.as_ref().and_then(|(_, _, y)| *y)),
+            cnr: cnr_norm.clone(),
             diary: cap(p.diary),
             alias: p.alias,
             status: cap(p.status),
@@ -349,9 +374,44 @@ pub async fn search(
             precedent: cap(p.precedent),
             q: cap(p.q),
             limit: p.limit.unwrap_or(50),
-        },
+        };
+    let mut page = state.court_cases.search_page(
+        &query,
         &|code| reg.court(code).map(|c| c.family.clone()),
     );
+    // Search miss with a full identifier: create/return the
+    // tracked stub shell (lookup path) + fallback, never empty.
+    // Root cause of empty prod results: court_cases only holds
+    // grouped corpus + ingested rows; a case not yet grouped/
+    // ingested (backfill/open-data not run for it) had no row.
+    let identifier = cnr_norm.is_some()
+        || (court_norm.is_some() && query.number.is_some()
+            && query.year.is_some() && query.case_type.is_some());
+    if page.total == 0 && identifier {
+        let body = LookupRequest {
+            court: court_norm.clone(), bench: p.bench.clone(),
+            case_type: query.case_type.clone(), number: query.number.clone(),
+            year: query.year, cnr: cnr_norm.clone(),
+            aliases: Default::default(), relations: vec![],
+        };
+        if resolve_lookup(&state, &user, &body).is_ok() {
+            page = state.court_cases.search_page(
+                &query,
+                &|code| reg.court(code).map(|c| c.family.clone()),
+            );
+        }
+    }
+    let miss = if identifier && page.total > 0
+        && page.hits.iter().all(|h| h.case.documents.is_empty()
+            && h.case.title.is_none() && h.case.status.is_none())
+    {
+        let case = page.hits[0].case.clone();
+        Some(SearchMiss {
+            needs_manual: true, stub: true,
+            canonical_key: Some(case.canonical_key.clone()),
+            fallback: fallback_chain(&state, &case),
+        })
+    } else { None };
     // Facet labels from the registry where codes are not readable.
     let mut facets = page.facets;
     for (dim, list) in facets.iter_mut() {
@@ -394,6 +454,7 @@ pub async fn search(
     Json(SearchResponse {
         results: page.hits.into_iter().map(summary).collect(),
         total: page.total,
+        miss,
         facets,
         unavailable_facets,
     })
@@ -3930,5 +3991,28 @@ mod tests {
         assert_eq!(body["status"], "created");
         assert_eq!(body["stub"], true);
         assert_eq!(body["sync_watch"], true);
+    }
+    #[tokio::test]
+    async fn search_miss_never_dead_end_user_cases() {
+        let (state, token) = crate::state::test_support::test_state(false);
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        for (path, key) in [
+            ("/api/v1/court-cases/search?court=HC-BOMBAY&cnr=HCBM020366452026", "HCBM020366452026"),
+            ("/api/v1/court-cases/search?court=SC&number=C.A.%20No.-001926-001926%20-%202010", "CA:1926:2010"),
+            // CNR authoritative: mismatched court filter must not hide it.
+            ("/api/v1/court-cases/search?court=SC&cnr=HCBM020366452026", "HCBM020366452026"),
+            // Court alias.
+            ("/api/v1/court-cases/search?court=bombay&cnr=HCBM020366452026", "HCBM020366452026"),
+        ] {
+            let resp = client.get(format!("{base}{path}")).bearer_auth(&token).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert!(body["total"].as_u64().unwrap() >= 1, "stub returned: {body}");
+            assert!(body.to_string().contains(key), "{body}");
+            assert_eq!(body["miss"]["needs_manual"], true, "{body}");
+            assert_eq!(body["miss"]["stub"], true, "{body}");
+            assert!(!body["miss"]["fallback"].as_array().unwrap().is_empty(), "{body}");
+        }
     }
 }
