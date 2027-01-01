@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, Pencil, Plus, Trash2 } from 'lucide-react'
-import { casesApi, clientsApi, mattersApi, spaceActivityApi, spacesApi } from '../api/client'
+import { casesApi, clientsApi, courtRegistryApi, mattersApi, spaceActivityApi, spacesApi } from '../api/client'
 import type { CaseCalendar, CaseReminder, Client, Space } from '../api/types'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
@@ -9,6 +9,9 @@ import { ConfirmDialog, EmptyState, Pager, Spinner, usePagination } from './ui'
 import { canDeleteClients, canWriteClients, linkedCases, spaceRole } from '../lib/clients'
 import { OutstandingTab } from './FeesTab'
 import CourtSelector from './CourtSelector'
+import { CourtCascade } from './CourtCascade'
+import { emptyCascade, matterFieldsFromSelection, type CascadeCodes } from '../lib/courtRegistry'
+import { normaliseCnr } from '../lib/cnr'
 import { cardCls, iconBtn, inputCls, labelCls } from './CaseTabs'
 import { formatPaise } from '../lib/fees'
 import {
@@ -321,6 +324,20 @@ function NewCaseForm({ spaces, open, close }: {
   const qc = useQueryClient()
   const myId = useAuth((s) => s.user?.id)
   const [form, setForm] = useState(emptyCase)
+  // Court/bench/case type come from registry dropdowns, not
+  // free text; manual entry only via the Other toggle (court
+  // not in registry) or if the registry is unavailable.
+  const [cascade, setCascade] = useState<CascadeCodes>(emptyCascade)
+  const [manualCourt, setManualCourt] = useState(false)
+  const onCnr = async (raw: string) => {
+    setForm((f) => ({ ...f, cnr: raw }))
+    const normalised = normaliseCnr(raw)
+    if (!normalised || manualCourt) return
+    const hit = await courtRegistryApi.detectCnr(normalised).catch(() => null)
+    if (hit) {
+      setCascade({ family: hit.family, court: hit.court, bench: hit.bench ?? '', caseType: '' })
+    }
+  }
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
     setForm((f) => ({ ...f, [k]: e.target.value }))
   const writable = spaces.filter((s) =>
@@ -404,10 +421,50 @@ function NewCaseForm({ spaces, open, close }: {
           />
         </label>
         {field('Case number', 'case_number', 'e.g. CS/123/2026')}
-        {field('CNR', 'cnr', '16-character CNR')}
-        {field('Court', 'court', 'e.g. Delhi High Court')}
-        {field('Bench', 'bench', 'e.g. Court 12, Justice …')}
-        {field('Case type', 'case_type', 'e.g. Writ petition')}
+        <label className="block">
+          <span className={labelCls}>CNR</span>
+          <input
+            value={form.cnr}
+            onChange={(e) => void onCnr(e.target.value)}
+            placeholder="16-character CNR — court auto-detected"
+            className={`${inputCls} font-mono`}
+          />
+        </label>
+        {!manualCourt && (
+          <div className="sm:col-span-2">
+            <CourtCascade
+              value={cascade}
+              onChange={setCascade}
+              onResolve={(names) => {
+                if (!cascade.court) return
+                setForm((f) => ({ ...f, ...matterFieldsFromSelection(names) }))
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => setManualCourt(true)}
+              className="mt-2 text-[13px] text-stone-500 dark:text-stone-400 underline underline-offset-2"
+            >
+              Court not listed? Enter manually
+            </button>
+          </div>
+        )}
+        {manualCourt && (
+          <>
+            {field('Court', 'court', 'e.g. Delhi High Court')}
+            {field('Bench', 'bench', 'e.g. Court 12, Justice …')}
+            {field('Case type', 'case_type', 'e.g. Writ petition')}
+            <div className="flex items-end">
+              <button
+                type="button"
+                onClick={() => setManualCourt(false)}
+                className="text-[13px] text-stone-500 dark:text-stone-400 underline underline-offset-2"
+              >
+                Use court dropdowns instead
+              </button>
+            </div>
+          </>
+        )}
         {field('Stage', 'stage', 'e.g. Arguments, Evidence, Admission')}
         {field('Filing date', 'filing_date', '', 'date')}
         <label className="block">
