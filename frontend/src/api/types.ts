@@ -843,3 +843,52 @@ export interface AlertCheckResult {
   legs_failed: string[]
   watch: WatchView
 }
+
+/** Court registry (Phase A): family → court → bench → case type. */
+export interface CourtFamily {
+  code: string
+  name: string
+  sort: number
+  active: boolean
+}
+
+export interface Court {
+  code: string
+  family: string
+  name: string
+  cnr_prefixes: string[]
+  portal_url: string | null
+  deep_link: string | null
+  identifier_modes: string[]
+  search_modes: string[]
+  live_status: string // live | partial | not_live
+  sort: number
+  active: boolean
+}
+
+export interface CourtBench {
+  code: string
+  court: string
+  name: string
+  cnr_prefixes: string[]
+  portal_url: string | null
+  deep_link: string | null
+  live_status: string
+  sort: number
+  active: boolean
+}
+
+export interface CourtCaseType {
+  court: string
+  bench: string | null // null = court-wide (tribunals)
+  code: string
+  label: string
+  sort: number
+  active: boolean
+}
+
+export interface CnrDetect {
+  family: string
+  court: string
+  bench: string | null
+}

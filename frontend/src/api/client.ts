@@ -8,6 +8,7 @@ import type {
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
   AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
   FeeEntry, InvoiceView, OutstandingView, SpaceActivity,
+  CnrDetect, Court, CourtBench, CourtCaseType, CourtFamily,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -1025,6 +1026,44 @@ export const clientsApi = {
       })
     }
     catch (e) { throw new Error(err(e)) }
+  },
+}
+
+/** Court registry (Phase A): dropdown cascade + CNR detect.
+ *  Read-only server config; no external call. */
+export const courtRegistryApi = {
+  async families(): Promise<CourtFamily[]> {
+    try { const r = await api.get<CourtFamily[]>('/court-registry/families'); return r.data }
+    catch (e) { throw new Error(err(e)) }
+  },
+  async courts(family?: string, q?: string): Promise<Court[]> {
+    try {
+      const r = await api.get<Court[]>('/court-registry/courts', { params: { family, q } })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async benches(courtCode: string): Promise<CourtBench[]> {
+    try {
+      const r = await api.get<CourtBench[]>(`/court-registry/courts/${encodeURIComponent(courtCode)}/benches`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async caseTypes(params: { court?: string; bench?: string; q?: string; limit?: number }): Promise<CourtCaseType[]> {
+    try {
+      const r = await api.get<CourtCaseType[]>('/court-registry/case-types', { params })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** CNR paste → cascade prefill; null when the prefix is not a
+   *  verified registry prefix (server 404s, never guesses). */
+  async detectCnr(cnr: string): Promise<CnrDetect | null> {
+    try {
+      const r = await api.get<CnrDetect>('/court-registry/detect', { params: { cnr } })
+      return r.data
+    } catch (e) {
+      if (axios.isAxiosError(e) && e.response?.status === 404) return null
+      throw new Error(err(e))
+    }
   },
 }
 

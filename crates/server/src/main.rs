@@ -64,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
     // System DB (RDS PostgreSQL): required. Fail fast when
     // DATABASE_URL is unset or the database is unreachable — the
     // server must not boot against a missing system DB. Apply
-    // migrations 001-009 (via the migrate-json-to-pg binary,
+    // migrations 001-010 (via the migrate-json-to-pg binary,
     // --schema-only) before the first boot against a fresh
     // database, and before a deploy that needs new tables.
     let database_url = legal_rag_server::db::database_url_from_env()
@@ -121,6 +121,21 @@ async fn main() -> anyhow::Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("snapshot epoch claim failed: {e}"))?;
         info!(snapshot_epoch, "snapshot generation claimed");
+        // Court registry seed (Phase A): idempotent upsert into the
+        // migration-010 tables on the bulk lane. The API serves the
+        // embedded seed regardless, so a dropped write (or 010 not
+        // applied yet) only delays the DB copy to the next boot.
+        // shortcut: standby promotion does not re-seed; next writer
+        // boot does.
+        let reg = legal_rag_server::court_registry::registry();
+        info!(
+            families = reg.families.len(),
+            courts = reg.courts.len(),
+            benches = reg.benches.len(),
+            case_types = reg.case_types.len(),
+            "court registry seed upsert queued"
+        );
+        db_writer.enqueue_bulk(legal_rag_server::court_registry::seed_writes());
     }
 
     // Auth: local user store + JWT; OIDC (Auth0-compatible) when configured.

@@ -8,6 +8,7 @@ import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Pager, Spinner, usePagination } from './ui'
 import { canDeleteClients, canWriteClients, linkedCases, spaceRole } from '../lib/clients'
 import { OutstandingTab } from './FeesTab'
+import CourtSelector from './CourtSelector'
 import { cardCls, iconBtn, inputCls, labelCls } from './CaseTabs'
 import { formatPaise } from '../lib/fees'
 import {
@@ -15,7 +16,7 @@ import {
   istToUtc, istTodayKey,
 } from '../lib/caseDates'
 
-const TABS = ['Cases', 'Calendar', 'Tasks', 'Clients', 'Workload', 'Outstanding', 'Reports'] as const
+const TABS = ['Cases', 'Calendar', 'Tasks', 'Clients', 'Workload', 'Outstanding', 'Reports', 'Court lookup'] as const
 type Tab = (typeof TABS)[number]
 
 export const TASK_KIND_LABEL: Record<string, string> = {
@@ -171,7 +172,7 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
             and reminders alike (I8 consistency); Clients has no
             closed state, Workload counts open work only and
             Outstanding is balances due, so it is not shown there. */}
-        {tab !== 'Clients' && tab !== 'Workload' && tab !== 'Outstanding' && tab !== 'Reports' && (
+        {tab !== 'Clients' && tab !== 'Workload' && tab !== 'Outstanding' && tab !== 'Reports' && tab !== 'Court lookup' && (
         <label className="ml-auto flex items-center gap-1.5 text-[13px] text-stone-500 dark:text-stone-400 pb-2">
           <input
             type="checkbox" checked={includeClosed}
@@ -188,6 +189,7 @@ export default function CaseManagementPage({ open }: { open: (id: string) => voi
       {tab === 'Workload' && <WorkloadTab spaces={spaces ?? []} />}
       {tab === 'Outstanding' && <OutstandingTab spaces={spaces ?? []} spacesLoading={spacesLoading} open={open} />}
       {tab === 'Reports' && <ReportsTab spaces={spaces ?? []} />}
+      {tab === 'Court lookup' && <div className="mt-6"><CourtSelector /></div>}
 
       {tab === 'Cases' && (
         <>

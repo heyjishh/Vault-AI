@@ -11,6 +11,7 @@ pub mod annotations;
 pub mod auth;
 pub mod billing;
 pub mod cases;
+pub mod court_registry;
 pub mod order_proposal;
 pub mod create;
 pub mod feedback;
@@ -224,6 +225,13 @@ pub fn router(state: AppState) -> Router {
         // and practice reports (own Spaces, fee-gated money).
         .route("/api/v1/matters/{id}/cnr-status", post(cases::import_cnr_status))
         .route("/api/v1/cases/reports", get(cases::reports))
+        // Court registry (Phase A): dropdown cascade + CNR detect.
+        // Auth required, read-only embedded config.
+        .route("/api/v1/court-registry/families", get(court_registry::families))
+        .route("/api/v1/court-registry/courts", get(court_registry::courts))
+        .route("/api/v1/court-registry/courts/{code}/benches", get(court_registry::benches))
+        .route("/api/v1/court-registry/case-types", get(court_registry::case_types))
+        .route("/api/v1/court-registry/detect", get(court_registry::detect))
         // Clients (Phase 2): Space-scoped; viewer reads, editor
         // writes, owner deletes. Matter linking via matter PATCH.
         .route("/api/v1/clients", get(cases::list_clients).post(cases::create_client))
