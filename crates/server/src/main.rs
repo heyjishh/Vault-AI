@@ -64,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
     // System DB (RDS PostgreSQL): required. Fail fast when
     // DATABASE_URL is unset or the database is unreachable — the
     // server must not boot against a missing system DB. Apply
-    // migrations 001-011 (via the migrate-json-to-pg binary,
+    // migrations 001-014 (via the migrate-json-to-pg binary,
     // --schema-only) before the first boot against a fresh
     // database, and before a deploy that needs new tables.
     let database_url = legal_rag_server::db::database_url_from_env()

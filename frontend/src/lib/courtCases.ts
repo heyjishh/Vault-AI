@@ -85,6 +85,15 @@ export function relationLabel(r: { relation: string; case_key: string }): string
   return `${what} ${r.case_key}`
 }
 
+/** Label for the official deep-link: a template-filled portal
+ *  search has unverified parameters (say so); a portal home is
+ *  just the portal. */
+export function deepLinkLabel(kind: string | null | undefined): string {
+  return kind === 'portal_search_unverified'
+    ? 'Official portal search (parameters unverified — confirm on the portal)'
+    : 'Official portal'
+}
+
 /** "CP 123/2024" style label; falls back to the canonical key. */
 export function caseLabel(c: {
   canonical_key: string

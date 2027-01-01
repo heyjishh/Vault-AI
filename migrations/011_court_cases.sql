@@ -9,6 +9,10 @@
 -- of display names, deduped app-side by normalised name.
 -- No foreign keys, following 001/002/010. Dates are DATE (order /
 -- hearing days), timestamps TIMESTAMPTZ.
+-- RESERVED schema: the court-case store is court_cases.json;
+-- nothing reads/writes these tables yet.
+-- NULLS NOT DISTINCT (PostgreSQL 15+) so undated orders/hearings
+-- dedupe instead of multiplying on every sync.
 
 CREATE TABLE IF NOT EXISTS court_cases (
     canonical_key    TEXT PRIMARY KEY,
@@ -55,7 +59,7 @@ CREATE TABLE IF NOT EXISTS court_case_documents (
     content_hash TEXT NOT NULL,
     title        TEXT,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (case_key, order_date, content_hash)
+    UNIQUE NULLS NOT DISTINCT (case_key, order_date, content_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_court_case_documents_case
     ON court_case_documents (case_key, order_date);
@@ -68,7 +72,7 @@ CREATE TABLE IF NOT EXISTS court_case_hearings (
     judge          TEXT,
     cause_list_type TEXT,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (case_key, business_date, hearing_date, purpose)
+    UNIQUE NULLS NOT DISTINCT (case_key, business_date, hearing_date, purpose)
 );
 CREATE INDEX IF NOT EXISTS idx_court_case_hearings_case
     ON court_case_hearings (case_key, hearing_date);

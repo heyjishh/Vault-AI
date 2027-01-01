@@ -221,8 +221,11 @@ serving on any failure:
    AI model configured it falls back to a clearly labelled extractive
    summary. Always verify against the orders and the official portal.
 
-Deploy: see the court-sync checklist in [DEPLOY.md](DEPLOY.md)
-(migrations 010–014 schema-only, seed upsert, dry-run backfill first).
+Court cases live in the JSON store (`court_cases.json` in the data dir);
+the migration 011–014 Postgres tables are reserved schema only — nothing
+reads or writes them yet. Deploy: see the court-sync checklist in
+[DEPLOY.md](DEPLOY.md) (migrations 001–014 schema-only, seed upsert,
+admin dry-run counts first).
 
 ## Testing & verification status
 

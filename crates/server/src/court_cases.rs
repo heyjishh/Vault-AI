@@ -4,15 +4,16 @@
 //! The parser is pure (S3 key / title / meta in, parsed case out) so
 //! the backfill is testable and idempotent: grouping the same
 //! documents twice yields the same cases/documents, new_* = 0.
-//! The store is in-memory (JSON load/save like other stores) so the
-//! API works without Postgres; `pg_writes` builds the bulk-lane
-//! upserts for migration-011 tables but nothing runs it at boot —
-//! the prod backfill is an explicit operator step (dry-run first
-//! via GET /api/v1/court-cases/backfill/dry-run), never automatic.
+//! The store is the JSON file `court_cases.json` (in-memory copy,
+//! load/save like other JSON stores). The migration 011-014
+//! Postgres tables are RESERVED schema only: nothing reads or
+//! writes them yet, and there is no PG backfill path. The admin
+//! dry-run (GET /api/v1/court-cases/backfill/dry-run) reports
+//! grouping counts over the corpus and mutates nothing.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +61,13 @@ pub struct CourtCase {
     pub last_order_date: Option<String>,
     #[serde(default)]
     pub last_synced_at: Option<String>,
+    /// Last public-fetch attempt (any outcome) + its outcome
+    /// (fresh | needs_manual | rate_limited): needs_manual backs
+    /// off for 24h instead of refetching a captcha wall daily.
+    #[serde(default)]
+    pub last_attempt_at: Option<String>,
+    #[serde(default)]
+    pub last_attempt_outcome: Option<String>,
     #[serde(default = "corpus_source")]
     pub source: String,
     #[serde(default)]
@@ -139,23 +147,58 @@ pub fn normalize_alias(value: &str) -> String {
     value.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase()
 }
 
-/// Cache key for the summary: hash of the latest order (max
-/// order_date, then content_hash). A newer order changes it and
-/// the next generate regenerates; no orders = None.
-pub fn latest_order_hash(case: &CourtCase) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let latest = case
-        .documents
-        .iter()
-        .max_by(|a, b| a.order_date.cmp(&b.order_date).then(a.content_hash.cmp(&b.content_hash)))?;
-    Some(format!(
-        "{:x}",
-        Sha256::digest(
-            format!("{}|{}", latest.content_hash, latest.order_date.as_deref().unwrap_or(""))
-                .as_bytes()
-        )
-    ))
+/// Orders a summary is generated from: latest 3 with corpus text
+/// (doc_id), newest first. Single source for route + hash.
+pub fn summary_orders(case: &CourtCase) -> Vec<&CaseDocument> {
+    let mut docs: Vec<&CaseDocument> =
+        case.documents.iter().filter(|d| d.doc_id.is_some()).collect();
+    docs.sort_by(|a, b| {
+        b.order_date.cmp(&a.order_date).then(b.content_hash.cmp(&a.content_hash))
+    });
+    docs.truncate(3);
+    docs
 }
+
+/// Cache key for the summary: hash of ALL summarised orders (the
+/// latest-3 set above), so replacing any summarised order — not
+/// just the newest — regenerates. No text orders = None.
+pub fn summary_orders_hash(case: &CourtCase) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let docs = summary_orders(case);
+    if docs.is_empty() {
+        return None;
+    }
+    let mut joined = docs
+        .iter()
+        .map(|d| format!("{}|{}", d.content_hash, d.order_date.as_deref().unwrap_or("")))
+        .collect::<Vec<_>>()
+        .join(";");
+    // A newly imported order (no corpus text yet) still
+    // invalidates: order count + latest order overall.
+    if let Some(latest) = case.documents.iter().max_by(|a, b| {
+        a.order_date.cmp(&b.order_date).then(a.content_hash.cmp(&b.content_hash))
+    }) {
+        joined.push_str(&format!(
+            "|all:{}:{}|{}",
+            case.documents.len(),
+            latest.content_hash,
+            latest.order_date.as_deref().unwrap_or("")
+        ));
+    }
+    Some(format!("{:x}", Sha256::digest(joined.as_bytes())))
+}
+
+/// Case-type normalisation shared by grouping and lookup:
+/// alphanumerics only, uppercase ("WP(C)" == "WPC",
+/// "WT Appeal" == "WTAPPEAL").
+pub fn normalize_case_type(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase()
+}
+
+/// Alias schemes that do not identify one case (an assessment
+/// year or a GSTIN spans many cases): stored/searchable, never
+/// used to resolve a lookup to a case.
+pub const NON_IDENTIFYING_SCHEMES: [&str; 2] = ["assessment_year", "gstin"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CaseHearing {
@@ -241,6 +284,7 @@ pub fn dedupe_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
 
 fn merge_names(into: &mut Vec<String>, extra: Vec<String>) {
     *into = dedupe_names(into.iter().cloned().chain(extra));
+    into.truncate(200);
 }
 
 // ---------------------------------------------------------------------------
@@ -334,12 +378,16 @@ fn bench_code_for(court: &str, bench_segment: &str) -> String {
     // code suffix or name; otherwise keep a stable slug so the
     // canonical key is still deterministic.
     let want = slug(bench_segment);
+    if want.is_empty() {
+        return "-".to_string();
+    }
     if let Some(benches) = crate::court_registry::registry().benches(court) {
         for b in benches {
+            // Exact match only: a substring match silently files
+            // "Delhi" under the first Delhi-ish bench (DRT has 3).
             if slug(&b.code) == want
                 || b.code.rsplit(':').next().is_some_and(|s| slug(s) == want)
                 || slug(&b.name) == want
-                || slug(&b.name).contains(&want)
             {
                 return b.code.clone();
             }
@@ -366,14 +414,15 @@ pub fn parse_document(doc: &DocInput) -> Option<ParsedCase> {
 
     // Filename parts (tribunal naming): CaseNo__App_vs_Resp__Date__id
     let parts: Vec<&str> = stem.split("__").collect();
-    let order_date = parts.iter().find_map(|p| {
-        let p = p.trim();
-        (p.len() == 10
-            && p.as_bytes().get(4) == Some(&b'-')
-            && p.as_bytes().get(7) == Some(&b'-')
-            && p.chars().all(|c| c.is_ascii_digit() || c == '-'))
-        .then(|| p.to_string())
-    }).or_else(|| doc.decided_on.clone());
+    let real_date = |p: &str| {
+        chrono::NaiveDate::parse_from_str(p, "%Y-%m-%d")
+            .ok()
+            .map(|d| d.format("%Y-%m-%d").to_string())
+    };
+    let order_date = parts
+        .iter()
+        .find_map(|p| real_date(p.trim()))
+        .or_else(|| doc.decided_on.as_deref().and_then(real_date));
     let parties = parts
         .iter()
         .find_map(|p| parties_from(p))
@@ -547,6 +596,25 @@ pub struct HearingProposalRecord {
     pub created_at: String,
 }
 
+/// Keep only the newest `cap` entries for `case_key` (vec is in
+/// append/chronological order).
+fn prune_per_case<T>(items: &mut Vec<T>, case_key: &str, key_of: impl Fn(&T) -> &str) {
+    const CAP: usize = 100;
+    let total = items.iter().filter(|x| key_of(x) == case_key).count();
+    if total <= CAP {
+        return;
+    }
+    let mut drop = total - CAP;
+    items.retain(|x| {
+        if key_of(x) == case_key && drop > 0 {
+            drop -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct CourtCaseData {
     cases: BTreeMap<String, CourtCase>,
@@ -565,24 +633,68 @@ struct CourtCaseData {
 pub struct CourtCaseStore {
     data: RwLock<CourtCaseData>,
     path: PathBuf,
+    /// Grouping watermark: corpus doc count at last grouping.
+    /// Regroup only when it changes (a lookup shell existing must
+    /// not block grouping, and an unchanged corpus must not
+    /// re-clone/re-group on every read).
+    grouped_count: Mutex<Option<usize>>,
+    /// Single-flight grouping.
+    grouping_lock: Mutex<()>,
 }
 
 impl CourtCaseStore {
     pub fn new() -> Self {
-        Self { data: RwLock::new(CourtCaseData::default()), path: PathBuf::new() }
+        Self {
+            data: RwLock::new(CourtCaseData::default()),
+            path: PathBuf::new(),
+            grouped_count: Mutex::new(None),
+            grouping_lock: Mutex::new(()),
+        }
     }
 
     pub fn load(path: PathBuf) -> Self {
         let data: CourtCaseData = crate::json_store::load(&path);
-        Self { data: RwLock::new(data), path }
+        Self {
+            data: RwLock::new(data),
+            path,
+            grouped_count: Mutex::new(None),
+            grouping_lock: Mutex::new(()),
+        }
+    }
+
+    /// Re-read the JSON file (standby promotion reload, C1) and
+    /// reset the grouping watermark so the promoted writer
+    /// regroups against the current corpus.
+    pub fn reload(&self) {
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        *self.data.write().unwrap() = crate::json_store::load(&self.path);
+        *self.grouped_count.lock().unwrap() = None;
     }
 
     fn save(&self, data: &CourtCaseData) {
         if !self.path.as_os_str().is_empty() {
-            // shortcut: JSON-mode only; PG mode uses pg_writes on
-            // the bulk lane (operator-run backfill, see module doc).
             crate::json_store::save(&self.path, data, false);
         }
+    }
+
+    /// Group only when the corpus doc count changed since the
+    /// last grouping. `load_docs` runs at most once per change,
+    /// single-flight. Returns true when grouping ran.
+    pub fn group_if_changed(
+        &self,
+        corpus_count: usize,
+        load_docs: impl FnOnce() -> Vec<DocInput>,
+    ) -> bool {
+        let _guard = self.grouping_lock.lock().unwrap();
+        if *self.grouped_count.lock().unwrap() == Some(corpus_count) {
+            return false;
+        }
+        let docs = load_docs();
+        self.group_documents(&docs);
+        *self.grouped_count.lock().unwrap() = Some(corpus_count);
+        true
     }
 
     pub fn is_empty(&self) -> bool {
@@ -594,6 +706,7 @@ impl CourtCaseStore {
     /// (new_cases/new_documents = 0, totals identical).
     pub fn group_documents(&self, docs: &[DocInput]) -> GroupingCounts {
         let mut counts = GroupingCounts { documents_seen: docs.len(), ..Default::default() };
+        let mut dirty = false;
         let mut data = self.data.write().unwrap();
         for doc in docs {
             if !doc.source_uri.starts_with("s3://") {
@@ -621,14 +734,18 @@ impl CourtCaseStore {
                     ..Default::default()
                 }
             });
-            if entry.title.is_none() {
+            if entry.title.is_none() && p.title.is_some() {
                 entry.title = p.title.clone();
+                dirty = true;
             }
+            let (np, nr) = (entry.petitioners.len(), entry.respondents.len());
             merge_names(&mut entry.petitioners, p.petitioners);
             merge_names(&mut entry.respondents, p.respondents);
+            dirty |= entry.petitioners.len() != np || entry.respondents.len() != nr;
             if let Some(d) = &p.order_date {
                 if entry.last_order_date.as_deref().is_none_or(|cur| d.as_str() > cur) {
                     entry.last_order_date = Some(d.clone());
+                    dirty = true;
                 }
             }
             let case_doc = CaseDocument {
@@ -643,6 +760,7 @@ impl CourtCaseStore {
             }) {
                 entry.documents.push(case_doc);
                 counts.new_documents += 1;
+                dirty = true;
             }
         }
         for case in data.cases.values_mut() {
@@ -653,7 +771,9 @@ impl CourtCaseStore {
         }
         counts.cases = data.cases.len();
         counts.case_documents = data.cases.values().map(|c| c.documents.len()).sum();
-        self.save(&data);
+        if dirty || counts.new_cases > 0 {
+            self.save(&data);
+        }
         counts
     }
 
@@ -665,23 +785,25 @@ impl CourtCaseStore {
 
     pub fn search(&self, q: &SearchQuery) -> Vec<CourtCase> {
         let needle = q.q.as_ref().map(|s| s.to_lowercase());
-        let mut out: Vec<CourtCase> = self
-            .data
-            .read()
-            .unwrap()
+        let data = self.data.read().unwrap();
+        // Filter + sort + truncate on references; clone only the
+        // page returned (cases carry documents/hearings).
+        let mut hits: Vec<&CourtCase> = data
             .cases
             .values()
             .filter(|c| q.court.as_deref().is_none_or(|v| c.court_code == v))
             .filter(|c| q.bench.as_deref().is_none_or(|v| c.bench_code.as_deref() == Some(v)))
             .filter(|c| {
                 q.case_type.as_deref().is_none_or(|v| {
-                    c.case_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(v))
+                    c.case_type
+                        .as_deref()
+                        .is_some_and(|t| normalize_case_type(t) == normalize_case_type(v))
                 })
             })
             .filter(|c| {
                 q.number.as_deref().is_none_or(|v| {
                     c.case_number.as_deref().is_some_and(|n| {
-                        n.trim_start_matches('0') == v.trim_start_matches('0')
+                        n.trim_start_matches('0') == v.trim().trim_start_matches('0')
                     })
                 })
             })
@@ -706,14 +828,13 @@ impl CourtCaseStore {
                             .any(|p| p.to_lowercase().contains(n))
                 })
             })
-            .cloned()
             .collect();
-        out.sort_by(|a, b| {
+        hits.sort_by(|a, b| {
             b.last_order_date.cmp(&a.last_order_date)
                 .then(a.canonical_key.cmp(&b.canonical_key))
         });
-        out.truncate(q.limit.clamp(1, 200));
-        out
+        hits.truncate(q.limit.clamp(1, 200));
+        hits.into_iter().cloned().collect()
     }
 
     pub fn get(&self, canonical_key: &str) -> Option<CourtCase> {
@@ -880,7 +1001,7 @@ impl CourtCaseStore {
                     .iter()
                     .filter_map(|h| h.hearing_date.clone())
                     .filter(|d| d.as_str() >= today)
-                    .max()
+                    .min()
             });
             if let Some(next) = next {
                 if case.next_hearing_date.as_deref() != Some(next.as_str()) {
@@ -957,11 +1078,20 @@ impl CourtCaseStore {
             }
             case.last_synced_at = Some(fetched_at.to_string());
             case.source = delta.source.clone();
-            case.provenance = serde_json::json!({
+            let mut provenance = serde_json::json!({
                 "last_source": delta.source,
                 "source_url": delta.source_url,
                 "fetched_at": fetched_at,
             });
+            if let Some(actor) = &delta.actor {
+                provenance["imported_by"] = serde_json::json!(actor);
+            } else if let Some(prev) = case.provenance.get("imported_by").cloned() {
+                provenance["imported_by"] = prev;
+            }
+            if let Some(prev) = case.provenance.get("created_by").cloned() {
+                provenance["created_by"] = prev;
+            }
+            case.provenance = provenance;
         }
         for entry in queue {
             if !data.ingest_queue.iter().any(|e| {
@@ -980,6 +1110,10 @@ impl CourtCaseStore {
         });
         report.events = events.clone();
         data.change_events.extend(events);
+        // Cap per case: snapshots/events are a diff substrate, not
+        // an unbounded log (keep the newest 100 of each per case).
+        prune_per_case(&mut data.snapshots, case_key, |x| &x.case_key);
+        prune_per_case(&mut data.change_events, case_key, |x| &x.case_key);
         // Phase D: a next-date change proposes a hearing on every
         // linked matter (pending only; confirm creates, discard
         // writes nothing). Deduped per matter+date while pending.
@@ -1048,6 +1182,32 @@ impl CourtCaseStore {
         Some(out)
     }
 
+    /// Reopen a claimed proposal whose hearing creation failed
+    /// (claim-first confirm rollback): confirmed + no hearing
+    /// yet -> pending again.
+    pub fn reopen_proposal(&self, id: &str) -> bool {
+        let mut data = self.data.write().unwrap();
+        let Some(p) = data
+            .proposals
+            .iter_mut()
+            .find(|p| p.id == id && p.status == "confirmed" && p.hearing_id.is_none())
+        else {
+            return false;
+        };
+        p.status = "pending".to_string();
+        self.save(&data);
+        true
+    }
+
+    /// Attach the created hearing to a claimed proposal.
+    pub fn set_proposal_hearing(&self, id: &str, hearing_id: &str) {
+        let mut data = self.data.write().unwrap();
+        if let Some(p) = data.proposals.iter_mut().find(|p| p.id == id) {
+            p.hearing_id = Some(hearing_id.to_string());
+            self.save(&data);
+        }
+    }
+
     /// Cache a generated summary/headnote on the case (Phase E).
     #[allow(clippy::too_many_arguments)]
     pub fn set_summary(
@@ -1064,6 +1224,11 @@ impl CourtCaseStore {
     ) -> Option<CourtCase> {
         let mut data = self.data.write().unwrap();
         let case = data.cases.get_mut(case_key)?;
+        // Never overwrite an LLM summary with the extractive
+        // fallback (e.g. provider down on a forced regen).
+        if method == "extractive" && case.summary_method.as_deref() == Some("llm") {
+            return Some(case.clone());
+        }
         case.summary = Some(summary);
         case.summary_generated_at = Some(generated_at.to_string());
         case.headnote = headnote;
@@ -1078,24 +1243,65 @@ impl CourtCaseStore {
         Some(out)
     }
 
-    /// Merge alias identifiers onto a case (Phase F); empty values
-    /// are dropped, existing schemes overwritten by newer import.
+    /// Merge alias identifiers onto a case (Phase F); empty
+    /// values are dropped. A scheme already holding a DIFFERENT
+    /// value is never silently overwritten: the existing value
+    /// is kept and the scheme is returned as a conflict.
+    /// Returns (case, conflicting schemes).
     pub fn set_aliases(
         &self,
         case_key: &str,
         aliases: &BTreeMap<String, String>,
-    ) -> Option<CourtCase> {
+    ) -> Option<(CourtCase, Vec<String>)> {
         let mut data = self.data.write().unwrap();
         let case = data.cases.get_mut(case_key)?;
+        let mut conflicts = Vec::new();
         for (scheme, value) in aliases {
-            let value = value.trim();
-            if !scheme.trim().is_empty() && !value.is_empty() {
-                case.aliases.insert(scheme.trim().to_string(), value.to_string());
+            let (scheme, value) = (scheme.trim(), value.trim());
+            if scheme.is_empty() || value.is_empty() {
+                continue;
+            }
+            match case.aliases.get(scheme) {
+                Some(existing) if normalize_alias(existing) != normalize_alias(value) => {
+                    conflicts.push(scheme.to_string());
+                }
+                Some(_) => {}
+                None => {
+                    case.aliases.insert(scheme.to_string(), value.to_string());
+                }
             }
         }
         let out = case.clone();
         self.save(&data);
-        Some(out)
+        Some((out, conflicts))
+    }
+
+    /// Record who last wrote shared facts on an unlinked case
+    /// (provenance importer id; alias visibility keys off it).
+    pub fn note_actor(&self, case_key: &str, user_id: &str) {
+        self.note_provenance(case_key, "imported_by", user_id);
+    }
+
+    pub fn note_provenance(&self, case_key: &str, field: &str, user_id: &str) {
+        let mut data = self.data.write().unwrap();
+        if let Some(case) = data.cases.get_mut(case_key) {
+            if !case.provenance.is_object() {
+                case.provenance = serde_json::json!({});
+            }
+            case.provenance[field] = serde_json::json!(user_id);
+            self.save(&data);
+        }
+    }
+
+    /// Record a public-fetch attempt + outcome (needs_manual
+    /// backoff in sync_due / lookup).
+    pub fn record_attempt(&self, case_key: &str, at: &str, outcome: &str) {
+        let mut data = self.data.write().unwrap();
+        if let Some(case) = data.cases.get_mut(case_key) {
+            case.last_attempt_at = Some(at.to_string());
+            case.last_attempt_outcome = Some(outcome.to_string());
+            self.save(&data);
+        }
     }
 
     /// Add linked-case relations (appeal_of/ia_of), deduped;
@@ -1108,11 +1314,12 @@ impl CourtCaseStore {
     ) -> Option<CourtCase> {
         let mut data = self.data.write().unwrap();
         let case = data.cases.get_mut(case_key)?;
-        for rel in relations {
+        for rel in relations.iter().take(20) {
             if matches!(rel.relation.as_str(), "appeal_of" | "ia_of")
                 && !rel.case_key.trim().is_empty()
                 && rel.case_key != case_key
                 && !case.relations.contains(rel)
+                && case.relations.len() < 20
             {
                 case.relations.push(rel.clone());
             }
@@ -1122,146 +1329,55 @@ impl CourtCaseStore {
         Some(out)
     }
 
-    /// DB-first alias hit: any case whose alias value matches
-    /// (normalised), optionally within one court.
-    pub fn find_by_alias(&self, court: Option<&str>, value: &str) -> Option<CourtCase> {
+    /// DB-first alias hit for lookup: exact (scheme, value)
+    /// match only, non-identifying schemes never resolve, and
+    /// an ambiguous value (>1 case) is no hit — never guess.
+    pub fn find_by_alias(
+        &self,
+        court: Option<&str>,
+        scheme: &str,
+        value: &str,
+    ) -> Option<CourtCase> {
+        if NON_IDENTIFYING_SCHEMES.contains(&scheme) {
+            return None;
+        }
         let want = normalize_alias(value);
         if want.is_empty() {
             return None;
         }
+        let data = self.data.read().unwrap();
+        let mut hits = data
+            .cases
+            .values()
+            .filter(|c| court.is_none_or(|court| c.court_code == court))
+            .filter(|c| {
+                c.aliases
+                    .get(scheme)
+                    .is_some_and(|v| normalize_alias(v) == want)
+            });
+        let first = hits.next()?;
+        if hits.next().is_some() {
+            return None; // ambiguous
+        }
+        Some(first.clone())
+    }
+
+    /// Cases linked to a matter, cloned only after filtering
+    /// (sync candidates).
+    pub fn linked_cases(
+        &self,
+        linked: &std::collections::HashSet<String>,
+    ) -> Vec<CourtCase> {
         self.data
             .read()
             .unwrap()
             .cases
             .values()
-            .filter(|c| court.is_none_or(|court| c.court_code == court))
-            .find(|c| c.aliases.values().any(|v| normalize_alias(v) == want))
+            .filter(|c| linked.contains(&c.canonical_key))
             .cloned()
+            .collect()
     }
 
-    /// All cases (sync candidates / alerts derivation).
-    pub fn all_cases(&self) -> Vec<CourtCase> {
-        self.data.read().unwrap().cases.values().cloned().collect()
-    }
-
-    /// Bulk-lane upserts for migration-011 tables (cases, documents,
-    /// hearings, links), one jsonb_to_recordset statement per table
-    /// like the registry seed. Built, not run: the operator runs
-    /// the backfill explicitly after a dry-run; boot never does.
-    /// Snapshots/change-events are written by Phase C/D sync.
-    pub fn pg_writes(&self) -> crate::db::DbWrite {
-        use crate::db::{DbParam, DbWrite};
-        let data = self.data.read().unwrap();
-        let cases: Vec<&CourtCase> = data.cases.values().collect();
-        let documents: Vec<serde_json::Value> = cases
-            .iter()
-            .flat_map(|c| {
-                c.documents.iter().map(|d| {
-                    serde_json::json!({
-                        "case_key": c.canonical_key, "doc_id": d.doc_id,
-                        "source_uri": d.source_uri, "order_date": d.order_date,
-                        "content_hash": d.content_hash, "title": d.title,
-                    })
-                })
-            })
-            .collect();
-        let hearings: Vec<serde_json::Value> = cases
-            .iter()
-            .flat_map(|c| {
-                c.hearings.iter().map(|h| {
-                    serde_json::json!({
-                        "case_key": c.canonical_key, "business_date": h.business_date,
-                        "hearing_date": h.hearing_date, "purpose": h.purpose,
-                        "judge": h.judge, "cause_list_type": h.cause_list_type,
-                    })
-                })
-            })
-            .collect();
-        let json = |v: serde_json::Value| vec![DbParam::Json(v)];
-        DbWrite::Batch(vec![
-            DbWrite::sql(
-                "INSERT INTO court_cases (canonical_key, court_code, bench_code, case_type, \
-                 case_number, case_year, cnr, title, petitioners, respondents, judges, advocates, \
-                 status, disposal_nature, filing_number, filing_date, registration_number, \
-                 registration_date, first_hearing_date, next_hearing_date, last_order_date, \
-                 last_synced_at, source, provenance, summary, summary_generated_at, headnote, \
-                 headnote_generated_at, key_facts, summary_hash, summary_model, \
-                 summary_method, summary_citations, aliases, relations, updated_at) \
-                 SELECT x.canonical_key, x.court_code, x.bench_code, x.case_type, x.case_number, \
-                 x.case_year, x.cnr, x.title, COALESCE(x.petitioners,'[]'::jsonb), \
-                 COALESCE(x.respondents,'[]'::jsonb), COALESCE(x.judges,'[]'::jsonb), \
-                 COALESCE(x.advocates,'[]'::jsonb), x.status, x.disposal_nature, x.filing_number, \
-                 x.filing_date::date, x.registration_number, x.registration_date::date, \
-                 x.first_hearing_date::date, x.next_hearing_date::date, x.last_order_date::date, \
-                 x.last_synced_at::timestamptz, COALESCE(x.source,'corpus'), \
-                 COALESCE(x.provenance,'{}'::jsonb), x.summary, x.summary_generated_at::timestamptz, \
-                 x.headnote, x.headnote_generated_at::timestamptz, COALESCE(x.key_facts,'[]'::jsonb), \
-                 x.summary_hash, x.summary_model, x.summary_method, \
-                 COALESCE(x.summary_citations,'[]'::jsonb), COALESCE(x.aliases,'{}'::jsonb), \
-                 COALESCE(x.relations,'[]'::jsonb), now() \
-                 FROM jsonb_to_recordset($1::jsonb) AS x(canonical_key text, court_code text, \
-                 bench_code text, case_type text, case_number text, case_year bigint, cnr text, \
-                 title text, petitioners jsonb, respondents jsonb, judges jsonb, advocates jsonb, \
-                 status text, disposal_nature text, filing_number text, filing_date text, \
-                 registration_number text, registration_date text, first_hearing_date text, \
-                 next_hearing_date text, last_order_date text, last_synced_at text, source text, \
-                 provenance jsonb, summary text, summary_generated_at text, headnote text, \
-                 headnote_generated_at text, key_facts jsonb, summary_hash text, \
-                 summary_model text, summary_method text, summary_citations jsonb, \
-                 aliases jsonb, relations jsonb) \
-                 ON CONFLICT (canonical_key) DO UPDATE SET court_code=EXCLUDED.court_code, \
-                 bench_code=EXCLUDED.bench_code, case_type=EXCLUDED.case_type, \
-                 case_number=EXCLUDED.case_number, case_year=EXCLUDED.case_year, cnr=EXCLUDED.cnr, \
-                 title=EXCLUDED.title, petitioners=EXCLUDED.petitioners, \
-                 respondents=EXCLUDED.respondents, judges=EXCLUDED.judges, \
-                 advocates=EXCLUDED.advocates, status=EXCLUDED.status, \
-                 disposal_nature=EXCLUDED.disposal_nature, filing_number=EXCLUDED.filing_number, \
-                 filing_date=EXCLUDED.filing_date, registration_number=EXCLUDED.registration_number, \
-                 registration_date=EXCLUDED.registration_date, \
-                 first_hearing_date=EXCLUDED.first_hearing_date, \
-                 next_hearing_date=EXCLUDED.next_hearing_date, \
-                 last_order_date=EXCLUDED.last_order_date, last_synced_at=EXCLUDED.last_synced_at, \
-                 source=EXCLUDED.source, provenance=EXCLUDED.provenance, summary=EXCLUDED.summary, \
-                 summary_generated_at=EXCLUDED.summary_generated_at, headnote=EXCLUDED.headnote, \
-                 headnote_generated_at=EXCLUDED.headnote_generated_at, key_facts=EXCLUDED.key_facts, \
-                 summary_hash=EXCLUDED.summary_hash, summary_model=EXCLUDED.summary_model, \
-                 summary_method=EXCLUDED.summary_method, \
-                 summary_citations=EXCLUDED.summary_citations, aliases=EXCLUDED.aliases, \
-                 relations=EXCLUDED.relations, updated_at=now()",
-                json(serde_json::to_value(&cases).unwrap()),
-            ),
-            DbWrite::sql(
-                "INSERT INTO court_case_documents (case_key, doc_id, source_uri, order_date, \
-                 content_hash, title) \
-                 SELECT x.case_key, x.doc_id, x.source_uri, x.order_date::date, x.content_hash, x.title \
-                 FROM jsonb_to_recordset($1::jsonb) AS x(case_key text, doc_id text, \
-                 source_uri text, order_date text, content_hash text, title text) \
-                 ON CONFLICT (case_key, order_date, content_hash) DO UPDATE SET \
-                 doc_id=EXCLUDED.doc_id, source_uri=EXCLUDED.source_uri, title=EXCLUDED.title",
-                json(serde_json::Value::Array(documents)),
-            ),
-            DbWrite::sql(
-                "INSERT INTO court_case_hearings (case_key, business_date, hearing_date, purpose, \
-                 judge, cause_list_type) \
-                 SELECT x.case_key, x.business_date::date, x.hearing_date::date, x.purpose, \
-                 x.judge, x.cause_list_type \
-                 FROM jsonb_to_recordset($1::jsonb) AS x(case_key text, business_date text, \
-                 hearing_date text, purpose text, judge text, cause_list_type text) \
-                 ON CONFLICT (case_key, business_date, hearing_date, purpose) DO UPDATE SET \
-                 judge=EXCLUDED.judge, cause_list_type=EXCLUDED.cause_list_type",
-                json(serde_json::Value::Array(hearings)),
-            ),
-            DbWrite::sql(
-                "INSERT INTO court_case_links (matter_id, case_key, space_id, created_by) \
-                 SELECT x.matter_id, x.case_key, x.space_id, x.created_by \
-                 FROM jsonb_to_recordset($1::jsonb) AS x(matter_id text, case_key text, \
-                 space_id text, created_by text) \
-                 ON CONFLICT (matter_id, case_key) DO UPDATE SET \
-                 space_id=EXCLUDED.space_id, created_by=EXCLUDED.created_by",
-                json(serde_json::to_value(&data.links).unwrap()),
-            ),
-        ])
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1353,7 +1469,9 @@ mod tests {
             ("s3://b/CESTAT/Ahmedabad/2022/Excise Appeal-99-2022__A_vs_B__2022-05-01__x.pdf",
              "CESTAT", "CESTAT:AHMEDABAD", "Excise Appeal", "99", 2022),
             ("s3://b/DRT/Delhi/2024/OA-321-2024__Bank_vs_B__2024-05-01__x.pdf",
-             "DRT", "DRT:DELHI-1", "OA", "321", 2024),
+             // "Delhi" is ambiguous (DRT Delhi I/II/III): exact-only
+             // bench matching keeps the slug, never guesses DELHI-1.
+             "DRT", "DELHI", "OA", "321", 2024),
             ("s3://b/CAT/Ahmedabad/2024/OA-55-2024__A_vs_Union__2024-05-01__x.pdf",
              "CAT", "CAT:AHMEDABAD", "OA", "55", 2024),
             ("s3://b/NCDRC/New Delhi/2024/CC-10-2024__A_vs_B__2024-05-01__x.pdf",
@@ -1398,11 +1516,32 @@ mod tests {
         aliases.insert("ack_number".to_string(), "1234-5678".to_string());
         aliases.insert("assessment_year".to_string(), "2023-24".to_string());
         aliases.insert("empty".to_string(), "  ".to_string());
-        let case = store.set_aliases(key, &aliases).unwrap();
+        let (case, conflicts) = store.set_aliases(key, &aliases).unwrap();
         assert_eq!(case.aliases.len(), 2, "empty alias dropped");
-        // Normalised match, court-scoped.
-        assert_eq!(store.find_by_alias(Some("ITAT"), "12345678").unwrap().canonical_key, key);
-        assert!(store.find_by_alias(Some("NCLT"), "12345678").is_none());
+        assert!(conflicts.is_empty());
+        // No silent overwrite of a different value.
+        let mut clash = BTreeMap::new();
+        clash.insert("ack_number".to_string(), "9999-0000".to_string());
+        let (case, conflicts) = store.set_aliases(key, &clash).unwrap();
+        assert_eq!(conflicts, ["ack_number"]);
+        assert_eq!(case.aliases["ack_number"], "1234-5678", "existing kept");
+        // Exact (scheme, value) match, court-scoped; wrong scheme
+        // and non-identifying schemes never resolve a lookup.
+        assert_eq!(
+            store.find_by_alias(Some("ITAT"), "ack_number", "12345678").unwrap().canonical_key,
+            key
+        );
+        assert!(store.find_by_alias(Some("NCLT"), "ack_number", "12345678").is_none());
+        assert!(store.find_by_alias(Some("ITAT"), "filing_number", "12345678").is_none());
+        assert!(store.find_by_alias(Some("ITAT"), "assessment_year", "202324").is_none());
+        // Ambiguous alias value (>1 case) is no hit.
+        store.upsert_shell(CourtCase {
+            canonical_key: "ITAT:ITAT:MUMBAI:ITA:1:2023".into(),
+            court_code: "ITAT".into(),
+            aliases: BTreeMap::from([("ack_number".into(), "12345678".into())]),
+            ..Default::default()
+        });
+        assert!(store.find_by_alias(Some("ITAT"), "ack_number", "12345678").is_none());
         let hits = store.search(&SearchQuery {
             alias: Some("202324".into()), limit: 10, ..Default::default()
         });
@@ -1473,11 +1612,6 @@ mod tests {
         assert_eq!(by_cnr.len(), 1);
         assert!(store.get("DLHC010012342027").is_some());
         assert!(store.get("NOPE").is_none());
-        // PG writes build without a DB (4 statements).
-        match store.pg_writes() {
-            crate::db::DbWrite::Batch(w) => assert_eq!(w.len(), 4),
-            _ => panic!("batch expected"),
-        }
     }
 
     #[test]
@@ -1519,6 +1653,7 @@ mod tests {
             petitioners: vec!["M/s. ABC Pvt. Ltd.".into()],
             respondents: vec!["XYZ Ltd".into()],
             judges: vec!["justice a".into()],
+            actor: None,
         };
         let r = store.apply_delta(&key, &delta, "2027-01-11T10:00:00Z", "2027-01-11").unwrap();
         assert_eq!((r.new_orders, r.new_hearings, r.ingest_queued), (1, 1, 1));
@@ -1545,5 +1680,136 @@ mod tests {
         assert_eq!(fields, ["status", "disposal"]);
         assert_eq!(store.change_events(Some(&key)).len(), 5);
         assert!(store.apply_delta("NOPE", &d2, "2027-03-01T10:00:00Z", "2027-03-01").is_none());
+    }
+    #[test]
+    fn bench_exact_empty_slug_and_real_order_date() {
+        // Substring bench segment must not file under a Delhi bench.
+        let p = parse_document(&doc(
+            "d", "s3://b/NCLT/Del/2024/CP-1-2024__A_vs_B__2024-05-01__x.pdf", "",
+        )).unwrap();
+        assert_eq!(p.bench_code.as_deref(), Some("DEL"));
+        // Empty slug segment: deterministic "-", never "" in key.
+        let p = parse_document(&doc(
+            "d", "s3://b/NCLT/---/2024/CP-1-2024__A_vs_B__2024-05-01__x.pdf", "",
+        )).unwrap();
+        assert_eq!(p.bench_code.as_deref(), Some("-"));
+        // Impossible order date is dropped, not stored.
+        let p = parse_document(&doc(
+            "d", "s3://b/NCLT/Delhi/2024/CP-1-2024__A_vs_B__2024-13-45__x.pdf", "",
+        )).unwrap();
+        assert_eq!(p.order_date, None);
+        let mut d = doc("d", "s3://b/NCLT/Delhi/2024/CP-1-2024__A_vs_B__2024-02-30__x.pdf", "");
+        d.decided_on = Some("2024-03-01".into());
+        assert_eq!(parse_document(&d).unwrap().order_date.as_deref(), Some("2024-03-01"));
+    }
+
+    #[test]
+    fn grouping_watermark_shell_does_not_block() {
+        let store = CourtCaseStore::new();
+        // A lookup shell exists before any grouping.
+        store.upsert_shell(CourtCase {
+            canonical_key: "GSTAT:GSTAT:DELHI:APPEAL:7:2026".into(),
+            court_code: "GSTAT".into(),
+            ..Default::default()
+        });
+        let docs = vec![doc(
+            "d1", "s3://b/NCLT/Delhi/2024/CP-123-2024__ABC_vs_XYZ__2024-05-01__a.pdf", "o",
+        )];
+        let loads = std::cell::Cell::new(0);
+        assert!(store.group_if_changed(1, || { loads.set(loads.get() + 1); docs.clone() }));
+        assert_eq!(store.search(&SearchQuery { court: Some("NCLT".into()), limit: 10, ..Default::default() }).len(), 1,
+            "shell did not block grouping");
+        // Same count: no reload, no regroup.
+        assert!(!store.group_if_changed(1, || { loads.set(loads.get() + 1); docs.clone() }));
+        assert_eq!(loads.get(), 1);
+        // Count changed: regroups.
+        assert!(store.group_if_changed(2, || { loads.set(loads.get() + 1); docs.clone() }));
+        assert_eq!(loads.get(), 2);
+    }
+
+    #[test]
+    fn reload_picks_up_writer_and_resets_watermark() {
+        let dir = std::env::temp_dir().join(format!("court-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("court_cases.json");
+        let _ = std::fs::remove_file(&path);
+        let standby = CourtCaseStore::load(path.clone());
+        assert!(standby.is_empty());
+        let writer = CourtCaseStore::load(path.clone());
+        writer.upsert_shell(CourtCase {
+            canonical_key: "K1".into(), court_code: "NCLT".into(), ..Default::default()
+        });
+        assert!(standby.get("K1").is_none(), "stale until reload");
+        standby.reload();
+        assert!(standby.get("K1").is_some(), "promotion reload sees writer case");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_hash_covers_all_summarised_orders_and_llm_not_overwritten() {
+        let mk = |hash: &str, date: &str| CaseDocument {
+            doc_id: Some(hash.into()), source_uri: "s3://b/x".into(),
+            order_date: Some(date.into()), content_hash: hash.into(), title: None,
+        };
+        let mut case = CourtCase {
+            canonical_key: "K".into(), court_code: "NCLT".into(),
+            documents: vec![mk("h1", "2024-01-01"), mk("h2", "2024-02-01"),
+                            mk("h3", "2024-03-01"), mk("h4", "2024-04-01")],
+            ..Default::default()
+        };
+        let base = summary_orders_hash(&case).unwrap();
+        case.documents[0].content_hash = "changed-oldest".into(); // 4th newest: not summarised
+        assert_eq!(summary_orders_hash(&case).unwrap(), base);
+        case.documents[1].content_hash = "changed-summarised".into();
+        assert_ne!(summary_orders_hash(&case).unwrap(), base,
+            "any summarised order changing changes the hash");
+
+        let store = CourtCaseStore::new();
+        store.upsert_shell(case);
+        store.set_summary("K", "llm text".into(), None, vec![], "hash".into(),
+            Some("m".into()), "llm", vec![], "2027-01-01T00:00:00Z");
+        let kept = store.set_summary("K", "extractive".into(), None, vec![], "hash".into(),
+            None, "extractive", vec![], "2027-01-02T00:00:00Z").unwrap();
+        assert_eq!(kept.summary.as_deref(), Some("llm text"));
+        assert_eq!(kept.summary_method.as_deref(), Some("llm"));
+    }
+
+    #[test]
+    fn snapshots_events_pruned_to_100_per_case() {
+        use crate::court_sync::CaseDelta;
+        let store = CourtCaseStore::new();
+        store.upsert_shell(CourtCase {
+            canonical_key: "K".into(), court_code: "NCLT".into(), ..Default::default()
+        });
+        for i in 0..105 {
+            let delta = CaseDelta {
+                source: "official-manual".into(),
+                status: Some(format!("Pending {i}")),
+                ..Default::default()
+            };
+            store.apply_delta("K", &delta, "2027-01-01T00:00:00Z", "2027-01-01");
+        }
+        assert_eq!(store.snapshots("K").len(), 100);
+        assert_eq!(store.change_events(Some("K")).len(), 100);
+    }
+
+    #[test]
+    fn next_hearing_is_earliest_future() {
+        use crate::court_sync::CaseDelta;
+        let store = CourtCaseStore::new();
+        store.upsert_shell(CourtCase {
+            canonical_key: "K".into(), court_code: "NCLT".into(), ..Default::default()
+        });
+        let hearing = |d: &str| CaseHearing {
+            business_date: None, hearing_date: Some(d.into()),
+            purpose: None, judge: None, cause_list_type: None,
+        };
+        let delta = CaseDelta {
+            source: "official-manual".into(),
+            hearings: vec![hearing("2027-06-01"), hearing("2026-01-01"), hearing("2027-03-01")],
+            ..Default::default()
+        };
+        store.apply_delta("K", &delta, "2027-01-01T00:00:00Z", "2027-01-01");
+        assert_eq!(store.get("K").unwrap().next_hearing_date.as_deref(), Some("2027-03-01"));
     }
 }

@@ -8,11 +8,12 @@
 //! Registry reality: portal_url/deep_link are portal homepages, not
 //! per-case URLs. The public adapter therefore fetches only the
 //! allowlisted portal URL for the case's bench/court and extracts
-//! a delta only when the page itself carries explicit case fields
-//! (labelled status/next-date, or order-PDF links naming the case)
-//! or is itself a public PDF. Anything else is NeedsManual — the
-//! honest outcome for captcha-gated portals (eCourts HC services
-//! included), never a guessed status.
+//! a delta ONLY from order-PDF links naming the case (CNR, or
+//! number+year) — never status/next-date labels off a homepage,
+//! which describe some other case or none. A PDF response counts
+//! only when its URL names the case. Anything else is
+//! NeedsManual — the honest outcome for captcha-gated portals
+//! (eCourts HC services included), never a guessed status.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -41,6 +42,9 @@ pub struct CaseDelta {
     pub respondents: Vec<String>,
     #[serde(default)]
     pub judges: Vec<String>,
+    /// User id who imported/refreshed (provenance importer).
+    #[serde(default)]
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,7 +125,12 @@ pub fn host_of(url: &str) -> Option<String> {
 /// so imported "official" facts cannot cite a random site.
 pub fn official_https_url(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url.trim()) else { return false };
-    if u.scheme() != "https" {
+    // No userinfo (https://nclt.gov.in@evil/ trick), no non-443
+    // port (SSRF to alternate services on an official host).
+    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    if u.port().is_some_and(|p| p != 443) {
         return false;
     }
     match u.host_str() {
@@ -131,6 +140,24 @@ pub fn official_https_url(url: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// Stricter check for URLs WE fetch (portal + every redirect hop
+/// + order links): https, allowlisted host only, no userinfo,
+/// port 443/absent.
+pub fn validate_fetch_url(url: &str) -> bool {
+    official_https_url(url)
+        && host_of(url).is_some_and(|h| allowlisted_host(&h))
+}
+
+/// Does this URL name the case (CNR, or number AND year)?
+pub fn url_names_case(url: &str, case: &CourtCase) -> bool {
+    let u = url.to_lowercase();
+    case.cnr.as_ref().is_some_and(|c| u.contains(&c.to_lowercase()))
+        || match (&case.case_number, case.case_year) {
+            (Some(n), Some(y)) => u.contains(n.as_str()) && u.contains(&y.to_string()),
+            _ => false,
+        }
 }
 
 /// Captcha / login wall detection on fetched HTML. Detection only
@@ -170,34 +197,80 @@ pub fn is_stale(case: &CourtCase, now: DateTime<Utc>, today: NaiveDate) -> bool 
     }
 }
 
+/// Whole-status disposal check on the normalised status, with
+/// negation: "Not disposed" / "not yet decided" are pending,
+/// "Allowed to file reply" is not a disposal, "Appeal allowed"
+/// is. Substring matching got all three wrong.
 pub fn is_disposed(status: Option<&str>) -> bool {
-    status.is_some_and(|s| {
-        let s = s.to_lowercase();
-        ["disposed", "dismissed", "allowed", "decided", "closed"]
-            .iter()
-            .any(|k| s.contains(k))
-    })
+    let Some(status) = status else { return false };
+    let tokens: Vec<String> = status
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    const END: [&str; 5] = ["disposed", "dismissed", "decided", "closed", "allowed"];
+    // Negation anywhere before an end-word kills the match.
+    for (i, t) in tokens.iter().enumerate() {
+        if t == "not" || t == "never" {
+            let rest = &tokens[i + 1..];
+            let rest = if rest.first().is_some_and(|x| x == "yet") { &rest[1..] } else { rest };
+            if rest.first().is_some_and(|x| END.contains(&x.as_str())) {
+                return false;
+            }
+        }
+    }
+    let joined = tokens.join(" ");
+    if matches!(
+        joined.as_str(),
+        "allowed" | "appeal allowed" | "petition allowed" | "application allowed"
+            | "partly allowed" | "allowed in part" | "appeal dismissed"
+            | "petition dismissed" | "application dismissed"
+    ) {
+        return true;
+    }
+    // "disposed" as a whole word anywhere ("case disposed of",
+    // "disposed on 01-01-2027"); other end-words only leading
+    // ("dismissed as withdrawn", "closed") so mid-sentence uses
+    // ("allowed to amend", "hearing closed for arguments" is
+    // leading-closed only when it IS the status) don't fire.
+    tokens.iter().any(|t| t == "disposed")
+        || matches!(tokens[0].as_str(), "dismissed" | "decided" | "closed")
 }
 
 /// In-memory per-key token: at most one attempt per interval.
 pub struct RateLimiter {
-    last: Mutex<HashMap<String, Instant>>,
+    hits: Mutex<HashMap<String, Vec<Instant>>>,
     interval: Duration,
 }
 
 impl RateLimiter {
     pub fn new(interval: Duration) -> Self {
-        Self { last: Mutex::new(HashMap::new()), interval }
+        Self { hits: Mutex::new(HashMap::new()), interval }
     }
-    /// True (and records the attempt) when allowed.
-    pub fn allow(&self, key: &str) -> bool {
-        let mut last = self.last.lock().unwrap();
+    /// True (and records the attempt) when fewer than `max`
+    /// attempts for `key` fall inside the interval window.
+    pub fn allow_up_to(&self, key: &str, max: usize) -> bool {
+        let mut hits = self.hits.lock().unwrap();
         let now = Instant::now();
-        if last.get(key).is_some_and(|t| now.duration_since(*t) < self.interval) {
+        if hits.len() > 10_000 {
+            let interval = self.interval;
+            hits.retain(|_, v| v.iter().any(|t| now.duration_since(*t) < interval));
+        }
+        let entry = hits.entry(key.to_string()).or_default();
+        entry.retain(|t| now.duration_since(*t) < self.interval);
+        if entry.len() >= max {
             return false;
         }
-        last.insert(key.to_string(), now);
+        entry.push(now);
         true
+    }
+    /// True (and records the attempt) when allowed (1/window).
+    pub fn allow(&self, key: &str) -> bool {
+        self.allow_up_to(key, 1)
     }
 }
 
@@ -213,12 +286,50 @@ pub fn refresh_limiter() -> &'static RateLimiter {
     L.get_or_init(|| RateLimiter::new(Duration::from_secs(60)))
 }
 
+/// Lookup limiter: 60 lookups / minute / user.
+pub fn lookup_limiter() -> &'static RateLimiter {
+    static L: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
+    L.get_or_init(|| RateLimiter::new(Duration::from_secs(60)))
+}
+
+/// Shell-creation limiter: 20 new lookup shells / hour / user
+/// (shell spam is shared-state pollution).
+pub fn shell_limiter() -> &'static RateLimiter {
+    static L: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
+    L.get_or_init(|| RateLimiter::new(Duration::from_secs(3600)))
+}
+
+/// Manual-import limiter: 30 imports / minute / user.
+pub fn import_limiter() -> &'static RateLimiter {
+    static L: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
+    L.get_or_init(|| RateLimiter::new(Duration::from_secs(60)))
+}
+
+/// Summary-force limiter: 1 forced regen / minute / user+case.
+pub fn summary_force_limiter() -> &'static RateLimiter {
+    static L: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
+    L.get_or_init(|| RateLimiter::new(Duration::from_secs(60)))
+}
+
 /// Adaptive sync cadence (Phase D): disposed cases stop; a hearing
 /// within 7 days (or past/unknown) syncs daily, otherwise weekly.
 /// Only linked cases are sync candidates (caller filters).
 pub fn sync_due(case: &CourtCase, now: DateTime<Utc>, today: NaiveDate) -> bool {
     if is_disposed(case.status.as_deref()) {
         return false;
+    }
+    // needs_manual backoff: a captcha wall yesterday is a
+    // captcha wall today; don't refetch within 24h.
+    if case.last_attempt_outcome.as_deref() == Some("needs_manual") {
+        if let Some(t) = case
+            .last_attempt_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        {
+            if now.signed_duration_since(t.with_timezone(&Utc)).num_hours() < 24 {
+                return false;
+            }
+        }
     }
     let near_hearing = match case
         .next_hearing_date
@@ -255,28 +366,55 @@ async fn fetch_public_orders(case: &CourtCase) -> FetchOutcome {
         deep_link: Some(deep.clone()),
         reason: reason.into(),
     };
-    if !official_https_url(&portal) {
-        return needs("registry portal URL is not an official https URL");
+    if !validate_fetch_url(&portal) {
+        return needs("registry portal URL is not an allowlisted https URL");
     }
     if !court_limiter().allow(&case.court_code) {
         return FetchOutcome::RateLimited;
     }
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        // Redirects are followed manually, validating every hop
+        // (https + allowlist + no userinfo/port) — reqwest's
+        // automatic following would chase an open redirect off
+        // the allowlist before we ever saw the final URL.
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("JurisVaultAI/1.0 (+https://jurisvault.ai; court-case-sync)")
         .build()
     {
         Ok(c) => c,
         Err(_) => return needs("http client unavailable"),
     };
-    let mut resp = match client.get(&portal).send().await {
-        Ok(r) => r,
-        Err(_) => return needs("public portal fetch failed"),
-    };
-    // Redirects must stay on allowlisted hosts.
-    if resp.url().host_str().is_none_or(|h| !allowlisted_host(h)) {
-        return needs("portal redirected off the allowlist");
+    let mut url = portal.clone();
+    let mut resp = None;
+    for _hop in 0..=3 {
+        let r = match client.get(&url).send().await {
+            Ok(r) => r,
+            Err(_) => return needs("public portal fetch failed"),
+        };
+        if r.status().is_redirection() {
+            let Some(loc) = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return needs("portal redirect without location");
+            };
+            let Ok(next) = reqwest::Url::parse(&url).and_then(|b| b.join(loc)) else {
+                return needs("portal redirect to an invalid URL");
+            };
+            if !validate_fetch_url(next.as_str()) {
+                return needs("portal redirected off the allowlist");
+            }
+            url = next.to_string();
+            continue;
+        }
+        resp = Some(r);
+        break;
     }
+    let Some(mut resp) = resp else {
+        return needs("portal redirected too many times");
+    };
     if !resp.status().is_success() {
         return needs("public portal returned an error status");
     }
@@ -300,14 +438,18 @@ async fn fetch_public_orders(case: &CourtCase) -> FetchOutcome {
         }
     }
     if is_pdf || body.starts_with(b"%PDF") {
+        // A PDF at a generic portal URL is not this case's order.
+        if !url_names_case(&url, case) {
+            return needs("public PDF URL does not name this case");
+        }
         use sha2::{Digest, Sha256};
         let hash = format!("{:x}", Sha256::digest(&body));
         return FetchOutcome::Delta(Box::new(CaseDelta {
             source: "public-orders".into(),
-            source_url: Some(portal.clone()),
+            source_url: Some(url.clone()),
             orders: vec![CaseDocument {
                 doc_id: None,
-                source_uri: portal,
+                source_uri: url,
                 order_date: None,
                 content_hash: hash,
                 title: None,
@@ -316,7 +458,7 @@ async fn fetch_public_orders(case: &CourtCase) -> FetchOutcome {
         }));
     }
     let html = String::from_utf8_lossy(&body).into_owned();
-    match parse_public_html(case, &html, &portal) {
+    match parse_public_html(case, &html, &url) {
         Some(delta) => FetchOutcome::Delta(Box::new(delta)),
         None => needs(if captcha_or_login(&html) {
             "official portal requires captcha/login — check it yourself and import"
@@ -326,45 +468,24 @@ async fn fetch_public_orders(case: &CourtCase) -> FetchOutcome {
     }
 }
 
-/// Extract a delta from a public page ONLY from explicit labelled
-/// fields / order links naming this case. None (→ NeedsManual) on
-/// captcha/login pages or when the page says nothing about the case.
+/// Extract a delta from a public page ONLY from order-PDF links
+/// naming this case (CNR, or number+year, https allowlisted).
+/// Status/next-date labels are never read off a portal page:
+/// homepages carry other cases' labels. None (→ NeedsManual) on
+/// captcha/login pages or when no such link exists.
 pub fn parse_public_html(case: &CourtCase, html: &str, page_url: &str) -> Option<CaseDelta> {
     if captcha_or_login(html) {
         return None;
     }
-    let text = strip_tags(html);
-    let lower = text.to_lowercase();
-    // The page must actually mention this case.
-    let mentioned = case.cnr.as_ref().is_some_and(|c| lower.contains(&c.to_lowercase()))
-        || match (&case.case_type, &case.case_number, case.case_year) {
-            (Some(t), Some(n), Some(y)) => {
-                lower.contains(&format!("{} {}/{}", t.to_lowercase(), n, y))
-                    || lower.contains(&format!("{}-{}/{}", t.to_lowercase(), n, y))
-                    || lower.contains(&format!("{} {} of {}", t.to_lowercase(), n, y))
-            }
-            _ => false,
-        };
-    if !mentioned {
-        return None;
-    }
-    let status = labelled(&text, &["case status", "status"]);
-    let next = labelled(&text, &["next hearing date", "next date", "next hearing"])
-        .and_then(|v| parse_date_loose(&v));
-    // Order PDF links naming the case (CNR or number in the href).
     let mut orders = Vec::new();
     for href in hrefs(html) {
-        let h = href.to_lowercase();
-        if !h.contains(".pdf") {
-            continue;
-        }
-        let names_case = case.cnr.as_ref().is_some_and(|c| h.contains(&c.to_lowercase()))
-            || case.case_number.as_ref().is_some_and(|n| h.contains(n.as_str()));
-        if !names_case {
+        if !href.to_lowercase().contains(".pdf") {
             continue;
         }
         if let Ok(u) = reqwest::Url::parse(page_url).and_then(|b| b.join(&href)) {
-            if u.host_str().is_some_and(allowlisted_host) {
+            // https only, allowlisted, no userinfo/port tricks,
+            // and the link itself must name this case.
+            if validate_fetch_url(u.as_str()) && url_names_case(u.as_str(), case) {
                 use sha2::{Digest, Sha256};
                 orders.push(CaseDocument {
                     doc_id: None,
@@ -377,88 +498,62 @@ pub fn parse_public_html(case: &CourtCase, html: &str, page_url: &str) -> Option
             }
         }
     }
-    if status.is_none() && next.is_none() && orders.is_empty() {
+    if orders.is_empty() {
         return None;
     }
     Some(CaseDelta {
         source: "public-orders".into(),
         source_url: Some(page_url.to_string()),
-        status,
-        next_hearing_date: next,
         orders,
         ..Default::default()
     })
 }
 
-fn strip_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                out.push(' ');
-            }
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// "Label: value" up to the next label-ish break; value capped.
-fn labelled(text: &str, labels: &[&str]) -> Option<String> {
-    let lower = text.to_lowercase();
-    for label in labels {
-        if let Some(at) = lower.find(label) {
-            let rest = text[at + label.len()..].trim_start_matches([':', '-', ' ']);
-            let value: String = rest
-                .split(['|', ';'])
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(120)
-                .collect();
-            let value = value.trim().to_string();
-            if !value.is_empty() {
-                return Some(value);
-            }
-        }
-    }
-    None
-}
-
-/// dd-mm-yyyy / dd/mm/yyyy / yyyy-mm-dd anywhere in `v`.
-pub fn parse_date_loose(v: &str) -> Option<String> {
-    for tok in v.split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '/')) {
-        for fmt in ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"] {
-            if let Ok(d) = NaiveDate::parse_from_str(tok, fmt) {
-                return Some(d.format("%Y-%m-%d").to_string());
-            }
-        }
-    }
-    None
-}
-
+/// All href values (quoted or unquoted). Byte scan with ASCII
+/// case-insensitive matching: lowercasing the page first shifts
+/// byte offsets on characters like 'İ' (lowercases to 2 chars)
+/// and slicing the original at those offsets panics; an
+/// unquoted href must also terminate the scan, not loop.
 fn hrefs(html: &str) -> Vec<String> {
-    let lower = html.to_lowercase();
+    let bytes = html.as_bytes();
     let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(at) = lower[from..].find("href=") {
-        let start = from + at + 5;
-        let rest = &html[start..];
-        let rest = rest.trim_start();
-        let (quote, rest) = match rest.chars().next() {
-            Some(q @ ('"' | '\'')) => (q, &rest[1..]),
-            _ => continue,
+    let mut from = 0usize;
+    while from + 5 <= bytes.len() {
+        let Some(rel) = bytes[from..]
+            .windows(5)
+            .position(|w| w.eq_ignore_ascii_case(b"href="))
+        else {
+            break;
         };
-        if let Some(end) = rest.find(quote) {
-            out.push(rest[..end].to_string());
-            from = start + end;
-        } else {
+        let mut i = from + rel + 5;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
             break;
         }
+        let (start, end) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i + 1;
+            let end = bytes[start..]
+                .iter()
+                .position(|&b| b == quote)
+                .map(|p| start + p)
+                .unwrap_or(bytes.len());
+            (start, end)
+        } else {
+            let start = i;
+            let end = bytes[start..]
+                .iter()
+                .position(|&b| b.is_ascii_whitespace() || b == b'>')
+                .map(|p| start + p)
+                .unwrap_or(bytes.len());
+            (start, end)
+        };
+        if end > start {
+            out.push(html[start..end].to_string());
+        }
+        from = (end + 1).max(from + rel + 5); // always advance
     }
     out
 }
@@ -489,18 +584,50 @@ mod tests {
     }
 
     #[test]
-    fn public_html_labelled_fields_and_order_links() {
-        let html = r#"<html><body>CP 123/2024 Case Status: Pending |
-            Next Hearing Date: 15-02-2027 |
+    fn public_html_order_links_only_no_homepage_labels() {
+        // Homepage labels describe some other case: never read.
+        let labels_only = r#"<html><body>CP 123/2024 Case Status: Disposed |
+            Next Hearing Date: 15-02-2027</body></html>"#;
+        assert!(parse_public_html(&case(), labels_only, "https://nclt.gov.in/").is_none());
+        let html = r#"<html><body>Case Status: Disposed |
             <a href="/orders/CP123-2024-order.pdf">Order</a>
-            <a href="https://evil.example.com/CP123.pdf">x</a></body></html>"#;
+            <a href="/orders/CP123-order.pdf">number without year</a>
+            <a href="http://nclt.gov.in/orders/CP123-2024.pdf">http dropped</a>
+            <a href="https://evil.example.com/CP123-2024.pdf">x</a></body></html>"#;
         let d = parse_public_html(&case(), html, "https://nclt.gov.in/cases").unwrap();
-        assert_eq!(d.status.as_deref(), Some("Pending"));
-        assert_eq!(d.next_hearing_date.as_deref(), Some("2027-02-15"));
-        assert_eq!(d.orders.len(), 1, "off-allowlist link dropped");
+        assert_eq!(d.status, None, "status never from homepage labels");
+        assert_eq!(d.next_hearing_date, None);
+        assert_eq!(d.orders.len(), 1, "only CNR/number+year https allowlisted links");
         assert!(d.orders[0].source_uri.starts_with("https://nclt.gov.in/"));
-        // Page not about this case: no delta, never guessed.
         assert!(parse_public_html(&case(), "<p>Welcome</p>", "https://nclt.gov.in/").is_none());
+    }
+
+    #[test]
+    fn hrefs_unicode_and_unquoted() {
+        // 'İ' lowercases to two chars: offset-shifting panic case.
+        let html = "<p>İstanbul İİİ</p><a href=/orders/CP123-2024.pdf>o</a>\
+                    <a HREF=\"/orders/CP123-2024-b.pdf\">p</a>";
+        let d = parse_public_html(&case(), html, "https://nclt.gov.in/cases").unwrap();
+        assert_eq!(d.orders.len(), 2, "unquoted + quoted hrefs, no panic/loop");
+        assert!(hrefs("<a href=>").is_empty());
+        assert!(hrefs("<a href=").is_empty());
+    }
+
+    #[test]
+    fn disposed_whole_status_negation() {
+        for (status, want) in [
+            ("Disposed", true), ("disposed of", true),
+            ("Case disposed on 01-01-2027", true),
+            ("Appeal allowed", true), ("Appeal dismissed", true),
+            ("Dismissed as withdrawn", true), ("Closed", true),
+            ("Not disposed", false), ("not yet decided", false),
+            ("Pending - not decided", false),
+            ("Allowed to file reply", false),
+            ("Pending", false), ("Part heard", false),
+        ] {
+            assert_eq!(is_disposed(Some(status)), want, "{status}");
+        }
+        assert!(!is_disposed(None));
     }
 
     #[test]
@@ -533,6 +660,19 @@ mod tests {
         assert!(!official_https_url("http://nclt.gov.in/"));
         assert!(!official_https_url("https://evil.example.com/"));
         assert!(!official_https_url("not a url"));
+        // SSRF shapes: userinfo and non-443 ports rejected.
+        assert!(!official_https_url("https://nclt.gov.in@evil.example.com/"));
+        assert!(!official_https_url("https://user:pass@nclt.gov.in/"));
+        assert!(!official_https_url("https://nclt.gov.in:8443/"));
+        assert!(official_https_url("https://nclt.gov.in:443/"));
+        // Fetch validation is allowlist-only (gov.in alone is not).
+        assert!(validate_fetch_url("https://nclt.gov.in/"));
+        assert!(!validate_fetch_url("https://random.gov.in/"));
+        assert!(!validate_fetch_url("https://nclt.gov.in@evil.example.com/"));
+        // PDF/order URL must name the case.
+        assert!(url_names_case("https://nclt.gov.in/orders/CP123-2024.pdf", &case()));
+        assert!(!url_names_case("https://nclt.gov.in/orders/123.pdf", &case()));
+        assert!(!url_names_case("https://nclt.gov.in/", &case()));
     }
 
     #[test]
@@ -553,6 +693,13 @@ mod tests {
         c.status = Some("Disposed".into());
         c.last_synced_at = None;
         assert!(!sync_due(&c, now, today), "disposed stops");
+        // needs_manual backoff: no refetch within 24h.
+        c.status = Some("Pending".into());
+        c.last_attempt_outcome = Some("needs_manual".into());
+        c.last_attempt_at = Some("2027-01-01T09:00:00Z".into());
+        assert!(!sync_due(&c, now, today), "needs_manual <24h ago");
+        c.last_attempt_at = Some("2026-12-31T09:00:00Z".into());
+        assert!(sync_due(&c, now, today), "needs_manual >24h ago: retry");
     }
 
     #[test]
@@ -561,5 +708,9 @@ mod tests {
         assert!(l.allow("NCLT"));
         assert!(!l.allow("NCLT"));
         assert!(l.allow("ITAT"));
+        let l = RateLimiter::new(Duration::from_secs(60));
+        assert!(l.allow_up_to("u", 2) && l.allow_up_to("u", 2));
+        assert!(!l.allow_up_to("u", 2));
+        assert!(l.allow_up_to("v", 2));
     }
 }

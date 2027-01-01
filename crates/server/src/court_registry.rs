@@ -114,7 +114,9 @@ pub struct CnrDetect {
 
 /// Fill a court's deep-link template with a case's identity for
 /// the manual official-portal check. Unknown placeholders are
-/// left as-is; values are percent-encoded minimally (space, /).
+/// left as-is; values are fully percent-encoded (everything but
+/// RFC 3986 unreserved), so a value can never break out of its
+/// query parameter (&, =, #, ? all encoded).
 pub fn fill_deep_link_template(
     template: &str,
     bench: Option<&str>,
@@ -123,7 +125,16 @@ pub fn fill_deep_link_template(
     case_year: Option<i64>,
     cnr: Option<&str>,
 ) -> String {
-    let enc = |v: &str| v.replace(' ', "%20").replace('/', "%2F");
+    let enc = |v: &str| {
+        v.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect::<String>()
+    };
     template
         .replace("{bench}", &enc(bench.unwrap_or("")))
         .replace("{case_type}", &enc(case_type.unwrap_or("")))
@@ -513,6 +524,12 @@ mod tests {
         );
         assert!(filled.contains("case_number=123") && filled.contains("case_year=2024"), "{filled}");
         assert!(!filled.contains('{'), "{filled}");
+        // Full percent-encoding: no parameter breakout.
+        let filled = fill_deep_link_template(
+            "https://x.gov.in/?t={case_type}&n={case_number}",
+            None, Some("WP(C)&admin=1"), Some("1#frag?x"), None, None,
+        );
+        assert_eq!(filled, "https://x.gov.in/?t=WP%28C%29%26admin%3D1&n=1%23frag%3Fx");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { caseLabel, courtCaseSearchParams, courtAlertLabel, aliasLines, courtLookupBody, relationLabel, summaryMethodLabel, syncStateBanner } from './courtCases.ts'
+import { caseLabel, courtCaseSearchParams, courtAlertLabel, aliasLines, courtLookupBody, deepLinkLabel, relationLabel, summaryMethodLabel, syncStateBanner } from './courtCases.ts'
 
 test('courtCaseSearchParams: only set fields, normalised', () => {
   assert.deepEqual(courtCaseSearchParams({}), {})
@@ -59,6 +59,12 @@ test('summaryMethodLabel', () => {
     summaryMethodLabel({ method: 'extractive', model: null, generated_at: null, cached: false }),
     /Extractive summary — no AI model used/,
   )
+})
+
+test('deepLinkLabel: portal search params unverified', () => {
+  assert.match(deepLinkLabel('portal_search_unverified'), /parameters unverified/)
+  assert.equal(deepLinkLabel('portal_home'), 'Official portal')
+  assert.equal(deepLinkLabel(null), 'Official portal')
 })
 
 test('aliasLines + relationLabel', () => {

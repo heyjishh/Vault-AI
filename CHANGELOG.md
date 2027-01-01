@@ -25,8 +25,9 @@ live**, what is **built but unverified**, and what is **roadmap**.
 - **Phase B — `court_cases` grouping.** Corpus documents grouped into one
   case entity per real case (canonical key = CNR, else
   COURT:BENCH:TYPE:NUMBER:YEAR), deduped parties, orders timeline +
-  hearingHistory detail, search API, backfill dry-run counts. Grouping is
-  idempotent; the prod backfill is an explicit operator step, never at boot.
+  hearingHistory detail, search API, admin dry-run counts. Grouping is
+  idempotent (regroups only when the corpus count changes); cases live in
+  the `court_cases.json` JSON store.
 - **Phase C — DB-first lookup.** Hit returns instantly; stale/miss attempts
   a genuinely public no-captcha delta and merges with no duplicates;
   captcha/login/no-public-data returns `needs_manual` with the official
@@ -60,9 +61,25 @@ live**, what is **built but unverified**, and what is **roadmap**.
 - **Migrations 010–014** (additive, idempotent): 010 registry, 011
   court_cases/documents/hearings/links/snapshots/change-events, 012 ingest
   queue, 013 hearing proposals, 014 summary cache + aliases/relations +
-  adapter columns. Deploy checklist in DEPLOY.md (schema-only apply, seed
-  upsert at boot, dry-run backfill before enabling, sync job). Not deployed;
+  adapter columns. `SCHEMA_SQL` covers 001–014. The 011–014 tables are
+  reserved schema (JSON store is the truth; no PG read/write path).
+  Deploy checklist in DEPLOY.md (schema-only apply, seed upsert at boot,
+  admin dry-run counts before enabling, sync job). Not deployed;
   no prod writes made from this branch.
+- **Review+audit fix-all (2027-01-01).** Shared-fact writes require editor
+  of every linked Space (unlinked audited + importer in provenance);
+  exact-identity-first lookup with scheme-exact, unambiguous alias match
+  (assessment_year/GSTIN never resolve; no silent alias overwrite);
+  public delta only from order-PDF links naming the case (no homepage
+  status/next labels), SSRF-hardened redirect hops; lookup validation
+  (registry case type, bench required across benches, CNR conflicts);
+  sync pacing/backoff/single-flight/batch cap; summary-force gate +
+  rate limit, hash over all summarised orders, extractive never
+  overwrites LLM; claim-first idempotent proposal confirm; caps +
+  snapshot/event pruning; search/detail strip aliases/provenance/S3
+  keys; standby grouping no-op + promotion reload of the JSON store.
+  Verified: server 321 passed (baseline 309), frontend 34 lib tests
+  (baseline 33) + production build. Not deployed.
 
 ### Added — 2026-12-31/2027-01-01: Case Management Phases 2–4 + ponytail review/audit fix-all (`feat/case-management-phases-2-4`; not yet claimed live on prod)
 - **Phase 2 — Clients + Workload.** Space-scoped clients store + API with a

@@ -927,13 +927,14 @@ export interface CourtCase {
 export interface CourtCaseSummary extends CourtCase {
   orders_count: number
   official_deep_link: string | null
+  official_deep_link_kind: string | null // portal_search_unverified | portal_home
 }
 
 export interface CourtCaseOrder {
-  doc_id: string | null
-  source_uri: string
+  // Title/date/hash only — server never sends the raw S3 key.
   order_date: string | null
   title: string | null
+  content_hash: string
 }
 
 export interface CourtCaseHearing {
@@ -950,6 +951,7 @@ export interface CourtCaseDetail {
   hearingHistory: CourtCaseHearing[]
   provenance: unknown
   official_deep_link: string | null
+  official_deep_link_kind: string | null // portal_search_unverified | portal_home
   last_synced_at: string | null
   linked_matters: { matter_id: string; title: string; space_id: string | null }[]
   /** fresh | stale | needs_manual (Phase C) */

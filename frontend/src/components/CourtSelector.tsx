@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { courtCasesApi, courtRegistryApi, mattersApi } from '../api/client'
 import type { CourtCaseAnalysis, CourtCaseDetail, CourtCaseSummary } from '../api/types'
-import { aliasLines, caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, relationLabel, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
+import { aliasLines, caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, deepLinkLabel, relationLabel, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
 import { filterOptions, selectionSummary, type RegistryOption } from '../lib/courtRegistry'
 import { normaliseCnr } from '../lib/cnr'
 import { EmptyState, Spinner } from './ui'
@@ -179,6 +179,16 @@ export default function CourtSelector() {
     } catch (e) { setLinkMsg((e as Error).message) }
   }
 
+  const onUnlink = async (matterId: string) => {
+    if (!detail) return
+    setLinkMsg('')
+    try {
+      await courtCasesApi.unlinkMatter(matterId, detail.case.canonical_key)
+      setDetail(await courtCasesApi.detail(detail.case.canonical_key))
+      setLinkMsg('Unlinked.')
+    } catch (e) { setLinkMsg((e as Error).message) }
+  }
+
   // Phase D: change alerts for linked cases + hearing proposals.
   const alerts = useQuery({ queryKey: ['court-cases', 'alerts'], queryFn: courtCasesApi.alerts })
   const proposals = useQuery({
@@ -235,10 +245,14 @@ export default function CourtSelector() {
     queryFn: () => courtRegistryApi.benches(court),
     enabled: !!court,
   })
+  // Bench step only when numbers repeat across benches: courts
+  // with 0 benches (IPAB legacy) or 1 bench enable case types
+  // directly.
+  const benchRequired = (benches.data?.length ?? 0) > 1
   const caseTypes = useQuery({
     queryKey: ['court-registry', 'case-types', court, bench],
     queryFn: () => courtRegistryApi.caseTypes({ court, bench: bench || undefined, limit: 500 }),
-    enabled: !!court && !!bench,
+    enabled: !!court && benches.isSuccess && (!benchRequired || !!bench),
   })
 
   const pickFamily = (v: string) => { setFamily(v); setCourt(''); setBench(''); setCaseType('') }
@@ -333,7 +347,7 @@ export default function CourtSelector() {
         <SearchableSelect
           label="Case type" placeholder="Select case type"
           options={(caseTypes.data ?? []).map((t) => ({ code: t.code, label: t.label }))}
-          value={caseType} onChange={setCaseType} disabled={!bench} loading={caseTypes.isLoading}
+          value={caseType} onChange={setCaseType} disabled={benchRequired && !bench} loading={caseTypes.isLoading}
         />
       </div>
       {summary && <p className="mt-4 text-[14px] font-medium">{summary}</p>}
@@ -427,8 +441,8 @@ export default function CourtSelector() {
             : (
               <ol className="mt-1 space-y-1">
                 {detail.orders.map((o, i) => (
-                  <li key={`${o.source_uri}-${i}`} className="text-[13px]">
-                    {o.order_date ?? 'Undated'} — {o.title ?? o.source_uri}
+                  <li key={`${o.content_hash}-${i}`} className="text-[13px]">
+                    {o.order_date ?? 'Undated'} — {o.title ?? 'Order'}
                   </li>
                 ))}
               </ol>
@@ -509,16 +523,25 @@ export default function CourtSelector() {
           ))}
           {detail.official_deep_link && (
             <p className="mt-3 text-[13px] text-stone-500 dark:text-stone-400">
-              Official portal:{' '}
+              {deepLinkLabel(detail.official_deep_link_kind)}:{' '}
               <a href={detail.official_deep_link} target="_blank" rel="noreferrer" className="underline underline-offset-2">
                 {detail.official_deep_link}
               </a>
             </p>
           )}
           {detail.linked_matters.length > 0 && (
-            <p className="mt-2 text-[13px]">
-              Linked to: {detail.linked_matters.map((m) => m.title).join(', ')}
-            </p>
+            <div className="mt-2 text-[13px]">
+              Linked to:{' '}
+              {detail.linked_matters.map((m) => (
+                <span key={m.matter_id} className="mr-2">
+                  {m.title}{' '}
+                  <button type="button" onClick={() => void onUnlink(m.matter_id)}
+                    className="underline underline-offset-2 text-stone-500">
+                    Unlink
+                  </button>
+                </span>
+              ))}
+            </div>
           )}
           <div className="mt-3 flex flex-wrap items-end gap-2">
             <div className="min-w-[200px] flex-1">

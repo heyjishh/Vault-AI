@@ -87,7 +87,7 @@ docs before relying on the compose volume for production persistence.
 
 Built, not yet deployed. Before enabling on prod, in order:
 
-1. **Schema first, schema-only.** Apply migrations **010–014** with
+1. **Schema first, schema-only.** Apply migrations **001–014** with
    `migrate-json-to-pg --schema-only` before restart (010 registry, 011
    court_cases/documents/hearings/links/snapshots/change-events, 012 ingest
    queue, 013 hearing proposals, 014 summary cache + aliases/relations +
@@ -98,11 +98,13 @@ Built, not yet deployed. Before enabling on prod, in order:
    dropdowns work even before the upsert lands. Verify the boot log line
    `court registry seed upsert queued` and spot-check
    `GET /api/v1/court-registry/courts?family=tribunal` (16 rows incl. IPAB).
-3. **Dry-run backfill before enabling.** `GET /api/v1/court-cases/backfill/dry-run`
-   (authenticated) reports grouping counts over current corpus documents and
-   mutates nothing. Compare cases/documents/skipped against expectations
-   before any explicit Postgres backfill run; grouping itself is lazy and
-   idempotent in-memory, and no PG backfill runs at boot.
+3. **Dry-run counts before enabling.** `GET /api/v1/court-cases/backfill/dry-run`
+   (admin only) reports grouping counts over current corpus documents and
+   mutates nothing. Compare cases/documents/skipped against expectations.
+   Court cases are stored in the JSON store (`court_cases.json`); grouping
+   is lazy, idempotent, regroups only when the corpus count changes, and
+   the 011–014 Postgres tables are reserved schema — no PG backfill exists
+   or runs at boot.
 4. **Sync job.** The daily-sync tick is in-app (6-hour interval,
    standby-aware; adaptive cadence inside: daily near a hearing, weekly
    otherwise, disposed stops). No separate cron to install. Admins can force
