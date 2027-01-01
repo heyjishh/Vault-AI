@@ -670,6 +670,18 @@ fn fallback_chain(state: &AppState, case: &CourtCase) -> Vec<FallbackStep> {
             kind: "official".into(),
         });
     }
+    if family == Some("supreme_court") {
+        links.push(FallbackLink {
+            label: "Supreme Court of India — case status (official)".into(),
+            url: "https://www.sci.gov.in/".into(),
+            kind: "official".into(),
+        });
+        links.push(FallbackLink {
+            label: "e-SCR Supreme Court judgments (official)".into(),
+            url: "https://scr.sci.gov.in/".into(),
+            kind: "official".into(),
+        });
+    }
     if family == Some("tribunal") {
         if let Some((url, _)) = deep_link(case) {
             links.push(FallbackLink {
@@ -950,9 +962,16 @@ fn resolve_lookup(
             return Err(bad_request("cnr must be 16 characters (4 letters + 12 digits)".into()));
         }
     }
+    // A full messy citation in the number field
+    // ("C.A. No.-001926-001926 - 2010") normalises to
+    // type/number/year; explicit fields win over parsed ones.
+    let parsed = body.number.as_deref()
+        .and_then(crate::court_cases::parse_case_number_input);
+    let year = body.year.or_else(|| parsed.as_ref().and_then(|(_, _, y)| *y));
     // Number/year/type validation (colon in a number would
     // forge canonical-key segments).
-    let number = body.number.clone().filter(|n| !n.trim().is_empty());
+    let number = parsed.as_ref().map(|(_, n, _)| n.clone())
+        .or_else(|| body.number.clone().filter(|n| !n.trim().is_empty()));
     if let Some(n) = &number {
         let n = n.trim();
         if n.len() > 12
@@ -964,7 +983,7 @@ fn resolve_lookup(
             ));
         }
     }
-    if let Some(y) = body.year {
+    if let Some(y) = year {
         if !(1900..=2100).contains(&y) {
             return Err(bad_request("case year must be between 1900 and 2100".into()));
         }
@@ -973,7 +992,8 @@ fn resolve_lookup(
         .case_type
         .as_deref()
         .map(crate::court_cases::normalize_case_type)
-        .filter(|t| !t.is_empty());
+        .filter(|t| !t.is_empty())
+        .or_else(|| parsed.as_ref().and_then(|(t, _, _)| t.clone()));
     let detected = cnr.as_deref().and_then(|c| reg.detect_cnr(c));
     // CNR vs explicit court/bench conflict is a 400, never a
     // silent pick-one.
@@ -1081,7 +1101,7 @@ fn resolve_lookup(
             bench = Some(benches[0].code.clone());
         }
     }
-    if cnr.is_none() && (case_type.is_none() || number.is_none() || body.year.is_none()) {
+    if cnr.is_none() && (case_type.is_none() || number.is_none() || year.is_none()) {
         return Err(bad_request(
             "lookup needs a CNR or case type + number + year".into(),
         ));
@@ -1133,7 +1153,7 @@ fn resolve_lookup(
         bench: bench.clone(),
         case_type: case_type.clone(),
         number: number.clone(),
-        year: body.year,
+        year,
         cnr: cnr.clone(),
         limit: 1,
         ..Default::default()
@@ -1158,7 +1178,7 @@ fn resolve_lookup(
         bench.as_deref(),
         case_type.as_deref(),
         number.as_deref(),
-        body.year,
+        year,
         cnr.as_deref(),
     );
     let (shell, _) = state.court_cases.upsert_shell(CourtCase {
@@ -1170,7 +1190,7 @@ fn resolve_lookup(
             let n = n.trim().trim_start_matches('0');
             if n.is_empty() { "0".to_string() } else { n.to_string() }
         }),
-        case_year: body.year.or_else(|| cnr.as_ref().and_then(|c| c[12..16].parse().ok())),
+        case_year: year.or_else(|| cnr.as_ref().and_then(|c| c[12..16].parse().ok())),
         cnr,
         source: "user-lookup".to_string(),
         provenance: serde_json::json!({
@@ -2956,6 +2976,23 @@ mod tests {
         let (status, _) = call("POST", format!("{base}/api/v1/court-cases/lookup"), owner_t.clone(),
             Some(serde_json::json!({"court": "GSTAT"}))).await;
         assert_eq!(status, 400);
+
+        // User-reported SC format: messy citation in the number
+        // field resolves to Civil Appeal 1926/2010 canonical key,
+        // SCI fallback links present, no fabricated CNR/diary.
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/lookup"), owner_t.clone(),
+            Some(serde_json::json!({"court": "SC", "bench": "SC:PB",
+                "number": "C.A. No.-001926-001926 - 2010"}))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["case"]["canonical_key"], "SC:SC:PB:CA:1926:2010", "{body}");
+        assert_eq!(body["case"]["case_number"], "1926");
+        assert_eq!(body["case"]["case_year"], 2010);
+        assert!(body["case"]["cnr"].is_null(), "CNR needs diary no.: {body}");
+        let links = body["fallback"][3]["links"].as_array().unwrap();
+        assert!(links.iter().any(|l| l["url"].as_str().unwrap()
+            .contains("sci.gov.in")), "{links:?}");
+        assert!(links.iter().any(|l| l["url"].as_str().unwrap()
+            .contains("scr.sci.gov.in")), "{links:?}");
 
         // Manual import validation: non-official source refused.
         let import_path = format!("{base}/api/v1/court-cases/{}/import", key.replace(':', "%3A"));

@@ -684,7 +684,15 @@ pub fn canonical_key(
         .filter(|c| c.is_ascii_alphanumeric())
         .collect::<String>()
         .to_uppercase();
-    let num = number.unwrap_or("-").trim().trim_start_matches('0');
+    let parsed_num = number.and_then(|n| parse_case_number_input(n).map(|(_, v, _)| v));
+    let num_owned;
+    let num = match &parsed_num {
+        Some(v) => v.as_str(),
+        None => {
+            num_owned = number.unwrap_or("-").trim().trim_start_matches('0').to_string();
+            &num_owned
+        }
+    };
     format!(
         "{}:{}:{}:{}:{}",
         court.trim().to_uppercase(),
@@ -2016,24 +2024,70 @@ fn number_eq(a: &str, b: &str) -> bool {
         && !a.trim().trim_start_matches('0').is_empty()
 }
 
-/// Parse "CP 123/2024" / "123/2024" out of free text.
+/// Case-number input normalisation, mirrored client-side
+/// (courtPrefill::parseCaseNumberInput): trim, collapse
+/// whitespace, spaces around - / . ignored, "No." dropped,
+/// leading zeros stripped, an identical duplicated number
+/// segment collapsed. "C.A. No.-001926-001926 - 2010",
+/// "CA 1926/2010" and "C.A. No. 1926 of 2010" all parse to
+/// (Some("CA"), "1926", Some(2010)) — SC Civil Appeal
+/// 1926/2010. A differing range (1926-1927/2010) is not one
+/// case: None. Diary/CNR are NOT derived from an appeal
+/// number (CNR needs the diary number) — never fabricated.
+pub fn parse_case_number_input(
+    raw: &str,
+) -> Option<(Option<String>, String, Option<i64>)> {
+    let upper = raw.to_uppercase();
+    let mut tokens: Vec<String> = Vec::new();
+    for tok in upper.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()) {
+        // "CA1926" -> CA + 1926; "1926A" stays one number token.
+        match tok.find(|c: char| c.is_ascii_digit()) {
+            Some(i) if i > 0 => {
+                tokens.push(tok[..i].to_string());
+                tokens.push(tok[i..].to_string());
+            }
+            _ => tokens.push(tok.to_string()),
+        }
+    }
+    tokens.retain(|t| !matches!(t.as_str(), "NO" | "NUMBER" | "OF"));
+    let mut nums: Vec<String> = tokens.iter()
+        .filter(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .cloned().collect();
+    let case_type: String = tokens.iter()
+        .filter(|t| t.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
+        .cloned().collect();
+    let mut year = None;
+    if nums.len() > 1 {
+        if let Ok(y) = nums[nums.len() - 1].parse::<i64>() {
+            if nums[nums.len() - 1].len() == 4 && (1900..=2100).contains(&y) {
+                year = Some(y);
+                nums.pop();
+            }
+        }
+    }
+    let mut norm: Vec<String> = Vec::new();
+    for n in &nums {
+        let v = n.trim_start_matches('0');
+        let v = if v.is_empty() { "0" } else { v }.to_string();
+        if !norm.contains(&v) {
+            norm.push(v);
+        }
+    }
+    if norm.len() != 1 {
+        return None;
+    }
+    Some((
+        (!case_type.is_empty()).then_some(case_type),
+        norm.pop().unwrap(),
+        year,
+    ))
+}
+
+/// Parse "CP 123/2024" / "C.A. No.-001926-001926 - 2010" out
+/// of free text (year required for an exact search match).
 fn parse_case_number_query(q: &str) -> Option<(Option<String>, String, i64)> {
-    let (num_part, year_part) = q.rsplit_once('/')?;
-    let year: i64 = year_part.trim().parse().ok()?;
-    if !(1900..=2100).contains(&year) {
-        return None;
-    }
-    let mut tokens = num_part.split_whitespace().collect::<Vec<_>>();
-    let number = tokens.pop()?;
-    if number.is_empty() || !number.chars().all(|ch| ch.is_ascii_digit()) {
-        return None;
-    }
-    let case_type = if tokens.is_empty() {
-        None
-    } else {
-        Some(normalize_case_type(&tokens.join(" ")))
-    };
-    Some((case_type, number.to_string(), year))
+    let (case_type, number, year) = parse_case_number_input(q)?;
+    Some((case_type, number, year?))
 }
 
 fn is_cnr_query(q: &str) -> Option<String> {
@@ -2627,6 +2681,30 @@ mod tests {
         };
         store.apply_delta("K", &delta, "2027-01-01T00:00:00Z", "2027-01-01");
         assert_eq!(store.get("K").unwrap().next_hearing_date.as_deref(), Some("2027-03-01"));
+    }
+
+    #[test]
+    fn parse_case_number_input_user_formats() {
+        for raw in [
+            "C.A. No.-001926-001926 - 2010",
+            "  C.A.   No. - 001926 - 001926  -  2010 ",
+            "CA 1926/2010", "C.A. No. 1926 of 2010",
+            "CA No.1926/2010", "ca-1926 - 2010",
+        ] {
+            assert_eq!(
+                parse_case_number_input(raw),
+                Some((Some("CA".into()), "1926".into(), Some(2010))),
+                "{raw}"
+            );
+        }
+        assert_eq!(parse_case_number_input("123/2024"),
+            Some((None, "123".into(), Some(2024))));
+        assert_eq!(parse_case_number_input("123"),
+            Some((None, "123".into(), None)));
+        // Differing range is not one case number.
+        assert_eq!(parse_case_number_input("CA 1926-1927/2010"), None);
+        assert_eq!(canonical_key("SC", Some("SC:PB"), Some("C.A."), Some("001926-001926"),
+            Some(2010), None), "SC:SC:PB:CA:1926:2010");
     }
 
     #[test]

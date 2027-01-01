@@ -354,7 +354,7 @@ function NewCaseForm({ spaces, open, close }: {
   const [duplicate, setDuplicate] = useState<{ matter_id: string; title: string } | null>(null)
   useEffect(() => {
     if (manualCourt || !lookupReady(cascade, form.case_number, form.cnr)) return
-    const { number, year } = parseCaseNumberInput(form.case_number)
+    const { number, year, caseType: typedType } = parseCaseNumberInput(form.case_number)
     const cnr = normaliseCnr(form.cnr) ?? undefined
     const sig = [cascade.court, cascade.bench, cascade.caseType, number, year, cnr].join('|')
     const t = setTimeout(async () => {
@@ -363,7 +363,7 @@ function NewCaseForm({ spaces, open, close }: {
         const detail = await courtCasesApi.lookup({
           court: cascade.court || undefined,
           bench: cascade.bench || undefined,
-          case_type: cascade.caseType || undefined,
+          case_type: cascade.caseType || typedType || undefined,
           number: number || undefined, year, cnr,
         })
         setLookup(detail)

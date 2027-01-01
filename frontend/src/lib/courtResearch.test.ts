@@ -16,6 +16,10 @@ test('parseIdentifierQuery: CNR, diary, case number, plain text', () => {
     { kind: 'case_number', value: 'CP 123/2024' })
   assert.deepEqual(parseIdentifierQuery('123/2024'),
     { kind: 'case_number', value: '123/2024' })
+  assert.deepEqual(parseIdentifierQuery('C.A. No.-001926-001926 - 2010'),
+    { kind: 'case_number', value: 'CA 1926/2010' })
+  assert.deepEqual(parseIdentifierQuery(' C.A. No. 1926 of 2010 '),
+    { kind: 'case_number', value: 'CA 1926/2010' })
   assert.equal(parseIdentifierQuery('Alpha versus Beta').kind, 'text')
   assert.equal(parseIdentifierQuery('  ').kind, 'text')
 })
