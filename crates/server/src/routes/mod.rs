@@ -249,6 +249,16 @@ pub fn router(state: AppState) -> Router {
             post(court_cases::import_manual),
         )
         .route("/api/v1/court-cases/{canonical_key}", get(court_cases::detail))
+        // G4: duplicate-check prefill + add-to-workspace receipt
+        // (Space editor, no admin bypass; hearing = proposal).
+        .route(
+            "/api/v1/court-cases/{canonical_key}/workspace-check",
+            post(court_cases::workspace_check),
+        )
+        .route(
+            "/api/v1/court-cases/{canonical_key}/add-to-workspace",
+            post(court_cases::add_to_workspace),
+        )
         // Phase E: summary/headnote, cached by latest-order hash.
         .route(
             "/api/v1/court-cases/{canonical_key}/summary",

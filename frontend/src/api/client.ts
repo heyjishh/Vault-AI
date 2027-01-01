@@ -1094,6 +1094,33 @@ export const courtCasesApi = {
       return r.data
     } catch (e) { throw new Error(err(e)) }
   },
+  /** G4: duplicate canonical check + prefill for a Space. */
+  async workspaceCheck(
+    canonicalKey: string, spaceId: string,
+  ): Promise<import('./types').CourtWorkspaceCheck> {
+    try {
+      const r = await api.post(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/workspace-check`,
+        { space_id: spaceId })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** G4: add to a chosen/new Space or existing workspace;
+   *  receipt lists imported/skipped/needs-confirm. A shell case
+   *  becomes a tracked stub with sync watch on. */
+  async addToWorkspace(
+    canonicalKey: string,
+    body: {
+      space_id?: string; new_space_name?: string; matter_id?: string
+      title?: string; client?: string
+    },
+  ): Promise<import('../lib/courtPrefill').CourtAddReceipt> {
+    try {
+      const r = await api.post(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/add-to-workspace`, body)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
   async linkMatter(
     matterId: string, canonicalKey: string,
     relations?: { relation: string; case_key: string }[],

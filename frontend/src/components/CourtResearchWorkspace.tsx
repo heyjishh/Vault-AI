@@ -10,6 +10,7 @@ import {
   serializeResearchState, sortExactFirst, timelineLanes, toggleFacet,
   type FacetKey, type FacetSelection,
 } from '../lib/courtResearch'
+import { AddToWorkspace, FallbackPanel } from './AddToWorkspace'
 import { EmptyState, Spinner } from './ui'
 import { labelCls } from './caseStyles'
 
@@ -442,6 +443,17 @@ function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary
       )}
       {openOrder && <OrderViewer order={openOrder} onClose={() => onOpenOrder(null)} />}
 
+      <div className="mt-4">
+        <AddToWorkspace detail={d} />
+      </div>
+      <details className="mt-4" open={d.sync_state === 'needs_manual' || d.prefill.stub}>
+        <summary className="cursor-pointer text-[13.5px] font-semibold">
+          Fallback options
+        </summary>
+        <div className="mt-2">
+          <FallbackPanel steps={d.fallback} />
+        </div>
+      </details>
       {d.official_deep_link && (
         <p className="mt-4 text-[13px] text-stone-500 dark:text-stone-400">
           {deepLinkLabel(d.official_deep_link_kind)}:{' '}

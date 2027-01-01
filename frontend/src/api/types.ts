@@ -996,6 +996,17 @@ export interface CourtCaseDetail {
   sync_reason?: string
   identifier_schemes: IdentifierScheme[]
   adapter_note: string | null
+  /** G4 prefill + G4b fallback chain (see lib/courtPrefill). */
+  prefill: import('../lib/courtPrefill').CourtPrefill
+  fallback: import('../lib/courtPrefill').CourtFallbackStep[]
+}
+
+export interface CourtWorkspaceCheck {
+  duplicate: {
+    matter_id: string; title: string; space_id: string; match_reason: string
+  } | null
+  prefill: import('../lib/courtPrefill').CourtPrefill
+  fallback: import('../lib/courtPrefill').CourtFallbackStep[]
 }
 
 export interface CourtLookupInput {

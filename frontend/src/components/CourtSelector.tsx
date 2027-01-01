@@ -4,6 +4,7 @@ import { courtCasesApi, courtRegistryApi, mattersApi } from '../api/client'
 import type { Court, CourtCaseAnalysis, CourtCaseDetail, CourtCaseSummary } from '../api/types'
 import { aliasLines, caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, deepLinkLabel, relationLabel, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
 import { emptyCascade, type CascadeCodes } from '../lib/courtRegistry'
+import { AddToWorkspace, FallbackPanel } from './AddToWorkspace'
 import { CourtCascade } from './CourtCascade'
 import { normaliseCnr } from '../lib/cnr'
 import { cardCls, inputCls, labelCls } from './caseStyles'
@@ -432,6 +433,13 @@ export default function CourtSelector() {
               Link
             </button>
             {linkMsg && <span className="text-[13px] text-stone-500">{linkMsg}</span>}
+          </div>
+          <div className="mt-4">
+            <AddToWorkspace detail={detail} />
+          </div>
+          <div className="mt-4">
+            <FallbackPanel steps={detail.fallback}
+              onNearMatch={(key) => void onOpen(key)} />
           </div>
           <h4 className="mt-4 text-[13px] font-medium">
             Import from official portal (you checked it yourself)

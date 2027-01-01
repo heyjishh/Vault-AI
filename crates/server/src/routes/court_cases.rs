@@ -412,6 +412,288 @@ pub struct CaseDetail {
     /// Phase F adapter config for this case's court.
     pub identifier_schemes: Vec<crate::court_registry::IdentifierScheme>,
     pub adapter_note: Option<String>,
+    /// G4: everything found, ready to prefill a workspace/case
+    /// form, with a per-field source/missing label.
+    pub prefill: CasePrefill,
+    /// G4b: the 6-step fallback chain (found/missing/action per
+    /// step) so a lookup miss is never a blank dead-end.
+    pub fallback: Vec<FallbackStep>,
+}
+
+/// One prefill field with where it came from (or that it is
+/// missing — the UI labels it, never leaves a silent blank).
+#[derive(Serialize, Clone)]
+pub struct FieldSource {
+    pub field: String,
+    pub label: String,
+    pub value: Option<String>,
+    pub source: Option<String>,
+    pub missing: bool,
+}
+
+/// G4 prefill: dropdown codes+labels, parties/advocates, CNR,
+/// dates and orders provenance for Add-to-Workspace / New Case.
+#[derive(Serialize, Clone)]
+pub struct CasePrefill {
+    pub canonical_key: String,
+    pub title: Option<String>,
+    pub family: Option<String>,
+    pub court_code: String,
+    pub court_label: Option<String>,
+    pub bench_code: Option<String>,
+    pub bench_label: Option<String>,
+    pub case_type: Option<String>,
+    /// Display form "CP 123/2024" for the matter case_number.
+    pub case_number: Option<String>,
+    pub cnr: Option<String>,
+    pub status: Option<String>,
+    pub filing_date: Option<String>,
+    pub next_hearing_date: Option<String>,
+    pub last_order_date: Option<String>,
+    pub petitioners: Vec<String>,
+    pub respondents: Vec<String>,
+    pub advocates: Vec<String>,
+    pub judges: Vec<String>,
+    pub orders_count: usize,
+    pub provenance_label: String,
+    /// True when nothing but the identity is known (lookup shell):
+    /// adding it creates a tracked stub, not a full case.
+    pub stub: bool,
+    pub field_sources: Vec<FieldSource>,
+}
+
+#[derive(Serialize)]
+pub struct FallbackLink {
+    pub label: String,
+    pub url: String,
+    /// official | secondary (link-out only, never scraped)
+    pub kind: String,
+}
+
+#[derive(Serialize)]
+pub struct NearMatch {
+    pub canonical_key: String,
+    pub title: Option<String>,
+    pub court_code: String,
+    pub label: String,
+}
+
+/// One G4b fallback step: found | missing | not_applicable | action.
+#[derive(Serialize)]
+pub struct FallbackStep {
+    pub step: u8,
+    pub key: String,
+    pub label: String,
+    pub status: String,
+    pub detail: String,
+    pub links: Vec<FallbackLink>,
+    pub near_matches: Vec<NearMatch>,
+    /// UI action hint: manual_import | add_to_workspace | null.
+    pub action: Option<String>,
+}
+
+fn case_number_display(case: &CourtCase) -> Option<String> {
+    match (&case.case_type, &case.case_number, case.case_year) {
+        (Some(t), Some(n), Some(y)) => Some(format!("{t} {n}/{y}")),
+        (Some(t), Some(n), None) => Some(format!("{t} {n}")),
+        (None, Some(n), Some(y)) => Some(format!("{n}/{y}")),
+        (None, Some(n), None) => Some(n.clone()),
+        _ => None,
+    }
+}
+
+fn prefill_of(case: &CourtCase) -> CasePrefill {
+    let reg = crate::court_registry::registry();
+    let court_row = reg.court(&case.court_code);
+    let court_label = court_row.map(|c| c.name.clone());
+    let bench_label = case.bench_code.as_ref().and_then(|b| {
+        reg.benches.iter().find(|x| &x.code == b).map(|x| x.name.clone())
+    });
+    let provenance = provenance_label(&case.source);
+    let filing_date = case.filing_date.clone().or_else(|| case.registration_date.clone());
+    let parties = [case.petitioners.join(", "), case.respondents.join(", ")]
+        .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" vs ");
+    let rows: Vec<(&str, &str, Option<String>)> = vec![
+        ("title", "Case title", case.title.clone()),
+        ("court", "Court", court_label.clone().or_else(|| Some(case.court_code.clone()))),
+        ("bench", "Bench", bench_label.clone().or_else(|| case.bench_code.clone())),
+        ("case_type", "Case type", case.case_type.clone()),
+        ("case_number", "Case number", case_number_display(case)),
+        ("cnr", "CNR", case.cnr.clone()),
+        ("status", "Status", case.status.clone()),
+        ("filing_date", "Filing date", filing_date.clone()),
+        ("next_hearing_date", "Next hearing", case.next_hearing_date.clone()),
+        ("parties", "Parties", (!parties.is_empty()).then_some(parties)),
+        ("advocates", "Advocates",
+            (!case.advocates.is_empty()).then(|| case.advocates.join(", "))),
+        ("orders", "Orders", (!case.documents.is_empty())
+            .then(|| format!("{} order(s) on record", case.documents.len()))),
+    ];
+    let field_sources = rows.into_iter().map(|(field, label, value)| FieldSource {
+        missing: value.is_none(),
+        source: value.as_ref().map(|_| provenance.clone()),
+        field: field.to_string(),
+        label: label.to_string(),
+        value,
+    }).collect();
+    CasePrefill {
+        canonical_key: case.canonical_key.clone(),
+        title: case.title.clone(),
+        family: court_row.map(|c| c.family.clone()),
+        court_code: case.court_code.clone(),
+        court_label,
+        bench_code: case.bench_code.clone(),
+        bench_label,
+        case_type: case.case_type.clone(),
+        case_number: case_number_display(case),
+        cnr: case.cnr.clone(),
+        status: case.status.clone(),
+        filing_date,
+        next_hearing_date: case.next_hearing_date.clone(),
+        last_order_date: case.last_order_date.clone(),
+        petitioners: case.petitioners.clone(),
+        respondents: case.respondents.clone(),
+        advocates: case.advocates.clone(),
+        judges: case.judges.clone(),
+        orders_count: case.documents.len(),
+        provenance_label: provenance,
+        stub: case.title.is_none() && case.petitioners.is_empty()
+            && case.documents.is_empty() && case.status.is_none(),
+        field_sources,
+    }
+}
+
+fn url_encode(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' =>
+            (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
+}
+
+/// G4b fallback chain over existing state only: corpus, open-data
+/// and cause-list facts already merged into court_cases, then
+/// secondary public link-outs (never scraped), user-assisted
+/// official import, and a tracked stub. Every step is labelled
+/// found/missing/not-applicable/action — no blank dead-end.
+fn fallback_chain(state: &AppState, case: &CourtCase) -> Vec<FallbackStep> {
+    let reg = crate::court_registry::registry();
+    let family = reg.court(&case.court_code).map(|c| c.family.as_str());
+    let mut sources = vec![case.source.clone()];
+    if let Some(s) = case.provenance.get("last_source").and_then(|v| v.as_str()) {
+        sources.push(s.to_string());
+    }
+    let has_source = |prefix: &str| sources.iter().any(|s| s.starts_with(prefix));
+    let corpus_docs = case.documents.iter().filter(|d| d.doc_id.is_some()).count();
+    let step = |n: u8, key: &str, label: &str, status: &str, detail: String| FallbackStep {
+        step: n, key: key.into(), label: label.into(), status: status.into(),
+        detail, links: vec![], near_matches: vec![], action: None,
+    };
+    let mut out = vec![
+        step(1, "db_corpus", "Our records (corpus)",
+            if corpus_docs > 0 || (has_source("corpus") && !case.documents.is_empty()) {
+                "found"
+            } else { "missing" },
+            if case.documents.is_empty() {
+                "No corpus orders for this case yet.".into()
+            } else {
+                format!("{} order(s) on record ({} with corpus text).",
+                    case.documents.len(), corpus_docs)
+            }),
+        step(2, "open_data", "Open data (High Court / Supreme Court)",
+            if has_source("aws-open-data") { "found" }
+            else if matches!(family, Some("high_court") | Some("supreme_court")) { "missing" }
+            else { "not_applicable" },
+            if has_source("aws-open-data") {
+                "Merged from the AWS / Dattam Labs open-data index.".into()
+            } else if matches!(family, Some("high_court") | Some("supreme_court")) {
+                "Not in the open-data index we have merged so far.".into()
+            } else {
+                "Open-data index covers High Courts and the Supreme Court only.".into()
+            }),
+        step(3, "cause_lists", "Cause lists",
+            if has_source("cause-list")
+                || case.hearings.iter().any(|h| h.cause_list_type.is_some()) {
+                "found"
+            } else { "missing" },
+            if case.hearings.is_empty() {
+                "No cause-list hearing on record.".into()
+            } else {
+                format!("{} hearing(s) on record.", case.hearings.len())
+            }),
+    ];
+    // Step 4: secondary public deep-links only (link-out, no
+    // scraping) + party/advocate fuzzy near-matches to suggest.
+    let query = case.cnr.clone()
+        .or_else(|| case.title.clone())
+        .or_else(|| case_number_display(case))
+        .unwrap_or_else(|| case.canonical_key.clone());
+    let q = url_encode(&query);
+    let mut links = vec![FallbackLink {
+        label: "eCourts judgments search".into(),
+        url: "https://judgments.ecourts.gov.in/pdfsearch/".into(),
+        kind: "official".into(),
+    }];
+    if case.cnr.is_some() {
+        links.push(FallbackLink {
+            label: "District eCourts (CNR services)".into(),
+            url: "https://districts.ecourts.gov.in/".into(),
+            kind: "official".into(),
+        });
+    }
+    if family == Some("tribunal") {
+        if let Some((url, _)) = deep_link(case) {
+            links.push(FallbackLink {
+                label: "Tribunal orders search (official portal)".into(),
+                url, kind: "official".into(),
+            });
+        }
+    }
+    links.push(FallbackLink {
+        label: "Indian Kanoon judgment search".into(),
+        url: format!("https://indiankanoon.org/search/?formInput={q}"),
+        kind: "secondary".into(),
+    });
+    links.push(FallbackLink {
+        label: "Google Scholar judgment search".into(),
+        url: format!("https://scholar.google.com/scholar?q={q}"),
+        kind: "secondary".into(),
+    });
+    let near_matches = state.court_cases.near_matches(case, 5).into_iter().map(|c| NearMatch {
+        label: case_number_display(&c).unwrap_or_else(|| c.canonical_key.clone()),
+        canonical_key: c.canonical_key,
+        title: c.title,
+        court_code: c.court_code,
+    }).collect::<Vec<_>>();
+    let mut secondary = step(4, "secondary_links", "Public judgment search (link-out)",
+        "action",
+        format!("Search \"{query}\" on these public sites — we link out only, \
+                 nothing is scraped.{}",
+            if near_matches.is_empty() { String::new() } else {
+                format!(" {} similar case(s) in our records share a party/advocate.",
+                    near_matches.len())
+            }));
+    secondary.links = links;
+    secondary.near_matches = near_matches;
+    out.push(secondary);
+    let mut manual = step(5, "manual_import", "Import from the official portal yourself",
+        "action",
+        "Open the official portal, check the case, then import what it shows \
+         (status, next date, hearings, orders).".into());
+    if let Some((url, _)) = deep_link(case) {
+        manual.links.push(FallbackLink {
+            label: "Official portal".into(), url, kind: "official".into(),
+        });
+    }
+    manual.action = Some("manual_import".into());
+    out.push(manual);
+    let mut stub = step(6, "tracked_stub", "Create a tracked case anyway",
+        "action",
+        "Add it to a Workspace now with sync watch on — you are alerted when \
+         orders/status appear. Manual entry always works.".into());
+    stub.action = Some("add_to_workspace".into());
+    out.push(stub);
+    out
 }
 
 pub(crate) fn sync_state_of(case: &CourtCase) -> &'static str {
@@ -445,6 +727,9 @@ pub(crate) fn build_detail(
 ) -> CaseDetail {
     let canonical_key = case.canonical_key.clone();
     let sync_state = sync_state.unwrap_or_else(|| sync_state_of(&case)).to_string();
+    // G4/G4b before documents/hearings are taken out of the case.
+    let prefill = prefill_of(&case);
+    let fallback = fallback_chain(state, &case);
     let orders: Vec<OrderView> = std::mem::take(&mut case.documents)
         .into_iter()
         .map(|d| OrderView {
@@ -509,6 +794,8 @@ pub(crate) fn build_detail(
         linked_matters,
         sync_state,
         sync_reason,
+        prefill,
+        fallback,
     }
 }
 
@@ -1181,6 +1468,335 @@ pub async fn matter_links(
         .map(|case| build_detail(&state, &user, case, None, None))
         .collect();
     Ok(Json(out))
+}
+
+// ------------------------------------------- G4 add to workspace ---
+
+#[derive(Serialize, Clone)]
+pub struct DuplicateMatter {
+    pub matter_id: String,
+    pub title: String,
+    pub space_id: String,
+    /// canonical_link | cnr
+    pub match_reason: String,
+}
+
+/// Duplicate canonical check inside one Space: a matter already
+/// linked to this case, or carrying the same CNR. Other Spaces'
+/// matters are never revealed (caller is gated to this Space).
+fn duplicate_in_space(
+    state: &AppState,
+    case: &CourtCase,
+    space_id: &str,
+) -> Option<DuplicateMatter> {
+    for link in state.court_cases.links_for(&case.canonical_key) {
+        if let Some(m) = state.matters.get(&link.matter_id) {
+            if m.space_id.as_deref() == Some(space_id) {
+                return Some(DuplicateMatter {
+                    matter_id: m.id, title: m.title,
+                    space_id: space_id.to_string(),
+                    match_reason: "canonical_link".into(),
+                });
+            }
+        }
+    }
+    if let Some(cnr) = &case.cnr {
+        for m in state.matters.list() {
+            if m.space_id.as_deref() == Some(space_id)
+                && m.cnr.as_deref().and_then(crate::matters::normalise_cnr).as_deref()
+                    == Some(cnr.to_uppercase().as_str())
+            {
+                return Some(DuplicateMatter {
+                    matter_id: m.id, title: m.title,
+                    space_id: space_id.to_string(),
+                    match_reason: "cnr".into(),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Space editor gate with NO admin bypass (unlike filing a plain
+/// brief): viewer 403, non-member incl. platform admin 404.
+fn require_space_editor(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    space_id: &str,
+) -> Result<(), ApiError> {
+    let space = state.spaces.get(space_id).ok_or_else(|| not_found("space not found"))?;
+    match space.role_of(&user.id) {
+        Some(role) if crate::spaces::role_can_edit(role) => Ok(()),
+        Some(_) => Err(forbidden("your role in this space is read-only")),
+        None => Err(not_found("space not found")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceCheckRequest {
+    pub space_id: String,
+}
+
+/// POST /court-cases/{key}/workspace-check — duplicate canonical
+/// check + prefill before adding (Space editor only).
+pub async fn workspace_check(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(canonical_key): Path<String>,
+    Json(body): Json<WorkspaceCheckRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_grouped(&state);
+    let case = state.court_cases.get(&canonical_key)
+        .ok_or_else(|| not_found("court case not found"))?;
+    require_space_editor(&state, &user, body.space_id.trim())?;
+    Ok(Json(serde_json::json!({
+        "duplicate": duplicate_in_space(&state, &case, body.space_id.trim()),
+        "prefill": prefill_of(&case),
+        "fallback": fallback_chain(&state, &case),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct AddToWorkspaceRequest {
+    pub space_id: Option<String>,
+    pub new_space_name: Option<String>,
+    /// Import into this existing matter instead of creating one.
+    pub matter_id: Option<String>,
+    pub title: Option<String>,
+    pub client: Option<String>,
+}
+
+/// POST /court-cases/{key}/add-to-workspace — create (in a chosen
+/// or new Space) or import into an existing matter: prefill empty
+/// case fields, parties, orders provenance in notes (corpus docs
+/// are linked, never copied into the Vault), next hearing as a
+/// pending PROPOSAL (never silent), link = sync watch on.
+/// Duplicate canonical in the Space creates nothing. Receipt
+/// lists imported / skipped / needs-confirm.
+pub async fn add_to_workspace(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(canonical_key): Path<String>,
+    Json(body): Json<AddToWorkspaceRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_grouped(&state);
+    let case = state.court_cases.get(&canonical_key)
+        .ok_or_else(|| not_found("court case not found"))?;
+    let prefill = prefill_of(&case);
+    let clean = |v: &Option<String>| v.as_deref().map(str::trim)
+        .filter(|s| !s.is_empty()).map(str::to_string);
+    let mut imported: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut needs_confirm: Vec<String> = Vec::new();
+
+    // Resolve target matter (existing / new in Space / new Space).
+    let (matter, created) = if let Some(matter_id) = clean(&body.matter_id) {
+        let matter = state.matters.get(&matter_id)
+            .ok_or_else(|| not_found("brief not found"))?;
+        crate::routes::matters::require_case_write(&state, &user, &matter)?;
+        (matter, false)
+    } else {
+        let space_id = if let Some(name) = clean(&body.new_space_name) {
+            state.spaces.create(&name, &user.id, &user.email)
+                .map_err(crate::error::storage)?.id
+        } else if let Some(space_id) = clean(&body.space_id) {
+            require_space_editor(&state, &user, &space_id)?;
+            if let Some(dup) = duplicate_in_space(&state, &case, &space_id) {
+                return Ok(Json(serde_json::json!({
+                    "status": "duplicate",
+                    "matter_id": dup.matter_id, "space_id": space_id,
+                    "title": dup.title, "canonical_key": case.canonical_key,
+                    "sync_watch": true, "stub": prefill.stub,
+                    "duplicate": dup,
+                    "imported": [],
+                    "skipped": ["already in this Space — nothing created"],
+                    "needs_confirm": ["open the existing workspace, or import into it"],
+                    "prefill": prefill,
+                })));
+            }
+            space_id
+        } else {
+            return Err(bad_request(
+                "choose a Space, name a new Space, or pick an existing workspace".into()));
+        };
+        let title = clean(&body.title)
+            .or_else(|| prefill.title.clone())
+            .or_else(|| prefill.case_number.clone())
+            .unwrap_or_else(|| case.canonical_key.clone());
+        let matter = state.matters.create(
+            &title,
+            clean(&body.client).as_deref().unwrap_or(""),
+            prefill.case_type.as_deref().unwrap_or("Case"),
+            "",
+            &user.email,
+            Some(space_id),
+        ).map_err(crate::error::storage)?;
+        imported.push("workspace created".into());
+        (matter, true)
+    };
+    let space_id = matter.space_id.clone().unwrap_or_default();
+
+    // Prefill empty case fields only; filled fields are kept.
+    let mut fields = crate::matters::CaseFieldUpdate::default();
+    let mut fill = |label: &str, current: &Option<String>, value: Option<String>,
+                    set: &mut dyn FnMut(String)| {
+        match (current.as_deref().map(str::trim).filter(|s| !s.is_empty()), value) {
+            (None, Some(v)) => { set(v); imported.push(label.to_string()); }
+            (Some(_), Some(_)) => skipped.push(format!("{label} (already set)")),
+            (_, None) => skipped.push(format!("{label} (not on record)")),
+        }
+    };
+    fill("case number", &matter.case_number, prefill.case_number.clone(),
+        &mut |v| fields.case_number = Some(Some(v)));
+    fill("CNR", &matter.cnr, prefill.cnr.clone(),
+        &mut |v| fields.cnr = Some(Some(v)));
+    fill("court", &matter.court,
+        Some(prefill.court_label.clone().unwrap_or_else(|| prefill.court_code.clone())),
+        &mut |v| fields.court = Some(Some(v)));
+    fill("bench", &matter.bench,
+        prefill.bench_label.clone().or_else(|| prefill.bench_code.clone()),
+        &mut |v| fields.bench = Some(Some(v)));
+    fill("case type", &matter.case_type, prefill.case_type.clone(),
+        &mut |v| fields.case_type = Some(Some(v)));
+    fill("stage/status", &matter.stage, prefill.status.clone(),
+        &mut |v| fields.stage = Some(Some(v)));
+    let date_dt = |s: &Option<String>| s.as_deref()
+        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        .map(|d| d.and_hms_opt(0, 0, 0).unwrap().and_utc());
+    if matter.filing_date.is_none() {
+        if let Some(dt) = date_dt(&prefill.filing_date) {
+            fields.filing_date = Some(Some(dt));
+            imported.push("filing date".into());
+        } else { skipped.push("filing date (not on record)".into()); }
+    }
+    if matter.last_order_date.is_none() {
+        if let Some(dt) = date_dt(&prefill.last_order_date) {
+            fields.last_order_date = Some(Some(dt));
+            imported.push("last order date".into());
+        }
+    }
+
+    // Orders provenance + advocates/judges in notes (once). Corpus
+    // documents stay linked via the court case — never Vault copies.
+    let mut notes = matter.notes.clone();
+    let mut note = |line: String, notes: &mut String| {
+        if !notes.contains(&line) {
+            if !notes.trim().is_empty() { notes.push('\n'); }
+            notes.push_str(&line);
+        }
+    };
+    note(format!(
+        "Court research import: {} · {} · {} order(s) on record (linked, not copied).",
+        prefill.provenance_label, case.canonical_key, prefill.orders_count), &mut notes);
+    if prefill.orders_count > 0 {
+        imported.push(format!("orders provenance ({} order(s) linked)", prefill.orders_count));
+    } else {
+        skipped.push("orders (none on record yet)".into());
+    }
+    if !prefill.advocates.is_empty() {
+        note(format!("Advocates on record: {} (side not recorded).",
+            prefill.advocates.join(", ")), &mut notes);
+        needs_confirm.push(format!(
+            "advocates {} — assign each to a party (side not on record)",
+            prefill.advocates.join(", ")));
+    } else {
+        skipped.push("advocates (not on record)".into());
+    }
+    if !prefill.judges.is_empty() {
+        note(format!("Judges on record: {}.", prefill.judges.join(", ")), &mut notes);
+        imported.push("judges (in notes)".into());
+    }
+    let notes_changed = notes != matter.notes;
+    if !fields.is_empty() || notes_changed {
+        state.matters.update(&matter.id, None, None, None, None,
+            notes_changed.then_some(notes), None, fields)
+            .map_err(crate::error::storage)?;
+    }
+
+    // Parties, deduped by name+role.
+    let existing = state.cases.list_parties(&matter.id);
+    let mut parties_added = 0usize;
+    for (names, role) in [(&prefill.petitioners, "petitioner"),
+                          (&prefill.respondents, "respondent")] {
+        for name in names {
+            let dup = existing.iter().any(|p| p.role == role
+                && p.name.trim().eq_ignore_ascii_case(name.trim()));
+            if dup { continue; }
+            let now = chrono::Utc::now();
+            state.cases.upsert_party(crate::cases::Party {
+                id: String::new(), matter_id: matter.id.clone(),
+                space_id: space_id.clone(), name: name.clone(),
+                role: role.to_string(), advocate: None, contact: None,
+                created_by: user.id.clone(), created_at: now, updated_at: now,
+            }).map_err(crate::error::storage)?;
+            parties_added += 1;
+        }
+    }
+    if parties_added > 0 {
+        imported.push(format!("parties ({parties_added})"));
+    } else if prefill.petitioners.is_empty() && prefill.respondents.is_empty() {
+        skipped.push("parties (not on record)".into());
+    } else {
+        skipped.push("parties (already present)".into());
+    }
+
+    // Sync watch on = the link the daily sync + alerts run from.
+    let already_linked = state.court_cases.links_for(&case.canonical_key)
+        .iter().any(|l| l.matter_id == matter.id);
+    state.court_cases.link(crate::court_cases::CaseLink {
+        matter_id: matter.id.clone(),
+        case_key: case.canonical_key.clone(),
+        space_id: matter.space_id.clone(),
+        created_by: Some(user.id.clone()),
+    });
+    if already_linked {
+        skipped.push("sync watch (already on)".into());
+    } else {
+        imported.push("sync watch on".into());
+    }
+
+    // Next hearing: proposal only, never a silent calendar write.
+    let today = crate::cases::ist_date(chrono::Utc::now());
+    match &prefill.next_hearing_date {
+        Some(date) if date.as_str() >= today.format("%Y-%m-%d").to_string().as_str() => {
+            let hearing_exists = state.cases.list_hearings(&matter.id).iter()
+                .any(|h| crate::cases::ist_date(h.hearing_at).format("%Y-%m-%d").to_string() == *date);
+            if hearing_exists {
+                skipped.push(format!("next hearing {date} (already on calendar)"));
+            } else if state.court_cases.add_proposal(crate::court_cases::HearingProposalRecord {
+                id: legal_rag_common::new_id(),
+                matter_id: matter.id.clone(),
+                space_id: matter.space_id.clone(),
+                case_key: case.canonical_key.clone(),
+                proposed_date: date.clone(),
+                source: case.source.clone(),
+                status: "pending".into(),
+                hearing_id: None,
+                created_at: chrono::Utc::now().to_rfc3339(),
+            }) {
+                needs_confirm.push(format!(
+                    "next hearing {date} — confirm the proposal to add it to the calendar"));
+            } else {
+                skipped.push(format!("next hearing {date} (proposal already pending)"));
+            }
+        }
+        Some(date) => skipped.push(format!("next hearing {date} (past)")),
+        None => skipped.push("next hearing (not on record)".into()),
+    }
+    if prefill.stub {
+        needs_confirm.push(
+            "tracked stub — details will fill in as sync/import finds them; \
+             manual entry always works".into());
+    }
+    audit_link(&state, &user, &matter, "Court case added to workspace", &case.canonical_key);
+    Ok(Json(serde_json::json!({
+        "status": if created { "created" } else { "updated" },
+        "matter_id": matter.id, "space_id": space_id,
+        "title": matter.title, "canonical_key": case.canonical_key,
+        "sync_watch": true, "stub": prefill.stub, "duplicate": null,
+        "imported": imported, "skipped": skipped,
+        "needs_confirm": needs_confirm, "prefill": prefill,
+    })))
 }
 
 // ------------------------------------------------- Phase E summary ---
@@ -2607,5 +3223,184 @@ mod tests {
             assert_eq!(body["counts"]["duplicate_orders"], dup, "{body}");
         }
         assert_eq!(state.court_cases.get("DLHC010012342024").unwrap().documents.len(), 1);
+    }
+
+    /// G4+G4b: prefill + fallback chain on lookup/detail, workspace
+    /// duplicate check, add-to-workspace receipt (parties, proposal
+    /// not silent hearing, sync-watch link), duplicate refused,
+    /// viewer/admin-no-bypass gates, tracked stub on a shell.
+    #[tokio::test]
+    async fn add_to_workspace_prefill_fallback_and_duplicate() {
+        let (state, admin_token) = crate::state::test_support::test_state(false);
+        let (owner, owner_tokens) =
+            state.auth.register("g4-owner@court.test", "court-test-password").unwrap();
+        let (viewer, viewer_tokens) =
+            state.auth.register("g4-viewer@court.test", "court-test-password").unwrap();
+        let space = state.spaces.create("Chamber", &owner.id, "g4-owner@court.test").unwrap();
+        state.spaces.upsert_member(&space.id, &viewer.id, "g4-viewer@court.test", "viewer").unwrap();
+        // Seed a rich corpus case + a near-match sharing a party.
+        for (key, num, pet) in [
+            ("NCLT:-:CP:123:2024", "123", "Alpha Ltd"),
+            ("NCLT:-:CP:124:2024", "124", "Alpha Ltd"),
+        ] {
+            state.court_cases.upsert_shell(crate::court_cases::CourtCase {
+                canonical_key: key.into(),
+                court_code: "NCLT".into(),
+                case_type: Some("CP".into()),
+                case_number: Some(num.into()),
+                case_year: Some(2024),
+                title: Some(format!("{pet} vs Beta")),
+                petitioners: vec![pet.into()],
+                respondents: vec!["Beta".into()],
+                advocates: vec!["Meera Shah".into()],
+                status: Some("Pending".into()),
+                next_hearing_date: Some("2999-01-15".into()),
+                filing_date: Some("2024-02-01".into()),
+                last_order_date: Some("2024-06-01".into()),
+                source: "corpus".into(),
+                documents: vec![crate::court_cases::CaseDocument {
+                    doc_id: Some("d1".into()),
+                    source_uri: "s3://b/x.pdf".into(),
+                    order_date: Some("2024-06-01".into()),
+                    content_hash: "h1".into(),
+                    title: Some("Order".into()),
+                }],
+                ..Default::default()
+            });
+        }
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let call = |path: String, token: String, body: serde_json::Value| {
+            let client = client.clone();
+            async move {
+                let resp = client.post(path).bearer_auth(token).json(&body)
+                    .send().await.unwrap();
+                let status = resp.status().as_u16();
+                (status, resp.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+        let owner_t = owner_tokens.access_token;
+        let viewer_t = viewer_tokens.access_token;
+        let key = "NCLT%3A-%3ACP%3A123%3A2024";
+
+        // Detail carries prefill (per-field source/missing) + the
+        // 6-step fallback chain with secondary link-outs + near match.
+        let resp = client.get(format!("{base}/api/v1/court-cases/{key}"))
+            .bearer_auth(&owner_t).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["prefill"]["title"], "Alpha Ltd vs Beta", "{body}");
+        assert_eq!(body["prefill"]["petitioners"][0], "Alpha Ltd");
+        assert_eq!(body["prefill"]["advocates"][0], "Meera Shah");
+        assert_eq!(body["prefill"]["next_hearing_date"], "2999-01-15");
+        assert!(body["prefill"]["field_sources"].as_array().unwrap().iter()
+            .any(|f| f["field"] == "cnr" && f["missing"] == true), "{body}");
+        assert!(body["prefill"]["field_sources"].as_array().unwrap().iter()
+            .any(|f| f["field"] == "status" && f["missing"] == false
+                && f["source"].as_str().unwrap().contains("Corpus")), "{body}");
+        let steps = body["fallback"].as_array().unwrap();
+        assert_eq!(steps.len(), 6, "{body}");
+        assert_eq!(steps[0]["key"], "db_corpus");
+        assert_eq!(steps[0]["status"], "found");
+        assert_eq!(steps[1]["key"], "open_data");
+        assert_eq!(steps[2]["key"], "cause_lists");
+        assert_eq!(steps[3]["key"], "secondary_links");
+        let links = steps[3]["links"].as_array().unwrap();
+        assert!(links.iter().any(|l| l["url"].as_str().unwrap()
+            .contains("judgments.ecourts.gov.in")), "{links:?}");
+        assert!(links.iter().any(|l| l["url"].as_str().unwrap()
+            .contains("indiankanoon.org/search")), "{links:?}");
+        assert!(links.iter().any(|l| l["url"].as_str().unwrap()
+            .contains("scholar.google.com")), "{links:?}");
+        assert!(steps[3]["near_matches"].as_array().unwrap().iter()
+            .any(|m| m["canonical_key"] == "NCLT:-:CP:124:2024"), "{body}");
+        assert_eq!(steps[4]["key"], "manual_import");
+        assert_eq!(steps[5]["key"], "tracked_stub");
+        assert!(!body.to_string().contains("s3://"), "no s3 leak: {body}");
+
+        // Workspace check: no duplicate yet; viewer + admin denied.
+        let check = format!("{base}/api/v1/court-cases/{key}/workspace-check");
+        let (status, body) = call(check.clone(), owner_t.clone(),
+            serde_json::json!({"space_id": space.id})).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body["duplicate"].is_null(), "{body}");
+        let (status, _) = call(check.clone(), viewer_t.clone(),
+            serde_json::json!({"space_id": space.id})).await;
+        assert_eq!(status, 403, "viewer cannot add");
+        let (status, _) = call(check.clone(), admin_token.clone(),
+            serde_json::json!({"space_id": space.id})).await;
+        assert_eq!(status, 404, "admin non-member: no bypass");
+
+        // Add: creates matter prefilled, parties imported, hearing
+        // PROPOSED (not created), sync watch (link) on, receipt.
+        let add = format!("{base}/api/v1/court-cases/{key}/add-to-workspace");
+        let (status, body) = call(add.clone(), owner_t.clone(),
+            serde_json::json!({"space_id": space.id, "client": "Alpha Ltd"})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "created");
+        assert_eq!(body["sync_watch"], true);
+        assert_eq!(body["stub"], false);
+        let matter_id = body["matter_id"].as_str().unwrap().to_string();
+        assert!(body["imported"].as_array().unwrap().iter()
+            .any(|s| s.as_str().unwrap().contains("parties")), "{body}");
+        assert!(body["needs_confirm"].as_array().unwrap().iter()
+            .any(|s| s.as_str().unwrap().contains("2999-01-15")), "{body}");
+        let matter = state.matters.get(&matter_id).unwrap();
+        assert_eq!(matter.title, "Alpha Ltd vs Beta");
+        assert_eq!(matter.space_id.as_deref(), Some(space.id.as_str()));
+        assert!(matter.court.as_deref().unwrap().contains("NCLT")
+            || matter.court.as_deref().unwrap().contains("National"), "{matter:?}");
+        assert_eq!(matter.stage.as_deref(), Some("Pending"));
+        assert!(matter.case_number.as_deref().unwrap().contains("123"));
+        let parties = state.cases.list_parties(&matter_id);
+        assert_eq!(parties.len(), 2, "{parties:?}");
+        assert!(state.cases.list_hearings(&matter_id).is_empty(),
+            "next hearing must be a proposal, never silent");
+        let props = state.court_cases.proposals_for_case("NCLT:-:CP:123:2024");
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].status, "pending");
+        assert_eq!(state.court_cases.links_for("NCLT:-:CP:123:2024").len(), 1);
+
+        // Duplicate canonical in same Space: check flags it, add
+        // creates nothing and returns the duplicate receipt.
+        let (status, body) = call(check.clone(), owner_t.clone(),
+            serde_json::json!({"space_id": space.id})).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["duplicate"]["matter_id"], matter_id, "{body}");
+        let before = state.matters.list().len();
+        let (status, body) = call(add.clone(), owner_t.clone(),
+            serde_json::json!({"space_id": space.id})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "duplicate");
+        assert_eq!(state.matters.list().len(), before, "no duplicate matter");
+
+        // Existing-matter import is idempotent for parties/proposal.
+        let (status, body) = call(add.clone(), owner_t.clone(),
+            serde_json::json!({"matter_id": matter_id})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "updated");
+        assert_eq!(state.cases.list_parties(&matter_id).len(), 2);
+        assert_eq!(state.court_cases.proposals_for_case("NCLT:-:CP:123:2024").len(), 1);
+        assert!(!body["skipped"].as_array().unwrap().is_empty(), "{body}");
+
+        // Tracked stub: lookup shell (no data) -> add creates a
+        // stub matter with sync watch; fallback says manual/stub.
+        let (status, body) = call(format!("{base}/api/v1/court-cases/lookup"),
+            owner_t.clone(),
+            serde_json::json!({"court": "GSTAT", "bench": "GSTAT:DELHI",
+                "case_type": "Appeal", "number": "9", "year": 2026})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["fallback"][0]["status"], "missing", "{body}");
+        assert_eq!(body["fallback"][5]["key"], "tracked_stub");
+        let stub_key = body["case"]["canonical_key"].as_str().unwrap()
+            .replace(':', "%3A");
+        let (status, body) = call(
+            format!("{base}/api/v1/court-cases/{stub_key}/add-to-workspace"),
+            owner_t.clone(),
+            serde_json::json!({"new_space_name": "Stub chamber"})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "created");
+        assert_eq!(body["stub"], true);
+        assert_eq!(body["sync_watch"], true);
     }
 }

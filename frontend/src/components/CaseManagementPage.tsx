@@ -1,8 +1,12 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, Pencil, Plus, Trash2 } from 'lucide-react'
-import { casesApi, clientsApi, courtRegistryApi, mattersApi, spaceActivityApi, spacesApi } from '../api/client'
-import type { CaseCalendar, CaseReminder, Client, Space } from '../api/types'
+import { casesApi, clientsApi, courtCasesApi, courtRegistryApi, mattersApi, spaceActivityApi, spacesApi } from '../api/client'
+import type { CaseCalendar, CaseReminder, Client, CourtCaseDetail, Space } from '../api/types'
+import { FallbackPanel, PrefillTable } from './AddToWorkspace'
+import {
+  lookupReady, mergePrefill, parseCaseNumberInput, receiptLines,
+} from '../lib/courtPrefill'
 import { useAuth } from '../stores/auth'
 import { useSession } from '../stores/session'
 import { ConfirmDialog, EmptyState, Pager, Spinner, usePagination } from './ui'
@@ -340,6 +344,63 @@ function NewCaseForm({ spaces, open, close }: {
   }
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) =>
     setForm((f) => ({ ...f, [k]: e.target.value }))
+  // G4 auto-lookup: cascade + case number/year (or a CNR) looks
+  // the case up and prefills everything found into empty fields;
+  // typed text always wins, manual entry always remains. On
+  // create, parties/proposal/sync-watch import via add-to-workspace.
+  const [lookup, setLookup] = useState<CourtCaseDetail | null>(null)
+  const [lookupMsg, setLookupMsg] = useState('')
+  const [lookingUp, setLookingUp] = useState(false)
+  const [duplicate, setDuplicate] = useState<{ matter_id: string; title: string } | null>(null)
+  useEffect(() => {
+    if (manualCourt || !lookupReady(cascade, form.case_number, form.cnr)) return
+    const { number, year } = parseCaseNumberInput(form.case_number)
+    const cnr = normaliseCnr(form.cnr) ?? undefined
+    const sig = [cascade.court, cascade.bench, cascade.caseType, number, year, cnr].join('|')
+    const t = setTimeout(async () => {
+      setLookingUp(true)
+      try {
+        const detail = await courtCasesApi.lookup({
+          court: cascade.court || undefined,
+          bench: cascade.bench || undefined,
+          case_type: cascade.caseType || undefined,
+          number: number || undefined, year, cnr,
+        })
+        setLookup(detail)
+        const { fields, applied } = mergePrefill(form, detail.prefill)
+        if (!fields.title.trim() && detail.prefill.case_number) {
+          fields.title = detail.prefill.case_number
+        }
+        setForm((f) => ({ ...f, ...fields }))
+        if (detail.prefill.family) {
+          setCascade({
+            family: detail.prefill.family,
+            court: detail.prefill.court_code,
+            bench: detail.prefill.bench_code ?? '',
+            caseType: detail.prefill.case_type ?? cascade.caseType,
+          })
+        }
+        setLookupMsg(detail.prefill.stub
+          ? 'Not found yet — creating this case makes a tracked stub with sync watch + alerts. Manual entry below always works.'
+          : `Found (${detail.prefill.provenance_label})${applied.length ? ` — prefilled ${applied.join(', ')}` : ''}.`)
+        void sig
+      } catch (e) {
+        setLookup(null)
+        setLookupMsg(`Lookup: ${(e as Error).message} Manual entry below always works.`)
+      } finally { setLookingUp(false) }
+    }, 700)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cascade, form.case_number, form.cnr, manualCourt])
+  useEffect(() => {
+    setDuplicate(null)
+    if (!lookup || !form.space_id) return
+    let live = true
+    courtCasesApi.workspaceCheck(lookup.case.canonical_key, form.space_id)
+      .then((c) => { if (live) setDuplicate(c.duplicate) })
+      .catch(() => {})
+    return () => { live = false }
+  }, [lookup, form.space_id])
   const writable = spaces.filter((s) =>
     s.members.some((m) => m.user_id === myId && (m.role === 'owner' || m.role === 'editor')))
   const chosen = writable.find((s) => s.id === form.space_id)
@@ -380,6 +441,15 @@ function NewCaseForm({ spaces, open, close }: {
         toast('error', `Workspace created, but case details did not save: ${(e as Error).message}`)
         open(matter.id)
         return null
+      }
+      if (lookup) {
+        try {
+          const receipt = await courtCasesApi.addToWorkspace(
+            lookup.case.canonical_key, { matter_id: matter.id })
+          toast('success', receiptLines(receipt).join(' '))
+        } catch (e) {
+          toast('error', `Case created, but court import did not finish: ${(e as Error).message}`)
+        }
       }
       return matter
     },
@@ -477,10 +547,36 @@ function NewCaseForm({ spaces, open, close }: {
           </select>
         </label>
       </div>
+      {(lookingUp || lookupMsg) && (
+        <p className="mt-3 rounded-lex bg-stone-50 px-3 py-2 text-[13px] dark:bg-white/5">
+          {lookingUp ? 'Looking up the case…' : lookupMsg}
+        </p>
+      )}
+      {duplicate && (
+        <p className="mt-2 rounded-lex bg-amber-50 px-3 py-2 text-[13px] dark:bg-amber-950/30">
+          Already in this Space: <strong>{duplicate.title}</strong>.{' '}
+          <button type="button" className="underline underline-offset-2"
+            onClick={() => open(duplicate.matter_id)}>
+            Open it instead
+          </button>{' '}
+          or choose another Space.
+        </p>
+      )}
+      {lookup && (
+        <details className="mt-3" open={lookup.prefill.stub}>
+          <summary className="cursor-pointer text-[13.5px] font-semibold">
+            What we found — per-field source / missing, and fallback options
+          </summary>
+          <PrefillTable prefill={lookup.prefill} />
+          <div className="mt-3">
+            <FallbackPanel steps={lookup.fallback} />
+          </div>
+        </details>
+      )}
       <div className="flex gap-2 mt-4">
         <button
           onClick={() => create.mutate()}
-          disabled={create.isPending || !form.title.trim() || (!form.space_id && !form.new_space.trim())}
+          disabled={create.isPending || !!duplicate || !form.title.trim() || (!form.space_id && !form.new_space.trim())}
           className="btn-brand rounded-lex text-ivory px-4 py-2 text-[14px] font-medium disabled:opacity-40"
         >
           {create.isPending ? 'Creating…' : 'Create case'}

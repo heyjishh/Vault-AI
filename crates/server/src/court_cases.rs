@@ -1163,6 +1163,80 @@ impl CourtCaseStore {
         Some(report)
     }
 
+    /// Add a pending hearing proposal (G4 add-to-workspace),
+    /// deduped per matter+case+date while pending. Returns true
+    /// when a new proposal was written. Never creates a hearing.
+    pub fn add_proposal(&self, proposal: HearingProposalRecord) -> bool {
+        let mut data = self.data.write().unwrap();
+        let dup = data.proposals.iter().any(|p| {
+            p.matter_id == proposal.matter_id
+                && p.case_key == proposal.case_key
+                && p.proposed_date == proposal.proposed_date
+                && p.status == "pending"
+        });
+        if dup {
+            return false;
+        }
+        data.proposals.push(proposal);
+        self.save(&data);
+        true
+    }
+
+    /// G4b near-matches: other cases sharing a party/advocate name
+    /// token with `case` (fuzzy suggestion only — never merged).
+    /// Same-court first, then most shared tokens. Clones capped.
+    pub fn near_matches(&self, case: &CourtCase, limit: usize) -> Vec<CourtCase> {
+        fn tokens(names: &[String]) -> std::collections::HashSet<String> {
+            names
+                .iter()
+                .flat_map(|n| {
+                    n.to_lowercase()
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|t| t.len() > 2)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+        let mine = tokens(
+            &case
+                .petitioners
+                .iter()
+                .chain(&case.respondents)
+                .chain(&case.advocates)
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        if mine.is_empty() {
+            return Vec::new();
+        }
+        let data = self.data.read().unwrap();
+        let mut scored: Vec<(bool, usize, &CourtCase)> = data
+            .cases
+            .values()
+            .filter(|c| c.canonical_key != case.canonical_key)
+            .filter_map(|c| {
+                let theirs = tokens(
+                    &c.petitioners
+                        .iter()
+                        .chain(&c.respondents)
+                        .chain(&c.advocates)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                let shared = mine.intersection(&theirs).count();
+                (shared > 0).then_some((c.court_code == case.court_code, shared, c))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(b.1.cmp(&a.1))
+                .then(b.2.last_order_date.cmp(&a.2.last_order_date))
+        });
+        scored.truncate(limit);
+        scored.into_iter().map(|(_, _, c)| c.clone()).collect()
+    }
+
     pub fn proposals_for_case(&self, case_key: &str) -> Vec<HearingProposalRecord> {
         self.data
             .read()
