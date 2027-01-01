@@ -104,6 +104,34 @@ pub trait VectorStore: Send + Sync {
         }
         Ok(counts)
     }
+    /// Bounded exact-text search over header chunks (ordinal
+    /// <= 5): chunks whose text contains any needle (literal,
+    /// case-sensitive; callers pass case variants), at most
+    /// `limit` rows. Powers court lookup's chunk-content
+    /// citation merge — a judgment chunked under a wrong
+    /// filename / with no documents row is invisible to
+    /// filename grouping but its header carries the citation.
+    /// Default scans the text projection (small stores);
+    /// SereneDB overrides with one LIKE query so prod never
+    /// pulls chunk text to the server to search it.
+    async fn search_text_contains(
+        &self,
+        needles: &[String],
+        limit: usize,
+    ) -> Result<Vec<ChunkRecord>> {
+        if needles.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .all_chunks_text()
+            .await?
+            .into_iter()
+            .filter(|c| {
+                c.ordinal <= 5 && needles.iter().any(|n| c.text.contains(n.as_str()))
+            })
+            .take(limit)
+            .collect())
+    }
     /// Monotonic corpus version: bumped on every mutation (upsert,
     /// remove_doc). This is the O(1) corpus fingerprint — the query
     /// path must never enumerate chunk ids or records to detect

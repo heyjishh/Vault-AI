@@ -415,6 +415,27 @@ fn page_sql(table: &str, cols: &str, after: Option<&str>, page: usize) -> String
     }
 }
 
+/// Build the bounded header-chunk text search (pure,
+/// unit-testable). Needles are literal: LIKE wildcards are
+/// stripped, never honoured, so a party name cannot widen the
+/// search. Ordinal bound keeps it to header chunks — a body
+/// citation of another case must not match.
+fn text_search_sql(table: &str, needles: &[String], limit: usize) -> String {
+    let likes: Vec<String> = needles
+        .iter()
+        .map(|n| {
+            let clean: String = n.chars().filter(|c| !matches!(c, '%' | '_' | '\\')).collect();
+            format!("text LIKE '%{}%'", esc(&clean))
+        })
+        .collect();
+    format!(
+        "SELECT chunk_id, doc_id, ordinal, text, metadata FROM {table} \
+         WHERE ordinal <= 5 AND ({}) LIMIT {}",
+        likes.join(" OR "),
+        limit.max(1)
+    )
+}
+
 /// Build the vector-search query (pure, unit-testable). SereneDB
 /// ANN runs against the inverted-index relation, not the table:
 /// `FROM {table}_vec_idx ORDER BY embedding <=> …` plans an
@@ -808,6 +829,25 @@ impl VectorStore for SereneDbVectorStore {
         })?;
         rows.iter().map(|row| decode_chunk_row(row, false)).collect()
     }
+
+    async fn search_text_contains(
+        &self,
+        needles: &[String],
+        limit: usize,
+    ) -> Result<Vec<ChunkRecord>> {
+        if needles.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .query(&text_search_sql(&self.table, needles, limit))
+            .await
+            .map_err(|e| {
+                legal_rag_common::Error::BadRequest(format!(
+                    "serenedb text search failed: {e}"
+                ))
+            })?;
+        rows.iter().map(|row| decode_chunk_row(row, false)).collect()
+    }
 }
 
 #[cfg(test)]
@@ -844,6 +884,19 @@ mod tests {
         assert!(next.contains("WHERE chunk_id > 'doc-1#0'"));
         assert!(next.contains("ORDER BY chunk_id ASC LIMIT 2000"));
         assert!(!next.contains("OFFSET"));
+    }
+
+    #[test]
+    fn text_search_sql_bounded_literal_needles() {
+        let sql = text_search_sql(
+            "legal_chunks",
+            &["Civil Appeal No. 1926 of 2010".into(), "INSC 1407%_".into()],
+            50,
+        );
+        assert!(sql.contains("ordinal <= 5"), "{sql}");
+        assert!(sql.contains("text LIKE '%Civil Appeal No. 1926 of 2010%'"), "{sql}");
+        assert!(sql.contains("text LIKE '%INSC 1407%'"), "wildcards stripped: {sql}");
+        assert!(sql.ends_with("LIMIT 50"), "{sql}");
     }
 
     #[test]
