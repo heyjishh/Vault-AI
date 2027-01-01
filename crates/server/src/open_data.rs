@@ -153,10 +153,10 @@ pub async fn fetch_index(url: &str) -> Result<Vec<OpenDataRecord>, String> {
     use std::time::{Duration, Instant};
     const MAX_BYTES: usize = 64 * 1024 * 1024;
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("bad index url: {e}"))?;
-    if parsed.scheme() != "https" {
-        return Err("index url must be https".into());
+    if !crate::court_sync::public_https_url(url) {
+        return Err("index url must be a public https URL (no userinfo, port 443, no private/loopback host)".into());
     }
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("bad index url: {e}"))?;
     {
         let mut last = LAST.lock().unwrap();
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
@@ -166,6 +166,8 @@ pub async fn fetch_index(url: &str) -> Result<Vec<OpenDataRecord>, String> {
     }
     let resp = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        // Never chase a redirect off the validated URL (SSRF).
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?
         .get(parsed)
@@ -253,13 +255,19 @@ pub fn merge_into(
     }
 
     let mut merged_keys: HashSet<String> = HashSet::new();
+    // CNR -> key index once (a per-record scan is O(records x cases)).
+    let mut by_cnr: std::collections::HashMap<String, String> = cases
+        .values()
+        .filter_map(|c| c.cnr.as_ref().map(|cnr| (cnr.to_uppercase(), c.canonical_key.clone())))
+        .collect();
     for r in records {
         let cnr = clean(&r.cnr).map(|c| c.to_uppercase()).filter(|c| valid_cnr(c));
-        let pdf = clean(&r.pdf_url).or_else(|| clean(&r.pdf_key));
-        if is_blocked(&[cnr.clone(), pdf.clone()]) {
-            counts.withheld += 1;
-            continue;
-        }
+        // A URL-shaped pdf that is not public https (userinfo
+        // trick, private host, http) is never stored as a
+        // link-out; a plain pdf_key (S3 key) still counts.
+        let pdf_url = clean(&r.pdf_url)
+            .filter(|u| !u.contains("://") || crate::court_sync::public_https_url(u));
+        let pdf = pdf_url.or_else(|| clean(&r.pdf_key));
         let court = clean(&r.court_code).map(|c| c.to_uppercase());
         let key = match (&cnr, &court, clean(&r.case_number)) {
             (Some(cnr), _, _) => cnr.clone(),
@@ -276,16 +284,17 @@ pub fn merge_into(
                 continue;
             }
         };
+        // Withheld by CNR, canonical key, or either pdf identifier.
+        if is_blocked(&[cnr.clone(), Some(key.clone()),
+                        clean(&r.pdf_url), clean(&r.pdf_key)]) {
+            counts.withheld += 1;
+            continue;
+        }
         // Existing case may sit under a grouping key with this CNR.
         let existing_key = if cases.contains_key(&key) {
             Some(key.clone())
         } else {
-            cnr.as_ref().and_then(|cnr| {
-                cases
-                    .values()
-                    .find(|c| c.cnr.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(cnr)))
-                    .map(|c| c.canonical_key.clone())
-            })
+            cnr.as_ref().and_then(|cnr| by_cnr.get(cnr).cloned())
         };
         let is_new = existing_key.is_none();
         let case_key = existing_key.unwrap_or_else(|| key.clone());
@@ -308,6 +317,9 @@ pub fn merge_into(
         }
         if case.cnr.is_none() {
             case.cnr = cnr.clone();
+        }
+        if let Some(cnr) = &cnr {
+            by_cnr.entry(cnr.clone()).or_insert_with(|| case_key.clone());
         }
         if case.title.is_none() {
             case.title = clean(&r.title);
@@ -433,6 +445,29 @@ mod tests {
         let removed = merge_into(&mut cases, &[], &["MHHC020056782023".into()], "t");
         assert_eq!(removed.withheld_removed, 1);
         assert!(!cases.contains_key("MHHC020056782023"));
+    }
+
+    #[test]
+    fn withheld_by_key_and_pdf_key_and_bad_pdf_url_dropped() {
+        let mut cases = BTreeMap::new();
+        // Withheld by canonical key (no CNR) blocks the record.
+        let c = merge_into(&mut cases, &[rec(serde_json::json!(
+            {"court":"SC","case_type":"SLP(C)","case_number":"78","case_year":2022,
+             "pdf_url":"https://x.test/s.pdf"}))],
+            &["SC:-:SLPC:78:2022".into()], "t");
+        assert_eq!((c.withheld, c.new_cases), (1, 0), "{c:?}");
+        // Withheld pdf_key blocks even when a pdf_url is present.
+        let c = merge_into(&mut cases, &[rec(serde_json::json!(
+            {"cnr":"DLHC010012342024","pdf_url":"https://x.test/a.pdf",
+             "pdf_key":"orders/secret.pdf"}))], &["secret.pdf".into()], "t");
+        assert_eq!((c.withheld, c.new_cases), (1, 0), "{c:?}");
+        // Userinfo-trick pdf_url is never stored as a link-out.
+        let c = merge_into(&mut cases, &[rec(serde_json::json!(
+            {"cnr":"DLHC010012342024","court":"DLHC",
+             "pdf_url":"https://delhihighcourt.nic.in@evil.example.com/a.pdf"}))],
+            &[], "t");
+        assert_eq!((c.new_cases, c.new_orders), (1, 0), "{c:?}");
+        assert!(cases["DLHC010012342024"].documents.is_empty());
     }
 
     #[test]

@@ -621,6 +621,8 @@ function OrderViewer({ order, onClose }: { order: CourtCaseOrder; onClose: () =>
           <iframe
             title={order.title ?? 'Order document'}
             src={order.source_url}
+            sandbox="allow-scripts allow-same-origin"
+            referrerPolicy="no-referrer"
             className="mt-2 h-[420px] w-full rounded-lex border border-stone-200 dark:border-white/10"
           />
           <p className="mt-1.5 text-[12.5px] text-stone-500">

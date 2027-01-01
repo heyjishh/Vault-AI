@@ -479,7 +479,7 @@ pub fn match_entry(
         if same_num_year && sim >= 0.5 {
             scored.push((0.85, "number_year_party", case));
         } else if sim >= 0.99 {
-            scored.push((0.8, "party_exact", case));
+            scored.push((0.75, "party_exact", case)); // review-only: parties alone are not identity
         } else if sim >= 0.6 {
             scored.push((0.6, "party_fuzzy", case));
         }
@@ -539,6 +539,10 @@ pub fn ingest(
         parsed: entries.len(),
         ..Default::default()
     };
+    // Dry-run would-be counts dedupe like the real apply_delta
+    // path: same hearing/alert/proposal counted once.
+    let mut dry_seen: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
     for entry in entries {
         let Some((case_key, method, confidence)) = match_entry(entry, adapter, &cases) else {
             report.unmatched += 1;
@@ -583,18 +587,28 @@ pub fn ingest(
         };
         if dry_run {
             if let Some(case) = cases.iter().find(|c| c.canonical_key == case_key) {
+                let purpose = hearing.purpose.as_deref().unwrap_or("")
+                    .trim().to_lowercase();
                 let dup = case.hearings.iter().any(|h| {
                     h.business_date == hearing.business_date
                         && h.hearing_date == hearing.hearing_date
                         && h.purpose.as_deref().unwrap_or("").trim().to_lowercase()
-                            == hearing.purpose.as_deref().unwrap_or("").trim().to_lowercase()
-                });
+                            == purpose
+                }) || !dry_seen.insert((case_key.clone(), date.clone(), purpose));
                 if !dup {
                     report.new_hearings += 1;
                 }
-                if date.as_str() >= today && case.next_hearing_date.as_deref() != Some(&date) {
+                if date.as_str() >= today
+                    && case.next_hearing_date.as_deref() != Some(&date)
+                    && dry_seen.insert((case_key.clone(), date.clone(), "alert".into()))
+                {
                     report.alerts += 1;
-                    report.proposals_created += store.links_for(&case_key).len();
+                    let pending: std::collections::HashSet<String> = store
+                        .proposals_for_case(&case_key).into_iter()
+                        .filter(|p| p.status == "pending" && p.proposed_date == date)
+                        .map(|p| p.matter_id).collect();
+                    report.proposals_created += store.links_for(&case_key)
+                        .iter().filter(|l| !pending.contains(&l.matter_id)).count();
                 }
             }
             continue;
@@ -619,6 +633,18 @@ pub fn ingest(
     report
 }
 
+/// Operator/fetch URL must be public https on the adapter's
+/// official host (also for a source_url posted with text, so
+/// provenance never carries an arbitrary link).
+pub fn url_ok(adapter: &CauseListAdapter, url: &str) -> bool {
+    if !crate::court_sync::public_https_url(url) {
+        return false;
+    }
+    let host = |u: &str| reqwest::Url::parse(u).ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()));
+    host(url).is_some() && host(url) == host(adapter.url_template)
+}
+
 /// Rate-limited (per adapter), HTTPS-only, host-pinned,
 /// size-capped fetch of a public cause list as text. A PDF
 /// response is rejected with the operator text-extraction step:
@@ -633,20 +659,13 @@ pub async fn fetch_cause_list_text(
     use std::time::{Duration, Instant};
     const MAX_BYTES: usize = 16 * 1024 * 1024;
     static LAST: Mutex<Option<HashMap<&'static str, Instant>>> = Mutex::new(None);
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("bad cause-list url: {e}"))?;
-    if parsed.scheme() != "https" {
-        return Err("cause-list url must be https".into());
-    }
-    let template_host = reqwest::Url::parse(adapter.url_template)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string));
-    if parsed.host_str().map(str::to_string) != template_host {
+    if !url_ok(adapter, url) {
         return Err(format!(
-            "cause-list url host must be the {} adapter host ({})",
-            adapter.id,
-            template_host.as_deref().unwrap_or("?")
+            "cause-list url must be public https on the {} adapter host",
+            adapter.id
         ));
     }
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("bad cause-list url: {e}"))?;
     {
         let mut guard = LAST.lock().unwrap();
         let map = guard.get_or_insert_with(HashMap::new);
@@ -662,6 +681,7 @@ pub async fn fetch_cause_list_text(
     }
     let resp = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?
         .get(parsed)
@@ -779,11 +799,13 @@ mod tests {
         fuzzy.petitioner = Some("RAM KUMAR".into());
         assert_eq!(match_entry(&fuzzy, delhi, &cases).map(|m| m.1),
                    Some("number_year_party"));
-        // Party-exact only.
+        // Party-exact only: review-only, never applied (same
+        // parties can have many cases; no number = no identity).
         let mut party = hc[1].clone();
         party.case_number = Some("999".into());
-        assert_eq!(match_entry(&party, delhi, &cases).map(|m| m.1),
-                   Some("party_exact"));
+        let m = match_entry(&party, delhi, &cases).unwrap();
+        assert_eq!(m.1, "party_exact");
+        assert!(m.2 < APPLY_THRESHOLD, "party-only must not apply: {m:?}");
         // No match.
         let mut none = hc[1].clone();
         none.case_number = Some("999".into());
@@ -834,6 +856,18 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].field, "next_date");
         assert_eq!(events[0].source, "cause-list:hc-delhi");
+
+        // Dry-run of a duplicated entry counts once (real run
+        // dedupes hearing/alert/proposal; dry-run must match).
+        let dup_entries = vec![entries[0].clone(), entries[0].clone()];
+        let store2 = CourtCaseStore::new();
+        store2.upsert_shell(case("K1", "HC-DELHI", "WPC", "1234", 2024,
+                                Some("DLHC010012342024"), "ABC Private Limited", "Union of India"));
+        store2.link(CaseLink { matter_id: "M1".into(), case_key: "K1".into(),
+                              space_id: Some("S1".into()), created_by: None });
+        let dry_dup = ingest(&store2, delhi, &dup_entries, None, true, now, "2027-01-04");
+        assert_eq!((dry_dup.new_hearings, dry_dup.alerts, dry_dup.proposals_created),
+                   (1, 1, 1), "{dry_dup:?}");
 
         // Re-ingest same list: deduped, nothing new.
         let again = ingest(&store, delhi, &entries, None, false, now, "2027-01-04");

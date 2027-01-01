@@ -297,7 +297,12 @@ pub fn analysis_cache_key(case: &CourtCase) -> String {
         );
         format!("{:x}", Sha256::digest(joined.as_bytes()))
     });
-    format!("{base}:{}", case.documents.len())
+    // Status/next/hearings feed the status + next-steps
+    // sections, so they invalidate even with text orders present.
+    format!("{base}:{}:{}:{}:{}", case.documents.len(),
+        case.status.as_deref().unwrap_or(""),
+        case.next_hearing_date.as_deref().unwrap_or(""),
+        case.hearings.len())
 }
 
 /// Case-type normalisation shared by grouping and lookup:
@@ -1217,6 +1222,11 @@ impl CourtCaseStore {
             }
             if let Some(prev) = case.provenance.get("created_by").cloned() {
                 provenance["created_by"] = prev;
+            }
+            // CC-BY attribution survives later deltas (cause list,
+            // sync, manual import) — it is a licence obligation.
+            if let Some(prev) = case.provenance.get("open_data").cloned() {
+                provenance["open_data"] = prev;
             }
             case.provenance = provenance;
         }
@@ -2786,10 +2796,14 @@ mod tests {
         // adding an order changes it even if latest text is same.
         let mut case = store.get("NCLT:2").unwrap();
         let key1 = analysis_cache_key(&case);
-        assert!(key1.ends_with(":2"), "{key1}");
+        assert!(key1.contains(":2:"), "{key1}");
         case.documents.push(doc(None, "2024-08-01", "Newer imported"));
         let key2 = analysis_cache_key(&case);
-        assert!(key2.ends_with(":3") && key2 != key1, "{key2}");
+        assert!(key2.contains(":3:") && key2 != key1, "{key2}");
+        // Status/next-date change alone also invalidates (the
+        // analysis has status + next-steps sections).
+        case.status = Some("Disposed".into());
+        assert_ne!(analysis_cache_key(&case), key2);
 
         // Extractive analysis never overwrites an LLM one.
         let mk = |method: &str| WholeCaseAnalysis {
@@ -2803,5 +2817,27 @@ mod tests {
         store.set_analysis("NCLT:2", mk("llm"));
         let kept = store.set_analysis("NCLT:2", mk("extractive")).unwrap();
         assert_eq!(kept.analysis.unwrap().method, "llm");
+    }
+
+    #[test]
+    fn apply_delta_preserves_open_data_attribution() {
+        let store = CourtCaseStore::new();
+        store.upsert_shell(CourtCase {
+            canonical_key: "K".into(), court_code: "HC-DELHI".into(),
+            provenance: serde_json::json!({"open_data": {
+                "source": "aws-open-data-dattam-labs",
+                "attribution": "Dattam Labs CC-BY-4.0", "license": "CC-BY-4.0"}}),
+            ..Default::default()
+        });
+        let delta = crate::court_sync::CaseDelta {
+            source: "cause-list:hc-delhi".into(),
+            next_hearing_date: Some("2027-02-01".into()),
+            ..Default::default()
+        };
+        store.apply_delta("K", &delta, "2027-01-01T00:00:00Z", "2027-01-01");
+        let case = store.get("K").unwrap();
+        assert_eq!(case.provenance["open_data"]["license"], "CC-BY-4.0",
+            "cause-list delta must not wipe CC-BY attribution: {}", case.provenance);
+        assert_eq!(case.provenance["last_source"], "cause-list:hc-delhi");
     }
 }

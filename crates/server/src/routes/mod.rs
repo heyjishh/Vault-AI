@@ -89,6 +89,13 @@ pub fn router(state: AppState) -> Router {
     let phasec_apply = Router::new()
         .route("/api/v1/admin/phasec/apply-doc", post(phasec::apply_doc))
         .layer(DefaultBodyLimit::max(1024 * 1024 * 1024));
+    // G1/G2 operator ingest: a JSONL shard / cause-list text
+    // exceeds axum's 2 MB Json default; admin-only, 64 MB cap
+    // matching the fetch path.
+    let court_ingest = Router::new()
+        .route("/api/v1/court-cases/open-data/ingest", post(court_cases::open_data_ingest))
+        .route("/api/v1/court-cases/cause-list/ingest", post(court_cases::cause_list_ingest))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
     Router::new()
         .route("/", get(crate::frontend::index))
         .route("/admin", get(crate::frontend::admin_index))
@@ -239,10 +246,8 @@ pub fn router(state: AppState) -> Router {
         // G5: coverage dashboard counts (our records only).
         .route("/api/v1/court-cases/coverage", get(court_cases::coverage))
         .route("/api/v1/court-cases/backfill/dry-run", get(court_cases::backfill_dry_run))
-        // G1: operator open-data (HC+SC, CC-BY-4.0) ingest, admin only.
-        .route("/api/v1/court-cases/open-data/ingest", post(court_cases::open_data_ingest))
+        // G1/G2 ingest routes live in court_ingest (64 MB body).
         .route("/api/v1/court-cases/cause-list/adapters", get(court_cases::cause_list_adapters))
-        .route("/api/v1/court-cases/cause-list/ingest", post(court_cases::cause_list_ingest))
         // Phase C: DB-first lookup + public delta, manual import,
         // matter linking (Space editor/owner, no admin bypass).
         .route("/api/v1/court-cases/lookup", post(court_cases::lookup))
@@ -414,6 +419,7 @@ pub fn router(state: AppState) -> Router {
         .merge(chunked_uploads)
         .merge(phasec_apply)
         .merge(translate_upload)
+        .merge(court_ingest)
         .with_state(state.clone())
         .fallback(crate::frontend::fallback)
         .layer(axum::middleware::from_fn_with_state(state, standby_gate))

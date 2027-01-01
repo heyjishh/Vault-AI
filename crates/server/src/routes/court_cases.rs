@@ -28,6 +28,14 @@ use crate::court_cases::{
 use crate::error::ApiError;
 use crate::state::AppState;
 
+/// One lock for summary + analysis LLM generation: quota check,
+/// call and usage charge are atomic across BOTH endpoints, so
+/// concurrent generations cannot all pass quota before charging.
+fn llm_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn not_found(what: &str) -> ApiError {
     legal_rag_common::Error::NotFound(what.to_string()).into()
 }
@@ -755,9 +763,7 @@ pub(crate) fn build_detail(
         .into_iter()
         .map(|d| OrderView {
             document_type: document_type_of(&d.source_uri).to_string(),
-            source_url: d
-                .source_uri
-                .starts_with("https://")
+            source_url: crate::court_sync::public_https_url(&d.source_uri)
                 .then(|| d.source_uri.clone()),
             title: d.title,
             order_date: d.order_date,
@@ -1702,7 +1708,7 @@ pub async fn add_to_workspace(
     // Orders provenance + advocates/judges in notes (once). Corpus
     // documents stay linked via the court case — never Vault copies.
     let mut notes = matter.notes.clone();
-    let mut note = |line: String, notes: &mut String| {
+    let note = |line: String, notes: &mut String| {
         if !notes.contains(&line) {
             if !notes.trim().is_empty() { notes.push('\n'); }
             notes.push_str(&line);
@@ -1738,12 +1744,16 @@ pub async fn add_to_workspace(
 
     // Parties, deduped by name+role.
     let existing = state.cases.list_parties(&matter.id);
+    let mut seen_parties: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     let mut parties_added = 0usize;
     for (names, role) in [(&prefill.petitioners, "petitioner"),
                           (&prefill.respondents, "respondent")] {
         for name in names {
             let dup = existing.iter().any(|p| p.role == role
-                && p.name.trim().eq_ignore_ascii_case(name.trim()));
+                && p.name.trim().eq_ignore_ascii_case(name.trim()))
+                || !seen_parties.insert(
+                    (role.to_string(), name.trim().to_lowercase()));
             if dup { continue; }
             let now = chrono::Utc::now();
             state.cases.upsert_party(crate::cases::Party {
@@ -1962,12 +1972,7 @@ pub async fn generate_summary(
         // Quota check + LLM call + usage charge under one lock,
         // so concurrent generations cannot all pass the quota
         // check before any of them is charged.
-        static LLM_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
-            std::sync::OnceLock::new();
-        let _llm_guard = LLM_LOCK
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .lock()
-            .await;
+        let _llm_guard = llm_lock().lock().await;
         // Metered like the order proposal: quota first, usage
         // charged whether or not the answer is used.
         crate::routes::billing::ensure_quota(&state, &user.id)?;
@@ -2203,12 +2208,7 @@ pub async fn generate_analysis(
     let incremental = previous.is_some() && new_orders > 0 && new_orders < texts.len();
 
     let (sections, model, method) = if state.dyn_llm.is_some() && !texts.is_empty() {
-        static LLM_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
-            std::sync::OnceLock::new();
-        let _llm_guard = LLM_LOCK
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .lock()
-            .await;
+        let _llm_guard = llm_lock().lock().await;
         crate::routes::billing::ensure_quota(&state, &user.id)?;
         check_force_limit(&user)?;
         let order_block = |rows: &[(crate::court_cases::SummaryCitation, String)]| {
@@ -2767,6 +2767,12 @@ pub async fn cause_list_ingest(
         chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
             .map_err(|_| bad_request("date must be YYYY-MM-DD".into()))?;
     }
+    if let Some(url) = &req.url {
+        if !crate::cause_list::url_ok(adapter, url) {
+            return Err(bad_request(
+                "url must be public https on the adapter's official host".into()));
+        }
+    }
     let mut source_url = req.url.clone();
     let text = match (&req.text, req.fetch) {
         (Some(text), _) if !text.trim().is_empty() => text.clone(),
@@ -3184,7 +3190,7 @@ mod tests {
         assert_eq!(body["method"], "extractive");
         assert_eq!(body["cached"], false);
         assert_eq!(body["order_count"], 1);
-        assert!(body["hash"].as_str().unwrap().ends_with(":1"), "{body}");
+        assert!(body["hash"].as_str().unwrap().contains(":1:"), "{body}");
         assert!(body["procedural_history"].as_str().unwrap()
             .contains("Extractive analysis (no AI model)"), "{body}");
         assert!(body["issues"].to_string().contains("addition"), "{body}");
@@ -3515,7 +3521,7 @@ mod tests {
     }
     #[test]
     fn sync_batch_round_robin_capped() {
-        use super::{deep_link, sync_batch, CourtCase};
+        use super::{sync_batch, CourtCase};
         let mk = |court: &str, n: usize| CourtCase {
             canonical_key: format!("{court}:{n}"),
             court_code: court.into(),
