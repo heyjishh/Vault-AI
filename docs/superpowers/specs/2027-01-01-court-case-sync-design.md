@@ -8,31 +8,38 @@ Sync mode chosen by JISHAN: **daily sync + manual refresh**, alert on change.
 ## Hard fact first
 
 No official public API exists for any forum. sci.gov.in, eCourts HC/District
-Services and every tribunal portal are CAPTCHA-gated human lookup UIs.
-NJDG Open API is government/institutional litigants only. Therefore true
-auto-fetch = **licensed commercial court-data API under contract**, with
-official-portal deep-links for human verification. No scraping, no CAPTCHA
-solving/proxying, no borrowed government keys. Ever.
+Services and tribunal portals are CAPTCHA-gated human lookup UIs. NJDG Open
+API is government/institutional only.
 
-## Approaches
+**Decision (JISHAN 2027-01-01): NO vendor — Juris Vault is a straight
+competitor of court-data vendors.** We build our own court-sync engine,
+reusing the corpus fetcher fleet (168-family daily sweep, Mumbai fleet,
+skip-and-resume, nothing-fails accounting). This becomes a moat asset:
+our own court registry, adapters, snapshots and change feed.
 
-- **A. Hybrid vendor (recommended):** CourtMesh for daily watch/alerts
-  (watchlists + signed webhooks, ~₹0.10/case-check, 10 free watches) +
-  eCourtsIndia for discovery search + full hearing history/orders
-  (₹0.60 search, ₹1.50 detail, ₹0.20 refresh PAYG). Cheapest monitoring,
-  deepest history. Two contracts, adapter interface hides both.
-- **B. Single vendor eCourtsIndia:** simpler, polling economics —
-  daily refresh+detail on 1,000 cases ≈ ₹1,700/day PAYG. Signal-driven
-  refresh required.
-- **C. Manual only (current CNR v1):** deep-link + import. Zero vendor cost,
-  not auto-fetch. Client explicitly wants auto.
+## Own-engine data routes (per forum, in order)
 
-Pilot both on free credits (CourtMesh 2,500+500/mo; eCourtsIndia ₹200)
-before signing: 100 real CNRs across SC/HC benches/districts/tribunals,
-measure hit rate, history completeness, next-date accuracy, freshness,
-cost/case-month. Contract must cover: display to end-users, cache retention,
-derived data, attribution, anonymisation/deletion propagation, DPDP DPA,
-provenance (how data obtained), price-change notice, exit export.
+1. **Public no-CAPTCHA publications:** daily/advance cause lists, order &
+   judgment PDFs, display boards where public. Ingested daily by adapters;
+   matched to linked cases by CNR / case no / diary no / party. This alone
+   gives next-date, court/item, coram, new orders for most forums.
+2. **Public status endpoints without CAPTCHA** where a portal genuinely
+   offers them (verify per portal, terms/robots checked, rate-limited,
+   identified user-agent, cache aggressively).
+3. **User-assisted check:** where status is CAPTCHA-gated, deep-link to
+   official portal prefilled; user solves CAPTCHA there, confirms/imports
+   result (structured form / order PDF upload). Provenance official-manual.
+   No CAPTCHA solving, no session replay, no proxying.
+4. **Official permission track:** data-sharing requests to e-Committee/NIC,
+   SCI, HC registrars, P1 tribunal registrars (NCLT/ITAT/GSTAT). Each grant
+   converts that forum from routes 1+3 to true first-party auto-fetch.
+5. **Our corpus as history:** orders/judgments already in S3 corpus matched
+   to linked case = instant history backfill no vendor can beat on tribunals.
+
+Adapter contract per forum: `cause_lists(date)`, `orders(date)`,
+`status(key)` (only route 2/4), `deep_link(key)`, registry config
+(bench list, case types, identifier labels). Health per adapter in sweep
+triage; broken adapter = skip-and-resume, stale label shown to user.
 
 ## Court selector (UX core, config-driven)
 
@@ -65,7 +72,7 @@ provenance (how data obtained), price-change notice, exit export.
   `forum+bench+type+number+year` (bench mandatory — numbers repeat).
   Provider-derived tribunal "CNR" is never shown as official number.
 - `court_case_links`: matter_id, forum, bench, canonical key, diary/filing
-  aliases, provider, watch state, last_synced_at, next sync due.
+  aliases, source route, watch state, last_synced_at, next sync due.
 - `court_case_snapshots`: immutable per fetch — raw JSON, normalized fields
   (parties, advocates, status/stage raw+normalized, filing/registration,
   last/next hearing, coram/judge, hearing history, IAs, orders list,
@@ -76,20 +83,20 @@ provenance (how data obtained), price-change notice, exit export.
   calendar creation from a diff = **proposal, human confirms** (existing rule).
 - Linked-matter graph: NCLT CP↔IA↔NCLAT; DRT OA↔SA↔DRAT; consumer tiers;
   ITAT/CESTAT/GSTAT→HC→SC. Each tier own number, never overwrite.
-- Orders: fetch PDF on demand (cost-gated), store in Workspace as document,
+- Orders: fetch PDF on demand (quota-gated), store in Workspace as document,
   OCR/index like uploads. Never present as certified copy.
-- Cost ledger per Space/user: every provider call logged (credits = money),
+- Fetch ledger per Space/user: every fetch logged,
   quotas, manual-refresh rate limit.
 
 ## Sync engine
 
-- Daily watch (CourtMesh webhook/changes feed preferred; else signal-driven
-  polling: pending + next date past/absent, cause-list batch hit).
+- Daily sync in sweep fleet: cause lists + orders ingest matched to linked
+  cases; signal-driven extra checks near hearing dates.
 - Manual Refresh button: cost-guarded, async pending state, no double charge.
 - Adaptive cadence: weekly far from hearing, daily within 7 days,
   refresh on hearing day. Disposed → final order fetch → stop watching.
 - Alerts: in-app notification + dashboard; email only when mail sender exists.
-- Stale warning when next date passed without refresh; provider-down shows
+- Stale warning when next date passed without refresh; adapter-down shows
   last snapshot with age + official deep-link.
 
 ## Forum priority
@@ -102,7 +109,7 @@ P3: SAT, APTEL, TDSAT, AFT, IPAB-legacy alias (routes to HC IPD).
 
 Provenance label on every fetched field; anonymised/sensitive matters
 (POCSO, family, service) honoured incl. deletion propagation; DPDP purpose
-limitation; attribution per contract; tentative SC date ≠ confirmed listing
+limitation; source attribution; tentative SC date ≠ confirmed listing
 (cause list prevails); long-term: written data-sharing request to
 e-Committee/NIC + P1 tribunal registrars.
 
