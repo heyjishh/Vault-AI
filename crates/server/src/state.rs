@@ -56,6 +56,8 @@ pub struct AppState {
     pub matters: Arc<crate::matters::MatterStore>,
     /// Case records (parties, hearings, tasks) for matters.
     pub cases: Arc<crate::cases::CaseStore>,
+    /// Corpus-grouped court cases (Phase B), in-memory/JSON-mode.
+    pub court_cases: Arc<crate::court_cases::CourtCaseStore>,
     pub spaces: Arc<crate::spaces::SpaceStore>,
     pub private_vault: Arc<crate::private_vault::PrivateVault>,
     /// Embeddings provider for confidential-vault traffic only — the
@@ -152,6 +154,7 @@ pub fn reload_json_stores(state: &AppState) {
     state.exports.reload();
     state.connectors.reload();
     state.private_vault.reload();
+    state.court_cases.reload();
 }
 
 /// Default-matter adoption + corpus unfiling, run at writer boot
@@ -390,6 +393,7 @@ pub(crate) fn test_state(phasec_enabled: bool) -> (AppState, String) {
         annotations: Arc::new(crate::annotations::AnnotationStore::new()),
         matters: Arc::new(crate::matters::MatterStore::new()),
         cases: Arc::new(crate::cases::CaseStore::new()),
+        court_cases: Arc::new(crate::court_cases::CourtCaseStore::new()),
         spaces: Arc::new(crate::spaces::SpaceStore::new()),
         private_vault: Arc::new(crate::private_vault::PrivateVault::load(tmp.join("private_vault.json"))),
         private_embeddings: embeddings,
@@ -436,6 +440,7 @@ mod reload_tests {
         state.templates = Arc::new(crate::templates::TemplateStore::load(dir.join("templates.json")));
         state.private_vault = Arc::new(crate::private_vault::PrivateVault::load(dir.join("private_vault.json")));
         state.connectors = Arc::new(crate::connectors::ConnectorStore::load(dir.join("connectors.json")));
+        state.court_cases = Arc::new(crate::court_cases::CourtCaseStore::load(dir.join("court_cases.json")));
 
         // Standby-era state.
         state.feedback.vote("a@test.io", "q1", "ans", "up");
@@ -471,7 +476,14 @@ mod reload_tests {
         assert_eq!(state.alerts.all_watches().len(), 1);
         assert!(!state.private_vault.has_password("user-2"));
 
+        let w_court = crate::court_cases::CourtCaseStore::load(dir.join("court_cases.json"));
+        w_court.upsert_shell(crate::court_cases::CourtCase {
+            canonical_key: "K1".into(), court_code: "NCLT".into(), ..Default::default()
+        });
+        assert!(state.court_cases.get("K1").is_none(), "court cases stale until reload");
+
         reload_json_stores(&state);
+        assert!(state.court_cases.get("K1").is_some(), "court cases reloaded");
 
         assert_eq!(state.feedback.list().len(), 2, "feedback reloaded");
         assert_eq!(state.alerts.all_watches().len(), 2, "alerts reloaded");

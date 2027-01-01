@@ -2663,6 +2663,7 @@ mod tests {
             annotations: Arc::new(crate::annotations::AnnotationStore::new()),
             matters: Arc::new(crate::matters::MatterStore::new()),
             cases: Arc::new(crate::cases::CaseStore::new()),
+        court_cases: Arc::new(crate::court_cases::CourtCaseStore::new()),
             spaces: Arc::new(crate::spaces::SpaceStore::new()),
             private_vault: Arc::new(crate::private_vault::PrivateVault::load(tmp.join("private_vault.json"))),
             private_embeddings: embeddings,

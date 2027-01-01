@@ -843,3 +843,187 @@ export interface AlertCheckResult {
   legs_failed: string[]
   watch: WatchView
 }
+
+/** Court registry (Phase A): family → court → bench → case type. */
+export interface CourtFamily {
+  code: string
+  name: string
+  sort: number
+  active: boolean
+}
+
+export interface IdentifierScheme {
+  code: string
+  label: string
+  example: string | null
+  alias: boolean // true = alias identifier, not canonical identity
+}
+
+export interface Court {
+  code: string
+  family: string
+  name: string
+  cnr_prefixes: string[]
+  portal_url: string | null
+  deep_link: string | null
+  /** Phase F manual-check URL pattern with {placeholders}. */
+  deep_link_template: string | null
+  identifier_modes: string[]
+  identifier_schemes: IdentifierScheme[]
+  search_modes: string[]
+  alias_of: string | null // legacy forum routed to successor (IPAB)
+  adapter_note: string | null
+  live_status: string // live | partial | not_live
+  sort: number
+  active: boolean
+}
+
+export interface CourtBench {
+  code: string
+  court: string
+  name: string
+  cnr_prefixes: string[]
+  portal_url: string | null
+  deep_link: string | null
+  live_status: string
+  sort: number
+  active: boolean
+}
+
+export interface CourtCaseType {
+  court: string
+  bench: string | null // null = court-wide (tribunals)
+  code: string
+  label: string
+  sort: number
+  active: boolean
+}
+
+/** Court cases (Phase B): corpus-grouped case entity. */
+export interface CourtCase {
+  canonical_key: string
+  court_code: string
+  bench_code: string | null
+  case_type: string | null
+  case_number: string | null
+  case_year: number | null
+  cnr: string | null
+  title: string | null
+  petitioners: string[]
+  respondents: string[]
+  judges: string[]
+  advocates: string[]
+  status: string | null
+  disposal_nature: string | null
+  next_hearing_date: string | null
+  last_order_date: string | null
+  last_synced_at: string | null
+  source: string
+  /** Phase F alias identifiers by scheme code. */
+  aliases: Record<string, string>
+  relations: { relation: string; case_key: string }[] // appeal_of | ia_of
+}
+
+export interface CourtCaseSummary extends CourtCase {
+  orders_count: number
+  official_deep_link: string | null
+  official_deep_link_kind: string | null // portal_search_unverified | portal_home
+}
+
+export interface CourtCaseOrder {
+  // Title/date/hash only — server never sends the raw S3 key.
+  order_date: string | null
+  title: string | null
+  content_hash: string
+}
+
+export interface CourtCaseHearing {
+  business_date: string | null
+  hearing_date: string | null
+  purpose: string | null
+  judge: string | null
+  cause_list_type: string | null
+}
+
+export interface CourtCaseDetail {
+  case: CourtCase
+  orders: CourtCaseOrder[]
+  hearingHistory: CourtCaseHearing[]
+  provenance: unknown
+  official_deep_link: string | null
+  official_deep_link_kind: string | null // portal_search_unverified | portal_home
+  last_synced_at: string | null
+  linked_matters: { matter_id: string; title: string; space_id: string | null }[]
+  /** fresh | stale | needs_manual (Phase C) */
+  sync_state: string
+  sync_reason?: string
+  identifier_schemes: IdentifierScheme[]
+  adapter_note: string | null
+}
+
+export interface CourtLookupInput {
+  court?: string
+  bench?: string
+  case_type?: string
+  number?: string
+  year?: number
+  cnr?: string
+  aliases?: Record<string, string>
+  relations?: { relation: string; case_key: string }[]
+}
+
+export interface CourtHearingProposal {
+  id: string
+  matter_id: string
+  case_key: string
+  proposed_date: string
+  source: string
+  status: string // pending | confirmed | discarded
+  hearing_id: string | null
+}
+
+export interface CourtAlert {
+  id: string
+  case_key: string
+  matter_id: string
+  matter_title: string
+  field: string // status | next_date | new_order | disposal
+  old_value: string | null
+  new_value: string | null
+  detected_at: string
+}
+
+export interface CourtImportInput {
+  source_url: string
+  status?: string
+  next_hearing_date?: string
+  hearings: { hearing_date?: string; purpose?: string; judge?: string }[]
+  orders: { order_date?: string; source_url?: string; title?: string }[]
+  aliases?: Record<string, string>
+  relations?: { relation: string; case_key: string }[]
+}
+
+/** Phase E analysis: summary/headnote/key facts + citations.
+ *  method extractive = labelled no-AI fallback, model null. */
+export interface CourtCaseAnalysis {
+  canonical_key: string
+  summary: string
+  headnote: string | null
+  key_facts: string[]
+  citations: {
+    doc_id: string | null
+    chunk_ids: string[]
+    order_date: string | null
+    title: string | null
+  }[]
+  generated_at: string | null
+  model: string | null
+  method: string // llm | extractive
+  cached: boolean
+}
+
+export interface CnrDetect {
+  family: string
+  court: string
+  bench: string | null
+}

@@ -8,6 +8,8 @@ import type {
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
   AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
   FeeEntry, InvoiceView, OutstandingView, SpaceActivity,
+  CnrDetect, Court, CourtBench, CourtCaseDetail, CourtCaseSummary, CourtCaseType, CourtFamily,
+  CourtAlert, CourtCaseAnalysis, CourtHearingProposal, CourtImportInput, CourtLookupInput,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -1025,6 +1027,128 @@ export const clientsApi = {
       })
     }
     catch (e) { throw new Error(err(e)) }
+  },
+}
+
+/** Court registry (Phase A): dropdown cascade + CNR detect.
+ *  Read-only server config; no external call. */
+export const courtRegistryApi = {
+  async families(): Promise<CourtFamily[]> {
+    try { const r = await api.get<CourtFamily[]>('/court-registry/families'); return r.data }
+    catch (e) { throw new Error(err(e)) }
+  },
+  async courts(family?: string, q?: string): Promise<Court[]> {
+    try {
+      const r = await api.get<Court[]>('/court-registry/courts', { params: { family, q } })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async benches(courtCode: string): Promise<CourtBench[]> {
+    try {
+      const r = await api.get<CourtBench[]>(`/court-registry/courts/${encodeURIComponent(courtCode)}/benches`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async caseTypes(params: { court?: string; bench?: string; q?: string; limit?: number }): Promise<CourtCaseType[]> {
+    try {
+      const r = await api.get<CourtCaseType[]>('/court-registry/case-types', { params })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** CNR paste → cascade prefill; null when the prefix is not a
+   *  verified registry prefix (server 404s, never guesses). */
+  async detectCnr(cnr: string): Promise<CnrDetect | null> {
+    try {
+      const r = await api.get<CnrDetect>('/court-registry/detect', { params: { cnr } })
+      return r.data
+    } catch (e) {
+      if (axios.isAxiosError(e) && e.response?.status === 404) return null
+      throw new Error(err(e))
+    }
+  },
+}
+
+/** Court cases (Phase B search/detail; Phase C lookup/import/link). */
+export const courtCasesApi = {
+  async search(params: Record<string, string | number>): Promise<CourtCaseSummary[]> {
+    try { const r = await api.get<CourtCaseSummary[]>('/court-cases/search', { params }); return r.data }
+    catch (e) { throw new Error(err(e)) }
+  },
+  async detail(canonicalKey: string): Promise<CourtCaseDetail> {
+    try {
+      const r = await api.get<CourtCaseDetail>(`/court-cases/${encodeURIComponent(canonicalKey)}`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** DB-first lookup; sync_state fresh | stale | needs_manual. */
+  async lookup(body: CourtLookupInput): Promise<CourtCaseDetail> {
+    try { const r = await api.post<CourtCaseDetail>('/court-cases/lookup', body); return r.data }
+    catch (e) { throw new Error(err(e)) }
+  },
+  /** Structured import after checking the official portal yourself. */
+  async importManual(canonicalKey: string, body: CourtImportInput): Promise<CourtCaseDetail> {
+    try {
+      const r = await api.post<CourtCaseDetail>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/import`, body)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async linkMatter(
+    matterId: string, canonicalKey: string,
+    relations?: { relation: string; case_key: string }[],
+  ): Promise<void> {
+    try {
+      await api.post(`/matters/${matterId}/court-case-link`,
+        { canonical_key: canonicalKey, relations: relations ?? [] })
+    }
+    catch (e) { throw new Error(err(e)) }
+  },
+  async unlinkMatter(matterId: string, canonicalKey: string): Promise<void> {
+    try {
+      await api.delete(`/matters/${matterId}/court-case-link`, { data: { canonical_key: canonicalKey } })
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** Phase D: manual refresh (rate-limited server-side). */
+  async refresh(canonicalKey: string): Promise<CourtCaseDetail> {
+    try {
+      const r = await api.post<CourtCaseDetail>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/refresh`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async alerts(): Promise<{ count: number; alerts: CourtAlert[] }> {
+    try { const r = await api.get('/court-cases/alerts'); return r.data }
+    catch (e) { throw new Error(err(e)) }
+  },
+  async proposals(canonicalKey: string): Promise<CourtHearingProposal[]> {
+    try {
+      const r = await api.get<CourtHearingProposal[]>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/proposals`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async decideProposal(id: string, action: 'confirm' | 'discard'): Promise<void> {
+    try { await api.post(`/court-cases/proposals/${id}/${action}`) }
+    catch (e) { throw new Error(err(e)) }
+  },
+  /** Phase E: cached summary/headnote; null when none generated. */
+  async getSummary(canonicalKey: string): Promise<CourtCaseAnalysis | null> {
+    try {
+      const r = await api.get<CourtCaseAnalysis>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/summary`)
+      return r.data
+    } catch (e) {
+      if (axios.isAxiosError(e) && e.response?.status === 404) return null
+      throw new Error(err(e))
+    }
+  },
+  /** Generate (cache-aware server-side; force regenerates). */
+  async generateSummary(canonicalKey: string, force = false): Promise<CourtCaseAnalysis> {
+    try {
+      const r = await api.post<CourtCaseAnalysis>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/summary`, { force })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
   },
 }
 

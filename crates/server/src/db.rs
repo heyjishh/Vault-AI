@@ -88,7 +88,17 @@ pub const SCHEMA_SQL: &str = concat!(
     "\n",
     include_str!("../../../migrations/008_invoice_snapshot_cnr_hearing.sql"),
     "\n",
-    include_str!("../../../migrations/009_activity_space.sql")
+    include_str!("../../../migrations/009_activity_space.sql"),
+    "\n",
+    include_str!("../../../migrations/010_court_registry.sql"),
+    "\n",
+    include_str!("../../../migrations/011_court_cases.sql"),
+    "\n",
+    include_str!("../../../migrations/012_court_sync.sql"),
+    "\n",
+    include_str!("../../../migrations/013_court_proposals.sql"),
+    "\n",
+    include_str!("../../../migrations/014_court_summary_aliases.sql")
 );
 
 // ---------------------------------------------------------------------------
@@ -2090,6 +2100,21 @@ mod tests {
     /// The password must never survive redaction: the migrate
     /// binary's connect error used to print the full DATABASE_URL.
     #[test]
+    fn schema_sql_covers_001_to_014() {
+        for marker in [
+            "court_families",          // 010 registry
+            "court_cases",             // 011
+            "NULLS NOT DISTINCT",      // 011 uniques
+            "court_ingest_queue",      // 012
+            "court_hearing_proposals", // 013
+            "summary_hash",            // 014
+            "aliases",                 // 014
+        ] {
+            assert!(SCHEMA_SQL.contains(marker), "SCHEMA_SQL missing {marker}");
+        }
+    }
+
+    #[test]
     fn activity_loads_newest_first() {
         // I9: in-memory activity is newest-first; PG restore must
         // match or the cap drops the newest events.
@@ -2168,7 +2193,7 @@ mod tests {
         };
         let _live_guard = LIVE_DB_LOCK.lock().await;
         let mut client = connect_client(&url).await.expect("connect scratch DB");
-        client.batch_execute(SCHEMA_SQL).await.expect("apply migrations 001-009");
+        client.batch_execute(SCHEMA_SQL).await.expect("apply migrations 001-014");
         drop(client);
         let (handle, _join) = spawn_writer(&url).await.expect("spawn writer");
         let stamp = legal_rag_common::new_id();
@@ -2236,7 +2261,7 @@ mod tests {
     }
 
     /// Live-DB case-money round-trip (A12): applies SCHEMA_SQL
-    /// (migrations 001-009) itself, then writes one matter (CNR
+    /// (migrations 001-014) itself, then writes one matter (CNR
     /// fields, 007), client, fee (time columns, 005), invoice
     /// (tax_bps 006 + snapshot 008), payment, CNR-imported
     /// hearing (008) and Space-stamped audit event (009) through
@@ -2254,7 +2279,7 @@ mod tests {
         };
         let _live_guard = LIVE_DB_LOCK.lock().await;
         let mut client = connect_client(&url).await.expect("connect scratch DB");
-        client.batch_execute(SCHEMA_SQL).await.expect("apply migrations 001-009");
+        client.batch_execute(SCHEMA_SQL).await.expect("apply migrations 001-014");
         drop(client);
         let (handle, _join) = spawn_writer(&url).await.expect("spawn writer");
         let stamp = legal_rag_common::new_id();

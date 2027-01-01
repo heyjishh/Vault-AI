@@ -20,6 +20,7 @@ document vault, with every answer grounded in cited, verifiable sources.
 | **Vault** | Document ingestion: PDF (text layer + Surya OCR for scans, incl. Hindi/Devanagari), pasted text, S3 import. Parent-child chunking, knowledge-graph extraction, per-document status, and legal-validity metadata (jurisdiction, in-force dates, superseded-by) per document. Password-protected PDFs accepted via an optional `file_password` (decrypted in memory; wrong password is a distinct error; encrypted S3 objects are skipped per-file, never batch-halting). |
 | **Workspaces** ("Living Workspace") | Matter workspaces. Retrieval is hard-scoped to the workspace's documents — a confidentiality boundary, not a filter hint. Workspaces can be grouped into multi-tenant **Spaces** with owner/editor/viewer roles; non-members cannot even see that a space's workspaces exist. |
 | **Case Management** (Phase 1 merged 31 Dec 2026; Phases 2–4 in `feat/case-management-phases-2-4`, not yet claimed live) | Case core inside Workspace: case fields, parties, hearings, tasks, Cases / Calendar / Tasks views, dashboard practice widget, New case flow, server-linked next hearing, closed-case handling, optimistic locking. Phase 2: Space-scoped Clients linked to matters (Clients tab, Overview client picker) and per-member Workload (IST week). Phase 3: Fees — fee/expense/time entries, invoices and payments in exact integer paise (tax in basis points), Outstanding view, invoice PDF/CSV export; money is owner-or-granted-editor only, no admin bypass. Phase 4: propose next hearing date from an uploaded order (human confirms/edits/discards), CNR v1 manual eCourts check (official-portal deep link + manual status import; the server makes no external eCourts call), client-update draft, and practice Reports. Case data requires Space membership (viewer read-only, no admin bypass). In-app IST reminders at 7 days / 1 day / morning-of with a 7-day catch-up window and overdue up to 7 days past — in-app only, no email reminders (no mail sender). |
+| **Court case sync** (Phases A–F in `feat/court-case-sync`, built, not yet deployed) | Select court type → court → bench → case type from the server registry (SC + 25 High Courts + tribunals; or paste a CNR) and look a case up DB-first: corpus-grouped case with orders timeline, hearing history, status/next date and provenance. Stale/missing cases attempt a genuinely public no-captcha delta; a captcha/login wall returns `needs_manual` with the official portal deep-link and structured manual import — no vendor, no captcha automation. Link a case to a Workspace matter (Space editor/owner, no admin bypass) for daily sync, change alerts, and hearing proposals a human confirms. Summary/headnote generated on demand from the latest orders (cached by latest-order hash, citations to order/chunk ids; labelled extractive fallback when no LLM is configured). Tribunal alias identifiers (filing/ack number, GSTIN, ARN, OIO/OIA, old consumer number, DFR) are stored and searchable; appeal/IA relations link tiers without overwriting each tier's number; IPAB legacy lookups route to the High Court IP Division. |
 | **Intelligence** | Per-document summary, chronology, key clauses, risks, and grounded chat. |
 | **Draft** | Legal notice, agreement, IRAC memo, petition outline, advocate's letter — grounded in vault sources with citations. |
 | **Research** | Hypothesis-driven research: framing → evidence gathering → adjudication → verdict-first report. |
@@ -198,6 +199,33 @@ serving on any failure:
    denial, mock checkout refused.
 6. Rollback is clean only before case/money data exists; afterwards restore
    the snapshot.
+
+## Court case sync (Phases A–F) — how it works
+
+1. **Select, don't type.** Court type → court → bench → case type come from
+   the registry dropdowns (bench matters: tribunal numbers repeat across
+   benches). Pasting a CNR prefills the cascade when its prefix is verified.
+2. **DB first.** Lookup checks our grouped corpus cases first (including by
+   alias identifier — filing/ack number, GSTIN, ARN, OIO/OIA, old consumer
+   number). A fresh hit returns instantly with orders + hearing history.
+3. **Public delta or manual check.** Stale/missing cases try the official
+   public route only. If the portal needs a captcha or login, you get
+   `needs_manual`, the official deep-link, and a structured import form for
+   what the portal showed you (provenance `official-manual`). We never solve
+   captchas and use no vendor.
+4. **Link + sync.** Link the case to a Workspace matter to get daily sync,
+   change alerts (status / next date / new order / disposal), and hearing
+   proposals — a synced next date becomes a hearing only when you confirm.
+5. **Summary.** Generate a summary/headnote from the latest orders; it is
+   cached until a newer order arrives and cites its source orders. With no
+   AI model configured it falls back to a clearly labelled extractive
+   summary. Always verify against the orders and the official portal.
+
+Court cases live in the JSON store (`court_cases.json` in the data dir);
+the migration 011–014 Postgres tables are reserved schema only — nothing
+reads or writes them yet. Deploy: see the court-sync checklist in
+[DEPLOY.md](DEPLOY.md) (migrations 001–014 schema-only, seed upsert,
+admin dry-run counts first).
 
 ## Testing & verification status
 

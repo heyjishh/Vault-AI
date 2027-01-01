@@ -11,6 +11,8 @@ pub mod annotations;
 pub mod auth;
 pub mod billing;
 pub mod cases;
+pub mod court_cases;
+pub mod court_registry;
 pub mod order_proposal;
 pub mod create;
 pub mod feedback;
@@ -224,6 +226,55 @@ pub fn router(state: AppState) -> Router {
         // and practice reports (own Spaces, fee-gated money).
         .route("/api/v1/matters/{id}/cnr-status", post(cases::import_cnr_status))
         .route("/api/v1/cases/reports", get(cases::reports))
+        // Court registry (Phase A): dropdown cascade + CNR detect.
+        // Auth required, read-only embedded config.
+        .route("/api/v1/court-registry/families", get(court_registry::families))
+        .route("/api/v1/court-registry/courts", get(court_registry::courts))
+        .route("/api/v1/court-registry/courts/{code}/benches", get(court_registry::benches))
+        .route("/api/v1/court-registry/case-types", get(court_registry::case_types))
+        .route("/api/v1/court-registry/detect", get(court_registry::detect))
+        // Court cases (Phase B): corpus-grouped search/detail +
+        // backfill dry-run counts. Auth; linked matters Space-gated.
+        .route("/api/v1/court-cases/search", get(court_cases::search))
+        .route("/api/v1/court-cases/backfill/dry-run", get(court_cases::backfill_dry_run))
+        // Phase C: DB-first lookup + public delta, manual import,
+        // matter linking (Space editor/owner, no admin bypass).
+        .route("/api/v1/court-cases/lookup", post(court_cases::lookup))
+        .route(
+            "/api/v1/court-cases/{canonical_key}/import",
+            post(court_cases::import_manual),
+        )
+        .route("/api/v1/court-cases/{canonical_key}", get(court_cases::detail))
+        // Phase E: summary/headnote, cached by latest-order hash.
+        .route(
+            "/api/v1/court-cases/{canonical_key}/summary",
+            get(court_cases::get_summary).post(court_cases::generate_summary),
+        )
+        .route(
+            "/api/v1/matters/{id}/court-case-link",
+            get(court_cases::matter_links)
+                .post(court_cases::link_matter)
+                .delete(court_cases::unlink_matter),
+        )
+        // Phase D: daily sync + alerts + hearing proposals.
+        .route("/api/v1/court-cases/sync/run", post(court_cases::sync_run))
+        .route("/api/v1/court-cases/alerts", get(court_cases::alerts))
+        .route(
+            "/api/v1/court-cases/{canonical_key}/refresh",
+            post(court_cases::refresh),
+        )
+        .route(
+            "/api/v1/court-cases/{canonical_key}/proposals",
+            get(court_cases::proposals),
+        )
+        .route(
+            "/api/v1/court-cases/proposals/{id}/confirm",
+            post(court_cases::confirm_proposal),
+        )
+        .route(
+            "/api/v1/court-cases/proposals/{id}/discard",
+            post(court_cases::discard_proposal),
+        )
         // Clients (Phase 2): Space-scoped; viewer reads, editor
         // writes, owner deletes. Matter linking via matter PATCH.
         .route("/api/v1/clients", get(cases::list_clients).post(cases::create_client))

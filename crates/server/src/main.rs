@@ -64,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
     // System DB (RDS PostgreSQL): required. Fail fast when
     // DATABASE_URL is unset or the database is unreachable — the
     // server must not boot against a missing system DB. Apply
-    // migrations 001-009 (via the migrate-json-to-pg binary,
+    // migrations 001-014 (via the migrate-json-to-pg binary,
     // --schema-only) before the first boot against a fresh
     // database, and before a deploy that needs new tables.
     let database_url = legal_rag_server::db::database_url_from_env()
@@ -121,6 +121,21 @@ async fn main() -> anyhow::Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("snapshot epoch claim failed: {e}"))?;
         info!(snapshot_epoch, "snapshot generation claimed");
+        // Court registry seed (Phase A): idempotent upsert into the
+        // migration-010 tables on the bulk lane. The API serves the
+        // embedded seed regardless, so a dropped write (or 010 not
+        // applied yet) only delays the DB copy to the next boot.
+        // shortcut: standby promotion does not re-seed; next writer
+        // boot does.
+        let reg = legal_rag_server::court_registry::registry();
+        info!(
+            families = reg.families.len(),
+            courts = reg.courts.len(),
+            benches = reg.benches.len(),
+            case_types = reg.case_types.len(),
+            "court registry seed upsert queued"
+        );
+        db_writer.enqueue_bulk(legal_rag_server::court_registry::seed_writes());
     }
 
     // Auth: local user store + JWT; OIDC (Auth0-compatible) when configured.
@@ -749,6 +764,7 @@ async fn main() -> anyhow::Result<()> {
         annotations,
         matters,
         cases,
+        court_cases: std::sync::Arc::new(legal_rag_server::court_cases::CourtCaseStore::load(data_dir.join("court_cases.json"))),
         spaces,
         private_vault,
         private_embeddings,
@@ -799,6 +815,27 @@ async fn main() -> anyhow::Result<()> {
                             );
                         }
                     }
+                }
+            }
+        });
+    }
+    // Court case daily sync (Phase D): 6-hour tick, adaptive
+    // cadence inside run_sync_due (daily near a hearing, weekly
+    // otherwise, disposed stops). Public no-captcha routes only;
+    // a captcha wall records needs_manual, never a solve attempt.
+    {
+        let sync_state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            loop {
+                interval.tick().await;
+                if sync_state.is_standby() {
+                    continue;
+                }
+                let counts =
+                    legal_rag_server::routes::court_cases::run_sync_due(&sync_state).await;
+                if counts["due"].as_u64().unwrap_or(0) > 0 {
+                    tracing::info!(counts = %counts, "court case sync run");
                 }
             }
         });

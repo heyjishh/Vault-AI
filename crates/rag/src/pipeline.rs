@@ -945,6 +945,38 @@ impl RagAnything {
             .collect()
     }
 
+    /// Corpus doc count without cloning any DocumentInfo
+    /// (court-case grouping watermark check on every read).
+    pub fn corpus_document_count(&self) -> usize {
+        self.documents
+            .read()
+            .expect("lock poisoned")
+            .values()
+            .filter(|d| d.is_corpus())
+            .count()
+    }
+
+    /// Lean corpus rows for court-case grouping: only the fields
+    /// grouping needs, no chunk_ids clone per document.
+    pub fn corpus_documents_lean(
+        &self,
+    ) -> Vec<(String, String, String, Option<String>)> {
+        self.documents
+            .read()
+            .expect("lock poisoned")
+            .values()
+            .filter(|d| d.is_corpus())
+            .map(|d| {
+                (
+                    d.id.clone(),
+                    d.title.clone(),
+                    d.source_uri.clone(),
+                    d.meta.decided_on.clone(),
+                )
+            })
+            .collect()
+    }
+
     pub fn list_documents(&self) -> Vec<DocumentInfo> {
         let mut docs: Vec<DocumentInfo> =
             self.documents.read().expect("lock poisoned").values().cloned().collect();
