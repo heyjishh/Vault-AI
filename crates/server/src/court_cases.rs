@@ -309,7 +309,13 @@ pub fn analysis_cache_key(case: &CourtCase) -> String {
 /// alphanumerics only, uppercase ("WP(C)" == "WPC",
 /// "WT Appeal" == "WTAPPEAL").
 pub fn normalize_case_type(raw: &str) -> String {
-    raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase()
+    let v: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
+    // Long-form SC types in S3 keys/titles == registry codes.
+    match v.as_str() {
+        "CIVILAPPEAL" | "CIVILAPPEALNO" | "CANO" => "CA".to_string(),
+        "CRIMINALAPPEAL" | "CRIMINALAPPEALNO" => "CRLA".to_string(),
+        _ => v,
+    }
 }
 
 /// Alias schemes that do not identify one case (an assessment
@@ -352,6 +358,9 @@ pub struct GroupingCounts {
     pub case_documents: usize,
     pub new_cases: usize,
     pub new_documents: usize,
+    /// Grouped cases per court code (dry-run SC/HC/tribunal split).
+    #[serde(default)]
+    pub cases_by_court: std::collections::BTreeMap<String, usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -458,12 +467,18 @@ fn parse_case_no(raw: &str, path_year: Option<i64>) -> Option<(String, String, O
     if num_at == 0 {
         return None; // no type letters before the number
     }
-    let case_type = toks[..num_at].join("");
+    let case_type = normalize_case_type(&toks[..num_at].iter()
+        .filter(|t| !matches!(t.as_str(), "NO" | "NUMBER" | "OF"))
+        .cloned().collect::<Vec<_>>().join(""));
     let number = toks[num_at].trim_start_matches('0');
     let number = if number.is_empty() { "0" } else { number }.to_string();
+    // Last year-shaped token wins; a duplicated number segment
+    // ("001926-001926-2010") is not the year.
     let year = toks[num_at + 1..]
         .iter()
-        .find_map(|t| t.parse::<i64>().ok().filter(|y| (1900..=2100).contains(y)))
+        .rev()
+        .find_map(|t| t.parse::<i64>().ok()
+            .filter(|y| (1900..=2100).contains(y) && t.trim_start_matches('0') != number))
         .or(path_year);
     Some((case_type, number, year))
 }
@@ -569,23 +584,57 @@ pub fn parse_document(doc: &DocInput) -> Option<ParsedCase> {
         });
     }
 
-    if segments.len() < 3 {
+    if segments.len() < 2 {
         return None;
     }
     let court_raw = slug(segments[0]);
     let court_code = match court_raw.as_str() {
-        "SC" | "SUPREME-COURT" | "SUPREMECOURT" => "SC".to_string(),
+        "SC" | "SUPREME-COURT" | "SUPREMECOURT" | "SUPREME-COURT-OF-INDIA" => "SC".to_string(),
         other => other.to_string(),
     };
+    if segments.len() < 3 && court_code != "SC" {
+        return None;
+    }
     // <Tribunal>/<Bench>/<Year>/<file> — bench segment present when
     // the second segment is not the year.
-    let bench_segment = if segments[1].parse::<i64>().is_ok() {
-        None
-    } else {
+    let bench_segment = if segments.len() > 2 && segments[1].parse::<i64>().is_err() {
         Some(segments[1])
+    } else {
+        None
     };
-    let (case_type, case_number, case_year) = parse_case_no(parts[0], path_year)?;
-    let bench_code = bench_segment.map(|b| bench_code_for(&court_code, b));
+    // Filename first; SC party-named files carry the citation in
+    // the title ("Civil Appeal No. 1926 of 2010 — A vs B").
+    let parsed_no = parse_case_no(parts[0], path_year).or_else(|| {
+        (court_code == "SC").then(|| {
+            // Citation window only — party names after it must
+            // not pollute the case type.
+            let upper = doc.title.to_uppercase();
+            let at = ["CIVIL APPEAL", "CRIMINAL APPEAL", "C.A.", "SLP"]
+                .iter().filter_map(|w| upper.find(w)).min()?;
+            let tail = &doc.title[at..];
+            // Cut at the end of the first year-shaped number.
+            let mut end = tail.len().min(48);
+            let bytes = tail.as_bytes();
+            for i in 0..bytes.len().saturating_sub(3) {
+                if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit())
+                    && tail[i..i + 4].parse::<i64>().is_ok_and(|y| (1900..=2100).contains(&y)) {
+                    end = i + 4;
+                    break;
+                }
+            }
+            let window = &tail[..end];
+            let (ty, num, year) = parse_case_number_input(window)?;
+            Some((normalize_case_type(&ty?), num, year.or(path_year)))
+        }).flatten()
+    });
+    let (case_type, case_number, case_year) = parsed_no?;
+    // SC has one bench (SC:PB, the lookup default): grouped key
+    // must equal lookup key, never SC:-:...
+    let bench_code = if court_code == "SC" {
+        Some("SC:PB".to_string())
+    } else {
+        bench_segment.map(|b| bench_code_for(&court_code, b))
+    };
     let canonical_key = format!(
         "{}:{}:{}:{}:{}",
         court_code,
@@ -896,6 +945,9 @@ impl CourtCaseStore {
             case.hearings.sort_by(|a, b| a.hearing_date.cmp(&b.hearing_date));
         }
         counts.cases = data.cases.len();
+        for case in data.cases.values() {
+            *counts.cases_by_court.entry(case.court_code.clone()).or_default() += 1;
+        }
         counts.case_documents = data.cases.values().map(|c| c.documents.len()).sum();
         if dirty || counts.new_cases > 0 {
             self.save(&data);
@@ -2345,7 +2397,7 @@ mod tests {
         .unwrap();
         assert_eq!(p.court_code, "SC");
         assert_eq!(p.case_type.as_deref(), Some("SLPC"));
-        assert_eq!(p.canonical_key, "SC:-:SLPC:78:2023");
+        assert_eq!(p.canonical_key, "SC:SC:PB:SLPC:78:2023");
 
         let p = parse_document(&doc("d4", "s3://bucket/SC/2024/Diary-991-2024.pdf", "")).unwrap();
         assert_eq!(p.case_type.as_deref(), Some("DIARY"));
@@ -2741,6 +2793,33 @@ mod tests {
         assert_eq!(parse_case_number_input("CA 1926-1927/2010"), None);
         assert_eq!(canonical_key("SC", Some("SC:PB"), Some("C.A."), Some("001926-001926"),
             Some(2010), None), "SC:SC:PB:CA:1926:2010");
+    }
+
+    #[test]
+    fn sc_grouping_key_variants_match_lookup() {
+        for uri in [
+            "s3://b/SC/2010/CA-1926-2010__A_vs_B__2010-05-01__x.pdf",
+            "s3://b/Supreme Court/2010/Civil Appeal No. 1926 of 2010__A_vs_B__2010-05-01__x.pdf",
+            "s3://b/SupremeCourt/Principal Bench/2010/C.A.-No.-001926-001926-2010__A_vs_B__2010-05-01__x.pdf",
+            "s3://b/SC/PB/2010/Civil-Appeal-1926-2010__A_vs_B__2010-05-01__x.pdf",
+        ] {
+            let p = parse_document(&doc("d", uri, "")).unwrap_or_else(|| panic!("parse {uri}"));
+            assert_eq!(p.canonical_key, "SC:SC:PB:CA:1926:2010", "{uri}");
+            assert_eq!(p.case_type.as_deref(), Some("CA"), "{uri}");
+        }
+        // Party-named SC file, citation in title only.
+        let p = parse_document(&doc("d",
+            "s3://b/SC/2010/A_vs_B__2010-05-01__x.pdf",
+            "Civil Appeal No. 1926 of 2010 — A vs B")).unwrap();
+        assert_eq!(p.canonical_key, "SC:SC:PB:CA:1926:2010");
+        // Dry-run counts SC grouped cases separately.
+        let docs = vec![
+            doc("d1", "s3://b/SC/2010/CA-1926-2010__A_vs_B__2010-05-01__x.pdf", ""),
+            doc("d2", "s3://b/NCLT/Delhi/2024/CP-123-2024__A_vs_B__2024-05-01__y.pdf", ""),
+        ];
+        let counts = CourtCaseStore::dry_run(&docs);
+        assert_eq!(counts.cases_by_court.get("SC"), Some(&1));
+        assert_eq!(counts.cases_by_court.get("NCLT"), Some(&1));
     }
 
     #[test]
