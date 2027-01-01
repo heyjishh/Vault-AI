@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { caseLabel, courtCaseSearchParams, courtLookupBody, syncStateBanner } from './courtCases.ts'
+import { caseLabel, courtCaseSearchParams, courtAlertLabel, courtLookupBody, syncStateBanner } from './courtCases.ts'
 
 test('courtCaseSearchParams: only set fields, normalised', () => {
   assert.deepEqual(courtCaseSearchParams({}), {})
@@ -37,4 +37,15 @@ test('courtLookupBody + syncStateBanner', () => {
   assert.equal(syncStateBanner('fresh'), 'Up to date.')
   assert.match(syncStateBanner('needs_manual', 'captcha wall'), /manual check: captcha wall/)
   assert.match(syncStateBanner('stale'), /stale/)
+})
+
+test('courtAlertLabel', () => {
+  assert.equal(
+    courtAlertLabel({ field: 'next_date', old_value: '2027-01-10', new_value: '2027-02-15', matter_title: 'Rao' }),
+    'Rao: Next hearing — 2027-01-10 → 2027-02-15',
+  )
+  assert.equal(
+    courtAlertLabel({ field: 'new_order', old_value: null, new_value: '2027-01-10', matter_title: 'Rao' }),
+    'Rao: New order — 2027-01-10',
+  )
 })

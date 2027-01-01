@@ -45,6 +45,19 @@ export function syncStateBanner(syncState: string, reason?: string): string {
   return 'May be stale — refresh or check the official portal.'
 }
 
+/** Alert line for a change event (Phase D dashboard list). */
+export function courtAlertLabel(a: {
+  field: string; old_value: string | null; new_value: string | null; matter_title: string
+}): string {
+  const what = {
+    status: 'Status', next_date: 'Next hearing', new_order: 'New order', disposal: 'Disposed',
+  }[a.field] ?? a.field
+  const change = a.old_value && a.new_value
+    ? `${a.old_value} → ${a.new_value}`
+    : (a.new_value ?? '')
+  return `${a.matter_title}: ${what}${change ? ` — ${change}` : ''}`
+}
+
 /** "CP 123/2024" style label; falls back to the canonical key. */
 export function caseLabel(c: {
   canonical_key: string

@@ -251,6 +251,25 @@ pub fn router(state: AppState) -> Router {
                 .post(court_cases::link_matter)
                 .delete(court_cases::unlink_matter),
         )
+        // Phase D: daily sync + alerts + hearing proposals.
+        .route("/api/v1/court-cases/sync/run", post(court_cases::sync_run))
+        .route("/api/v1/court-cases/alerts", get(court_cases::alerts))
+        .route(
+            "/api/v1/court-cases/{canonical_key}/refresh",
+            post(court_cases::refresh),
+        )
+        .route(
+            "/api/v1/court-cases/{canonical_key}/proposals",
+            get(court_cases::proposals),
+        )
+        .route(
+            "/api/v1/court-cases/proposals/{id}/confirm",
+            post(court_cases::confirm_proposal),
+        )
+        .route(
+            "/api/v1/court-cases/proposals/{id}/discard",
+            post(court_cases::discard_proposal),
+        )
         // Clients (Phase 2): Space-scoped; viewer reads, editor
         // writes, owner deletes. Matter linking via matter PATCH.
         .route("/api/v1/clients", get(cases::list_clients).post(cases::create_client))

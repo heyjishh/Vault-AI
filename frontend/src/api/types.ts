@@ -951,6 +951,27 @@ export interface CourtLookupInput {
   cnr?: string
 }
 
+export interface CourtHearingProposal {
+  id: string
+  matter_id: string
+  case_key: string
+  proposed_date: string
+  source: string
+  status: string // pending | confirmed | discarded
+  hearing_id: string | null
+}
+
+export interface CourtAlert {
+  id: string
+  case_key: string
+  matter_id: string
+  matter_title: string
+  field: string // status | next_date | new_order | disposal
+  old_value: string | null
+  new_value: string | null
+  detected_at: string
+}
+
 export interface CourtImportInput {
   source_url: string
   status?: string

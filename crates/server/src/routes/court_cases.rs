@@ -581,6 +581,219 @@ pub async fn matter_links(
     Ok(Json(out))
 }
 
+// --------------------------------------------------------- Phase D sync ---
+
+/// Manual refresh: public-delta attempt, rate-limited per
+/// user+case (1/min). Linked case: Space editor/owner only.
+pub async fn refresh(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(canonical_key): Path<String>,
+) -> Result<Json<CaseDetail>, ApiError> {
+    ensure_grouped(&state);
+    let case = state
+        .court_cases
+        .get(&canonical_key)
+        .ok_or_else(|| not_found("court case not found"))?;
+    let links = state.court_cases.links_for(&canonical_key);
+    if !links.is_empty() {
+        let roles = state.spaces.roles_for(&user.id);
+        let editor = links.iter().any(|l| {
+            state.matters.get(&l.matter_id).is_some_and(|m| {
+                m.space_id.as_ref().is_some_and(|sid| {
+                    roles.get(sid).is_some_and(|r| crate::spaces::role_can_edit(r))
+                })
+            })
+        });
+        if !editor {
+            return Err(forbidden(
+                "this case is linked to a workspace — only its Space editors can refresh it",
+            ));
+        }
+    }
+    if !crate::court_sync::refresh_limiter().allow(&format!("{}:{canonical_key}", user.id)) {
+        return Err(legal_rag_common::Error::TooManyRequests(
+            "refresh rate limit: one refresh per minute per case".into(),
+        )
+        .into());
+    }
+    let (case, sync_state, reason) = attempt_public_delta(&state, case).await;
+    Ok(Json(build_detail(&state, &user, case, Some(sync_state), reason)))
+}
+
+/// Daily sync core: due linked cases (adaptive cadence, disposed
+/// stop) get a public-delta attempt. Corpus facts only — no case
+/// data is read or written, so no Space gate applies. Called by
+/// the in-app interval hook (main.rs) and the admin endpoint.
+pub async fn run_sync_due(state: &AppState) -> serde_json::Value {
+    ensure_grouped(state);
+    let now = chrono::Utc::now();
+    let today = crate::cases::ist_date(now);
+    let linked: std::collections::HashSet<String> = state
+        .court_cases
+        .all_links()
+        .into_iter()
+        .map(|l| l.case_key)
+        .collect();
+    let due: Vec<CourtCase> = state
+        .court_cases
+        .all_cases()
+        .into_iter()
+        .filter(|c| linked.contains(&c.canonical_key))
+        .filter(|c| crate::court_sync::sync_due(c, now, today))
+        .collect();
+    let (mut fresh, mut needs_manual, mut stale) = (0usize, 0usize, 0usize);
+    for case in &due {
+        let (_, sync_state, _) = attempt_public_delta(state, case.clone()).await;
+        match sync_state {
+            "fresh" => fresh += 1,
+            "needs_manual" => needs_manual += 1,
+            _ => stale += 1,
+        }
+    }
+    serde_json::json!({
+        "due": due.len(), "fresh": fresh,
+        "needs_manual": needs_manual, "stale": stale,
+    })
+}
+
+/// POST /court-cases/sync/run — admin only (existing AdminUser
+/// pattern; sync touches corpus facts, never Space case data).
+pub async fn sync_run(
+    legal_rag_auth::AdminUser(_admin): legal_rag_auth::AdminUser,
+    State(state): State<AppState>,
+) -> Json<serde_json::Value> {
+    Json(run_sync_due(&state).await)
+}
+
+/// GET /court-cases/alerts — change events on cases linked to
+/// matters in Spaces the caller belongs to (derived on read like
+/// reminders; count for the dashboard widget). No admin bypass:
+/// an admin outside the Space sees nothing.
+pub async fn alerts(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> Json<serde_json::Value> {
+    ensure_grouped(&state);
+    let roles = state.spaces.roles_for(&user.id);
+    let mut out = Vec::new();
+    for link in state.court_cases.all_links() {
+        let Some(matter) = state.matters.get(&link.matter_id) else { continue };
+        let Some(space_id) = &matter.space_id else { continue };
+        if !roles.contains_key(space_id) {
+            continue;
+        }
+        for event in state.court_cases.change_events(Some(&link.case_key)) {
+            out.push(serde_json::json!({
+                "id": event.id, "case_key": event.case_key,
+                "matter_id": matter.id, "matter_title": matter.title,
+                "field": event.field, "old_value": event.old_value,
+                "new_value": event.new_value, "source": event.source,
+                "detected_at": event.detected_at,
+            }));
+        }
+    }
+    out.sort_by(|a, b| b["detected_at"].as_str().cmp(&a["detected_at"].as_str()));
+    out.truncate(100);
+    Json(serde_json::json!({ "count": out.len(), "alerts": out }))
+}
+
+/// GET /court-cases/{key}/proposals — pending/decided hearing
+/// proposals for matters the caller is a Space member of.
+pub async fn proposals(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(canonical_key): Path<String>,
+) -> Json<Vec<crate::court_cases::HearingProposalRecord>> {
+    let roles = state.spaces.roles_for(&user.id);
+    let out = state
+        .court_cases
+        .proposals_for_case(&canonical_key)
+        .into_iter()
+        .filter(|p| {
+            state.matters.get(&p.matter_id).is_some_and(|m| {
+                m.space_id.as_ref().is_some_and(|sid| roles.contains_key(sid))
+            })
+        })
+        .collect();
+    Json(out)
+}
+
+/// Confirm a proposal: creates the hearing (10:30 IST, the usual
+/// court start — human edits after). Space editor/owner only.
+pub async fn confirm_proposal(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let proposal = state
+        .court_cases
+        .proposal(&id)
+        .ok_or_else(|| not_found("proposal not found"))?;
+    let matter = state
+        .matters
+        .get(&proposal.matter_id)
+        .ok_or_else(|| not_found("brief not found"))?;
+    crate::routes::matters::require_case_write(&state, &user, &matter)?;
+    if proposal.status != "pending" {
+        return Err(bad_request("proposal already decided".into()));
+    }
+    let date = chrono::NaiveDate::parse_from_str(&proposal.proposed_date, "%Y-%m-%d")
+        .map_err(|_| bad_request("proposal date invalid".into()))?;
+    let hearing_at = date.and_hms_opt(5, 0, 0).unwrap().and_utc(); // 10:30 IST
+    let now = chrono::Utc::now();
+    let hearing = state
+        .cases
+        .upsert_hearing(crate::cases::Hearing {
+            id: String::new(),
+            matter_id: matter.id.clone(),
+            space_id: matter.space_id.clone().unwrap_or_default(),
+            hearing_at,
+            court: None,
+            bench: None,
+            purpose: "Court hearing (synced next date)".to_string(),
+            outcome: None,
+            next_date: None,
+            next_hearing_id: None,
+            order_document_id: None,
+            source: Some("court-sync".to_string()),
+            created_by: user.id.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+        .map_err(bad_request)?;
+    let decided = state
+        .court_cases
+        .decide_proposal(&id, "confirmed", Some(hearing.id.clone()))
+        .ok_or_else(|| bad_request("proposal already decided".into()))?;
+    audit_link(&state, &user, &matter, "Synced hearing confirmed", &proposal.case_key);
+    Ok(Json(serde_json::json!({
+        "proposal": decided, "hearing_id": hearing.id,
+    })))
+}
+
+/// Discard a proposal: writes nothing to the matter.
+pub async fn discard_proposal(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let proposal = state
+        .court_cases
+        .proposal(&id)
+        .ok_or_else(|| not_found("proposal not found"))?;
+    let matter = state
+        .matters
+        .get(&proposal.matter_id)
+        .ok_or_else(|| not_found("brief not found"))?;
+    crate::routes::matters::require_case_write(&state, &user, &matter)?;
+    let decided = state
+        .court_cases
+        .decide_proposal(&id, "discarded", None)
+        .ok_or_else(|| bad_request("proposal already decided".into()))?;
+    Ok(Json(serde_json::json!({ "proposal": decided })))
+}
+
 /// Backfill dry-run counts over current corpus documents.
 /// Mutates nothing; the operator compares counts before any
 /// explicit PG backfill run.
@@ -754,5 +967,114 @@ mod tests {
         assert_eq!(body["removed"], true);
         assert!(state.activity.for_matter(&matter.id, 10).iter()
             .any(|e| e.title == "Court case linked"));
+    }
+
+    #[tokio::test]
+    async fn sync_alerts_proposals_refresh_limit() {
+        let (state, admin_token) = crate::state::test_support::test_state(false);
+        let (owner, owner_tokens) = state.auth.register("owner@sync.test", "sync-test-password").unwrap();
+        let space = state.spaces.create("Chamber", &owner.id, "owner@sync.test").unwrap();
+        let matter = state.matters.create("Rao v State", "", "General", "", "owner@sync.test", Some(space.id.clone())).unwrap();
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let call = |method: &str, path: String, token: String, body: Option<serde_json::Value>| {
+            let client = client.clone();
+            let method = method.to_string();
+            async move {
+                let mut req = match method.as_str() {
+                    "POST" => client.post(path),
+                    _ => client.get(path),
+                }
+                .bearer_auth(token);
+                if let Some(b) = body {
+                    req = req.json(&b);
+                }
+                let resp = req.send().await.unwrap();
+                let status = resp.status().as_u16();
+                (status, resp.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+        let owner_t = owner_tokens.access_token;
+
+        // Lookup + link + import a next date: proposal + alert appear.
+        let (_, body) = call("POST", format!("{base}/api/v1/court-cases/lookup"), owner_t.clone(),
+            Some(serde_json::json!({"court": "GSTAT", "case_type": "APL", "number": "9", "year": 2026}))).await;
+        let key = body["case"]["canonical_key"].as_str().unwrap().to_string();
+        let enc = key.replace(':', "%3A");
+        let (status, _) = call("POST", format!("{base}/api/v1/matters/{}/court-case-link", matter.id),
+            owner_t.clone(), Some(serde_json::json!({"canonical_key": key}))).await;
+        assert_eq!(status, 200);
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/{enc}/import"), owner_t.clone(),
+            Some(serde_json::json!({
+                "source_url": "https://gst.gov.in/case/9", "status": "Pending",
+                "next_hearing_date": "2027-02-15",
+            }))).await;
+        assert_eq!(status, 200);
+
+        let (status, body) = call("GET", format!("{base}/api/v1/court-cases/{enc}/proposals"),
+            owner_t.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        let proposals = body.as_array().unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0]["proposed_date"], "2027-02-15");
+        assert_eq!(proposals[0]["status"], "pending");
+        let pid = proposals[0]["id"].as_str().unwrap().to_string();
+        // Admin non-member sees no proposals/alerts (no bypass).
+        let (_, body) = call("GET", format!("{base}/api/v1/court-cases/{enc}/proposals"),
+            admin_token.clone(), None).await;
+        assert_eq!(body.as_array().unwrap().len(), 0);
+        let (_, body) = call("GET", format!("{base}/api/v1/court-cases/alerts"), owner_t.clone(), None).await;
+        assert!(body["count"].as_u64().unwrap() >= 2, "{body}");
+        let (_, body) = call("GET", format!("{base}/api/v1/court-cases/alerts"), admin_token.clone(), None).await;
+        assert_eq!(body["count"], 0);
+
+        // Confirm creates exactly one hearing; re-confirm refused.
+        assert_eq!(state.cases.list_hearings(&matter.id).len(), 0);
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/proposals/{pid}/confirm"),
+            owner_t.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        let hearings = state.cases.list_hearings(&matter.id);
+        assert_eq!(hearings.len(), 1);
+        assert_eq!(hearings[0].hearing_at.to_rfc3339(), "2027-02-15T05:00:00+00:00");
+        assert_eq!(hearings[0].source.as_deref(), Some("court-sync"));
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/proposals/{pid}/confirm"),
+            owner_t.clone(), None).await;
+        assert_eq!(status, 400);
+
+        // New next date -> new proposal; discard writes no hearing.
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/{enc}/import"), owner_t.clone(),
+            Some(serde_json::json!({
+                "source_url": "https://gst.gov.in/case/9",
+                "next_hearing_date": "2027-03-20",
+            }))).await;
+        assert_eq!(status, 200);
+        let (_, body) = call("GET", format!("{base}/api/v1/court-cases/{enc}/proposals"),
+            owner_t.clone(), None).await;
+        let pending: Vec<_> = body.as_array().unwrap().iter()
+            .filter(|p| p["status"] == "pending").collect();
+        assert_eq!(pending.len(), 1);
+        let pid2 = pending[0]["id"].as_str().unwrap().to_string();
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/proposals/{pid2}/discard"),
+            owner_t.clone(), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(state.cases.list_hearings(&matter.id).len(), 1, "discard writes nothing");
+
+        // Refresh: first ok (needs_manual, no portal), second 429.
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/{enc}/refresh"),
+            owner_t.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["sync_state"], "needs_manual");
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/{enc}/refresh"),
+            owner_t.clone(), None).await;
+        assert_eq!(status, 429);
+
+        // Sync run: admin only; linked case not due (just synced).
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/sync/run"),
+            owner_t.clone(), None).await;
+        assert!(status == 401 || status == 403, "non-admin sync run: {status}");
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/sync/run"),
+            admin_token.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["due"], 0);
     }
 }

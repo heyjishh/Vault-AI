@@ -9,7 +9,7 @@ import type {
   AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
   FeeEntry, InvoiceView, OutstandingView, SpaceActivity,
   CnrDetect, Court, CourtBench, CourtCaseDetail, CourtCaseSummary, CourtCaseType, CourtFamily,
-  CourtImportInput, CourtLookupInput,
+  CourtAlert, CourtHearingProposal, CourtImportInput, CourtLookupInput,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -1101,6 +1101,29 @@ export const courtCasesApi = {
     try {
       await api.delete(`/matters/${matterId}/court-case-link`, { data: { canonical_key: canonicalKey } })
     } catch (e) { throw new Error(err(e)) }
+  },
+  /** Phase D: manual refresh (rate-limited server-side). */
+  async refresh(canonicalKey: string): Promise<CourtCaseDetail> {
+    try {
+      const r = await api.post<CourtCaseDetail>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/refresh`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async alerts(): Promise<{ count: number; alerts: CourtAlert[] }> {
+    try { const r = await api.get('/court-cases/alerts'); return r.data }
+    catch (e) { throw new Error(err(e)) }
+  },
+  async proposals(canonicalKey: string): Promise<CourtHearingProposal[]> {
+    try {
+      const r = await api.get<CourtHearingProposal[]>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/proposals`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async decideProposal(id: string, action: 'confirm' | 'discard'): Promise<void> {
+    try { await api.post(`/court-cases/proposals/${id}/${action}`) }
+    catch (e) { throw new Error(err(e)) }
   },
 }
 

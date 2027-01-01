@@ -465,6 +465,24 @@ pub fn canonical_key(
     )
 }
 
+/// Hearing proposal from a synced next-date change (Phase D),
+/// following the order-proposal pattern: writes nothing to the
+/// matter until a human confirms; discard writes nothing at all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HearingProposalRecord {
+    pub id: String,
+    pub matter_id: String,
+    pub space_id: Option<String>,
+    pub case_key: String,
+    /// YYYY-MM-DD proposed next hearing date.
+    pub proposed_date: String,
+    pub source: String,
+    /// pending | confirmed | discarded
+    pub status: String,
+    pub hearing_id: Option<String>,
+    pub created_at: String,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct CourtCaseData {
     cases: BTreeMap<String, CourtCase>,
@@ -476,6 +494,8 @@ struct CourtCaseData {
     change_events: Vec<ChangeEvent>,
     #[serde(default)]
     ingest_queue: Vec<IngestQueueEntry>,
+    #[serde(default)]
+    proposals: Vec<HearingProposalRecord>,
 }
 
 pub struct CourtCaseStore {
@@ -754,6 +774,7 @@ impl CourtCaseStore {
         let mut report = MergeReport::default();
         let mut events: Vec<ChangeEvent> = Vec::new();
         let mut queue: Vec<IngestQueueEntry> = Vec::new();
+        let mut new_next: Option<String> = None;
         {
             let case = data.cases.get_mut(case_key)?;
             let mut event = |field: &str, old: Option<String>, new: Option<String>| {
@@ -793,6 +814,7 @@ impl CourtCaseStore {
             if let Some(next) = next {
                 if case.next_hearing_date.as_deref() != Some(next.as_str()) {
                     event("next_date", case.next_hearing_date.clone(), Some(next.clone()));
+                    new_next = Some(next.clone());
                     case.next_hearing_date = Some(next);
                 }
             }
@@ -887,8 +909,77 @@ impl CourtCaseStore {
         });
         report.events = events.clone();
         data.change_events.extend(events);
+        // Phase D: a next-date change proposes a hearing on every
+        // linked matter (pending only; confirm creates, discard
+        // writes nothing). Deduped per matter+date while pending.
+        if let Some(date) = new_next {
+            let links: Vec<CaseLink> = data
+                .links
+                .iter()
+                .filter(|l| l.case_key == case_key)
+                .cloned()
+                .collect();
+            for link in links {
+                let dup = data.proposals.iter().any(|p| {
+                    p.matter_id == link.matter_id
+                        && p.case_key == case_key
+                        && p.proposed_date == date
+                        && p.status == "pending"
+                });
+                if !dup {
+                    data.proposals.push(HearingProposalRecord {
+                        id: legal_rag_common::new_id(),
+                        matter_id: link.matter_id,
+                        space_id: link.space_id,
+                        case_key: case_key.to_string(),
+                        proposed_date: date.clone(),
+                        source: delta.source.clone(),
+                        status: "pending".to_string(),
+                        hearing_id: None,
+                        created_at: fetched_at.to_string(),
+                    });
+                }
+            }
+        }
         self.save(&data);
         Some(report)
+    }
+
+    pub fn proposals_for_case(&self, case_key: &str) -> Vec<HearingProposalRecord> {
+        self.data
+            .read()
+            .unwrap()
+            .proposals
+            .iter()
+            .filter(|p| p.case_key == case_key)
+            .cloned()
+            .collect()
+    }
+
+    pub fn proposal(&self, id: &str) -> Option<HearingProposalRecord> {
+        self.data.read().unwrap().proposals.iter().find(|p| p.id == id).cloned()
+    }
+
+    /// Mark a pending proposal confirmed/discarded. Returns the
+    /// updated record; None when missing or already decided.
+    pub fn decide_proposal(
+        &self,
+        id: &str,
+        status: &str,
+        hearing_id: Option<String>,
+    ) -> Option<HearingProposalRecord> {
+        let mut data = self.data.write().unwrap();
+        let p = data.proposals.iter_mut().find(|p| p.id == id && p.status == "pending")?;
+        p.status = status.to_string();
+        p.hearing_id = hearing_id;
+        let out = p.clone();
+        self.save(&data);
+        Some(out)
+    }
+
+    /// All cases (sync candidates / alerts derivation).
+    pub fn all_cases(&self) -> Vec<CourtCase> {
+        self.data.read().unwrap().cases.values().cloned().collect()
     }
 
     /// Bulk-lane upserts for migration-011 tables (cases, documents,

@@ -819,6 +819,27 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    // Court case daily sync (Phase D): 6-hour tick, adaptive
+    // cadence inside run_sync_due (daily near a hearing, weekly
+    // otherwise, disposed stops). Public no-captcha routes only;
+    // a captcha wall records needs_manual, never a solve attempt.
+    {
+        let sync_state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            loop {
+                interval.tick().await;
+                if sync_state.is_standby() {
+                    continue;
+                }
+                let counts =
+                    legal_rag_server::routes::court_cases::run_sync_due(&sync_state).await;
+                if counts["due"].as_u64().unwrap_or(0) > 0 {
+                    tracing::info!(counts = %counts, "court case sync run");
+                }
+            }
+        });
+    }
     // Golden ruleset auto-run (Piece 81): on a 30-minute tick, when
     // rules exist and the last run is over 6 hours old (or never
     // ran), re-run the full ruleset so rule results stay current

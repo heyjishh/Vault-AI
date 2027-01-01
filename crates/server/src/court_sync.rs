@@ -207,6 +207,40 @@ pub fn court_limiter() -> &'static RateLimiter {
     L.get_or_init(|| RateLimiter::new(Duration::from_secs(2)))
 }
 
+/// Manual refresh limiter: 1 refresh / minute / user+case.
+pub fn refresh_limiter() -> &'static RateLimiter {
+    static L: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
+    L.get_or_init(|| RateLimiter::new(Duration::from_secs(60)))
+}
+
+/// Adaptive sync cadence (Phase D): disposed cases stop; a hearing
+/// within 7 days (or past/unknown) syncs daily, otherwise weekly.
+/// Only linked cases are sync candidates (caller filters).
+pub fn sync_due(case: &CourtCase, now: DateTime<Utc>, today: NaiveDate) -> bool {
+    if is_disposed(case.status.as_deref()) {
+        return false;
+    }
+    let near_hearing = match case
+        .next_hearing_date
+        .as_deref()
+        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+    {
+        Some(d) => (d - today).num_days() <= 7,
+        None => true,
+    };
+    let interval_hours = if near_hearing { 24 } else { 24 * 7 };
+    match case
+        .last_synced_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+    {
+        Some(t) => {
+            now.signed_duration_since(t.with_timezone(&Utc)).num_hours() >= interval_hours
+        }
+        None => true,
+    }
+}
+
 const MAX_HTML: usize = 2 * 1024 * 1024;
 const MAX_PDF: usize = 25 * 1024 * 1024;
 
@@ -499,6 +533,26 @@ mod tests {
         assert!(!official_https_url("http://nclt.gov.in/"));
         assert!(!official_https_url("https://evil.example.com/"));
         assert!(!official_https_url("not a url"));
+    }
+
+    #[test]
+    fn sync_due_adaptive() {
+        let now: DateTime<Utc> = "2027-01-01T10:00:00Z".parse().unwrap();
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let mut c = case();
+        assert!(sync_due(&c, now, today), "never synced");
+        c.last_synced_at = Some("2027-01-01T09:00:00Z".into());
+        c.next_hearing_date = Some("2027-01-05".into());
+        assert!(!sync_due(&c, now, today), "near hearing, synced 1h ago");
+        c.last_synced_at = Some("2026-12-31T09:00:00Z".into());
+        assert!(sync_due(&c, now, today), "near hearing, >24h: daily");
+        c.next_hearing_date = Some("2027-03-01".into());
+        assert!(!sync_due(&c, now, today), "far hearing: weekly, 25h not due");
+        c.last_synced_at = Some("2026-12-20T09:00:00Z".into());
+        assert!(sync_due(&c, now, today), "far hearing, >7d: due");
+        c.status = Some("Disposed".into());
+        c.last_synced_at = None;
+        assert!(!sync_due(&c, now, today), "disposed stops");
     }
 
     #[test]

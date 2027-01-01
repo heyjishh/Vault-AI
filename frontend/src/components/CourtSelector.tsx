@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { courtCasesApi, courtRegistryApi, mattersApi } from '../api/client'
 import type { CourtCaseDetail, CourtCaseSummary } from '../api/types'
-import { caseLabel, courtCaseSearchParams, courtLookupBody, syncStateBanner } from '../lib/courtCases'
+import { caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, syncStateBanner } from '../lib/courtCases'
 import { filterOptions, selectionSummary, type RegistryOption } from '../lib/courtRegistry'
 import { normaliseCnr } from '../lib/cnr'
 import { EmptyState, Spinner } from './ui'
@@ -164,6 +164,27 @@ export default function CourtSelector() {
     } catch (e) { setLinkMsg((e as Error).message) }
   }
 
+  // Phase D: change alerts for linked cases + hearing proposals.
+  const alerts = useQuery({ queryKey: ['court-cases', 'alerts'], queryFn: courtCasesApi.alerts })
+  const proposals = useQuery({
+    queryKey: ['court-cases', 'proposals', detail?.case.canonical_key],
+    queryFn: () => courtCasesApi.proposals(detail!.case.canonical_key),
+    enabled: !!detail,
+  })
+  const [refreshMsg, setRefreshMsg] = useState('')
+  const onRefresh = async () => {
+    if (!detail) return
+    setRefreshMsg('')
+    try { setDetail(await courtCasesApi.refresh(detail.case.canonical_key)) }
+    catch (e) { setRefreshMsg((e as Error).message) }
+  }
+  const onDecide = async (id: string, action: 'confirm' | 'discard') => {
+    try {
+      await courtCasesApi.decideProposal(id, action)
+      await proposals.refetch()
+    } catch (e) { setRefreshMsg((e as Error).message) }
+  }
+
   const families = useQuery({ queryKey: ['court-registry', 'families'], queryFn: courtRegistryApi.families })
   const courts = useQuery({
     queryKey: ['court-registry', 'courts', family],
@@ -221,6 +242,20 @@ export default function CourtSelector() {
       <p className="text-stone-500 dark:text-stone-400 mt-1 text-[14px]">
         Select the court type, court, bench and case type — or paste a CNR.
       </p>
+      {(alerts.data?.count ?? 0) > 0 && (
+        <div className="mt-3 rounded-lex bg-stone-50 dark:bg-white/5 px-3 py-2">
+          <p className="text-[13px] font-medium">
+            {alerts.data!.count} court update{alerts.data!.count === 1 ? '' : 's'} on linked cases
+          </p>
+          <ul className="mt-1 space-y-0.5">
+            {alerts.data!.alerts.slice(0, 5).map((a) => (
+              <li key={a.id} className="text-[13px] text-stone-600 dark:text-stone-300">
+                {courtAlertLabel(a)}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div className="mt-4 max-w-sm">
         <label className={labelCls}>CNR (optional)</label>
         <input
@@ -339,6 +374,28 @@ export default function CourtSelector() {
           <p className="mt-3 rounded-lex bg-stone-50 dark:bg-white/5 px-3 py-2 text-[13px]">
             {syncStateBanner(detail.sync_state, detail.sync_reason)}
           </p>
+          <div className="mt-2 flex items-center gap-2">
+            <button type="button" onClick={() => void onRefresh()}
+              className="rounded-lex border border-stone-300 dark:border-white/15 px-3 py-1.5 text-[13px] font-medium">
+              Refresh
+            </button>
+            {refreshMsg && <span className="text-[13px] text-stone-500">{refreshMsg}</span>}
+          </div>
+          {(proposals.data ?? []).filter((p) => p.status === 'pending').map((p) => (
+            <div key={p.id} className="mt-2 flex flex-wrap items-center gap-2 rounded-lex border border-stone-200 dark:border-white/10 px-3 py-2">
+              <span className="text-[13px]">
+                Synced next date <strong>{p.proposed_date}</strong> — add as hearing?
+              </span>
+              <button type="button" onClick={() => void onDecide(p.id, 'confirm')}
+                className="rounded-lex border border-stone-300 dark:border-white/15 px-2.5 py-1 text-[13px] font-medium">
+                Confirm
+              </button>
+              <button type="button" onClick={() => void onDecide(p.id, 'discard')}
+                className="rounded-lex border border-stone-300 dark:border-white/15 px-2.5 py-1 text-[13px]">
+                Discard
+              </button>
+            </div>
+          ))}
           {detail.official_deep_link && (
             <p className="mt-3 text-[13px] text-stone-500 dark:text-stone-400">
               Official portal:{' '}
