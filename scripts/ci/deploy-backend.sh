@@ -41,7 +41,7 @@
 # auto-rotated and persisted to .env when missing/short/dev,
 # mock flags off, LEGAL_RAG_DB_TLS unset, connectors.json
 # 0600), then migrate-json-to-pg --schema-only with the NEW
-# binary (001-010, idempotent) and case-table verify.
+# binary (001-011, idempotent) and case-table verify.
 # Any failure aborts with the old prod still serving.
 set -euo pipefail
 
@@ -323,7 +323,7 @@ else
 fi
 
 # 2. Schema first, with the NEW binary, before restart:
-# migrate-json-to-pg --schema-only applies 001-010
+# migrate-json-to-pg --schema-only applies 001-011
 # (idempotent IF NOT EXISTS; never the full JSON migration,
 # which would clobber live Postgres rows with stale JSON).
 DATABASE_URL_VALUE="$(prod_env DATABASE_URL)"

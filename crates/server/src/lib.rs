@@ -20,6 +20,7 @@ pub mod edits;
 pub mod exports;
 pub mod annotations;
 pub mod cases;
+pub mod court_cases;
 pub mod court_registry;
 pub mod matters;
 pub mod originals;

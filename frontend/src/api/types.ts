@@ -887,6 +887,58 @@ export interface CourtCaseType {
   active: boolean
 }
 
+/** Court cases (Phase B): corpus-grouped case entity. */
+export interface CourtCase {
+  canonical_key: string
+  court_code: string
+  bench_code: string | null
+  case_type: string | null
+  case_number: string | null
+  case_year: number | null
+  cnr: string | null
+  title: string | null
+  petitioners: string[]
+  respondents: string[]
+  judges: string[]
+  advocates: string[]
+  status: string | null
+  disposal_nature: string | null
+  next_hearing_date: string | null
+  last_order_date: string | null
+  last_synced_at: string | null
+  source: string
+}
+
+export interface CourtCaseSummary extends CourtCase {
+  orders_count: number
+  official_deep_link: string | null
+}
+
+export interface CourtCaseOrder {
+  doc_id: string | null
+  source_uri: string
+  order_date: string | null
+  title: string | null
+}
+
+export interface CourtCaseHearing {
+  business_date: string | null
+  hearing_date: string | null
+  purpose: string | null
+  judge: string | null
+  cause_list_type: string | null
+}
+
+export interface CourtCaseDetail {
+  case: CourtCase
+  orders: CourtCaseOrder[]
+  hearingHistory: CourtCaseHearing[]
+  provenance: unknown
+  official_deep_link: string | null
+  last_synced_at: string | null
+  linked_matters: { matter_id: string; title: string; space_id: string | null }[]
+}
+
 export interface CnrDetect {
   family: string
   court: string

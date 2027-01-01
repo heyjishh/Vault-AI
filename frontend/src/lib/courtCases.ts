@@ -1,0 +1,43 @@
+/** Court case lookup helpers (Phase B): search params from the
+ *  dropdown selection + number/year, and display formatting. */
+
+export interface CourtCaseSearchInput {
+  court?: string
+  bench?: string
+  caseType?: string
+  number?: string
+  year?: string
+  cnr?: string
+  q?: string
+}
+
+/** Only set fields are sent; year must be a 4-digit year. */
+export function courtCaseSearchParams(input: CourtCaseSearchInput): Record<string, string | number> {
+  const params: Record<string, string | number> = {}
+  if (input.court) params.court = input.court
+  if (input.bench) params.bench = input.bench
+  if (input.caseType) params.case_type = input.caseType
+  const number = input.number?.trim().replace(/^0+(?=\d)/, '')
+  if (number) params.number = number
+  const year = input.year?.trim()
+  if (year && /^\d{4}$/.test(year)) params.year = Number(year)
+  const cnr = input.cnr?.replace(/[\s-]/g, '').toUpperCase()
+  if (cnr && cnr.length === 16) params.cnr = cnr
+  const q = input.q?.trim()
+  if (q) params.q = q
+  return params
+}
+
+/** "CP 123/2024" style label; falls back to the canonical key. */
+export function caseLabel(c: {
+  canonical_key: string
+  case_type: string | null
+  case_number: string | null
+  case_year: number | null
+  cnr: string | null
+}): string {
+  if (c.case_type && c.case_number) {
+    return c.case_year ? `${c.case_type} ${c.case_number}/${c.case_year}` : `${c.case_type} ${c.case_number}`
+  }
+  return c.cnr ?? c.canonical_key
+}

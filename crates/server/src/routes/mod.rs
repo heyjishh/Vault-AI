@@ -11,6 +11,7 @@ pub mod annotations;
 pub mod auth;
 pub mod billing;
 pub mod cases;
+pub mod court_cases;
 pub mod court_registry;
 pub mod order_proposal;
 pub mod create;
@@ -232,6 +233,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/court-registry/courts/{code}/benches", get(court_registry::benches))
         .route("/api/v1/court-registry/case-types", get(court_registry::case_types))
         .route("/api/v1/court-registry/detect", get(court_registry::detect))
+        // Court cases (Phase B): corpus-grouped search/detail +
+        // backfill dry-run counts. Auth; linked matters Space-gated.
+        .route("/api/v1/court-cases/search", get(court_cases::search))
+        .route("/api/v1/court-cases/backfill/dry-run", get(court_cases::backfill_dry_run))
+        .route("/api/v1/court-cases/{canonical_key}", get(court_cases::detail))
         // Clients (Phase 2): Space-scoped; viewer reads, editor
         // writes, owner deletes. Matter linking via matter PATCH.
         .route("/api/v1/clients", get(cases::list_clients).post(cases::create_client))

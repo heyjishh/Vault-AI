@@ -90,7 +90,9 @@ pub const SCHEMA_SQL: &str = concat!(
     "\n",
     include_str!("../../../migrations/009_activity_space.sql"),
     "\n",
-    include_str!("../../../migrations/010_court_registry.sql")
+    include_str!("../../../migrations/010_court_registry.sql"),
+    "\n",
+    include_str!("../../../migrations/011_court_cases.sql")
 );
 
 // ---------------------------------------------------------------------------
@@ -2170,7 +2172,7 @@ mod tests {
         };
         let _live_guard = LIVE_DB_LOCK.lock().await;
         let mut client = connect_client(&url).await.expect("connect scratch DB");
-        client.batch_execute(SCHEMA_SQL).await.expect("apply migrations 001-010");
+        client.batch_execute(SCHEMA_SQL).await.expect("apply migrations 001-011");
         drop(client);
         let (handle, _join) = spawn_writer(&url).await.expect("spawn writer");
         let stamp = legal_rag_common::new_id();
@@ -2238,7 +2240,7 @@ mod tests {
     }
 
     /// Live-DB case-money round-trip (A12): applies SCHEMA_SQL
-    /// (migrations 001-010) itself, then writes one matter (CNR
+    /// (migrations 001-011) itself, then writes one matter (CNR
     /// fields, 007), client, fee (time columns, 005), invoice
     /// (tax_bps 006 + snapshot 008), payment, CNR-imported
     /// hearing (008) and Space-stamped audit event (009) through
@@ -2256,7 +2258,7 @@ mod tests {
         };
         let _live_guard = LIVE_DB_LOCK.lock().await;
         let mut client = connect_client(&url).await.expect("connect scratch DB");
-        client.batch_execute(SCHEMA_SQL).await.expect("apply migrations 001-010");
+        client.batch_execute(SCHEMA_SQL).await.expect("apply migrations 001-011");
         drop(client);
         let (handle, _join) = spawn_writer(&url).await.expect("spawn writer");
         let stamp = legal_rag_common::new_id();

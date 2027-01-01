@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { courtRegistryApi } from '../api/client'
+import { courtCasesApi, courtRegistryApi } from '../api/client'
+import type { CourtCaseDetail, CourtCaseSummary } from '../api/types'
+import { caseLabel, courtCaseSearchParams } from '../lib/courtCases'
 import { filterOptions, selectionSummary, type RegistryOption } from '../lib/courtRegistry'
 import { normaliseCnr } from '../lib/cnr'
 import { EmptyState, Spinner } from './ui'
@@ -74,8 +76,9 @@ function SearchableSelect({
 
 /** Court lookup (Phase A): court type → court → bench → case
  *  type cascade from the server registry, or paste a CNR to
- *  prefill. Selection only — case fetch/sync lands in later
- *  phases; the official portal deep-link is shown when known. */
+ *  prefill, then search corpus-grouped cases by number/year
+ *  (Phase B) and open the detail panel. Live fetch/sync lands in
+ *  later phases; the official portal deep-link is shown when known. */
 export default function CourtSelector() {
   const [family, setFamily] = useState('')
   const [court, setCourt] = useState('')
@@ -83,6 +86,32 @@ export default function CourtSelector() {
   const [caseType, setCaseType] = useState('')
   const [cnr, setCnr] = useState('')
   const [detectMsg, setDetectMsg] = useState('')
+  const [number, setNumber] = useState('')
+  const [year, setYear] = useState('')
+  const [results, setResults] = useState<CourtCaseSummary[] | null>(null)
+  const [detail, setDetail] = useState<CourtCaseDetail | null>(null)
+  const [searching, setSearching] = useState(false)
+  const [searchMsg, setSearchMsg] = useState('')
+
+  const onSearch = async () => {
+    setSearching(true); setSearchMsg(''); setDetail(null)
+    try {
+      const hits = await courtCasesApi.search(courtCaseSearchParams({
+        court: court || undefined, bench: bench || undefined,
+        caseType: caseType || undefined, number, year, cnr,
+      }))
+      setResults(hits)
+      if (hits.length === 0) setSearchMsg('No case found in our records for this selection.')
+    } catch (e) {
+      setSearchMsg((e as Error).message)
+    } finally { setSearching(false) }
+  }
+
+  const onOpen = async (key: string) => {
+    setSearchMsg('')
+    try { setDetail(await courtCasesApi.detail(key)) }
+    catch (e) { setSearchMsg((e as Error).message) }
+  }
 
   const families = useQuery({ queryKey: ['court-registry', 'families'], queryFn: courtRegistryApi.families })
   const courts = useQuery({
@@ -178,6 +207,90 @@ export default function CourtSelector() {
         />
       </div>
       {summary && <p className="mt-4 text-[14px] font-medium">{summary}</p>}
+      <div className="mt-4 flex flex-wrap items-end gap-3">
+        <div className="w-36">
+          <label className={labelCls}>Case number</label>
+          <input value={number} onChange={(e) => setNumber(e.target.value)}
+            placeholder="e.g. 123" className={inputCls} aria-label="Case number" inputMode="numeric" />
+        </div>
+        <div className="w-28">
+          <label className={labelCls}>Year</label>
+          <input value={year} onChange={(e) => setYear(e.target.value)}
+            placeholder="e.g. 2024" className={inputCls} aria-label="Case year" inputMode="numeric" />
+        </div>
+        <button type="button" onClick={() => void onSearch()} disabled={searching || (!court && !cnr)}
+          className="rounded-lex border border-stone-300 dark:border-white/15 px-4 py-2 text-[13.5px] font-medium hover:border-stone-400 disabled:opacity-50">
+          {searching ? 'Searching…' : 'Search cases'}
+        </button>
+      </div>
+      {searchMsg && <p className="mt-2 text-[13px] text-stone-500 dark:text-stone-400">{searchMsg}</p>}
+      {results && results.length > 0 && (
+        <ul className="mt-4 divide-y divide-stone-100 dark:divide-white/5">
+          {results.map((r) => (
+            <li key={r.canonical_key}>
+              <button type="button" onClick={() => void onOpen(r.canonical_key)}
+                className="block w-full text-left py-2.5 hover:bg-stone-50 dark:hover:bg-white/5 px-2 -mx-2 rounded-lex">
+                <span className="font-medium text-[14px]">{caseLabel(r)}</span>
+                {r.title && <span className="text-[13.5px] text-stone-600 dark:text-stone-300"> — {r.title}</span>}
+                <span className="block text-[12.5px] text-stone-400">
+                  {r.court_code}{r.bench_code ? ` · ${r.bench_code}` : ''} · {r.orders_count} order(s)
+                  {r.last_order_date ? ` · last order ${r.last_order_date}` : ''}
+                  {r.status ? ` · ${r.status}` : ''}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {detail && (
+        <div className="mt-4 rounded-lex border border-stone-200 dark:border-white/10 p-4">
+          <h3 className="font-medium text-[15px]">{caseLabel(detail.case)}{detail.case.title ? ` — ${detail.case.title}` : ''}</h3>
+          <p className="mt-1 text-[13px] text-stone-500 dark:text-stone-400">
+            Status: {detail.case.status ?? '—'}
+            {detail.case.next_hearing_date ? ` · Next hearing: ${detail.case.next_hearing_date}` : ''}
+            {detail.last_synced_at ? ` · Last synced: ${detail.last_synced_at}` : ' · From corpus records'}
+          </p>
+          {detail.case.petitioners.length > 0 && (
+            <p className="mt-1 text-[13px]">Petitioners: {detail.case.petitioners.join(', ')}</p>
+          )}
+          {detail.case.respondents.length > 0 && (
+            <p className="text-[13px]">Respondents: {detail.case.respondents.join(', ')}</p>
+          )}
+          <h4 className="mt-3 text-[13px] font-medium">Orders</h4>
+          {detail.orders.length === 0
+            ? <p className="text-[13px] text-stone-400">No orders on record.</p>
+            : (
+              <ol className="mt-1 space-y-1">
+                {detail.orders.map((o, i) => (
+                  <li key={`${o.source_uri}-${i}`} className="text-[13px]">
+                    {o.order_date ?? 'Undated'} — {o.title ?? o.source_uri}
+                  </li>
+                ))}
+              </ol>
+            )}
+          <h4 className="mt-3 text-[13px] font-medium">Hearing history</h4>
+          {detail.hearingHistory.length === 0
+            ? <p className="text-[13px] text-stone-400">No hearings on record yet.</p>
+            : (
+              <ol className="mt-1 space-y-1">
+                {detail.hearingHistory.map((h, i) => (
+                  <li key={i} className="text-[13px]">
+                    {h.hearing_date ?? h.business_date ?? '—'}{h.purpose ? ` — ${h.purpose}` : ''}
+                    {h.judge ? ` (${h.judge})` : ''}
+                  </li>
+                ))}
+              </ol>
+            )}
+          {detail.official_deep_link && (
+            <p className="mt-3 text-[13px] text-stone-500 dark:text-stone-400">
+              Official portal:{' '}
+              <a href={detail.official_deep_link} target="_blank" rel="noreferrer" className="underline underline-offset-2">
+                {detail.official_deep_link}
+              </a>
+            </p>
+          )}
+        </div>
+      )}
       {courtRow?.deep_link && (
         <p className="mt-1 text-[13px] text-stone-500 dark:text-stone-400">
           Official portal:{' '}

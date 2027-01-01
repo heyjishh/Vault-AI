@@ -56,6 +56,8 @@ pub struct AppState {
     pub matters: Arc<crate::matters::MatterStore>,
     /// Case records (parties, hearings, tasks) for matters.
     pub cases: Arc<crate::cases::CaseStore>,
+    /// Corpus-grouped court cases (Phase B), in-memory/JSON-mode.
+    pub court_cases: Arc<crate::court_cases::CourtCaseStore>,
     pub spaces: Arc<crate::spaces::SpaceStore>,
     pub private_vault: Arc<crate::private_vault::PrivateVault>,
     /// Embeddings provider for confidential-vault traffic only — the
@@ -390,6 +392,7 @@ pub(crate) fn test_state(phasec_enabled: bool) -> (AppState, String) {
         annotations: Arc::new(crate::annotations::AnnotationStore::new()),
         matters: Arc::new(crate::matters::MatterStore::new()),
         cases: Arc::new(crate::cases::CaseStore::new()),
+        court_cases: Arc::new(crate::court_cases::CourtCaseStore::new()),
         spaces: Arc::new(crate::spaces::SpaceStore::new()),
         private_vault: Arc::new(crate::private_vault::PrivateVault::load(tmp.join("private_vault.json"))),
         private_embeddings: embeddings,

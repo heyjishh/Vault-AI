@@ -8,7 +8,7 @@ import type {
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
   AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
   FeeEntry, InvoiceView, OutstandingView, SpaceActivity,
-  CnrDetect, Court, CourtBench, CourtCaseType, CourtFamily,
+  CnrDetect, Court, CourtBench, CourtCaseDetail, CourtCaseSummary, CourtCaseType, CourtFamily,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -1064,6 +1064,20 @@ export const courtRegistryApi = {
       if (axios.isAxiosError(e) && e.response?.status === 404) return null
       throw new Error(err(e))
     }
+  },
+}
+
+/** Court cases (Phase B): corpus-grouped search + detail. */
+export const courtCasesApi = {
+  async search(params: Record<string, string | number>): Promise<CourtCaseSummary[]> {
+    try { const r = await api.get<CourtCaseSummary[]>('/court-cases/search', { params }); return r.data }
+    catch (e) { throw new Error(err(e)) }
+  },
+  async detail(canonicalKey: string): Promise<CourtCaseDetail> {
+    try {
+      const r = await api.get<CourtCaseDetail>(`/court-cases/${encodeURIComponent(canonicalKey)}`)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
   },
 }
 
