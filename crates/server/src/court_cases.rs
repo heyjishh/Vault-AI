@@ -167,7 +167,7 @@ pub fn classify_order_type(
             "interim"
         } else if has(&["daily", "procedural"]) {
             "daily"
-        } else if has(&["final", "judgment", "judgement", "disposal", "disposed"]) {
+        } else if has(&["final", "judgment", "judgement", "disposal", "disposed", "insc"]) {
             "final"
         } else {
             "unknown"
@@ -657,6 +657,8 @@ pub fn parse_document(doc: &DocInput) -> Option<ParsedCase> {
     let order_date = parts
         .iter()
         .find_map(|p| real_date(p.trim()))
+        // SC party-named keys: "2010-05-01_ALPHA_v_BETA_2010_INSC_123"
+        .or_else(|| stem.get(..10).and_then(real_date))
         .or_else(|| doc.decided_on.as_deref().and_then(real_date));
     let parties = parts
         .iter()
@@ -729,6 +731,21 @@ pub fn parse_document(doc: &DocInput) -> Option<ParsedCase> {
             let (ty, num, year) = parse_case_number_input(window)?;
             Some((normalize_case_type(&ty?), num, year.or(path_year)))
         }).flatten()
+    }).or_else(|| {
+        // SC bucket majority form: party-named key, INSC neutral
+        // citation, no case number anywhere in key/title. Group
+        // under INSC identity so the judgment is searchable at
+        // all; CA/SLP number needs header-text extraction.
+        if court_code != "SC" { return None; }
+        let toks: Vec<String> = stem.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty()).map(|t| t.to_uppercase()).collect();
+        let at = toks.iter().position(|t| t == "INSC")?;
+        let num = toks.get(at + 1)?.trim_start_matches('0');
+        if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) { return None; }
+        let year = toks.get(at.wrapping_sub(1))
+            .and_then(|t| t.parse::<i64>().ok())
+            .filter(|y| (1900..=2100).contains(y)).or(path_year);
+        Some(("INSC".to_string(), num.to_string(), year))
     });
     let (case_type, case_number, case_year) = parsed_no?;
     // SC has one bench (SC:PB, the lookup default): grouped key
@@ -2949,6 +2966,16 @@ mod tests {
             "s3://b/SC/2010/A_vs_B__2010-05-01__x.pdf",
             "Civil Appeal No. 1926 of 2010 — A vs B")).unwrap();
         assert_eq!(p.canonical_key, "SC:SC:PB:CA:1926:2010");
+        // Real SC bucket key: party-named, date prefix, INSC
+        // neutral citation, NO case number in key or title.
+        let p = parse_document(&doc("d",
+            "s3://supreme-court-order-lex/SC/2010/2010-05-01_ALPHA_v_BETA_2010_INSC_123.pdf",
+            "Alpha v Beta")).unwrap_or_else(|| panic!("party-named INSC key must group"));
+        assert_eq!(p.canonical_key, "SC:SC:PB:INSC:123:2010");
+        assert_eq!(p.order_date.as_deref(), Some("2010-05-01"));
+        assert_eq!(classify_order_type(None, Some("Alpha v Beta"),
+            "s3://supreme-court-order-lex/SC/2010/2010-05-01_ALPHA_v_BETA_2010_INSC_123.pdf"),
+            "final", "INSC neutral citation is a final judgment");
         // Dry-run counts SC grouped cases separately.
         let docs = vec![
             doc("d1", "s3://b/SC/2010/CA-1926-2010__A_vs_B__2010-05-01__x.pdf", ""),
