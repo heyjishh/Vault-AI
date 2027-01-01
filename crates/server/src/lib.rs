@@ -22,6 +22,7 @@ pub mod annotations;
 pub mod cases;
 pub mod court_cases;
 pub mod court_registry;
+pub mod court_sync;
 pub mod matters;
 pub mod originals;
 pub mod spaces;

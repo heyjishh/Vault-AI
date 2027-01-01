@@ -28,6 +28,23 @@ export function courtCaseSearchParams(input: CourtCaseSearchInput): Record<strin
   return params
 }
 
+/** Lookup request body from the cascade selection (Phase C). */
+export function courtLookupBody(input: CourtCaseSearchInput): Record<string, string | number> {
+  return courtCaseSearchParams(input)
+}
+
+/** Banner text for a sync_state; needs_manual points at the
+ *  official portal + manual import, never a captcha workaround. */
+export function syncStateBanner(syncState: string, reason?: string): string {
+  if (syncState === 'fresh') return 'Up to date.'
+  if (syncState === 'needs_manual') {
+    return reason
+      ? `Needs a manual check: ${reason}. Open the official portal, then import what it shows below.`
+      : 'Needs a manual check on the official portal, then import what it shows below.'
+  }
+  return 'May be stale — refresh or check the official portal.'
+}
+
 /** "CP 123/2024" style label; falls back to the canonical key. */
 export function caseLabel(c: {
   canonical_key: string

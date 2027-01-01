@@ -937,6 +937,26 @@ export interface CourtCaseDetail {
   official_deep_link: string | null
   last_synced_at: string | null
   linked_matters: { matter_id: string; title: string; space_id: string | null }[]
+  /** fresh | stale | needs_manual (Phase C) */
+  sync_state: string
+  sync_reason?: string
+}
+
+export interface CourtLookupInput {
+  court?: string
+  bench?: string
+  case_type?: string
+  number?: string
+  year?: number
+  cnr?: string
+}
+
+export interface CourtImportInput {
+  source_url: string
+  status?: string
+  next_hearing_date?: string
+  hearings: { hearing_date?: string; purpose?: string; judge?: string }[]
+  orders: { order_date?: string; source_url?: string; title?: string }[]
 }
 
 export interface CnrDetect {

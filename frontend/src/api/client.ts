@@ -9,6 +9,7 @@ import type {
   AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
   FeeEntry, InvoiceView, OutstandingView, SpaceActivity,
   CnrDetect, Court, CourtBench, CourtCaseDetail, CourtCaseSummary, CourtCaseType, CourtFamily,
+  CourtImportInput, CourtLookupInput,
 } from './types'
 import {
   attachDemoAdapter, demoMode, simulateAgentChatStream, simulateInteractStream, simulateQueryStream,
@@ -1067,7 +1068,7 @@ export const courtRegistryApi = {
   },
 }
 
-/** Court cases (Phase B): corpus-grouped search + detail. */
+/** Court cases (Phase B search/detail; Phase C lookup/import/link). */
 export const courtCasesApi = {
   async search(params: Record<string, string | number>): Promise<CourtCaseSummary[]> {
     try { const r = await api.get<CourtCaseSummary[]>('/court-cases/search', { params }); return r.data }
@@ -1077,6 +1078,28 @@ export const courtCasesApi = {
     try {
       const r = await api.get<CourtCaseDetail>(`/court-cases/${encodeURIComponent(canonicalKey)}`)
       return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** DB-first lookup; sync_state fresh | stale | needs_manual. */
+  async lookup(body: CourtLookupInput): Promise<CourtCaseDetail> {
+    try { const r = await api.post<CourtCaseDetail>('/court-cases/lookup', body); return r.data }
+    catch (e) { throw new Error(err(e)) }
+  },
+  /** Structured import after checking the official portal yourself. */
+  async importManual(canonicalKey: string, body: CourtImportInput): Promise<CourtCaseDetail> {
+    try {
+      const r = await api.post<CourtCaseDetail>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/import`, body)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  async linkMatter(matterId: string, canonicalKey: string): Promise<void> {
+    try { await api.post(`/matters/${matterId}/court-case-link`, { canonical_key: canonicalKey }) }
+    catch (e) { throw new Error(err(e)) }
+  },
+  async unlinkMatter(matterId: string, canonicalKey: string): Promise<void> {
+    try {
+      await api.delete(`/matters/${matterId}/court-case-link`, { data: { canonical_key: canonicalKey } })
     } catch (e) { throw new Error(err(e)) }
   },
 }

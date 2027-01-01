@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { caseLabel, courtCaseSearchParams } from './courtCases.ts'
+import { caseLabel, courtCaseSearchParams, courtLookupBody, syncStateBanner } from './courtCases.ts'
 
 test('courtCaseSearchParams: only set fields, normalised', () => {
   assert.deepEqual(courtCaseSearchParams({}), {})
@@ -27,4 +27,14 @@ test('caseLabel', () => {
     caseLabel({ canonical_key: 'DLHC010012342027', case_type: null, case_number: '1234', case_year: 2027, cnr: 'DLHC010012342027' }),
     'DLHC010012342027',
   )
+})
+
+test('courtLookupBody + syncStateBanner', () => {
+  assert.deepEqual(
+    courtLookupBody({ court: 'GSTAT', caseType: 'APL', number: '07', year: '2026' }),
+    { court: 'GSTAT', case_type: 'APL', number: '7', year: 2026 },
+  )
+  assert.equal(syncStateBanner('fresh'), 'Up to date.')
+  assert.match(syncStateBanner('needs_manual', 'captcha wall'), /manual check: captcha wall/)
+  assert.match(syncStateBanner('stale'), /stale/)
 })

@@ -237,7 +237,20 @@ pub fn router(state: AppState) -> Router {
         // backfill dry-run counts. Auth; linked matters Space-gated.
         .route("/api/v1/court-cases/search", get(court_cases::search))
         .route("/api/v1/court-cases/backfill/dry-run", get(court_cases::backfill_dry_run))
+        // Phase C: DB-first lookup + public delta, manual import,
+        // matter linking (Space editor/owner, no admin bypass).
+        .route("/api/v1/court-cases/lookup", post(court_cases::lookup))
+        .route(
+            "/api/v1/court-cases/{canonical_key}/import",
+            post(court_cases::import_manual),
+        )
         .route("/api/v1/court-cases/{canonical_key}", get(court_cases::detail))
+        .route(
+            "/api/v1/matters/{id}/court-case-link",
+            get(court_cases::matter_links)
+                .post(court_cases::link_matter)
+                .delete(court_cases::unlink_matter),
+        )
         // Clients (Phase 2): Space-scoped; viewer reads, editor
         // writes, owner deletes. Matter linking via matter PATCH.
         .route("/api/v1/clients", get(cases::list_clients).post(cases::create_client))

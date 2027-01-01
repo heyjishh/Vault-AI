@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { courtCasesApi, courtRegistryApi } from '../api/client'
+import { courtCasesApi, courtRegistryApi, mattersApi } from '../api/client'
 import type { CourtCaseDetail, CourtCaseSummary } from '../api/types'
-import { caseLabel, courtCaseSearchParams } from '../lib/courtCases'
+import { caseLabel, courtCaseSearchParams, courtLookupBody, syncStateBanner } from '../lib/courtCases'
 import { filterOptions, selectionSummary, type RegistryOption } from '../lib/courtRegistry'
 import { normaliseCnr } from '../lib/cnr'
 import { EmptyState, Spinner } from './ui'
@@ -111,6 +111,57 @@ export default function CourtSelector() {
     setSearchMsg('')
     try { setDetail(await courtCasesApi.detail(key)) }
     catch (e) { setSearchMsg((e as Error).message) }
+  }
+
+  // Phase C: DB-first lookup (public delta attempt server-side;
+  // needs_manual shows the official deep-link + import form).
+  const [lookingUp, setLookingUp] = useState(false)
+  const onLookup = async () => {
+    setLookingUp(true); setSearchMsg('')
+    try {
+      setDetail(await courtCasesApi.lookup(courtLookupBody({
+        court: court || undefined, bench: bench || undefined,
+        caseType: caseType || undefined, number, year, cnr,
+      })))
+    } catch (e) {
+      setSearchMsg((e as Error).message)
+    } finally { setLookingUp(false) }
+  }
+
+  // Manual import form state (user checked the official portal).
+  const [impUrl, setImpUrl] = useState('')
+  const [impStatus, setImpStatus] = useState('')
+  const [impNext, setImpNext] = useState('')
+  const [impHearing, setImpHearing] = useState('')
+  const [impPurpose, setImpPurpose] = useState('')
+  const [impMsg, setImpMsg] = useState('')
+  const onImport = async () => {
+    if (!detail) return
+    setImpMsg('')
+    try {
+      setDetail(await courtCasesApi.importManual(detail.case.canonical_key, {
+        source_url: impUrl.trim(),
+        status: impStatus.trim() || undefined,
+        next_hearing_date: impNext || undefined,
+        hearings: impHearing ? [{ hearing_date: impHearing, purpose: impPurpose.trim() || undefined }] : [],
+        orders: [],
+      }))
+      setImpMsg('Imported.')
+    } catch (e) { setImpMsg((e as Error).message) }
+  }
+
+  // Link-to-matter picker (Space editor/owner enforced server-side).
+  const matters = useQuery({ queryKey: ['matters'], queryFn: mattersApi.list, enabled: !!detail })
+  const [linkMatter, setLinkMatter] = useState('')
+  const [linkMsg, setLinkMsg] = useState('')
+  const onLink = async () => {
+    if (!detail || !linkMatter) return
+    setLinkMsg('')
+    try {
+      await courtCasesApi.linkMatter(linkMatter, detail.case.canonical_key)
+      setDetail(await courtCasesApi.detail(detail.case.canonical_key))
+      setLinkMsg('Linked.')
+    } catch (e) { setLinkMsg((e as Error).message) }
   }
 
   const families = useQuery({ queryKey: ['court-registry', 'families'], queryFn: courtRegistryApi.families })
@@ -222,6 +273,10 @@ export default function CourtSelector() {
           className="rounded-lex border border-stone-300 dark:border-white/15 px-4 py-2 text-[13.5px] font-medium hover:border-stone-400 disabled:opacity-50">
           {searching ? 'Searching…' : 'Search cases'}
         </button>
+        <button type="button" onClick={() => void onLookup()} disabled={lookingUp || (!court && !cnr)}
+          className="rounded-lex border border-stone-300 dark:border-white/15 px-4 py-2 text-[13.5px] font-medium hover:border-stone-400 disabled:opacity-50">
+          {lookingUp ? 'Looking up…' : 'Look up case'}
+        </button>
       </div>
       {searchMsg && <p className="mt-2 text-[13px] text-stone-500 dark:text-stone-400">{searchMsg}</p>}
       {results && results.length > 0 && (
@@ -281,6 +336,9 @@ export default function CourtSelector() {
                 ))}
               </ol>
             )}
+          <p className="mt-3 rounded-lex bg-stone-50 dark:bg-white/5 px-3 py-2 text-[13px]">
+            {syncStateBanner(detail.sync_state, detail.sync_reason)}
+          </p>
           {detail.official_deep_link && (
             <p className="mt-3 text-[13px] text-stone-500 dark:text-stone-400">
               Official portal:{' '}
@@ -289,6 +347,65 @@ export default function CourtSelector() {
               </a>
             </p>
           )}
+          {detail.linked_matters.length > 0 && (
+            <p className="mt-2 text-[13px]">
+              Linked to: {detail.linked_matters.map((m) => m.title).join(', ')}
+            </p>
+          )}
+          <div className="mt-3 flex flex-wrap items-end gap-2">
+            <div className="min-w-[200px] flex-1">
+              <label className={labelCls}>Link to workspace</label>
+              <select value={linkMatter} onChange={(e) => setLinkMatter(e.target.value)}
+                className={inputCls} aria-label="Link to workspace">
+                <option value="">Select workspace…</option>
+                {(matters.data ?? []).map((m) => (
+                  <option key={m.id} value={m.id}>{m.title}</option>
+                ))}
+              </select>
+            </div>
+            <button type="button" onClick={() => void onLink()} disabled={!linkMatter}
+              className="rounded-lex border border-stone-300 dark:border-white/15 px-3 py-2 text-[13px] font-medium disabled:opacity-50">
+              Link
+            </button>
+            {linkMsg && <span className="text-[13px] text-stone-500">{linkMsg}</span>}
+          </div>
+          <h4 className="mt-4 text-[13px] font-medium">
+            Import from official portal (you checked it yourself)
+          </h4>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className={labelCls}>Official source URL</label>
+              <input value={impUrl} onChange={(e) => setImpUrl(e.target.value)}
+                placeholder="https://…gov.in/…" className={inputCls} aria-label="Official source URL" />
+            </div>
+            <div>
+              <label className={labelCls}>Status</label>
+              <input value={impStatus} onChange={(e) => setImpStatus(e.target.value)}
+                placeholder="e.g. Pending" className={inputCls} aria-label="Status" />
+            </div>
+            <div>
+              <label className={labelCls}>Next hearing date</label>
+              <input type="date" value={impNext} onChange={(e) => setImpNext(e.target.value)}
+                className={inputCls} aria-label="Next hearing date" />
+            </div>
+            <div>
+              <label className={labelCls}>Hearing date</label>
+              <input type="date" value={impHearing} onChange={(e) => setImpHearing(e.target.value)}
+                className={inputCls} aria-label="Hearing date" />
+            </div>
+            <div>
+              <label className={labelCls}>Hearing purpose</label>
+              <input value={impPurpose} onChange={(e) => setImpPurpose(e.target.value)}
+                placeholder="e.g. Arguments" className={inputCls} aria-label="Hearing purpose" />
+            </div>
+          </div>
+          <div className="mt-2 flex items-center gap-2">
+            <button type="button" onClick={() => void onImport()} disabled={!impUrl.trim()}
+              className="rounded-lex border border-stone-300 dark:border-white/15 px-3 py-2 text-[13px] font-medium disabled:opacity-50">
+              Import
+            </button>
+            {impMsg && <span className="text-[13px] text-stone-500">{impMsg}</span>}
+          </div>
         </div>
       )}
       {courtRow?.deep_link && (

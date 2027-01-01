@@ -5,9 +5,15 @@
 //! shown only to members of its Space.
 //!
 //! The in-memory store is populated lazily from corpus documents on
-//! first use (grouping is idempotent); no PG write and no external
-//! call happens here. The operator backfill to Postgres is explicit
-//! (dry-run counts below first), never automatic at boot.
+//! first use (grouping is idempotent); no PG write happens here.
+//! The operator backfill to Postgres is explicit (dry-run counts
+//! below first), never automatic at boot.
+//!
+//! Phase C adds DB-first lookup with a public-route delta attempt
+//! (court_sync: allowlisted, no captcha automation — a wall means
+//! needs_manual + official deep-link), structured manual import
+//! (user checked the official portal), and matter linking
+//! (Space editor/owner only, no admin bypass, audited).
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
@@ -20,6 +26,14 @@ use crate::state::AppState;
 
 fn not_found(what: &str) -> ApiError {
     legal_rag_common::Error::NotFound(what.to_string()).into()
+}
+
+fn bad_request(msg: String) -> ApiError {
+    legal_rag_common::Error::BadRequest(msg).into()
+}
+
+fn forbidden(msg: &str) -> ApiError {
+    legal_rag_common::Error::Forbidden(msg.to_string()).into()
 }
 
 fn corpus_docs(state: &AppState) -> Vec<DocInput> {
@@ -127,6 +141,19 @@ pub struct CaseDetail {
     pub official_deep_link: Option<String>,
     pub last_synced_at: Option<String>,
     pub linked_matters: Vec<LinkedMatter>,
+    /// fresh | stale | needs_manual (Phase C lookup/sync state).
+    pub sync_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_reason: Option<String>,
+}
+
+pub(crate) fn sync_state_of(case: &CourtCase) -> &'static str {
+    let now = chrono::Utc::now();
+    if crate::court_sync::is_stale(case, now, crate::cases::ist_date(now)) {
+        "stale"
+    } else {
+        "fresh"
+    }
 }
 
 pub async fn detail(
@@ -135,10 +162,22 @@ pub async fn detail(
     Path(canonical_key): Path<String>,
 ) -> Result<Json<CaseDetail>, ApiError> {
     ensure_grouped(&state);
-    let mut case = state
+    let case = state
         .court_cases
         .get(&canonical_key)
         .ok_or_else(|| not_found("court case not found"))?;
+    Ok(Json(build_detail(&state, &user, case, None, None)))
+}
+
+pub(crate) fn build_detail(
+    state: &AppState,
+    user: &legal_rag_auth::User,
+    mut case: CourtCase,
+    sync_state: Option<&str>,
+    sync_reason: Option<String>,
+) -> CaseDetail {
+    let canonical_key = case.canonical_key.clone();
+    let sync_state = sync_state.unwrap_or_else(|| sync_state_of(&case)).to_string();
     let orders = std::mem::take(&mut case.documents);
     let hearing_history = std::mem::take(&mut case.hearings);
     // Linked matters: Space members only, no admin bypass. A link
@@ -157,7 +196,7 @@ pub async fn detail(
             Some(LinkedMatter { matter_id: matter.id, title: matter.title, space_id: Some(space_id) })
         })
         .collect();
-    Ok(Json(CaseDetail {
+    CaseDetail {
         provenance: case.provenance.clone(),
         official_deep_link: deep_link(&case),
         last_synced_at: case.last_synced_at.clone(),
@@ -165,7 +204,381 @@ pub async fn detail(
         orders,
         hearing_history,
         linked_matters,
-    }))
+        sync_state,
+        sync_reason,
+    }
+}
+
+// ------------------------------------------------------- Phase C lookup ---
+
+#[derive(Deserialize)]
+pub struct LookupRequest {
+    pub court: Option<String>,
+    pub bench: Option<String>,
+    pub case_type: Option<String>,
+    pub number: Option<String>,
+    pub year: Option<i64>,
+    pub cnr: Option<String>,
+}
+
+/// DB-first lookup: hit+fresh returns as-is; hit stale or miss
+/// (shell row, provenance user-lookup) attempts the public-route
+/// delta and merges it; captcha/login/no-public-data returns
+/// needs_manual with the official deep-link. Never solves captcha.
+pub async fn lookup(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<LookupRequest>,
+) -> Result<Json<CaseDetail>, ApiError> {
+    ensure_grouped(&state);
+    let case = resolve_lookup(&state, &body)?;
+    let now = chrono::Utc::now();
+    if !crate::court_sync::is_stale(&case, now, crate::cases::ist_date(now)) {
+        return Ok(Json(build_detail(&state, &user, case, Some("fresh"), None)));
+    }
+    let (case, sync_state, reason) = attempt_public_delta(&state, case).await;
+    Ok(Json(build_detail(&state, &user, case, Some(sync_state), reason)))
+}
+
+/// Validate the selection against the registry and return the
+/// existing case or a fresh shell row.
+fn resolve_lookup(state: &AppState, body: &LookupRequest) -> Result<CourtCase, ApiError> {
+    let reg = crate::court_registry::registry();
+    let cnr = body
+        .cnr
+        .as_ref()
+        .map(|c| c.chars().filter(|ch| !ch.is_whitespace() && *ch != '-').collect::<String>().to_uppercase())
+        .filter(|c| !c.is_empty());
+    if let Some(cnr) = &cnr {
+        let shape = cnr.is_ascii()
+            && cnr.len() == 16
+            && cnr[..4].chars().all(|c| c.is_ascii_alphabetic())
+            && cnr[4..].chars().all(|c| c.is_ascii_digit());
+        if !shape {
+            return Err(bad_request("cnr must be 16 characters (4 letters + 12 digits)".into()));
+        }
+    }
+    let detected = cnr.as_deref().and_then(|c| reg.detect_cnr(c));
+    let court = body
+        .court
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| detected.as_ref().map(|d| d.court.clone()));
+    let bench = body
+        .bench
+        .clone()
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| detected.as_ref().and_then(|d| d.bench.clone()));
+    let Some(court) = court else {
+        return Err(bad_request(
+            "select a court (or paste a recognised CNR) before lookup".into(),
+        ));
+    };
+    if reg.court(&court).is_none() {
+        return Err(bad_request(format!("unknown court: {court}")));
+    }
+    if let Some(bench) = &bench {
+        let ok = reg
+            .benches(&court)
+            .is_some_and(|bs| bs.iter().any(|b| &b.code == bench));
+        if !ok {
+            return Err(bad_request(format!("bench {bench} is not a bench of {court}")));
+        }
+    }
+    let number = body.number.clone().filter(|n| !n.trim().is_empty());
+    if cnr.is_none() && (body.case_type.is_none() || number.is_none() || body.year.is_none()) {
+        return Err(bad_request(
+            "lookup needs a CNR or case type + number + year".into(),
+        ));
+    }
+    // DB first: exact search before creating a shell.
+    let hits = state.court_cases.search(&SearchQuery {
+        court: Some(court.clone()),
+        bench: bench.clone(),
+        case_type: body.case_type.clone(),
+        number: number.clone(),
+        year: body.year,
+        cnr: cnr.clone(),
+        q: None,
+        limit: 1,
+    });
+    if let Some(hit) = hits.into_iter().next() {
+        return Ok(hit);
+    }
+    let key = crate::court_cases::canonical_key(
+        &court,
+        bench.as_deref(),
+        body.case_type.as_deref(),
+        number.as_deref(),
+        body.year,
+        cnr.as_deref(),
+    );
+    let (shell, _) = state.court_cases.upsert_shell(CourtCase {
+        canonical_key: key,
+        court_code: court,
+        bench_code: bench,
+        case_type: body.case_type.clone(),
+        case_number: number.map(|n| {
+            let n = n.trim().trim_start_matches('0');
+            if n.is_empty() { "0".to_string() } else { n.to_string() }
+        }),
+        case_year: body.year.or_else(|| cnr.as_ref().and_then(|c| c[12..16].parse().ok())),
+        cnr,
+        source: "user-lookup".to_string(),
+        provenance: serde_json::json!({"grouped_from": "user-lookup"}),
+        ..Default::default()
+    });
+    Ok(shell)
+}
+
+/// Attempt the public delta for a stale/miss case and merge it.
+/// Returns (case, sync_state, reason).
+pub(crate) async fn attempt_public_delta(
+    state: &AppState,
+    case: CourtCase,
+) -> (CourtCase, &'static str, Option<String>) {
+    use crate::court_sync::{CourtSourceAdapter, FetchOutcome};
+    match CourtSourceAdapter::PublicOrders.fetch_public(&case).await {
+        FetchOutcome::Delta(delta) => {
+            let now = chrono::Utc::now();
+            state.court_cases.apply_delta(
+                &case.canonical_key,
+                &delta,
+                &now.to_rfc3339(),
+                &crate::cases::ist_date(now).format("%Y-%m-%d").to_string(),
+            );
+            let case = state.court_cases.get(&case.canonical_key).unwrap_or(case);
+            (case, "fresh", None)
+        }
+        FetchOutcome::NeedsManual { reason, .. } => (case, "needs_manual", Some(reason)),
+        FetchOutcome::RateLimited => (
+            case,
+            "stale",
+            Some("public portal rate limit — try again shortly".into()),
+        ),
+    }
+}
+
+// ---------------------------------------------------- manual import ---
+
+#[derive(Deserialize)]
+pub struct ImportHearing {
+    pub business_date: Option<String>,
+    pub hearing_date: Option<String>,
+    pub purpose: Option<String>,
+    pub judge: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ImportOrder {
+    pub order_date: Option<String>,
+    pub source_url: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ImportRequest {
+    /// Required: the official page the user checked (https,
+    /// registry/gov host). Provenance is official-manual.
+    pub source_url: String,
+    pub status: Option<String>,
+    pub next_hearing_date: Option<String>,
+    #[serde(default)]
+    pub hearings: Vec<ImportHearing>,
+    #[serde(default)]
+    pub orders: Vec<ImportOrder>,
+    #[serde(default)]
+    pub petitioners: Vec<String>,
+    #[serde(default)]
+    pub respondents: Vec<String>,
+}
+
+fn valid_date(field: &str, v: &Option<String>) -> Result<Option<String>, ApiError> {
+    match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .map(|d| Some(d.format("%Y-%m-%d").to_string()))
+            .map_err(|_| bad_request(format!("{field} must be a YYYY-MM-DD date"))),
+    }
+}
+
+/// Structured manual import: the user checked the official portal
+/// themselves. Space-editor/owner when the case is linked to a
+/// matter, else any authenticated user. No admin bypass: an admin
+/// who is not an editor of a linked Space is denied like anyone.
+pub async fn import_manual(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(canonical_key): Path<String>,
+    Json(body): Json<ImportRequest>,
+) -> Result<Json<CaseDetail>, ApiError> {
+    ensure_grouped(&state);
+    let case = state
+        .court_cases
+        .get(&canonical_key)
+        .ok_or_else(|| not_found("court case not found"))?;
+    let links = state.court_cases.links_for(&canonical_key);
+    if !links.is_empty() {
+        let roles = state.spaces.roles_for(&user.id);
+        let editor = links.iter().any(|l| {
+            state.matters.get(&l.matter_id).is_some_and(|m| {
+                m.space_id.as_ref().is_some_and(|sid| {
+                    roles.get(sid).is_some_and(|r| crate::spaces::role_can_edit(r))
+                })
+            })
+        });
+        if !editor {
+            return Err(forbidden(
+                "this case is linked to a workspace — only its Space editors can import updates",
+            ));
+        }
+    }
+    if !crate::court_sync::official_https_url(&body.source_url) {
+        return Err(bad_request(
+            "source_url must be an https official court URL (registry or .gov.in/.nic.in host)".into(),
+        ));
+    }
+    if body.hearings.len() > 200 || body.orders.len() > 200 {
+        return Err(bad_request("at most 200 hearings and 200 orders per import".into()));
+    }
+    let status = body.status.map(|s| s.trim().chars().take(200).collect::<String>())
+        .filter(|s| !s.is_empty());
+    let mut hearings = Vec::new();
+    for h in &body.hearings {
+        hearings.push(crate::court_cases::CaseHearing {
+            business_date: valid_date("business_date", &h.business_date)?,
+            hearing_date: valid_date("hearing_date", &h.hearing_date)?,
+            purpose: h.purpose.clone().map(|p| p.trim().chars().take(300).collect()),
+            judge: h.judge.clone().map(|j| j.trim().chars().take(200).collect()),
+            cause_list_type: None,
+        });
+    }
+    let mut orders = Vec::new();
+    for o in &body.orders {
+        let order_date = valid_date("order_date", &o.order_date)?;
+        let source_uri = match o.source_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => {
+                if !crate::court_sync::official_https_url(u) {
+                    return Err(bad_request(
+                        "order source_url must be an https official court URL".into(),
+                    ));
+                }
+                u.to_string()
+            }
+            None => body.source_url.clone(),
+        };
+        use sha2::{Digest, Sha256};
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(format!("{source_uri}|{}", order_date.as_deref().unwrap_or("")).as_bytes())
+        );
+        orders.push(crate::court_cases::CaseDocument {
+            doc_id: None,
+            source_uri,
+            order_date,
+            content_hash: hash,
+            title: o.title.clone().map(|t| t.trim().chars().take(300).collect()),
+        });
+    }
+    let delta = crate::court_sync::CaseDelta {
+        source: "official-manual".to_string(),
+        source_url: Some(body.source_url.clone()),
+        status,
+        next_hearing_date: valid_date("next_hearing_date", &body.next_hearing_date)?,
+        hearings,
+        orders,
+        petitioners: body.petitioners,
+        respondents: body.respondents,
+        judges: vec![],
+    };
+    let now = chrono::Utc::now();
+    state.court_cases.apply_delta(
+        &canonical_key,
+        &delta,
+        &now.to_rfc3339(),
+        &crate::cases::ist_date(now).format("%Y-%m-%d").to_string(),
+    );
+    let case = state.court_cases.get(&canonical_key).unwrap_or(case);
+    Ok(Json(build_detail(&state, &user, case, Some("fresh"), None)))
+}
+
+// ------------------------------------------------------- matter link ---
+
+#[derive(Deserialize)]
+pub struct LinkRequest {
+    pub canonical_key: String,
+}
+
+fn audit_link(state: &AppState, user: &legal_rag_auth::User, matter: &crate::matters::Matter, title: &str, key: &str) {
+    if let Err(e) = state.activity.record(
+        crate::activity::ActivityEvent::new(&user.id, &user.email, "case", title, key, "", 0, 0)
+            .with_matter(Some(matter.id.clone()))
+            .with_space(matter.space_id.clone()),
+    ) {
+        tracing::error!(error = %e, "court-case link audit not persisted");
+    }
+}
+
+/// POST /matters/{id}/court-case-link — Space editor/owner only
+/// (require_case_write: viewer 403, non-member incl. admin 404).
+pub async fn link_matter(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(matter_id): Path<String>,
+    Json(body): Json<LinkRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_grouped(&state);
+    let matter = state.matters.get(&matter_id).ok_or_else(|| not_found("brief not found"))?;
+    crate::routes::matters::require_case_write(&state, &user, &matter)?;
+    let case = state
+        .court_cases
+        .get(body.canonical_key.trim())
+        .ok_or_else(|| not_found("court case not found"))?;
+    let link = state.court_cases.link(crate::court_cases::CaseLink {
+        matter_id: matter.id.clone(),
+        case_key: case.canonical_key.clone(),
+        space_id: matter.space_id.clone(),
+        created_by: Some(user.id.clone()),
+    });
+    audit_link(&state, &user, &matter, "Court case linked", &case.canonical_key);
+    Ok(Json(serde_json::json!({
+        "matter_id": link.matter_id, "canonical_key": link.case_key, "linked": true,
+    })))
+}
+
+pub async fn unlink_matter(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(matter_id): Path<String>,
+    Json(body): Json<LinkRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let matter = state.matters.get(&matter_id).ok_or_else(|| not_found("brief not found"))?;
+    crate::routes::matters::require_case_write(&state, &user, &matter)?;
+    let removed = state.court_cases.unlink(&matter.id, body.canonical_key.trim());
+    if removed {
+        audit_link(&state, &user, &matter, "Court case unlinked", body.canonical_key.trim());
+    }
+    Ok(Json(serde_json::json!({ "linked": false, "removed": removed })))
+}
+
+/// GET /matters/{id}/court-case-link — linked cases for a matter
+/// the caller may read (Space member; no admin bypass).
+pub async fn matter_links(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(matter_id): Path<String>,
+) -> Result<Json<Vec<CaseDetail>>, ApiError> {
+    ensure_grouped(&state);
+    let matter = state.matters.get(&matter_id).ok_or_else(|| not_found("brief not found"))?;
+    crate::routes::matters::require_case_read(&state, &user, &matter)?;
+    let out = state
+        .court_cases
+        .links_for_matter(&matter.id)
+        .into_iter()
+        .filter_map(|l| state.court_cases.get(&l.case_key))
+        .map(|case| build_detail(&state, &user, case, None, None))
+        .collect();
+    Ok(Json(out))
 }
 
 /// Backfill dry-run counts over current corpus documents.
@@ -242,5 +655,104 @@ mod tests {
 
         let resp = get(format!("{base}/api/v1/court-cases/NOPE")).await;
         assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn lookup_import_link_permissions() {
+        // GSTAT has no registry portal URL: lookup creates a shell
+        // and returns needs_manual with no network call.
+        let (state, admin_token) = crate::state::test_support::test_state(false);
+        let (owner, owner_tokens) = state.auth.register("owner@court.test", "court-test-password").unwrap();
+        let (viewer, viewer_tokens) = state.auth.register("viewer@court.test", "court-test-password").unwrap();
+        let space = state.spaces.create("Chamber", &owner.id, "owner@court.test").unwrap();
+        state.spaces.upsert_member(&space.id, &viewer.id, "viewer@court.test", "viewer").unwrap();
+        let matter = state.matters.create("Rao v State", "", "General", "", "owner@court.test", Some(space.id.clone())).unwrap();
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let call = |method: &str, path: String, token: String, body: Option<serde_json::Value>| {
+            let client = client.clone();
+            let method = method.to_string();
+            async move {
+                let mut req = match method.as_str() {
+                    "POST" => client.post(path),
+                    "DELETE" => client.delete(path),
+                    _ => client.get(path),
+                }
+                .bearer_auth(token);
+                if let Some(b) = body {
+                    req = req.json(&b);
+                }
+                let resp = req.send().await.unwrap();
+                let status = resp.status().as_u16();
+                (status, resp.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+        let owner_t = owner_tokens.access_token;
+        let viewer_t = viewer_tokens.access_token;
+
+        // Lookup miss -> shell + needs_manual; bad selection -> 400.
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/lookup"), owner_t.clone(),
+            Some(serde_json::json!({"court": "GSTAT", "case_type": "APL", "number": "7", "year": 2026}))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["sync_state"], "needs_manual");
+        assert_eq!(body["case"]["source"], "user-lookup");
+        let key = body["case"]["canonical_key"].as_str().unwrap().to_string();
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/lookup"), owner_t.clone(),
+            Some(serde_json::json!({"court": "NOPE", "case_type": "X", "number": "1", "year": 2026}))).await;
+        assert_eq!(status, 400);
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/lookup"), owner_t.clone(),
+            Some(serde_json::json!({"court": "GSTAT"}))).await;
+        assert_eq!(status, 400);
+
+        // Manual import validation: non-official source refused.
+        let import_path = format!("{base}/api/v1/court-cases/{}/import", key.replace(':', "%3A"));
+        let (status, _) = call("POST", import_path.clone(), owner_t.clone(),
+            Some(serde_json::json!({"source_url": "https://evil.example.com/x", "status": "Pending"}))).await;
+        assert_eq!(status, 400);
+        let (status, _) = call("POST", import_path.clone(), owner_t.clone(),
+            Some(serde_json::json!({"source_url": "https://gst.gov.in/x", "next_hearing_date": "15-02-2027"}))).await;
+        assert_eq!(status, 400, "date must be YYYY-MM-DD");
+        let (status, body) = call("POST", import_path.clone(), owner_t.clone(),
+            Some(serde_json::json!({
+                "source_url": "https://gst.gov.in/case/7", "status": "Pending",
+                "next_hearing_date": "2027-02-15",
+                "hearings": [{"hearing_date": "2027-02-15", "purpose": "Arguments"}],
+            }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["sync_state"], "fresh");
+        assert_eq!(body["case"]["status"], "Pending");
+        assert_eq!(body["case"]["source"], "official-manual");
+        assert_eq!(body["hearingHistory"].as_array().unwrap().len(), 1);
+
+        // Link: viewer denied 403, admin non-member denied 404,
+        // owner links; linked import then requires Space editor.
+        let link_path = format!("{base}/api/v1/matters/{}/court-case-link", matter.id);
+        let (status, _) = call("POST", link_path.clone(), viewer_t.clone(),
+            Some(serde_json::json!({"canonical_key": key}))).await;
+        assert_eq!(status, 403, "viewer cannot link");
+        let (status, _) = call("POST", link_path.clone(), admin_token.clone(),
+            Some(serde_json::json!({"canonical_key": key}))).await;
+        assert_eq!(status, 404, "admin non-member: no bypass");
+        let (status, body) = call("POST", link_path.clone(), owner_t.clone(),
+            Some(serde_json::json!({"canonical_key": key}))).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = call("GET", link_path.clone(), viewer_t.clone(), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        let (status, _) = call("GET", link_path.clone(), admin_token.clone(), None).await;
+        assert_eq!(status, 404);
+        // Now linked: viewer + admin cannot import, owner can.
+        for token in [viewer_t.clone(), admin_token.clone()] {
+            let (status, _) = call("POST", import_path.clone(), token,
+                Some(serde_json::json!({"source_url": "https://gst.gov.in/case/7", "status": "Disposed"}))).await;
+            assert_eq!(status, 403);
+        }
+        // Unlink by owner; audit recorded.
+        let (status, body) = call("DELETE", link_path.clone(), owner_t.clone(),
+            Some(serde_json::json!({"canonical_key": key}))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["removed"], true);
+        assert!(state.activity.for_matter(&matter.id, 10).iter()
+            .any(|e| e.title == "Court case linked"));
     }
 }
