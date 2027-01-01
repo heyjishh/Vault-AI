@@ -366,7 +366,7 @@ export default function CourtSelector() {
           <div className="mt-2 flex items-center gap-2">
             <button type="button" onClick={() => void onGenerateSummary()} disabled={generating}
               className="rounded-lex border border-stone-300 dark:border-white/15 px-3 py-1.5 text-[13px] font-medium disabled:opacity-50">
-              {generating ? 'Generating…' : analysis ? 'Regenerate summary' : 'Generate summary'}
+              {generating ? 'Generating…' : analysis?.status === 'ready' ? 'Regenerate summary' : 'Generate summary'}
             </button>
             {summaryMsg && <span className="text-[13px] text-stone-500">{summaryMsg}</span>}
           </div>

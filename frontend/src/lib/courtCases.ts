@@ -65,6 +65,7 @@ export function summaryMethodLabel(a: {
 }): string {
   const when = a.generated_at ? ` · generated ${a.generated_at.slice(0, 10)}` : ''
   const cache = a.cached ? ' · cached' : ''
+  if (a.method === 'none') return 'Insufficient data — no order text on record yet'
   if (a.method === 'llm') return `AI summary (${a.model ?? 'configured model'})${when}${cache}`
   return `Extractive summary — no AI model used${when}${cache}`
 }

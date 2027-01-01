@@ -77,6 +77,30 @@ fn ensure_grouped(state: &AppState) {
     state.court_cases.ensure_facets();
 }
 
+/// Lookup/summary on a stub with no documents: scan corpus docs
+/// for this canonical identity and group matching ones in, even
+/// when the grouping watermark says unchanged (parser fixes and
+/// pre-existing stubs must not stay empty beside a full corpus).
+fn merge_corpus_on_demand(state: &AppState, case: CourtCase) -> CourtCase {
+    if !case.documents.is_empty() || state.is_standby() {
+        return case;
+    }
+    let (Some(number), Some(year)) = (&case.case_number, case.case_year) else {
+        return case;
+    };
+    let matching: Vec<DocInput> = corpus_docs(state).into_iter().filter(|d| {
+        let hay = format!("{} {}", d.source_uri, d.title);
+        hay.contains(number.as_str()) && hay.contains(&year.to_string())
+            && crate::court_cases::parse_document(d)
+                .is_some_and(|p| p.canonical_key == case.canonical_key)
+    }).collect();
+    if matching.is_empty() {
+        return case;
+    }
+    state.court_cases.group_documents(&matching);
+    state.court_cases.get(&case.canonical_key).unwrap_or(case)
+}
+
 /// Shared-fact write gate: a case linked to matters may be
 /// written (import/refresh/alias/relation/summary-force) only
 /// by a Space editor/owner of EVERY linked matter — one
@@ -987,6 +1011,7 @@ pub async fn lookup(
         .into());
     }
     let (case, note) = resolve_lookup(&state, &user, &body)?;
+    let case = merge_corpus_on_demand(&state, case);
     let now = chrono::Utc::now();
     if !crate::court_sync::is_stale(&case, now, crate::cases::ist_date(now)) {
         return Ok(Json(build_detail(&state, &user, case, Some("fresh"), note)));
@@ -1932,6 +1957,10 @@ pub struct CaseAnalysis {
     /// True when served from cache (latest-order hash unchanged).
     pub cached: bool,
     pub latest_order_hash: Option<String>,
+    /// ready | insufficient_data (existing case, no order text yet)
+    pub status: String,
+    /// Fallback steps when insufficient_data; empty when ready.
+    pub fallback: Vec<FallbackStep>,
 }
 
 fn analysis_of(case: &CourtCase, cached: bool) -> Option<CaseAnalysis> {
@@ -1946,10 +1975,33 @@ fn analysis_of(case: &CourtCase, cached: bool) -> Option<CaseAnalysis> {
         method: case.summary_method.clone().unwrap_or_else(|| "extractive".into()),
         cached,
         latest_order_hash: crate::court_cases::summary_orders_hash(case),
+        status: "ready".to_string(),
+        fallback: vec![],
     })
 }
 
-/// GET /court-cases/{key}/summary — cached analysis or 404.
+/// Existing case with no summary/order text: 200 labelled
+/// insufficient_data + fallback steps, never a bare 404.
+fn insufficient_summary(state: &AppState, case: &CourtCase) -> CaseAnalysis {
+    CaseAnalysis {
+        canonical_key: case.canonical_key.clone(),
+        summary: "Not enough data yet: no order text on record for this case.                   Sync, import an order from the official portal, or add it to a                   Workspace with sync watch — the summary generates once an order lands."
+            .to_string(),
+        headnote: None,
+        key_facts: vec![],
+        citations: vec![],
+        generated_at: None,
+        model: None,
+        method: "none".to_string(),
+        cached: false,
+        latest_order_hash: crate::court_cases::summary_orders_hash(case),
+        status: "insufficient_data".to_string(),
+        fallback: fallback_chain(state, case),
+    }
+}
+
+/// GET /court-cases/{key}/summary — cached analysis, or 200
+/// insufficient_data for an existing stub; 404 only unknown key.
 pub async fn get_summary(
     AuthUser(_user): AuthUser,
     State(state): State<AppState>,
@@ -1960,9 +2012,9 @@ pub async fn get_summary(
         .court_cases
         .get(&canonical_key)
         .ok_or_else(|| not_found("court case not found"))?;
-    analysis_of(&case, true)
-        .map(Json)
-        .ok_or_else(|| not_found("no summary generated yet"))
+    let case = merge_corpus_on_demand(&state, case);
+    Ok(Json(analysis_of(&case, true)
+        .unwrap_or_else(|| insufficient_summary(&state, &case))))
 }
 
 #[derive(Deserialize, Default)]
@@ -1988,6 +2040,7 @@ pub async fn generate_summary(
         .court_cases
         .get(&canonical_key)
         .ok_or_else(|| not_found("court case not found"))?;
+    let case = merge_corpus_on_demand(&state, case);
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
     if force {
         // Forced regen rewrites shared facts + burns quota:
@@ -2043,10 +2096,7 @@ pub async fn generate_summary(
         ));
     }
     if texts.is_empty() {
-        return Err(bad_request(
-            "no order text on record yet — sync or import an order first, then generate the summary"
-                .into(),
-        ));
+        return Ok(Json(insufficient_summary(&state, &case)));
     }
     let citations: Vec<_> = texts.iter().map(|(c, _)| c.clone()).collect();
     let (summary, headnote, key_facts, model, method) = if state.dyn_llm.is_some() {
@@ -3161,10 +3211,13 @@ mod tests {
         let enc = key.replace(':', "%3A");
         let summary_path = format!("{base}/api/v1/court-cases/{enc}/summary");
 
-        // No summary yet: GET 404. POST with no LLM configured:
-        // labelled extractive, citations carry doc + chunk ids.
-        let (status, _) = call("GET", summary_path.clone(), token.clone(), None).await;
-        assert_eq!(status, 404);
+        // No summary yet: GET 200 insufficient_data (never 404 for
+        // an existing case). POST with no LLM configured: labelled
+        // extractive, citations carry doc + chunk ids.
+        let (status, body) = call("GET", summary_path.clone(), token.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "insufficient_data", "{body}");
+        assert!(!body["fallback"].as_array().unwrap().is_empty(), "{body}");
         let (status, body) = call("POST", summary_path.clone(), token.clone(), None).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["method"], "extractive");
@@ -4014,5 +4067,44 @@ mod tests {
             assert_eq!(body["miss"]["stub"], true, "{body}");
             assert!(!body["miss"]["fallback"].as_array().unwrap().is_empty(), "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn summary_stub_sc_200_insufficient_unknown_404() {
+        let (state, token) = crate::state::test_support::test_state(false);
+        // SC corpus doc under Civil Appeal naming must group onto
+        // the lookup key and fill the stub on demand.
+        state.rag.process_document_complete_with_password(
+            "order.txt",
+            b"Civil Appeal No. 1926 of 2010\nA vs B\nAppeal dismissed.",
+            None, None, None,
+            Some("s3://b/Supreme Court/2010/Civil Appeal No. 1926 of 2010__A_vs_B__2010-05-01__x.pdf".into()),
+        ).await.unwrap();
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let key = "SC%3ASC%3APB%3ACA%3A1926%3A2010";
+        // Search miss creates the stub (user's exact flow).
+        let resp = client.get(format!("{base}/api/v1/court-cases/search?court=SC&number=C.A.%20No.-001926-001926%20-%202010"))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let resp = client.get(format!("{base}/api/v1/court-cases/{key}/summary"))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "stub summary must not 404");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(matches!(body["status"].as_str(), Some("insufficient_data" | "ready")), "{body}");
+        if body["status"] == "insufficient_data" {
+            assert!(!body["fallback"].as_array().unwrap().is_empty(), "{body}");
+        }
+        // Corpus merged on demand: POST can now generate.
+        let resp = client.post(format!("{base}/api/v1/court-cases/{key}/summary"))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "ready", "{body}");
+        assert!(!body["citations"].as_array().unwrap().is_empty(), "{body}");
+        // Unknown key still 404.
+        let resp = client.get(format!("{base}/api/v1/court-cases/NOPE%3A1/summary"))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
     }
 }

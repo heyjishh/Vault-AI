@@ -1069,8 +1069,11 @@ export interface CourtCaseAnalysis {
   }[]
   generated_at: string | null
   model: string | null
-  method: string // llm | extractive
+  method: string // llm | extractive | none
   cached: boolean
+  /** ready | insufficient_data (existing stub, no order text yet) */
+  status?: string
+  fallback?: import('../lib/courtPrefill').CourtFallbackStep[]
 }
 
 /** G5 whole-case analysis: sections + order citations +

@@ -414,7 +414,7 @@ function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary
       <div className="mt-2 flex items-center gap-2">
         <button type="button" onClick={onGenerateSummary} disabled={generating}
           className="rounded-lex border border-stone-300 px-3 py-1.5 text-[13px] font-medium disabled:opacity-50 dark:border-white/15">
-          {generating ? 'Generating…' : summary ? 'Regenerate summary' : 'Generate summary'}
+          {generating ? 'Generating…' : summary?.status === 'ready' ? 'Regenerate summary' : 'Generate summary'}
         </button>
         {summaryMsg && <span className="text-[12.5px] text-stone-500">{summaryMsg}</span>}
       </div>
