@@ -93,6 +93,23 @@ pub struct CourtCase {
     pub summary_method: Option<String>,
     #[serde(default)]
     pub summary_citations: Vec<SummaryCitation>,
+    /// G5 inferred facets (classifier in court_summary): value +
+    /// confidence + provenance/evidence. Always labelled inferred
+    /// in the UI; None = no signal, never invented.
+    #[serde(default)]
+    pub practice_area: Option<InferredFacet>,
+    #[serde(default)]
+    pub precedent_value: Option<InferredFacet>,
+    /// Classifier has run over title/order titles (so a no-signal
+    /// case is not rescanned on every search). Reset when new
+    /// orders land; analysis/summary generation reclassifies
+    /// from order text.
+    #[serde(default)]
+    pub facets_checked: bool,
+    /// G5 consolidated whole-case analysis, cached by
+    /// latest-order hash + order count (analysis_cache_key).
+    #[serde(default)]
+    pub analysis: Option<WholeCaseAnalysis>,
     /// Phase F alias identifiers by scheme code (filing_number,
     /// ack_number, gstin, arn, oio_number, old_case_number…).
     /// Searchable; never replace the canonical key.
@@ -132,6 +149,64 @@ pub struct SummaryCitation {
     pub chunk_ids: Vec<String>,
     pub order_date: Option<String>,
     pub title: Option<String>,
+}
+
+/// G5 classifier output stored on the case.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InferredFacet {
+    pub value: String,
+    /// 0.0..=1.0, from signal strength/margin — not a probability
+    /// calibrated on labelled data; UI shows it as confidence.
+    pub confidence: f64,
+    /// e.g. "inferred from title/order text keywords + court".
+    pub provenance: String,
+    /// Matched terms/signals behind the value.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// One document in a whole-case analysis: included (text used,
+/// cited) or unavailable (listed with the honest reason).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AnalysisDocument {
+    pub doc_id: Option<String>,
+    pub order_date: Option<String>,
+    pub title: Option<String>,
+    /// Why it was not used; None for included documents.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// G5 consolidated whole-case analysis (extends the Phase E
+/// summary): sections + citations to the orders used +
+/// included/unavailable document lists.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WholeCaseAnalysis {
+    pub procedural_history: String,
+    pub issues: Vec<String>,
+    pub arguments: Vec<String>,
+    /// One line per order, citing order date + doc id.
+    pub orders: Vec<String>,
+    pub status: String,
+    pub next_steps: Vec<String>,
+    pub citations: Vec<SummaryCitation>,
+    pub documents_included: Vec<AnalysisDocument>,
+    pub documents_unavailable: Vec<AnalysisDocument>,
+    pub generated_at: Option<String>,
+    /// Model label; None = extractive fallback.
+    pub model: Option<String>,
+    /// llm | extractive (extractive is labelled, never fake AI).
+    pub method: String,
+    /// Cache key at generation: latest-order hash + order count.
+    pub hash: String,
+    pub order_count: usize,
+    /// Regenerated from the previous analysis + only the new
+    /// orders (LLM path), instead of from scratch.
+    #[serde(default)]
+    pub incremental: bool,
+    /// Orders that were new since the previous analysis.
+    #[serde(default)]
+    pub new_orders: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -186,6 +261,48 @@ pub fn summary_orders_hash(case: &CourtCase) -> Option<String> {
         ));
     }
     Some(format!("{:x}", Sha256::digest(joined.as_bytes())))
+}
+
+/// Orders a whole-case analysis reads: the 20 most recent with
+/// corpus text (doc_id), newest first. Older text orders are
+/// listed unavailable (reason stated), never silently dropped.
+pub fn analysis_orders(case: &CourtCase) -> Vec<&CaseDocument> {
+    let mut docs: Vec<&CaseDocument> =
+        case.documents.iter().filter(|d| d.doc_id.is_some()).collect();
+    docs.sort_by(|a, b| {
+        b.order_date.cmp(&a.order_date).then(b.content_hash.cmp(&a.content_hash))
+    });
+    docs.truncate(20);
+    docs
+}
+
+/// G5 analysis cache key: latest-order hash (summary_orders_hash,
+/// which already covers the summarised set + latest order
+/// overall) + total order count, so any new order — even one
+/// without text yet — regenerates. No text orders: hash of the
+/// latest order overall + status/next date (metadata analysis).
+pub fn analysis_cache_key(case: &CourtCase) -> String {
+    use sha2::{Digest, Sha256};
+    let base = summary_orders_hash(case).unwrap_or_else(|| {
+        let latest = case.documents.iter().max_by(|a, b| {
+            a.order_date.cmp(&b.order_date).then(a.content_hash.cmp(&b.content_hash))
+        });
+        let joined = format!(
+            "{}|{}|{}|{}|{}",
+            latest.map(|d| d.content_hash.as_str()).unwrap_or(""),
+            latest.and_then(|d| d.order_date.as_deref()).unwrap_or(""),
+            case.status.as_deref().unwrap_or(""),
+            case.next_hearing_date.as_deref().unwrap_or(""),
+            case.hearings.len(),
+        );
+        format!("{:x}", Sha256::digest(joined.as_bytes()))
+    });
+    // Status/next/hearings feed the status + next-steps
+    // sections, so they invalidate even with text orders present.
+    format!("{base}:{}:{}:{}:{}", case.documents.len(),
+        case.status.as_deref().unwrap_or(""),
+        case.next_hearing_date.as_deref().unwrap_or(""),
+        case.hearings.len())
 }
 
 /// Case-type normalisation shared by grouping and lookup:
@@ -759,6 +876,7 @@ impl CourtCaseStore {
                 d.order_date == case_doc.order_date && d.content_hash == case_doc.content_hash
             }) {
                 entry.documents.push(case_doc);
+                entry.facets_checked = false; // new order title may classify
                 counts.new_documents += 1;
                 dirty = true;
             }
@@ -784,57 +902,70 @@ impl CourtCaseStore {
     }
 
     pub fn search(&self, q: &SearchQuery) -> Vec<CourtCase> {
-        let needle = q.q.as_ref().map(|s| s.to_lowercase());
+        self.search_page(q, &|_| None).hits.into_iter().map(|h| h.case).collect()
+    }
+
+    /// Research search (G3): exact identifier hits first, then
+    /// newest order; facet counts per dimension over the set
+    /// filtered by every OTHER dimension. `family_of` maps a
+    /// court code to its registry family (court type) — the store
+    /// itself stays registry-free. Filter/sort/count on
+    /// references; clone only the page returned.
+    pub fn search_page(
+        &self,
+        q: &SearchQuery,
+        family_of: &dyn Fn(&str) -> Option<String>,
+    ) -> SearchPage {
         let data = self.data.read().unwrap();
-        // Filter + sort + truncate on references; clone only the
-        // page returned (cases carry documents/hearings).
-        let mut hits: Vec<&CourtCase> = data
-            .cases
-            .values()
-            .filter(|c| q.court.as_deref().is_none_or(|v| c.court_code == v))
-            .filter(|c| q.bench.as_deref().is_none_or(|v| c.bench_code.as_deref() == Some(v)))
-            .filter(|c| {
-                q.case_type.as_deref().is_none_or(|v| {
-                    c.case_type
-                        .as_deref()
-                        .is_some_and(|t| normalize_case_type(t) == normalize_case_type(v))
-                })
-            })
-            .filter(|c| {
-                q.number.as_deref().is_none_or(|v| {
-                    c.case_number.as_deref().is_some_and(|n| {
-                        n.trim_start_matches('0') == v.trim().trim_start_matches('0')
-                    })
-                })
-            })
-            .filter(|c| q.year.is_none_or(|y| c.case_year == Some(y)))
-            .filter(|c| {
-                q.cnr.as_deref().is_none_or(|v| {
-                    c.cnr.as_deref().is_some_and(|cnr| cnr.eq_ignore_ascii_case(v.trim()))
-                })
-            })
-            .filter(|c| {
-                q.alias.as_deref().is_none_or(|v| {
-                    let want = normalize_alias(v);
-                    !want.is_empty()
-                        && c.aliases.values().any(|a| normalize_alias(a) == want)
-                })
-            })
-            .filter(|c| {
-                needle.as_ref().is_none_or(|n| {
-                    c.canonical_key.to_lowercase().contains(n)
-                        || c.title.as_deref().is_some_and(|t| t.to_lowercase().contains(n))
-                        || c.petitioners.iter().chain(&c.respondents)
-                            .any(|p| p.to_lowercase().contains(n))
-                })
-            })
+        let all: Vec<&CourtCase> = data.cases.values().collect();
+        let mut hits: Vec<(&CourtCase, &'static str, bool)> = all
+            .iter()
+            .filter(|c| matches_query(c, q, None))
+            .filter_map(|c| match_reason(c, q).map(|(r, exact)| (*c, r, exact)))
             .collect();
         hits.sort_by(|a, b| {
-            b.last_order_date.cmp(&a.last_order_date)
-                .then(a.canonical_key.cmp(&b.canonical_key))
+            b.2.cmp(&a.2)
+                .then(b.0.last_order_date.cmp(&a.0.last_order_date))
+                .then(a.0.canonical_key.cmp(&b.0.canonical_key))
         });
+        let total = hits.len();
         hits.truncate(q.limit.clamp(1, 200));
-        hits.into_iter().cloned().collect()
+        let facets = FACET_DIMS
+            .iter()
+            .map(|dim| {
+                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                for c in all.iter().filter(|c| {
+                    matches_query(c, q, Some(dim)) && match_reason(c, q).is_some()
+                }) {
+                    for v in facet_values(c, dim, family_of) {
+                        *counts.entry(v).or_default() += 1;
+                    }
+                }
+                let mut list: Vec<FacetCount> = counts
+                    .into_iter()
+                    .map(|(value, count)| FacetCount { label: value.clone(), value, count })
+                    .collect();
+                list.sort_by(|a, b| b.count.cmp(&a.count).then(a.value.cmp(&b.value)));
+                list.truncate(100);
+                (dim.to_string(), list)
+            })
+            .collect();
+        SearchPage {
+            hits: hits
+                .into_iter()
+                .map(|(c, r, exact)| SearchHit {
+                    case: c.clone(),
+                    match_reason: r.to_string(),
+                    exact,
+                })
+                .collect(),
+            total,
+            facets,
+        }
+    }
+
+    pub fn all_cases(&self) -> Vec<CourtCase> {
+        self.data.read().unwrap().cases.values().cloned().collect()
     }
 
     pub fn get(&self, canonical_key: &str) -> Option<CourtCase> {
@@ -1033,6 +1164,7 @@ impl CourtCaseStore {
                     .any(|e| e.order_date == o.order_date && e.content_hash == o.content_hash);
                 if !dup {
                     case.documents.push(o.clone());
+                    case.facets_checked = false;
                     report.new_orders += 1;
                     event(
                         "new_order",
@@ -1091,6 +1223,11 @@ impl CourtCaseStore {
             if let Some(prev) = case.provenance.get("created_by").cloned() {
                 provenance["created_by"] = prev;
             }
+            // CC-BY attribution survives later deltas (cause list,
+            // sync, manual import) — it is a licence obligation.
+            if let Some(prev) = case.provenance.get("open_data").cloned() {
+                provenance["open_data"] = prev;
+            }
             case.provenance = provenance;
         }
         for entry in queue {
@@ -1148,6 +1285,80 @@ impl CourtCaseStore {
         }
         self.save(&data);
         Some(report)
+    }
+
+    /// Add a pending hearing proposal (G4 add-to-workspace),
+    /// deduped per matter+case+date while pending. Returns true
+    /// when a new proposal was written. Never creates a hearing.
+    pub fn add_proposal(&self, proposal: HearingProposalRecord) -> bool {
+        let mut data = self.data.write().unwrap();
+        let dup = data.proposals.iter().any(|p| {
+            p.matter_id == proposal.matter_id
+                && p.case_key == proposal.case_key
+                && p.proposed_date == proposal.proposed_date
+                && p.status == "pending"
+        });
+        if dup {
+            return false;
+        }
+        data.proposals.push(proposal);
+        self.save(&data);
+        true
+    }
+
+    /// G4b near-matches: other cases sharing a party/advocate name
+    /// token with `case` (fuzzy suggestion only — never merged).
+    /// Same-court first, then most shared tokens. Clones capped.
+    pub fn near_matches(&self, case: &CourtCase, limit: usize) -> Vec<CourtCase> {
+        fn tokens(names: &[String]) -> std::collections::HashSet<String> {
+            names
+                .iter()
+                .flat_map(|n| {
+                    n.to_lowercase()
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|t| t.len() > 2)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+        let mine = tokens(
+            &case
+                .petitioners
+                .iter()
+                .chain(&case.respondents)
+                .chain(&case.advocates)
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        if mine.is_empty() {
+            return Vec::new();
+        }
+        let data = self.data.read().unwrap();
+        let mut scored: Vec<(bool, usize, &CourtCase)> = data
+            .cases
+            .values()
+            .filter(|c| c.canonical_key != case.canonical_key)
+            .filter_map(|c| {
+                let theirs = tokens(
+                    &c.petitioners
+                        .iter()
+                        .chain(&c.respondents)
+                        .chain(&c.advocates)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                let shared = mine.intersection(&theirs).count();
+                (shared > 0).then_some((c.court_code == case.court_code, shared, c))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(b.1.cmp(&a.1))
+                .then(b.2.last_order_date.cmp(&a.2.last_order_date))
+        });
+        scored.truncate(limit);
+        scored.into_iter().map(|(_, _, c)| c.clone()).collect()
     }
 
     pub fn proposals_for_case(&self, case_key: &str) -> Vec<HearingProposalRecord> {
@@ -1241,6 +1452,110 @@ impl CourtCaseStore {
         let out = case.clone();
         self.save(&data);
         Some(out)
+    }
+
+    /// Cache a whole-case analysis (G5). Extractive never
+    /// overwrites an LLM analysis, same rule as set_summary.
+    pub fn set_analysis(
+        &self,
+        case_key: &str,
+        analysis: WholeCaseAnalysis,
+    ) -> Option<CourtCase> {
+        let mut data = self.data.write().unwrap();
+        let case = data.cases.get_mut(case_key)?;
+        if analysis.method == "extractive"
+            && case.analysis.as_ref().is_some_and(|a| a.method == "llm")
+        {
+            return Some(case.clone());
+        }
+        case.analysis = Some(analysis);
+        let out = case.clone();
+        self.save(&data);
+        Some(out)
+    }
+
+    /// Store inferred facets (G5): a richer (order-text)
+    /// classification replaces a title-only one only when its
+    /// confidence is at least as high; missing stays missing.
+    pub fn set_facets(
+        &self,
+        case_key: &str,
+        practice_area: Option<InferredFacet>,
+        precedent_value: Option<InferredFacet>,
+    ) -> Option<CourtCase> {
+        let mut data = self.data.write().unwrap();
+        let case = data.cases.get_mut(case_key)?;
+        let better = |old: &Option<InferredFacet>, new: &Option<InferredFacet>| {
+            new.as_ref().is_some_and(|n| {
+                old.as_ref().is_none_or(|o| n.confidence >= o.confidence)
+            })
+        };
+        if better(&case.practice_area, &practice_area) {
+            case.practice_area = practice_area;
+        }
+        if better(&case.precedent_value, &precedent_value) {
+            case.precedent_value = precedent_value;
+        }
+        case.facets_checked = true;
+        let out = case.clone();
+        self.save(&data);
+        Some(out)
+    }
+
+    /// Classify every unchecked case from title + order titles
+    /// (no order text — that richer pass runs at summary/analysis
+    /// generation). Returns how many cases were checked; saves
+    /// once when anything changed.
+    pub fn ensure_facets(&self) -> usize {
+        // Fast path: read lock only when everything is checked
+        // (this runs on every search/detail/coverage request).
+        if self.data.read().unwrap().cases.values().all(|c| c.facets_checked) {
+            return 0;
+        }
+        let mut data = self.data.write().unwrap();
+        let mut checked = 0;
+        for case in data.cases.values_mut() {
+            if case.facets_checked {
+                continue;
+            }
+            let (area, precedent) =
+                crate::court_summary::classify_case_facets(case, &[]);
+            if case.practice_area.is_none() {
+                case.practice_area = area;
+            }
+            if case.precedent_value.is_none() {
+                case.precedent_value = precedent;
+            }
+            case.facets_checked = true;
+            checked += 1;
+        }
+        if checked > 0 {
+            self.save(&data);
+        }
+        checked
+    }
+
+    /// (practice_area present anywhere, precedent present
+    /// anywhere) — the search route names a facet unavailable
+    /// only when no case carries it.
+    pub fn facet_availability(&self) -> (bool, bool) {
+        let data = self.data.read().unwrap();
+        (
+            data.cases.values().any(|c| c.practice_area.is_some()),
+            data.cases.values().any(|c| c.precedent_value.is_some()),
+        )
+    }
+
+    /// G5 coverage over our records only (see Coverage notes).
+    /// `family_of`/`stale_of` keep registry + sync rules outside
+    /// the store, like search_page.
+    pub fn coverage(
+        &self,
+        family_of: &dyn Fn(&str) -> Option<String>,
+        stale_of: &dyn Fn(&CourtCase) -> bool,
+    ) -> Coverage {
+        let data = self.data.read().unwrap();
+        coverage_of(data.cases.values(), family_of, stale_of)
     }
 
     /// Merge alias identifiers onto a case (Phase F); empty
@@ -1378,20 +1693,521 @@ impl CourtCaseStore {
             .collect()
     }
 
+    /// G1 open-data merge. Dry-run merges into a clone and
+    /// mutates/saves nothing; real run merges + saves once.
+    pub fn apply_open_data(
+        &self,
+        records: &[crate::open_data::OpenDataRecord],
+        withheld: &[String],
+        dry_run: bool,
+        now: &str,
+    ) -> crate::open_data::IngestCounts {
+        if dry_run {
+            let mut cases = self.data.read().unwrap().cases.clone();
+            return crate::open_data::merge_into(&mut cases, records, withheld, now);
+        }
+        let mut data = self.data.write().unwrap();
+        let counts = crate::open_data::merge_into(&mut data.cases, records, withheld, now);
+        self.save(&data);
+        counts
+    }
+
+}
+
+/// G5 coverage bucket (one family/court/bench, or the totals
+/// row with key "all"). documents = orders with corpus text
+/// (doc_id); documents_unavailable = orders without text yet.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CoverageBucket {
+    pub key: String,
+    /// Registry display name; filled by the route, key if none.
+    pub label: String,
+    pub cases: usize,
+    pub orders: usize,
+    pub documents: usize,
+    pub documents_unavailable: usize,
+    pub summary_available: usize,
+    pub analysis_available: usize,
+    pub needs_manual: usize,
+    pub stale: usize,
+    pub not_synced: usize,
+    pub practice_area_inferred: usize,
+    pub precedent_inferred: usize,
+    pub last_synced_at: Option<String>,
+    pub latest_order_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Coverage {
+    pub cases: usize,
+    pub orders: usize,
+    pub documents: usize,
+    pub documents_unavailable: usize,
+    pub summary_available: usize,
+    pub analysis_available: usize,
+    pub needs_manual: usize,
+    pub stale: usize,
+    pub not_synced: usize,
+    pub practice_area_inferred: usize,
+    pub precedent_inferred: usize,
+    /// Cases whose facts came from each source family (a case
+    /// counts once, by its current source tag).
+    pub open_data_sourced: usize,
+    pub cause_list_sourced: usize,
+    pub corpus_sourced: usize,
+    pub manual_sourced: usize,
+    pub other_sourced: usize,
+    pub last_synced_at: Option<String>,
+    pub latest_order_date: Option<String>,
+    pub by_family: Vec<CoverageBucket>,
+    pub by_court: Vec<CoverageBucket>,
+    pub by_bench: Vec<CoverageBucket>,
+    /// Honest scope labels for the dashboard.
+    pub notes: Vec<String>,
+}
+
+fn coverage_of<'a>(
+    cases: impl Iterator<Item = &'a CourtCase>,
+    family_of: &dyn Fn(&str) -> Option<String>,
+    stale_of: &dyn Fn(&CourtCase) -> bool,
+) -> Coverage {
+    fn bump(b: &mut CoverageBucket, c: &CourtCase, stale: bool) {
+        b.cases += 1;
+        b.orders += c.documents.len();
+        b.documents += c.documents.iter().filter(|d| d.doc_id.is_some()).count();
+        b.documents_unavailable +=
+            c.documents.iter().filter(|d| d.doc_id.is_none()).count();
+        b.summary_available += summary_available(c) as usize;
+        b.analysis_available += c.analysis.is_some() as usize;
+        b.needs_manual +=
+            (c.last_attempt_outcome.as_deref() == Some("needs_manual")) as usize;
+        b.stale += stale as usize;
+        b.not_synced += c.last_synced_at.is_none() as usize;
+        b.practice_area_inferred += c.practice_area.is_some() as usize;
+        b.precedent_inferred += c.precedent_value.is_some() as usize;
+        if c.last_synced_at.as_deref().is_some_and(|t| {
+            b.last_synced_at.as_deref().is_none_or(|cur| t > cur)
+        }) {
+            b.last_synced_at = c.last_synced_at.clone();
+        }
+        // Latest order date from the case field or its documents,
+        // whichever is newer (imported orders may not update it).
+        let latest = c.documents.iter()
+            .filter_map(|d| d.order_date.as_deref())
+            .chain(c.last_order_date.as_deref())
+            .max();
+        if latest.is_some_and(|t| {
+            b.latest_order_date.as_deref().is_none_or(|cur| t > cur)
+        }) {
+            b.latest_order_date = latest.map(str::to_string);
+        }
+    }
+    let mut total = CoverageBucket { key: "all".into(), label: "All".into(), ..Default::default() };
+    let mut cov = Coverage::default();
+    let (mut fam, mut court, mut bench): (
+        BTreeMap<String, CoverageBucket>,
+        BTreeMap<String, CoverageBucket>,
+        BTreeMap<String, CoverageBucket>,
+    ) = Default::default();
+    for c in cases {
+        let stale = stale_of(c);
+        bump(&mut total, c, stale);
+        // Source: current tag, else last merged source.
+        let last = c.provenance.get("last_source").and_then(|v| v.as_str());
+        let src = if c.source == "corpus" { last.unwrap_or(&c.source) } else { &c.source };
+        if src.starts_with("aws-open-data") {
+            cov.open_data_sourced += 1;
+        } else if src.starts_with("cause-list") {
+            cov.cause_list_sourced += 1;
+        } else if src == "corpus" {
+            cov.corpus_sourced += 1;
+        } else if src == "official-manual" {
+            cov.manual_sourced += 1;
+        } else {
+            cov.other_sourced += 1;
+        }
+        let bucket = |map: &mut BTreeMap<String, CoverageBucket>, key: String| {
+            let b = map.entry(key.clone()).or_insert_with(|| CoverageBucket {
+                label: key.clone(), key, ..Default::default()
+            });
+            bump(b, c, stale);
+        };
+        bucket(&mut fam, family_of(&c.court_code).unwrap_or_else(|| "unknown".into()));
+        bucket(&mut court, c.court_code.clone());
+        bucket(&mut bench, c.bench_code.clone().unwrap_or_else(|| "unknown".into()));
+    }
+    let sorted = |map: BTreeMap<String, CoverageBucket>| {
+        let mut v: Vec<_> = map.into_values().collect();
+        v.sort_by(|a, b| b.cases.cmp(&a.cases).then(a.key.cmp(&b.key)));
+        v
+    };
+    cov.cases = total.cases;
+    cov.orders = total.orders;
+    cov.documents = total.documents;
+    cov.documents_unavailable = total.documents_unavailable;
+    cov.summary_available = total.summary_available;
+    cov.analysis_available = total.analysis_available;
+    cov.needs_manual = total.needs_manual;
+    cov.stale = total.stale;
+    cov.not_synced = total.not_synced;
+    cov.practice_area_inferred = total.practice_area_inferred;
+    cov.precedent_inferred = total.precedent_inferred;
+    cov.last_synced_at = total.last_synced_at;
+    cov.latest_order_date = total.latest_order_date;
+    cov.by_family = sorted(fam);
+    cov.by_court = sorted(court);
+    cov.by_bench = sorted(bench);
+    cov.notes = vec![
+        "Counts cover cases in our records only — not every case filed in these courts.".into(),
+        "Documents = orders with text in our corpus; orders without text are counted unavailable.".into(),
+        "Practice area and precedent value are inferred from titles/order text, with confidence — not official classifications.".into(),
+        "Needs manual = the official portal could not be read automatically (e.g. captcha); stale = not synced within the sync cadence.".into(),
+    ];
+    cov
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
     pub court: Option<String>,
+    /// Court-type (registry family) resolved by the caller to its
+    /// court codes; None = all courts.
+    pub courts: Option<Vec<String>>,
     pub bench: Option<String>,
     pub case_type: Option<String>,
     pub number: Option<String>,
     pub year: Option<i64>,
     pub cnr: Option<String>,
+    /// Diary / filing number (filing_number field or diary alias).
+    pub diary: Option<String>,
     /// Alias identifier value (any scheme), normalised match.
     pub alias: Option<String>,
+    pub status: Option<String>,
+    pub judge: Option<String>,
+    pub advocate: Option<String>,
+    /// pdf | doc | docx | other | none (file type of its orders).
+    pub document_type: Option<String>,
+    pub summary_available: Option<bool>,
+    /// G5 inferred facet values (exact, e.g. "tax" / "high").
+    pub practice_area: Option<String>,
+    pub precedent: Option<String>,
     pub q: Option<String>,
     pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FacetCount {
+    pub value: String,
+    pub label: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub case: CourtCase,
+    /// exact_cnr | exact_diary | exact_case_number | exact_alias |
+    /// title | party | judge | advocate | identifier_text | filter
+    pub match_reason: String,
+    pub exact: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    pub total: usize,
+    pub facets: BTreeMap<String, Vec<FacetCount>>,
+}
+
+/// Facet dimensions with real data behind them. Practice area /
+/// precedent are G5 inferred facets (stored with confidence +
+/// provenance); the route names one unavailable only when no
+/// case carries it yet.
+pub const FACET_DIMS: [&str; 12] = [
+    "court_type", "court", "bench", "case_type", "status", "year",
+    "judge", "advocate", "document_type", "summary_available",
+    "practice_area", "precedent",
+];
+
+/// File type of one order document, from its source extension.
+pub fn document_type_of(source_uri: &str) -> &'static str {
+    let ext = source_uri
+        .rsplit(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "pdf" => "pdf",
+        "doc" => "doc",
+        "docx" => "docx",
+        _ => "other",
+    }
+}
+
+fn case_document_types(c: &CourtCase) -> Vec<&'static str> {
+    if c.documents.is_empty() {
+        return vec!["none"];
+    }
+    let mut v: Vec<&'static str> =
+        c.documents.iter().map(|d| document_type_of(&d.source_uri)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+fn summary_available(c: &CourtCase) -> bool {
+    c.summary.is_some() || c.headnote.is_some()
+}
+
+fn facet_values(
+    c: &CourtCase,
+    dim: &str,
+    family_of: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    match dim {
+        "court_type" => family_of(&c.court_code).into_iter().collect(),
+        "court" => vec![c.court_code.clone()],
+        "bench" => c.bench_code.iter().cloned().collect(),
+        "case_type" => c.case_type.iter().cloned().collect(),
+        "status" => c.status.iter().cloned().collect(),
+        "year" => c.case_year.map(|y| y.to_string()).into_iter().collect(),
+        "judge" => dedupe_names(c.judges.iter().cloned()),
+        "advocate" => dedupe_names(c.advocates.iter().cloned()),
+        "document_type" => case_document_types(c).into_iter().map(str::to_string).collect(),
+        "summary_available" => {
+            vec![if summary_available(c) { "available" } else { "unavailable" }.to_string()]
+        }
+        "practice_area" => c.practice_area.iter().map(|f| f.value.clone()).collect(),
+        "precedent" => c.precedent_value.iter().map(|f| f.value.clone()).collect(),
+        _ => vec![],
+    }
+}
+
+/// Diary/filing values on a case, normalised for matching.
+fn diary_values(c: &CourtCase) -> Vec<String> {
+    let mut v: Vec<String> = c.filing_number.iter().map(|f| normalize_alias(f)).collect();
+    for (scheme, value) in &c.aliases {
+        if matches!(scheme.as_str(), "diary_number" | "diary" | "filing_number") {
+            v.push(normalize_alias(value));
+        }
+    }
+    v.retain(|x| !x.is_empty());
+    v
+}
+
+/// "Diary No. 991/2024" / "991/2024" -> normalised diary value.
+fn normalize_diary(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    let stripped = ["diary", "filing"]
+        .iter()
+        .find_map(|w| lower.strip_prefix(w))
+        .map(|rest| rest.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric()))
+        .map(|rest| match rest.strip_prefix("no") {
+            Some(tail) if tail.starts_with(|ch: char| !ch.is_ascii_alphanumeric()) => tail,
+            _ => rest,
+        })
+        .unwrap_or(raw);
+    normalize_alias(stripped)
+}
+
+fn number_eq(a: &str, b: &str) -> bool {
+    a.trim().trim_start_matches('0') == b.trim().trim_start_matches('0')
+        && !a.trim().trim_start_matches('0').is_empty()
+}
+
+/// Parse "CP 123/2024" / "123/2024" out of free text.
+fn parse_case_number_query(q: &str) -> Option<(Option<String>, String, i64)> {
+    let (num_part, year_part) = q.rsplit_once('/')?;
+    let year: i64 = year_part.trim().parse().ok()?;
+    if !(1900..=2100).contains(&year) {
+        return None;
+    }
+    let mut tokens = num_part.split_whitespace().collect::<Vec<_>>();
+    let number = tokens.pop()?;
+    if number.is_empty() || !number.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let case_type = if tokens.is_empty() {
+        None
+    } else {
+        Some(normalize_case_type(&tokens.join(" ")))
+    };
+    Some((case_type, number.to_string(), year))
+}
+
+fn is_cnr_query(q: &str) -> Option<String> {
+    let v: String = q.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect::<String>()
+        .to_uppercase();
+    (v.len() == 16
+        && v[..4].chars().all(|ch| ch.is_ascii_alphabetic())
+        && v[4..].chars().all(|ch| ch.is_ascii_digit()))
+    .then_some(v)
+}
+
+/// Why a case matches the free-text/identifier part, exact
+/// identifiers first. None = no match. Explicit identifier
+/// params (cnr/diary/alias/number) are exact by construction —
+/// they already filtered in matches_query.
+fn match_reason(c: &CourtCase, q: &SearchQuery) -> Option<(&'static str, bool)> {
+    if q.cnr.is_some() {
+        return Some(("exact_cnr", true));
+    }
+    if q.diary.is_some() {
+        return Some(("exact_diary", true));
+    }
+    if q.alias.is_some() {
+        return Some(("exact_alias", true));
+    }
+    if q.number.is_some() {
+        return Some(("exact_case_number", true));
+    }
+    let Some(raw) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(("filter", false));
+    };
+    if let Some(cnr) = is_cnr_query(raw) {
+        if c.cnr.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&cnr)) {
+            return Some(("exact_cnr", true));
+        }
+    }
+    let diary = normalize_diary(raw);
+    if raw.to_lowercase().starts_with("diary") || raw.to_lowercase().starts_with("filing") {
+        if diary_values(c).contains(&diary) {
+            return Some(("exact_diary", true));
+        }
+    }
+    if let Some((case_type, number, year)) = parse_case_number_query(raw) {
+        let type_ok = case_type.as_deref().is_none_or(|t| {
+            c.case_type.as_deref().is_some_and(|ct| normalize_case_type(ct) == t)
+        });
+        if type_ok
+            && c.case_year == Some(year)
+            && c.case_number.as_deref().is_some_and(|n| number_eq(n, &number))
+        {
+            return Some(("exact_case_number", true));
+        }
+        // A bare number/year is also a diary number in SC/HC use.
+        if diary_values(c).contains(&normalize_alias(raw)) {
+            return Some(("exact_diary", true));
+        }
+    }
+    let alias = normalize_alias(raw);
+    if alias.len() >= 4 && c.aliases.values().any(|a| normalize_alias(a) == alias) {
+        return Some(("exact_alias", true));
+    }
+    let needle = raw.to_lowercase();
+    let contains = |s: &str| s.to_lowercase().contains(&needle);
+    if c.title.as_deref().is_some_and(contains) {
+        return Some(("title", false));
+    }
+    if c.petitioners.iter().chain(&c.respondents).any(|p| contains(p)) {
+        return Some(("party", false));
+    }
+    if c.judges.iter().any(|p| contains(p)) {
+        return Some(("judge", false));
+    }
+    if c.advocates.iter().any(|p| contains(p)) {
+        return Some(("advocate", false));
+    }
+    if contains(&c.canonical_key)
+        || c.cnr.as_deref().is_some_and(contains)
+        || c.case_number.as_deref().is_some_and(|n| n == raw)
+    {
+        return Some(("identifier_text", false));
+    }
+    None
+}
+
+/// Structured filters; `except` skips one facet dimension (its
+/// counts are computed over the rest). Free text is match_reason.
+fn matches_query(c: &CourtCase, q: &SearchQuery, except: Option<&str>) -> bool {
+    let on = |dim: &str| except != Some(dim);
+    if on("court") && q.court.as_deref().is_some_and(|v| c.court_code != v) {
+        return false;
+    }
+    if on("court_type")
+        && q.courts.as_ref().is_some_and(|v| !v.iter().any(|x| x == &c.court_code))
+    {
+        return false;
+    }
+    if on("bench") && q.bench.as_deref().is_some_and(|v| c.bench_code.as_deref() != Some(v)) {
+        return false;
+    }
+    if on("case_type")
+        && q.case_type.as_deref().is_some_and(|v| {
+            !c.case_type
+                .as_deref()
+                .is_some_and(|t| normalize_case_type(t) == normalize_case_type(v))
+        })
+    {
+        return false;
+    }
+    if q.number.as_deref().is_some_and(|v| {
+        !c.case_number.as_deref().is_some_and(|n| number_eq(n, v))
+    }) {
+        return false;
+    }
+    if on("year") && q.year.is_some_and(|y| c.case_year != Some(y)) {
+        return false;
+    }
+    if q.cnr.as_deref().is_some_and(|v| {
+        !c.cnr.as_deref().is_some_and(|cnr| cnr.eq_ignore_ascii_case(v.trim()))
+    }) {
+        return false;
+    }
+    if q.diary.as_deref().is_some_and(|v| !diary_values(c).contains(&normalize_diary(v))) {
+        return false;
+    }
+    if q.alias.as_deref().is_some_and(|v| {
+        let want = normalize_alias(v);
+        want.is_empty() || !c.aliases.values().any(|a| normalize_alias(a) == want)
+    }) {
+        return false;
+    }
+    if on("status")
+        && q.status.as_deref().is_some_and(|v| {
+            !c.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(v.trim()))
+        })
+    {
+        return false;
+    }
+    let name_hit = |names: &[String], v: &str| {
+        let want = normalize_name(v);
+        !want.is_empty() && names.iter().any(|n| normalize_name(n).contains(&want))
+    };
+    if on("judge") && q.judge.as_deref().is_some_and(|v| !name_hit(&c.judges, v)) {
+        return false;
+    }
+    if on("advocate") && q.advocate.as_deref().is_some_and(|v| !name_hit(&c.advocates, v)) {
+        return false;
+    }
+    if on("document_type")
+        && q.document_type.as_deref().is_some_and(|v| {
+            !case_document_types(c).iter().any(|t| *t == v.trim().to_lowercase())
+        })
+    {
+        return false;
+    }
+    if on("summary_available")
+        && q.summary_available.is_some_and(|v| summary_available(c) != v)
+    {
+        return false;
+    }
+    if on("practice_area")
+        && q.practice_area.as_deref().is_some_and(|v| {
+            !c.practice_area.as_ref().is_some_and(|f| f.value.eq_ignore_ascii_case(v.trim()))
+        })
+    {
+        return false;
+    }
+    if on("precedent")
+        && q.precedent.as_deref().is_some_and(|v| {
+            !c.precedent_value.as_ref().is_some_and(|f| f.value.eq_ignore_ascii_case(v.trim()))
+        })
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1811,5 +2627,217 @@ mod tests {
         };
         store.apply_delta("K", &delta, "2027-01-01T00:00:00Z", "2027-01-01");
         assert_eq!(store.get("K").unwrap().next_hearing_date.as_deref(), Some("2027-03-01"));
+    }
+
+    #[test]
+    fn search_page_exact_first_facets_and_filters() {
+        let store = CourtCaseStore::new();
+        let doc = |uri: &str, date: &str| CaseDocument {
+            doc_id: Some("d".into()), source_uri: uri.into(),
+            order_date: Some(date.into()), content_hash: uri.into(), title: Some("Order".into()),
+        };
+        store.upsert_shell(CourtCase {
+            canonical_key: "NCLT:NCLT:DELHI:CP:123:2024".into(), court_code: "NCLT".into(),
+            bench_code: Some("NCLT:DELHI".into()), case_type: Some("CP".into()),
+            case_number: Some("123".into()), case_year: Some(2024),
+            title: Some("Alpha vs Beta DLHC010012342027".into()),
+            status: Some("Pending".into()), judges: vec!["Justice Rao".into()],
+            advocates: vec!["Meera Shah".into()], summary: Some("s".into()),
+            filing_number: Some("991/2024".into()),
+            registration_date: Some("2024-02-01".into()),
+            last_order_date: Some("2024-06-01".into()),
+            documents: vec![doc("s3://b/a.pdf", "2024-06-01")],
+            ..Default::default()
+        });
+        store.upsert_shell(CourtCase {
+            canonical_key: "DLHC010012342027".into(), court_code: "HC-DELHI".into(),
+            cnr: Some("DLHC010012342027".into()),
+            title: Some("CP 123/2024 mentioned in Gamma vs Delta".into()),
+            status: Some("Disposed".into()), judges: vec!["Justice Rao".into()],
+            last_order_date: Some("2025-01-01".into()),
+            documents: vec![doc("s3://b/b.docx", "2025-01-01")],
+            ..Default::default()
+        });
+        store.upsert_shell(CourtCase {
+            canonical_key: "NCLT:NCLT:MUMBAI:CP:124:2024".into(), court_code: "NCLT".into(),
+            bench_code: Some("NCLT:MUMBAI".into()), case_type: Some("CP".into()),
+            case_number: Some("124".into()), case_year: Some(2024),
+            title: Some("Alpha vs Epsilon".into()), status: Some("Pending".into()),
+            last_order_date: Some("2024-07-01".into()),
+            documents: vec![doc("s3://b/c.pdf", "2024-07-01")],
+            ..Default::default()
+        });
+        let family = |c: &str| match c {
+            "NCLT" => Some("tribunal".to_string()),
+            "HC-DELHI" => Some("high_court".to_string()),
+            _ => None,
+        };
+        // Exact case number beats a newer text match.
+        let page = store.search_page(&SearchQuery {
+            q: Some("CP 123/2024".into()), limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.hits[0].case.court_code, "NCLT");
+        assert!(page.hits[0].exact);
+        assert_eq!(page.hits[0].match_reason, "exact_case_number");
+        assert!(!page.hits[1].exact);
+        // Exact CNR beats a title mention; diary resolves filing no.
+        let page = store.search_page(&SearchQuery {
+            q: Some("dlhc010012342027".into()), limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.hits[0].match_reason, "exact_cnr");
+        let page = store.search_page(&SearchQuery {
+            diary: Some("Diary 991/2024".into()), limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.hits[0].match_reason, "exact_diary");
+        // Facet counts ignore their own dimension, respect others.
+        let page = store.search_page(&SearchQuery {
+            court: Some("NCLT".into()), limit: 50, ..Default::default()
+        }, &family);
+        let count = |dim: &str, v: &str| page.facets[dim].iter()
+            .find(|f| f.value == v).map(|f| f.count);
+        assert_eq!(count("court", "NCLT"), Some(2));
+        assert_eq!(count("court", "HC-DELHI"), Some(1));
+        assert_eq!(count("court_type", "tribunal"), Some(2));
+        assert_eq!(count("status", "Pending"), Some(2));
+        assert_eq!(count("status", "Disposed"), None);
+        assert_eq!(count("document_type", "pdf"), Some(2));
+        assert_eq!(count("summary_available", "available"), Some(1));
+        assert_eq!(count("judge", "Justice Rao"), Some(1));
+        // Combined facet filters.
+        let page = store.search_page(&SearchQuery {
+            judge: Some("rao".into()), summary_available: Some(true),
+            document_type: Some("pdf".into()), status: Some("pending".into()),
+            limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.hits[0].case.case_number.as_deref(), Some("123"));
+        // Court-type resolved to a court set by the caller.
+        let page = store.search_page(&SearchQuery {
+            courts: Some(vec!["HC-DELHI".into()]), limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.total, 1);
+    }
+
+    #[test]
+    fn g5_facets_search_coverage_and_analysis_cache() {
+        let store = CourtCaseStore::new();
+        let doc = |id: Option<&str>, date: &str, title: &str| CaseDocument {
+            doc_id: id.map(str::to_string),
+            source_uri: format!("s3://b/{title}.pdf"),
+            order_date: Some(date.into()),
+            content_hash: id.unwrap_or(title).into(),
+            title: Some(title.into()),
+        };
+        store.upsert_shell(CourtCase {
+            canonical_key: "ITAT:1".into(), court_code: "ITAT".into(),
+            bench_code: Some("ITAT:DELHI".into()),
+            title: Some("Alpha vs Commissioner of Income Tax".into()),
+            status: Some("Disposed".into()), summary: Some("s".into()),
+            source: "aws-open-data-dattam-labs".into(),
+            last_synced_at: Some("2027-01-01T00:00:00Z".into()),
+            last_order_date: Some("2024-05-01".into()),
+            documents: vec![doc(Some("d1"), "2024-05-01", "Income-tax appeal")],
+            ..Default::default()
+        });
+        store.upsert_shell(CourtCase {
+            canonical_key: "NCLT:2".into(), court_code: "NCLT".into(),
+            bench_code: Some("NCLT:DELHI".into()),
+            title: Some("Beta insolvency resolution plan".into()),
+            status: Some("Pending".into()),
+            source: "cause-list:nclt".into(),
+            last_attempt_outcome: Some("needs_manual".into()),
+            last_order_date: Some("2024-06-01".into()),
+            documents: vec![
+                doc(Some("d2"), "2024-06-01", "CIRP order"),
+                doc(None, "2024-07-01", "Imported order no text"),
+            ],
+            ..Default::default()
+        });
+        // Stored on the case, once; second pass is a no-op.
+        assert_eq!(store.ensure_facets(), 2);
+        assert_eq!(store.ensure_facets(), 0);
+        let itat = store.get("ITAT:1").unwrap();
+        assert_eq!(itat.practice_area.as_ref().unwrap().value, "tax");
+        assert!(itat.practice_area.as_ref().unwrap().provenance.contains("inferred"));
+        assert_eq!(store.facet_availability(), (true, true));
+
+        let family = |_: &str| Some("tribunal".to_string());
+        let page = store.search_page(&SearchQuery {
+            practice_area: Some("tax".into()), limit: 50, ..Default::default()
+        }, &family);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.hits[0].case.canonical_key, "ITAT:1");
+        let count = |dim: &str, v: &str| page.facets[dim].iter()
+            .find(|f| f.value == v).map(|f| f.count);
+        assert_eq!(count("practice_area", "tax"), Some(1));
+        assert!(page.facets.contains_key("precedent"));
+
+        // Coverage: honest totals + buckets, stale via predicate.
+        let cov = store.coverage(&family, &|c| c.last_synced_at.is_none());
+        assert_eq!(cov.cases, 2);
+        assert_eq!(cov.orders, 3);
+        assert_eq!(cov.documents, 2, "documents = with corpus text (doc_id)");
+        assert_eq!(cov.documents_unavailable, 1);
+        assert_eq!(cov.summary_available, 1);
+        assert_eq!(cov.needs_manual, 1);
+        assert_eq!(cov.stale, 1);
+        assert_eq!(cov.open_data_sourced, 1);
+        assert_eq!(cov.cause_list_sourced, 1);
+        assert_eq!(cov.latest_order_date.as_deref(), Some("2024-07-01"));
+        assert_eq!(cov.by_family[0].key, "tribunal");
+        assert_eq!(cov.by_family[0].cases, 2);
+        assert!(cov.by_court.iter().any(|b| b.key == "ITAT" && b.orders == 1));
+        assert!(cov.by_bench.iter().any(|b| b.key == "NCLT:DELHI" && b.needs_manual == 1));
+        assert!(cov.notes.iter().any(|n| n.contains("our records only")), "{:?}", cov.notes);
+
+        // Analysis cache key = latest-order hash + order count:
+        // adding an order changes it even if latest text is same.
+        let mut case = store.get("NCLT:2").unwrap();
+        let key1 = analysis_cache_key(&case);
+        assert!(key1.contains(":2:"), "{key1}");
+        case.documents.push(doc(None, "2024-08-01", "Newer imported"));
+        let key2 = analysis_cache_key(&case);
+        assert!(key2.contains(":3:") && key2 != key1, "{key2}");
+        // Status/next-date change alone also invalidates (the
+        // analysis has status + next-steps sections).
+        case.status = Some("Disposed".into());
+        assert_ne!(analysis_cache_key(&case), key2);
+
+        // Extractive analysis never overwrites an LLM one.
+        let mk = |method: &str| WholeCaseAnalysis {
+            procedural_history: method.into(), issues: vec![], arguments: vec![],
+            orders: vec![], status: "Pending".into(), next_steps: vec![],
+            citations: vec![], documents_included: vec![],
+            documents_unavailable: vec![], generated_at: None, model: None,
+            method: method.into(), hash: key1.clone(), order_count: 2,
+            incremental: false, new_orders: 0,
+        };
+        store.set_analysis("NCLT:2", mk("llm"));
+        let kept = store.set_analysis("NCLT:2", mk("extractive")).unwrap();
+        assert_eq!(kept.analysis.unwrap().method, "llm");
+    }
+
+    #[test]
+    fn apply_delta_preserves_open_data_attribution() {
+        let store = CourtCaseStore::new();
+        store.upsert_shell(CourtCase {
+            canonical_key: "K".into(), court_code: "HC-DELHI".into(),
+            provenance: serde_json::json!({"open_data": {
+                "source": "aws-open-data-dattam-labs",
+                "attribution": "Dattam Labs CC-BY-4.0", "license": "CC-BY-4.0"}}),
+            ..Default::default()
+        });
+        let delta = crate::court_sync::CaseDelta {
+            source: "cause-list:hc-delhi".into(),
+            next_hearing_date: Some("2027-02-01".into()),
+            ..Default::default()
+        };
+        store.apply_delta("K", &delta, "2027-01-01T00:00:00Z", "2027-01-01");
+        let case = store.get("K").unwrap();
+        assert_eq!(case.provenance["open_data"]["license"], "CC-BY-4.0",
+            "cause-list delta must not wipe CC-BY attribution: {}", case.provenance);
+        assert_eq!(case.provenance["last_source"], "cause-list:hc-delhi");
     }
 }

@@ -142,6 +142,38 @@ pub fn official_https_url(url: &str) -> bool {
     }
 }
 
+/// Public https URL safe to fetch/link out to off the court
+/// allowlist (operator open-data index, dataset pdf_url): https,
+/// no userinfo, port 443/absent, host not loopback/private/
+/// link-local/localhost. DNS names resolving private are the
+/// residual (admin-only fetch; redirects are not followed).
+pub fn public_https_url(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url.trim()) else { return false };
+    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    if u.port().is_some_and(|p| p != 443) {
+        return false;
+    }
+    let Some(host) = u.host_str() else { return false };
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(ip) => {
+                !(ip.is_private() || ip.is_loopback() || ip.is_link_local()
+                    || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
+            }
+            std::net::IpAddr::V6(ip) => {
+                !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
+                    || (ip.segments()[0] & 0xfe00) == 0xfc00
+                    || (ip.segments()[0] & 0xffc0) == 0xfe80)
+            }
+        };
+    }
+    let h = host.to_lowercase();
+    h.contains('.') && h != "localhost" && !h.ends_with(".local")
+        && !h.ends_with(".internal")
+}
+
 /// Stricter check for URLs WE fetch (portal + every redirect hop
 /// + order links): https, allowlisted host only, no userinfo,
 /// port 443/absent.
@@ -669,6 +701,18 @@ mod tests {
         assert!(validate_fetch_url("https://nclt.gov.in/"));
         assert!(!validate_fetch_url("https://random.gov.in/"));
         assert!(!validate_fetch_url("https://nclt.gov.in@evil.example.com/"));
+        // G6: public https (operator fetch / link-out) rejects
+        // SSRF shapes even off the court allowlist.
+        assert!(public_https_url("https://example.test/index.jsonl"));
+        assert!(!public_https_url("https://127.0.0.1/x"));
+        assert!(!public_https_url("https://10.0.0.5/x"));
+        assert!(!public_https_url("https://169.254.169.254/latest/meta-data"));
+        assert!(!public_https_url("https://[::1]/x"));
+        assert!(!public_https_url("https://localhost/x"));
+        assert!(!public_https_url("https://svc.local/x"));
+        assert!(!public_https_url("https://nclt.gov.in@evil.example.com/"));
+        assert!(!public_https_url("https://example.test:8443/x"));
+        assert!(!public_https_url("javascript:alert(1)"));
         // PDF/order URL must name the case.
         assert!(url_names_case("https://nclt.gov.in/orders/CP123-2024.pdf", &case()));
         assert!(!url_names_case("https://nclt.gov.in/orders/123.pdf", &case()));

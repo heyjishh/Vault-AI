@@ -8,7 +8,7 @@ import type {
   AgentApproval, AgentChatThread, AgentChatThreadSummary, AgentChatTurn, ExportInfo, PassageDiff,
   AlertCheckResult, WatchView, CaseCalendar, CaseReminder, CaseSummary, CaseTask, Client, Hearing, HearingProposal, ReportsView, WorkloadView,
   FeeEntry, InvoiceView, OutstandingView, SpaceActivity,
-  CnrDetect, Court, CourtBench, CourtCaseDetail, CourtCaseSummary, CourtCaseType, CourtFamily,
+  CnrDetect, Court, CourtBench, CourtCaseDetail, CourtCaseSearchResponse, CourtCaseType, CourtFamily,
   CourtAlert, CourtCaseAnalysis, CourtHearingProposal, CourtImportInput, CourtLookupInput,
 } from './types'
 import {
@@ -1070,8 +1070,9 @@ export const courtRegistryApi = {
 
 /** Court cases (Phase B search/detail; Phase C lookup/import/link). */
 export const courtCasesApi = {
-  async search(params: Record<string, string | number>): Promise<CourtCaseSummary[]> {
-    try { const r = await api.get<CourtCaseSummary[]>('/court-cases/search', { params }); return r.data }
+  /** G3 research search: exact identifier first + facet counts. */
+  async search(params: Record<string, string | number | boolean>): Promise<CourtCaseSearchResponse> {
+    try { const r = await api.get<CourtCaseSearchResponse>('/court-cases/search', { params }); return r.data }
     catch (e) { throw new Error(err(e)) }
   },
   async detail(canonicalKey: string): Promise<CourtCaseDetail> {
@@ -1090,6 +1091,33 @@ export const courtCasesApi = {
     try {
       const r = await api.post<CourtCaseDetail>(
         `/court-cases/${encodeURIComponent(canonicalKey)}/import`, body)
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** G4: duplicate canonical check + prefill for a Space. */
+  async workspaceCheck(
+    canonicalKey: string, spaceId: string,
+  ): Promise<import('./types').CourtWorkspaceCheck> {
+    try {
+      const r = await api.post(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/workspace-check`,
+        { space_id: spaceId })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** G4: add to a chosen/new Space or existing workspace;
+   *  receipt lists imported/skipped/needs-confirm. A shell case
+   *  becomes a tracked stub with sync watch on. */
+  async addToWorkspace(
+    canonicalKey: string,
+    body: {
+      space_id?: string; new_space_name?: string; matter_id?: string
+      title?: string; client?: string
+    },
+  ): Promise<import('../lib/courtPrefill').CourtAddReceipt> {
+    try {
+      const r = await api.post(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/add-to-workspace`, body)
       return r.data
     } catch (e) { throw new Error(err(e)) }
   },
@@ -1147,6 +1175,33 @@ export const courtCasesApi = {
     try {
       const r = await api.post<CourtCaseAnalysis>(
         `/court-cases/${encodeURIComponent(canonicalKey)}/summary`, { force })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** G5: cached whole-case analysis; null when none generated. */
+  async getAnalysis(canonicalKey: string) {
+    try {
+      const r = await api.get<import('./types').CourtWholeCaseAnalysis>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/analysis`)
+      return r.data
+    } catch (e) {
+      if (axios.isAxiosError(e) && e.response?.status === 404) return null
+      throw new Error(err(e))
+    }
+  },
+  /** Generate whole-case analysis (cached by latest-order hash +
+   *  order count server-side; force regenerates). */
+  async generateAnalysis(canonicalKey: string, force = false) {
+    try {
+      const r = await api.post<import('./types').CourtWholeCaseAnalysis>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/analysis`, { force })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** G5 coverage dashboard counts (our records only). */
+  async coverage() {
+    try {
+      const r = await api.get<import('./types').CourtCoverage>('/court-cases/coverage')
       return r.data
     } catch (e) { throw new Error(err(e)) }
   },

@@ -89,6 +89,13 @@ pub fn router(state: AppState) -> Router {
     let phasec_apply = Router::new()
         .route("/api/v1/admin/phasec/apply-doc", post(phasec::apply_doc))
         .layer(DefaultBodyLimit::max(1024 * 1024 * 1024));
+    // G1/G2 operator ingest: a JSONL shard / cause-list text
+    // exceeds axum's 2 MB Json default; admin-only, 64 MB cap
+    // matching the fetch path.
+    let court_ingest = Router::new()
+        .route("/api/v1/court-cases/open-data/ingest", post(court_cases::open_data_ingest))
+        .route("/api/v1/court-cases/cause-list/ingest", post(court_cases::cause_list_ingest))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
     Router::new()
         .route("/", get(crate::frontend::index))
         .route("/admin", get(crate::frontend::admin_index))
@@ -236,7 +243,11 @@ pub fn router(state: AppState) -> Router {
         // Court cases (Phase B): corpus-grouped search/detail +
         // backfill dry-run counts. Auth; linked matters Space-gated.
         .route("/api/v1/court-cases/search", get(court_cases::search))
+        // G5: coverage dashboard counts (our records only).
+        .route("/api/v1/court-cases/coverage", get(court_cases::coverage))
         .route("/api/v1/court-cases/backfill/dry-run", get(court_cases::backfill_dry_run))
+        // G1/G2 ingest routes live in court_ingest (64 MB body).
+        .route("/api/v1/court-cases/cause-list/adapters", get(court_cases::cause_list_adapters))
         // Phase C: DB-first lookup + public delta, manual import,
         // matter linking (Space editor/owner, no admin bypass).
         .route("/api/v1/court-cases/lookup", post(court_cases::lookup))
@@ -245,10 +256,26 @@ pub fn router(state: AppState) -> Router {
             post(court_cases::import_manual),
         )
         .route("/api/v1/court-cases/{canonical_key}", get(court_cases::detail))
+        // G4: duplicate-check prefill + add-to-workspace receipt
+        // (Space editor, no admin bypass; hearing = proposal).
+        .route(
+            "/api/v1/court-cases/{canonical_key}/workspace-check",
+            post(court_cases::workspace_check),
+        )
+        .route(
+            "/api/v1/court-cases/{canonical_key}/add-to-workspace",
+            post(court_cases::add_to_workspace),
+        )
         // Phase E: summary/headnote, cached by latest-order hash.
         .route(
             "/api/v1/court-cases/{canonical_key}/summary",
             get(court_cases::get_summary).post(court_cases::generate_summary),
+        )
+        // G5: consolidated whole-case analysis, cited, cached by
+        // latest-order hash + order count.
+        .route(
+            "/api/v1/court-cases/{canonical_key}/analysis",
+            get(court_cases::get_analysis).post(court_cases::generate_analysis),
         )
         .route(
             "/api/v1/matters/{id}/court-case-link",
@@ -392,6 +419,7 @@ pub fn router(state: AppState) -> Router {
         .merge(chunked_uploads)
         .merge(phasec_apply)
         .merge(translate_upload)
+        .merge(court_ingest)
         .with_state(state.clone())
         .fallback(crate::frontend::fallback)
         .layer(axum::middleware::from_fn_with_state(state, standby_gate))

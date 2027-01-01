@@ -915,6 +915,11 @@ export interface CourtCase {
   advocates: string[]
   status: string | null
   disposal_nature: string | null
+  filing_number: string | null
+  filing_date: string | null
+  registration_number: string | null
+  registration_date: string | null
+  first_hearing_date: string | null
   next_hearing_date: string | null
   last_order_date: string | null
   last_synced_at: string | null
@@ -922,19 +927,54 @@ export interface CourtCase {
   /** Phase F alias identifiers by scheme code. */
   aliases: Record<string, string>
   relations: { relation: string; case_key: string }[] // appeal_of | ia_of
+  summary?: string | null
+  headnote?: string | null
+  /** G5 inferred facets: value + confidence + provenance. */
+  practice_area?: import('../lib/courtResearch').InferredFacet | null
+  precedent_value?: import('../lib/courtResearch').InferredFacet | null
 }
 
 export interface CourtCaseSummary extends CourtCase {
   orders_count: number
   official_deep_link: string | null
   official_deep_link_kind: string | null // portal_search_unverified | portal_home
+  /** G3 research search: court type (registry family), labels,
+   *  match reason, provenance/freshness chips. */
+  court_type: string | null
+  court_type_label: string | null
+  court_label: string | null
+  bench_label: string | null
+  match_reason: string // exact_cnr | exact_diary | exact_case_number | exact_alias | title | party | ...
+  exact: boolean
+  latest_order: { title: string | null; order_date: string | null } | null
+  document_types: string[] // pdf | doc | docx | other | none
+  summary_available: boolean
+  provenance_label: string
+  freshness: string // fresh | stale | not_synced
+}
+
+export interface CourtFacetCount {
+  value: string
+  label: string
+  count: number
+}
+
+export interface CourtCaseSearchResponse {
+  results: CourtCaseSummary[]
+  total: number
+  facets: Record<string, CourtFacetCount[]>
+  /** Inferred facets no case carries yet (named, never faked). */
+  unavailable_facets: string[]
 }
 
 export interface CourtCaseOrder {
-  // Title/date/hash only — server never sends the raw S3 key.
+  // Server never sends the raw S3 key; source_url is https-only.
   order_date: string | null
   title: string | null
   content_hash: string
+  doc_id: string | null
+  document_type: string // pdf | doc | docx | other
+  source_url: string | null
 }
 
 export interface CourtCaseHearing {
@@ -959,6 +999,17 @@ export interface CourtCaseDetail {
   sync_reason?: string
   identifier_schemes: IdentifierScheme[]
   adapter_note: string | null
+  /** G4 prefill + G4b fallback chain (see lib/courtPrefill). */
+  prefill: import('../lib/courtPrefill').CourtPrefill
+  fallback: import('../lib/courtPrefill').CourtFallbackStep[]
+}
+
+export interface CourtWorkspaceCheck {
+  duplicate: {
+    matter_id: string; title: string; space_id: string; match_reason: string
+  } | null
+  prefill: import('../lib/courtPrefill').CourtPrefill
+  fallback: import('../lib/courtPrefill').CourtFallbackStep[]
 }
 
 export interface CourtLookupInput {
@@ -1020,6 +1071,58 @@ export interface CourtCaseAnalysis {
   model: string | null
   method: string // llm | extractive
   cached: boolean
+}
+
+/** G5 whole-case analysis: sections + order citations +
+ *  included/unavailable documents. method extractive = labelled
+ *  no-AI fallback. */
+export interface CourtWholeCaseAnalysis {
+  procedural_history: string
+  issues: string[]
+  arguments: string[]
+  orders: string[]
+  status: string
+  next_steps: string[]
+  citations: CourtCaseAnalysis['citations']
+  documents_included: {
+    doc_id: string | null; order_date: string | null
+    title: string | null; reason: string | null
+  }[]
+  documents_unavailable: {
+    doc_id: string | null; order_date: string | null
+    title: string | null; reason: string | null
+  }[]
+  generated_at: string | null
+  model: string | null
+  method: string // llm | extractive
+  hash: string
+  order_count: number
+  incremental: boolean
+  new_orders: number
+  cached: boolean
+  latest_order_hash: string | null
+}
+
+export interface CourtCoverageBucket {
+  key: string; label: string; cases: number; orders: number
+  documents: number; documents_unavailable: number
+  summary_available: number; analysis_available: number
+  needs_manual: number; stale: number; not_synced: number
+  practice_area_inferred: number; precedent_inferred: number
+  last_synced_at: string | null; latest_order_date: string | null
+}
+
+/** G5 coverage dashboard: counts over our records only. */
+export type CourtCoverage = import('../lib/courtResearch').CoverageTotals & {
+  practice_area_inferred: number
+  precedent_inferred: number
+  corpus_sourced: number
+  manual_sourced: number
+  other_sourced: number
+  by_family: CourtCoverageBucket[]
+  by_court: CourtCoverageBucket[]
+  by_bench: CourtCoverageBucket[]
+  notes: string[]
 }
 
 export interface CnrDetect {

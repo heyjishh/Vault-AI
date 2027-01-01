@@ -14,6 +14,73 @@ live**, what is **built but unverified**, and what is **roadmap**.
 
 ## [Unreleased]
 
+### Added — 2027-01-01: Fetch-everything v2 G1–G6 (`feat/fetch-everything-v2`; built, not deployed)
+- **G1 — Open-data HC+SC index.** Operator-run, admin-only ingest
+  (`POST /court-cases/open-data/ingest`, dry-run by default) merges the
+  AWS Open Data Indian HC/SC judgments index (Dattam Labs, CC-BY-4.0;
+  attribution in the response and in case provenance, preserved across
+  later deltas) into `court_cases` by CNR. JSON/JSONL records posted or
+  fetched rate-limited from `LEGAL_RAG_OPEN_DATA_INDEX_URL`; no parquet
+  dependency — the operator converts a parquet shard to JSONL first
+  (DuckDB/pyarrow) and a raw parquet payload is rejected with that step.
+  Withheld identifiers (CNR / canonical key / pdf url / pdf key /
+  basename) block incoming records and remove stored cases/documents.
+  Orders dedupe by source URI / (order date, hash).
+- **G2 — Cause-list ingest (P1 forums).** Admin-only, dry-run by default:
+  8 adapters (SC, Bombay/Delhi/Allahabad/Madras/Telangana HC, NCLT, ITAT)
+  with forum/bench, URL template labelled `url_verified=false`, terms
+  note and per-adapter rate limit. Operator posts extracted cause-list
+  text (preferred) or the host-pinned HTTPS fetch runs once per window,
+  size-capped, stopping on a captcha/login wall. Matches by
+  CNR/canonical/number+year+party; ambiguous ties and party-only/fuzzy
+  matches are review-only, never guessed. Applied matches record a
+  hearing with cause-list provenance; a next-date change writes a
+  change-event alert and a PENDING hearing proposal per linked matter —
+  never a silent calendar write.
+- **G3 — Research workspace.** Case research beside Ask: facet rail
+  (court type/court/bench/case type/status/year/judge/advocate/document
+  type/summary available, each counted over the set filtered by the
+  others), exact-identifier-first results with match reason, preview with
+  provenance/freshness, two-lane hearings/orders timeline and an order
+  viewer (official https embed, corpus text, open original).
+- **G4/G4b — Add to Workspace + fallback chain.** Detail/lookup carry a
+  prefill (dropdown codes+labels, parties/advocates/judges, CNR, dates,
+  orders provenance, per-field source/missing labels, stub flag) and a
+  6-step fallback chain (our records → open data → cause lists →
+  secondary public link-outs only, never scraped, with near-match
+  suggestions → user-assisted official import → tracked stub).
+  `workspace-check` duplicate-checks inside one Space;
+  `add-to-workspace` creates/imports with empty-field prefill only,
+  parties deduped, corpus orders linked never copied into the Vault,
+  next hearing as a pending proposal, link = sync watch; receipt lists
+  imported/skipped/needs-confirm. Space editor gate, no admin bypass.
+  New Case auto-lookup fills empty fields only; duplicate-in-Space
+  blocks create.
+- **G5 — Whole-case analysis, inferred facets, coverage.**
+  `GET/POST /court-cases/{key}/analysis`: procedural history, issues,
+  arguments, orders (citing order date + doc id), status, next steps;
+  documents included/unavailable listed with reasons; cached by
+  latest-order hash + order count + status/next/hearings; incremental
+  regenerate from the previous analysis + new orders; LLM quota/usage
+  counted like the summary, labelled extractive fallback.
+  Practice-area/precedent facets are inferred from title/order text with
+  confidence + provenance + evidence, labelled inferred everywhere.
+  `GET /court-cases/coverage`: counts over our records only, by
+  family/court/bench, with honest scope notes.
+- **G6 — Ponytail review+audit fix-all.** Operator fetch paths reject
+  SSRF shapes (userinfo, non-443 port, private/loopback/link-local/
+  localhost hosts) and never follow redirects; cause-list source URLs
+  must be on the adapter host even when text is posted; dataset
+  `pdf_url`s that are not public https are never stored or linked out
+  (detail re-validates stored rows; viewer iframe sandboxed); withheld
+  honoured by canonical key and either pdf identifier; party-only
+  cause-list matches are review-only; cause-list dry-run counts dedupe
+  like the real run; CC-BY attribution survives later deltas; summary +
+  analysis share one quota lock; analysis cache invalidates on
+  status/next change; open-data CNR merge is indexed (not O(records ×
+  cases)); ingest bodies capped at 64 MB (admin-only) instead of
+  axum's 2 MB default. Not deployed; no prod writes from this branch.
+
 ### Added — 2027-01-01: Court case sync Phases A–F (`feat/court-case-sync`; built, not deployed)
 - **Phase A — Court registry + dropdowns.** Families (Supreme Court / High
   Court / Tribunal) → courts → benches → case types as checked-in config

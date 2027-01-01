@@ -83,7 +83,7 @@ docs before relying on the compose volume for production persistence.
   runtime container needs outbound HTTPS for your model provider, S3,
   and (optionally) web search.
 
-## Court case sync checklist (Phases A–F, `feat/court-case-sync`)
+## Court case sync checklist (Phases A–F + G1–G6, `feat/fetch-everything-v2`)
 
 Built, not yet deployed. Before enabling on prod, in order:
 
@@ -118,3 +118,48 @@ Built, not yet deployed. Before enabling on prod, in order:
 6. **Rollback.** Additive schema + embedded seed: rolling back the binary
    leaves 010–014 tables unused; no data migration to undo. Court-case
    links/proposals created meanwhile are inert without the new binary.
+7. **G1 open-data ingest (operator, dry-run first).** Convert each
+   parquet shard to JSONL before ingest (no parquet reader in the
+   binary): DuckDB `COPY (SELECT * FROM 'shard.parquet') TO
+   'shard.jsonl'` or pyarrow. Either post `records_text` (JSONL/JSON,
+   64 MB body cap, admin only) or host the JSONL at a public https URL
+   and set `LEGAL_RAG_OPEN_DATA_INDEX_URL` (fetch is rate-limited,
+   redirects are not followed, private/loopback hosts rejected).
+   Run `POST /api/v1/court-cases/open-data/ingest` with
+   `dry_run: true` (the default) first and check seen/new/merged/
+   duplicate/withheld/skipped counts per shard; only then re-run with
+   `dry_run: false`. **Withheld list:** supply the current withheld
+   identifiers (CNR / canonical key / pdf url / pdf key / basename) on
+   every run — they block incoming records and remove stored
+   cases/documents; an empty list on a later run does not resurrect
+   anything, but a withheld order in a new shard would land.
+   **Attribution:** Dattam Labs CC-BY-4.0 attribution rides the ingest
+   response and each merged case's provenance; verify it on one merged
+   case detail after the first real run, and keep it wherever the data
+   is shown/exported.
+8. **G2 cause-list URL verification (operator, per bench).** Adapter
+   URL templates ship `url_verified=false` — they are NOT confirmed
+   live. Before enabling `fetch: true` for an adapter, open the
+   template URL for a real date in a browser, confirm it is the
+   official public cause list for that bench (and its terms/robots
+   allow a once-daily fetch), and correct the template in
+   `crates/server/src/cause_list.rs` if the portal path differs; only
+   then flip `url_verified`. Until verified, post extracted text
+   (`text`, dry-run first) — that path needs no URL. Fetch is
+   host-pinned, rate-limited per adapter, 16 MB-capped, and stops on a
+   captcha/login wall; a PDF response is rejected for operator text
+   extraction. Check the dry-run report (matched/review-only/unmatched)
+   before a real run; party-only and ambiguous matches never apply.
+9. **G5 facet first scan.** The first search/detail/coverage request
+   after deploy classifies every unchecked case from title/order titles
+   and saves the JSON store once (`ensure_facets`). Trigger it yourself
+   off-peak (one authenticated `GET /api/v1/court-cases/coverage`),
+   watch latency/RAM on the backend, and confirm coverage shows
+   practice-area/precedent inferred counts > 0 before announcing the
+   facets. Later scans are incremental (new orders re-mark a case).
+10. **G3–G5 smoke.** Research workspace facets + exact CNR hit first,
+    order viewer (official embed + corpus text), Add-to-Workspace
+    duplicate banner + receipt + pending proposal (no silent hearing),
+    fallback chain links open the right public searches, whole-case
+    analysis generate + cache hit + documents-unavailable reasons,
+    coverage counts vs the dry-run/ingest counts above.
