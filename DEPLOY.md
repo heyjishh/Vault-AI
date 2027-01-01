@@ -82,3 +82,37 @@ docs before relying on the compose volume for production persistence.
 - Building needs network access for crates.io, npm, PyPI, and uv — the
   runtime container needs outbound HTTPS for your model provider, S3,
   and (optionally) web search.
+
+## Court case sync checklist (Phases A–F, `feat/court-case-sync`)
+
+Built, not yet deployed. Before enabling on prod, in order:
+
+1. **Schema first, schema-only.** Apply migrations **010–014** with
+   `migrate-json-to-pg --schema-only` before restart (010 registry, 011
+   court_cases/documents/hearings/links/snapshots/change-events, 012 ingest
+   queue, 013 hearing proposals, 014 summary cache + aliases/relations +
+   adapter columns). All additive/idempotent; never a full re-migrate.
+2. **Seed upsert.** The registry seed (3 families, 42 courts, 285 benches,
+   6,058 case types) is embedded in the binary and upserted idempotently at
+   boot on the bulk writer lane; the API serves the embedded copy, so
+   dropdowns work even before the upsert lands. Verify the boot log line
+   `court registry seed upsert queued` and spot-check
+   `GET /api/v1/court-registry/courts?family=tribunal` (16 rows incl. IPAB).
+3. **Dry-run backfill before enabling.** `GET /api/v1/court-cases/backfill/dry-run`
+   (authenticated) reports grouping counts over current corpus documents and
+   mutates nothing. Compare cases/documents/skipped against expectations
+   before any explicit Postgres backfill run; grouping itself is lazy and
+   idempotent in-memory, and no PG backfill runs at boot.
+4. **Sync job.** The daily-sync tick is in-app (6-hour interval,
+   standby-aware; adaptive cadence inside: daily near a hearing, weekly
+   otherwise, disposed stops). No separate cron to install. Admins can force
+   a run with `POST /api/v1/court-cases/sync/run`. Public no-captcha routes
+   only — a captcha wall records `needs_manual`, never a solve attempt.
+5. **Smoke after deploy.** Registry cascade (SC/HC/tribunal), CNR detect,
+   lookup hit + `needs_manual` miss, manual import, matter link
+   (viewer/admin-non-member denied), summary generate + cache hit, alias
+   lookup (e.g. ITAT ack number), IPAB lookup routing to HC-DELHI, alerts
+   and proposal confirm/discard on a linked case.
+6. **Rollback.** Additive schema + embedded seed: rolling back the binary
+   leaves 010–014 tables unused; no data migration to undo. Court-case
+   links/proposals created meanwhile are inert without the new binary.

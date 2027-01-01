@@ -852,6 +852,13 @@ export interface CourtFamily {
   active: boolean
 }
 
+export interface IdentifierScheme {
+  code: string
+  label: string
+  example: string | null
+  alias: boolean // true = alias identifier, not canonical identity
+}
+
 export interface Court {
   code: string
   family: string
@@ -859,8 +866,13 @@ export interface Court {
   cnr_prefixes: string[]
   portal_url: string | null
   deep_link: string | null
+  /** Phase F manual-check URL pattern with {placeholders}. */
+  deep_link_template: string | null
   identifier_modes: string[]
+  identifier_schemes: IdentifierScheme[]
   search_modes: string[]
+  alias_of: string | null // legacy forum routed to successor (IPAB)
+  adapter_note: string | null
   live_status: string // live | partial | not_live
   sort: number
   active: boolean
@@ -907,6 +919,9 @@ export interface CourtCase {
   last_order_date: string | null
   last_synced_at: string | null
   source: string
+  /** Phase F alias identifiers by scheme code. */
+  aliases: Record<string, string>
+  relations: { relation: string; case_key: string }[] // appeal_of | ia_of
 }
 
 export interface CourtCaseSummary extends CourtCase {
@@ -940,6 +955,8 @@ export interface CourtCaseDetail {
   /** fresh | stale | needs_manual (Phase C) */
   sync_state: string
   sync_reason?: string
+  identifier_schemes: IdentifierScheme[]
+  adapter_note: string | null
 }
 
 export interface CourtLookupInput {
@@ -949,6 +966,8 @@ export interface CourtLookupInput {
   number?: string
   year?: number
   cnr?: string
+  aliases?: Record<string, string>
+  relations?: { relation: string; case_key: string }[]
 }
 
 export interface CourtHearingProposal {
@@ -978,6 +997,8 @@ export interface CourtImportInput {
   next_hearing_date?: string
   hearings: { hearing_date?: string; purpose?: string; judge?: string }[]
   orders: { order_date?: string; source_url?: string; title?: string }[]
+  aliases?: Record<string, string>
+  relations?: { relation: string; case_key: string }[]
 }
 
 /** Phase E analysis: summary/headnote/key facts + citations.

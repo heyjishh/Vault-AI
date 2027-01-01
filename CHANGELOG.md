@@ -14,6 +14,56 @@ live**, what is **built but unverified**, and what is **roadmap**.
 
 ## [Unreleased]
 
+### Added — 2027-01-01: Court case sync Phases A–F (`feat/court-case-sync`; built, not deployed)
+- **Phase A — Court registry + dropdowns.** Families (Supreme Court / High
+  Court / Tribunal) → courts → benches → case types as checked-in config
+  (`scripts/seed_court_registry.py` → embedded seed; counts after Phase F:
+  3 families, 42 courts — SC + 25 HC + 16 tribunal rows incl. IPAB legacy —
+  285 benches, 6,058 case types). Searchable cascade UI (court type → court
+  → bench → case type; the user selects, never types a court name), CNR
+  paste detection from verified prefixes only.
+- **Phase B — `court_cases` grouping.** Corpus documents grouped into one
+  case entity per real case (canonical key = CNR, else
+  COURT:BENCH:TYPE:NUMBER:YEAR), deduped parties, orders timeline +
+  hearingHistory detail, search API, backfill dry-run counts. Grouping is
+  idempotent; the prod backfill is an explicit operator step, never at boot.
+- **Phase C — DB-first lookup.** Hit returns instantly; stale/miss attempts
+  a genuinely public no-captcha delta and merges with no duplicates;
+  captcha/login/no-public-data returns `needs_manual` with the official
+  deep-link plus structured manual import (provenance `official-manual`).
+  No vendor, no captcha automation anywhere. Matter linking is Space
+  editor/owner only, no admin bypass, audited.
+- **Phase D — Daily sync, alerts, hearing proposals.** 6-hour in-app tick
+  with adaptive cadence (daily near a hearing, weekly otherwise, disposed
+  stops), change events as in-app alerts for linked cases, and synced
+  next-date changes as hearing proposals a human confirms/discards
+  (confirm creates the hearing; discard writes nothing). Manual refresh is
+  rate-limited per user+case.
+- **Phase E — Summary/headnote.** `GET/POST /court-cases/{key}/summary`
+  generated from the latest orders' chunk text via the configured LLM
+  (quota/usage counted like the order proposal), cached by latest-order
+  hash (regenerate on hash change or force), with summary/headnote/
+  key_facts, order+chunk citations, generated-at and model label. No LLM
+  configured (or unusable answer) = labelled extractive fallback from the
+  latest order text — never presented as AI.
+- **Phase F — Tribunal adapters.** Per-tribunal adapter config in the seed
+  generator + regenerated seed: deep-link templates (manual official-portal
+  check; never fetched by the public adapter), identifier schemes
+  (NCLT bench+type/no/year+filing, NCLAT appeal-of, ITAT ack/AY, GSTAT
+  GSTIN/ARN, CESTAT OIO/OIA, DRT tier OA/SA, CAT, consumer old/new
+  e-Jagriti numbers, SAT/APTEL DFR/TDSAT/AFT bench-in-key, IPAB-legacy
+  alias routing to HC IPD with explanation), alias identifiers stored on
+  the case and searchable (alias-first lookup), and linked-case relations
+  (`appeal_of`/`ia_of`) on lookup/import/link. Canonical keys verified by
+  tests for every P1 tribunal + P2/P3 samples. Seed delta vs Phase A:
+  courts 41→42 (IPAB), case types 6,056→6,058, benches unchanged.
+- **Migrations 010–014** (additive, idempotent): 010 registry, 011
+  court_cases/documents/hearings/links/snapshots/change-events, 012 ingest
+  queue, 013 hearing proposals, 014 summary cache + aliases/relations +
+  adapter columns. Deploy checklist in DEPLOY.md (schema-only apply, seed
+  upsert at boot, dry-run backfill before enabling, sync job). Not deployed;
+  no prod writes made from this branch.
+
 ### Added — 2026-12-31/2027-01-01: Case Management Phases 2–4 + ponytail review/audit fix-all (`feat/case-management-phases-2-4`; not yet claimed live on prod)
 - **Phase 2 — Clients + Workload.** Space-scoped clients store + API with a
   `client_id` link on the matter, Clients tab, and an Overview client picker

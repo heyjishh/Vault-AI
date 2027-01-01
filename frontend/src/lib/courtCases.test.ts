@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { caseLabel, courtCaseSearchParams, courtAlertLabel, courtLookupBody, summaryMethodLabel, syncStateBanner } from './courtCases.ts'
+import { caseLabel, courtCaseSearchParams, courtAlertLabel, aliasLines, courtLookupBody, relationLabel, summaryMethodLabel, syncStateBanner } from './courtCases.ts'
 
 test('courtCaseSearchParams: only set fields, normalised', () => {
   assert.deepEqual(courtCaseSearchParams({}), {})
@@ -59,4 +59,14 @@ test('summaryMethodLabel', () => {
     summaryMethodLabel({ method: 'extractive', model: null, generated_at: null, cached: false }),
     /Extractive summary — no AI model used/,
   )
+})
+
+test('aliasLines + relationLabel', () => {
+  assert.deepEqual(
+    aliasLines({ ack_number: '1234', gstin: '07X' },
+      [{ code: 'ack_number', label: 'Acknowledgement number' }]),
+    ['Acknowledgement number: 1234', 'gstin: 07X'],
+  )
+  assert.equal(relationLabel({ relation: 'appeal_of', case_key: 'K1' }), 'Appeal of K1')
+  assert.equal(relationLabel({ relation: 'ia_of', case_key: 'K2' }), 'IA / application in K2')
 })

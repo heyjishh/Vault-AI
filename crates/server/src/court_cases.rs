@@ -85,6 +85,15 @@ pub struct CourtCase {
     pub summary_method: Option<String>,
     #[serde(default)]
     pub summary_citations: Vec<SummaryCitation>,
+    /// Phase F alias identifiers by scheme code (filing_number,
+    /// ack_number, gstin, arn, oio_number, old_case_number…).
+    /// Searchable; never replace the canonical key.
+    #[serde(default)]
+    pub aliases: BTreeMap<String, String>,
+    /// Phase F linked-case relations: appeal_of | ia_of → the
+    /// other case's canonical key. Each tier keeps its own number.
+    #[serde(default)]
+    pub relations: Vec<CaseRelation>,
     #[serde(default)]
     pub documents: Vec<CaseDocument>,
     #[serde(default)]
@@ -115,6 +124,19 @@ pub struct SummaryCitation {
     pub chunk_ids: Vec<String>,
     pub order_date: Option<String>,
     pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CaseRelation {
+    /// appeal_of | ia_of
+    pub relation: String,
+    pub case_key: String,
+}
+
+/// Normalised alias value for matching: uppercase alphanumerics
+/// only ("0711-1020" == "07111020", GSTIN case-insensitive).
+pub fn normalize_alias(value: &str) -> String {
+    value.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase()
 }
 
 /// Cache key for the summary: hash of the latest order (max
@@ -670,6 +692,13 @@ impl CourtCaseStore {
                 })
             })
             .filter(|c| {
+                q.alias.as_deref().is_none_or(|v| {
+                    let want = normalize_alias(v);
+                    !want.is_empty()
+                        && c.aliases.values().any(|a| normalize_alias(a) == want)
+                })
+            })
+            .filter(|c| {
                 needle.as_ref().is_none_or(|n| {
                     c.canonical_key.to_lowercase().contains(n)
                         || c.title.as_deref().is_some_and(|t| t.to_lowercase().contains(n))
@@ -1049,6 +1078,67 @@ impl CourtCaseStore {
         Some(out)
     }
 
+    /// Merge alias identifiers onto a case (Phase F); empty values
+    /// are dropped, existing schemes overwritten by newer import.
+    pub fn set_aliases(
+        &self,
+        case_key: &str,
+        aliases: &BTreeMap<String, String>,
+    ) -> Option<CourtCase> {
+        let mut data = self.data.write().unwrap();
+        let case = data.cases.get_mut(case_key)?;
+        for (scheme, value) in aliases {
+            let value = value.trim();
+            if !scheme.trim().is_empty() && !value.is_empty() {
+                case.aliases.insert(scheme.trim().to_string(), value.to_string());
+            }
+        }
+        let out = case.clone();
+        self.save(&data);
+        Some(out)
+    }
+
+    /// Add linked-case relations (appeal_of/ia_of), deduped;
+    /// self-relations and unknown relation kinds are dropped by
+    /// the route's validation, re-checked here.
+    pub fn add_relations(
+        &self,
+        case_key: &str,
+        relations: &[CaseRelation],
+    ) -> Option<CourtCase> {
+        let mut data = self.data.write().unwrap();
+        let case = data.cases.get_mut(case_key)?;
+        for rel in relations {
+            if matches!(rel.relation.as_str(), "appeal_of" | "ia_of")
+                && !rel.case_key.trim().is_empty()
+                && rel.case_key != case_key
+                && !case.relations.contains(rel)
+            {
+                case.relations.push(rel.clone());
+            }
+        }
+        let out = case.clone();
+        self.save(&data);
+        Some(out)
+    }
+
+    /// DB-first alias hit: any case whose alias value matches
+    /// (normalised), optionally within one court.
+    pub fn find_by_alias(&self, court: Option<&str>, value: &str) -> Option<CourtCase> {
+        let want = normalize_alias(value);
+        if want.is_empty() {
+            return None;
+        }
+        self.data
+            .read()
+            .unwrap()
+            .cases
+            .values()
+            .filter(|c| court.is_none_or(|court| c.court_code == court))
+            .find(|c| c.aliases.values().any(|v| normalize_alias(v) == want))
+            .cloned()
+    }
+
     /// All cases (sync candidates / alerts derivation).
     pub fn all_cases(&self) -> Vec<CourtCase> {
         self.data.read().unwrap().cases.values().cloned().collect()
@@ -1096,7 +1186,7 @@ impl CourtCaseStore {
                  registration_date, first_hearing_date, next_hearing_date, last_order_date, \
                  last_synced_at, source, provenance, summary, summary_generated_at, headnote, \
                  headnote_generated_at, key_facts, summary_hash, summary_model, \
-                 summary_method, summary_citations, updated_at) \
+                 summary_method, summary_citations, aliases, relations, updated_at) \
                  SELECT x.canonical_key, x.court_code, x.bench_code, x.case_type, x.case_number, \
                  x.case_year, x.cnr, x.title, COALESCE(x.petitioners,'[]'::jsonb), \
                  COALESCE(x.respondents,'[]'::jsonb), COALESCE(x.judges,'[]'::jsonb), \
@@ -1107,7 +1197,8 @@ impl CourtCaseStore {
                  COALESCE(x.provenance,'{}'::jsonb), x.summary, x.summary_generated_at::timestamptz, \
                  x.headnote, x.headnote_generated_at::timestamptz, COALESCE(x.key_facts,'[]'::jsonb), \
                  x.summary_hash, x.summary_model, x.summary_method, \
-                 COALESCE(x.summary_citations,'[]'::jsonb), now() \
+                 COALESCE(x.summary_citations,'[]'::jsonb), COALESCE(x.aliases,'{}'::jsonb), \
+                 COALESCE(x.relations,'[]'::jsonb), now() \
                  FROM jsonb_to_recordset($1::jsonb) AS x(canonical_key text, court_code text, \
                  bench_code text, case_type text, case_number text, case_year bigint, cnr text, \
                  title text, petitioners jsonb, respondents jsonb, judges jsonb, advocates jsonb, \
@@ -1116,7 +1207,8 @@ impl CourtCaseStore {
                  next_hearing_date text, last_order_date text, last_synced_at text, source text, \
                  provenance jsonb, summary text, summary_generated_at text, headnote text, \
                  headnote_generated_at text, key_facts jsonb, summary_hash text, \
-                 summary_model text, summary_method text, summary_citations jsonb) \
+                 summary_model text, summary_method text, summary_citations jsonb, \
+                 aliases jsonb, relations jsonb) \
                  ON CONFLICT (canonical_key) DO UPDATE SET court_code=EXCLUDED.court_code, \
                  bench_code=EXCLUDED.bench_code, case_type=EXCLUDED.case_type, \
                  case_number=EXCLUDED.case_number, case_year=EXCLUDED.case_year, cnr=EXCLUDED.cnr, \
@@ -1134,7 +1226,8 @@ impl CourtCaseStore {
                  headnote_generated_at=EXCLUDED.headnote_generated_at, key_facts=EXCLUDED.key_facts, \
                  summary_hash=EXCLUDED.summary_hash, summary_model=EXCLUDED.summary_model, \
                  summary_method=EXCLUDED.summary_method, \
-                 summary_citations=EXCLUDED.summary_citations, updated_at=now()",
+                 summary_citations=EXCLUDED.summary_citations, aliases=EXCLUDED.aliases, \
+                 relations=EXCLUDED.relations, updated_at=now()",
                 json(serde_json::to_value(&cases).unwrap()),
             ),
             DbWrite::sql(
@@ -1179,6 +1272,8 @@ pub struct SearchQuery {
     pub number: Option<String>,
     pub year: Option<i64>,
     pub cnr: Option<String>,
+    /// Alias identifier value (any scheme), normalised match.
+    pub alias: Option<String>,
     pub q: Option<String>,
     pub limit: usize,
 }
@@ -1236,6 +1331,88 @@ mod tests {
         // Unparseable: no guess.
         assert!(parse_document(&doc("d5", "s3://bucket/misc/readme.pdf", "x")).is_none());
         assert!(parse_document(&doc("d6", "s3://bucket/NCLT/Delhi/2024/notes.pdf", "")).is_none());
+    }
+
+    /// Phase F: canonical keys verified per P1 tribunal + P2/P3
+    /// samples — grouping key == lookup key (bench in key, type
+    /// slug identical both ways).
+    #[test]
+    fn tribunal_canonical_keys_p1_p2_p3() {
+        // (s3 key, court, bench segment for lookup, type, number, year)
+        let cases = [
+            // P1
+            ("s3://b/NCLT/New Delhi Bench/2024/CP-123-2024__A_vs_B__2024-05-01__x.pdf",
+             "NCLT", "NCLT:NEW-DELHI-BENCH", "CP", "123", 2024),
+            ("s3://b/NCLAT/Chennai/2024/Company Appeal (AT)-45-2024__A_vs_B__2024-05-01__x.pdf",
+             "NCLAT", "NCLAT:CHENNAI", "Company Appeal (AT)", "45", 2024),
+            ("s3://b/ITAT/Delhi/2023/ITA-456-2023__A_vs_B__2023-05-01__x.pdf",
+             "ITAT", "ITAT:DELHI", "ITA", "456", 2023),
+            ("s3://b/GSTAT/Delhi Bench/2026/Appeal-7-2026__A_vs_B__2026-05-01__x.pdf",
+             "GSTAT", "GSTAT:DELHI", "Appeal", "7", 2026),
+            // P2 samples
+            ("s3://b/CESTAT/Ahmedabad/2022/Excise Appeal-99-2022__A_vs_B__2022-05-01__x.pdf",
+             "CESTAT", "CESTAT:AHMEDABAD", "Excise Appeal", "99", 2022),
+            ("s3://b/DRT/Delhi/2024/OA-321-2024__Bank_vs_B__2024-05-01__x.pdf",
+             "DRT", "DRT:DELHI-1", "OA", "321", 2024),
+            ("s3://b/CAT/Ahmedabad/2024/OA-55-2024__A_vs_Union__2024-05-01__x.pdf",
+             "CAT", "CAT:AHMEDABAD", "OA", "55", 2024),
+            ("s3://b/NCDRC/New Delhi/2024/CC-10-2024__A_vs_B__2024-05-01__x.pdf",
+             "NCDRC", "NCDRC:NEW-DELHI", "CC", "10", 2024),
+            // P3 samples
+            ("s3://b/SAT/Mumbai/2024/Appeal-3-2024__A_vs_SEBI__2024-05-01__x.pdf",
+             "SAT", "SAT:MUMBAI", "Appeal", "3", 2024),
+            ("s3://b/APTEL/New Delhi/2024/DFR Appeal-8-2024__A_vs_B__2024-05-01__x.pdf",
+             "APTEL", "APTEL:NEW-DELHI", "DFR Appeal", "8", 2024),
+            ("s3://b/TDSAT/New Delhi/2024/Petition-2-2024__A_vs_B__2024-05-01__x.pdf",
+             "TDSAT", "TDSAT:NEW-DELHI", "Petition", "2", 2024),
+            ("s3://b/AFT/Chandigarh/2024/OA-77-2024__A_vs_Union__2024-05-01__x.pdf",
+             "AFT", "AFT:CHANDIGARH", "OA", "77", 2024),
+        ];
+        for (uri, court, bench, ty, number, year) in cases {
+            let p = parse_document(&doc("d", uri, "")).unwrap_or_else(|| panic!("parse {uri}"));
+            assert_eq!(p.court_code, court, "{uri}");
+            assert_eq!(p.bench_code.as_deref(), Some(bench), "{uri}");
+            assert_eq!(p.case_number.as_deref(), Some(number), "{uri}");
+            assert_eq!(p.case_year, Some(year), "{uri}");
+            // Lookup builds the identical key from dropdown values.
+            assert_eq!(
+                p.canonical_key,
+                canonical_key(court, Some(bench), Some(ty), Some(number), Some(year), None),
+                "{uri}"
+            );
+        }
+        // Bench-in-key: same OA number, different AFT benches differ.
+        let a = parse_document(&doc("d", "s3://b/AFT/Chandigarh/2024/OA-77-2024__A_vs_B__2024-05-01__x.pdf", "")).unwrap();
+        let b = parse_document(&doc("d", "s3://b/AFT/Chennai/2024/OA-77-2024__A_vs_B__2024-05-01__x.pdf", "")).unwrap();
+        assert_ne!(a.canonical_key, b.canonical_key);
+    }
+
+    #[test]
+    fn aliases_and_relations() {
+        let store = CourtCaseStore::new();
+        let key = "ITAT:ITAT:DELHI:ITA:456:2023";
+        store.upsert_shell(CourtCase {
+            canonical_key: key.into(), court_code: "ITAT".into(), ..Default::default()
+        });
+        let mut aliases = BTreeMap::new();
+        aliases.insert("ack_number".to_string(), "1234-5678".to_string());
+        aliases.insert("assessment_year".to_string(), "2023-24".to_string());
+        aliases.insert("empty".to_string(), "  ".to_string());
+        let case = store.set_aliases(key, &aliases).unwrap();
+        assert_eq!(case.aliases.len(), 2, "empty alias dropped");
+        // Normalised match, court-scoped.
+        assert_eq!(store.find_by_alias(Some("ITAT"), "12345678").unwrap().canonical_key, key);
+        assert!(store.find_by_alias(Some("NCLT"), "12345678").is_none());
+        let hits = store.search(&SearchQuery {
+            alias: Some("202324".into()), limit: 10, ..Default::default()
+        });
+        assert_eq!(hits.len(), 1);
+        // Relations deduped; self/unknown dropped.
+        let rel = CaseRelation { relation: "appeal_of".into(), case_key: "HC-DELHI:X".into() };
+        store.add_relations(key, &[rel.clone(), rel.clone(),
+            CaseRelation { relation: "appeal_of".into(), case_key: key.into() },
+            CaseRelation { relation: "cousin_of".into(), case_key: "Y".into() }]);
+        assert_eq!(store.get(key).unwrap().relations, vec![rel]);
     }
 
     #[test]

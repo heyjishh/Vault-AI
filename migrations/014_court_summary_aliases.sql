@@ -13,3 +13,14 @@ ALTER TABLE court_cases ADD COLUMN IF NOT EXISTS summary_hash TEXT;
 ALTER TABLE court_cases ADD COLUMN IF NOT EXISTS summary_model TEXT;
 ALTER TABLE court_cases ADD COLUMN IF NOT EXISTS summary_method TEXT;
 ALTER TABLE court_cases ADD COLUMN IF NOT EXISTS summary_citations JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+-- Phase F: alias identifiers + linked-case relations on the case,
+-- adapter config on the registry court row.
+ALTER TABLE court_cases ADD COLUMN IF NOT EXISTS aliases JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE court_cases ADD COLUMN IF NOT EXISTS relations JSONB NOT NULL DEFAULT '[]'::jsonb;
+CREATE INDEX IF NOT EXISTS idx_court_cases_aliases ON court_cases USING GIN (aliases);
+
+ALTER TABLE courts ADD COLUMN IF NOT EXISTS deep_link_template TEXT;
+ALTER TABLE courts ADD COLUMN IF NOT EXISTS identifier_schemes JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE courts ADD COLUMN IF NOT EXISTS alias_of TEXT;
+ALTER TABLE courts ADD COLUMN IF NOT EXISTS adapter_note TEXT;

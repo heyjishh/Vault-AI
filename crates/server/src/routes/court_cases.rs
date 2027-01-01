@@ -70,6 +70,7 @@ pub struct SearchParams {
     pub number: Option<String>,
     pub year: Option<i64>,
     pub cnr: Option<String>,
+    pub alias: Option<String>,
     pub q: Option<String>,
     pub limit: Option<usize>,
 }
@@ -84,6 +85,17 @@ pub struct CaseSummary {
 
 fn deep_link(case: &CourtCase) -> Option<String> {
     let r = crate::court_registry::registry();
+    // Phase F: per-case manual-check template when the court has one.
+    if let Some(template) = r.court(&case.court_code).and_then(|c| c.deep_link_template.as_ref()) {
+        return Some(crate::court_registry::fill_deep_link_template(
+            template,
+            case.bench_code.as_deref(),
+            case.case_type.as_deref(),
+            case.case_number.as_deref(),
+            case.case_year,
+            case.cnr.as_deref(),
+        ));
+    }
     if let Some(bench) = &case.bench_code {
         if let Some(b) = r.benches.iter().find(|b| &b.code == bench) {
             if b.deep_link.is_some() || b.portal_url.is_some() {
@@ -116,6 +128,7 @@ pub async fn search(
         number: p.number,
         year: p.year,
         cnr: p.cnr,
+        alias: p.alias,
         q: p.q,
         limit: p.limit.unwrap_or(50),
     });
@@ -145,6 +158,9 @@ pub struct CaseDetail {
     pub sync_state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_reason: Option<String>,
+    /// Phase F adapter config for this case's court.
+    pub identifier_schemes: Vec<crate::court_registry::IdentifierScheme>,
+    pub adapter_note: Option<String>,
 }
 
 pub(crate) fn sync_state_of(case: &CourtCase) -> &'static str {
@@ -196,7 +212,10 @@ pub(crate) fn build_detail(
             Some(LinkedMatter { matter_id: matter.id, title: matter.title, space_id: Some(space_id) })
         })
         .collect();
+    let court_row = crate::court_registry::registry().court(&case.court_code);
     CaseDetail {
+        identifier_schemes: court_row.map(|c| c.identifier_schemes.clone()).unwrap_or_default(),
+        adapter_note: court_row.and_then(|c| c.adapter_note.clone()),
         provenance: case.provenance.clone(),
         official_deep_link: deep_link(&case),
         last_synced_at: case.last_synced_at.clone(),
@@ -212,6 +231,12 @@ pub(crate) fn build_detail(
 // ------------------------------------------------------- Phase C lookup ---
 
 #[derive(Deserialize)]
+pub struct RelationInput {
+    pub relation: String,
+    pub case_key: String,
+}
+
+#[derive(Deserialize)]
 pub struct LookupRequest {
     pub court: Option<String>,
     pub bench: Option<String>,
@@ -219,6 +244,52 @@ pub struct LookupRequest {
     pub number: Option<String>,
     pub year: Option<i64>,
     pub cnr: Option<String>,
+    /// Phase F alias identifiers by scheme code (ack_number,
+    /// gstin, arn, oio_number, old_case_number…).
+    #[serde(default)]
+    pub aliases: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub relations: Vec<RelationInput>,
+}
+
+/// Validate alias schemes against the court's adapter config and
+/// relation kinds; unknown scheme/relation is a plain 400.
+fn validate_aliases_relations(
+    court: &str,
+    aliases: &std::collections::BTreeMap<String, String>,
+    relations: &[RelationInput],
+) -> Result<Vec<crate::court_cases::CaseRelation>, ApiError> {
+    let reg = crate::court_registry::registry();
+    if let Some(row) = reg.court(court) {
+        if !row.identifier_schemes.is_empty() {
+            for scheme in aliases.keys() {
+                if !row.identifier_schemes.iter().any(|s| &s.code == scheme) {
+                    return Err(bad_request(format!(
+                        "unknown identifier scheme {scheme} for {court}"
+                    )));
+                }
+            }
+        }
+    }
+    if aliases.len() > 16 || aliases.values().any(|v| v.len() > 200) {
+        return Err(bad_request("too many aliases".into()));
+    }
+    let mut out = Vec::new();
+    for rel in relations {
+        if !matches!(rel.relation.as_str(), "appeal_of" | "ia_of")
+            || rel.case_key.trim().is_empty()
+            || rel.case_key.len() > 300
+        {
+            return Err(bad_request(
+                "relations must be appeal_of/ia_of with a case_key".into(),
+            ));
+        }
+        out.push(crate::court_cases::CaseRelation {
+            relation: rel.relation.clone(),
+            case_key: rel.case_key.trim().to_string(),
+        });
+    }
+    Ok(out)
 }
 
 /// DB-first lookup: hit+fresh returns as-is; hit stale or miss
@@ -277,6 +348,27 @@ fn resolve_lookup(state: &AppState, body: &LookupRequest) -> Result<CourtCase, A
     if reg.court(&court).is_none() {
         return Err(bad_request(format!("unknown court: {court}")));
     }
+    // Phase F legacy routing: IPAB (abolished 2021) lookups route
+    // to the successor High Court IP Division; the IPAB number is
+    // kept as a legacy alias on the case.
+    let mut aliases = body.aliases.clone();
+    let court = match reg.court(&court).and_then(|c| c.alias_of.clone()) {
+        Some(successor) => {
+            if let (Some(ty), Some(num), Some(year)) =
+                (&body.case_type, &body.number, &body.year)
+            {
+                aliases.entry("legacy_case_number".to_string())
+                    .or_insert_with(|| format!("{court} {ty} {num}/{year}"));
+            }
+            successor
+        }
+        None => court,
+    };
+    // Legacy alias scheme belongs to the old forum, not the
+    // successor's scheme list — validate the rest against it.
+    let mut to_validate = aliases.clone();
+    to_validate.remove("legacy_case_number");
+    let relations = validate_aliases_relations(&court, &to_validate, &body.relations)?;
     if let Some(bench) = &bench {
         let ok = reg
             .benches(&court)
@@ -291,7 +383,27 @@ fn resolve_lookup(state: &AppState, body: &LookupRequest) -> Result<CourtCase, A
             "lookup needs a CNR or case type + number + year".into(),
         ));
     }
-    // DB first: exact search before creating a shell.
+    // DB first: alias identifier hit, then exact search, before
+    // creating a shell. Aliases/relations supplied are merged in.
+    let apply = |case: CourtCase| -> CourtCase {
+        let mut case = case;
+        if !aliases.is_empty() {
+            if let Some(updated) = state.court_cases.set_aliases(&case.canonical_key, &aliases) {
+                case = updated;
+            }
+        }
+        if !relations.is_empty() {
+            if let Some(updated) = state.court_cases.add_relations(&case.canonical_key, &relations) {
+                case = updated;
+            }
+        }
+        case
+    };
+    for value in aliases.values() {
+        if let Some(hit) = state.court_cases.find_by_alias(Some(&court), value) {
+            return Ok(apply(hit));
+        }
+    }
     let hits = state.court_cases.search(&SearchQuery {
         court: Some(court.clone()),
         bench: bench.clone(),
@@ -299,11 +411,12 @@ fn resolve_lookup(state: &AppState, body: &LookupRequest) -> Result<CourtCase, A
         number: number.clone(),
         year: body.year,
         cnr: cnr.clone(),
+        alias: None,
         q: None,
         limit: 1,
     });
     if let Some(hit) = hits.into_iter().next() {
-        return Ok(hit);
+        return Ok(apply(hit));
     }
     let key = crate::court_cases::canonical_key(
         &court,
@@ -328,7 +441,7 @@ fn resolve_lookup(state: &AppState, body: &LookupRequest) -> Result<CourtCase, A
         provenance: serde_json::json!({"grouped_from": "user-lookup"}),
         ..Default::default()
     });
-    Ok(shell)
+    Ok(apply(shell))
 }
 
 /// Attempt the public delta for a stale/miss case and merge it.
@@ -391,6 +504,11 @@ pub struct ImportRequest {
     pub petitioners: Vec<String>,
     #[serde(default)]
     pub respondents: Vec<String>,
+    /// Phase F alias identifiers + linked-case relations.
+    #[serde(default)]
+    pub aliases: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub relations: Vec<RelationInput>,
 }
 
 fn valid_date(field: &str, v: &Option<String>) -> Result<Option<String>, ApiError> {
@@ -491,6 +609,7 @@ pub async fn import_manual(
         respondents: body.respondents,
         judges: vec![],
     };
+    let relations = validate_aliases_relations(&case.court_code, &body.aliases, &body.relations)?;
     let now = chrono::Utc::now();
     state.court_cases.apply_delta(
         &canonical_key,
@@ -498,6 +617,12 @@ pub async fn import_manual(
         &now.to_rfc3339(),
         &crate::cases::ist_date(now).format("%Y-%m-%d").to_string(),
     );
+    if !body.aliases.is_empty() {
+        state.court_cases.set_aliases(&canonical_key, &body.aliases);
+    }
+    if !relations.is_empty() {
+        state.court_cases.add_relations(&canonical_key, &relations);
+    }
     let case = state.court_cases.get(&canonical_key).unwrap_or(case);
     Ok(Json(build_detail(&state, &user, case, Some("fresh"), None)))
 }
@@ -507,6 +632,9 @@ pub async fn import_manual(
 #[derive(Deserialize)]
 pub struct LinkRequest {
     pub canonical_key: String,
+    /// Phase F linked-case relations recorded on the case.
+    #[serde(default)]
+    pub relations: Vec<RelationInput>,
 }
 
 fn audit_link(state: &AppState, user: &legal_rag_auth::User, matter: &crate::matters::Matter, title: &str, key: &str) {
@@ -534,6 +662,11 @@ pub async fn link_matter(
         .court_cases
         .get(body.canonical_key.trim())
         .ok_or_else(|| not_found("court case not found"))?;
+    let relations = validate_aliases_relations(
+        &case.court_code, &std::collections::BTreeMap::new(), &body.relations)?;
+    if !relations.is_empty() {
+        state.court_cases.add_relations(&case.canonical_key, &relations);
+    }
     let link = state.court_cases.link(crate::court_cases::CaseLink {
         matter_id: matter.id.clone(),
         case_key: case.canonical_key.clone(),
@@ -1271,6 +1404,104 @@ mod tests {
         let (status, _) = call("POST", path2, llm_tokens.access_token,
             Some(serde_json::json!({"force": true}))).await;
         assert_eq!(status, 402, "quota refusal");
+    }
+
+    /// Phase F: alias identifiers stored/searchable, relations on
+    /// import, IPAB legacy routing to HC IPD, bad scheme refused.
+    #[tokio::test]
+    async fn tribunal_aliases_relations_ipab() {
+        let (state, token) = crate::state::test_support::test_state(false);
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let call = |method: &str, path: String, body: Option<serde_json::Value>| {
+            let (client, token) = (client.clone(), token.clone());
+            let method = method.to_string();
+            async move {
+                let mut req = match method.as_str() {
+                    "POST" => client.post(path),
+                    _ => client.get(path),
+                }
+                .bearer_auth(token);
+                if let Some(b) = body {
+                    req = req.json(&b);
+                }
+                let resp = req.send().await.unwrap();
+                let status = resp.status().as_u16();
+                (status, resp.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+
+        // ITAT lookup with ack + AY aliases; adapter config in detail.
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/lookup"),
+            Some(serde_json::json!({
+                "court": "ITAT", "bench": "ITAT:DELHI", "case_type": "ITA",
+                "number": "456", "year": 2023,
+                "aliases": {"ack_number": "1234-5678", "assessment_year": "2023-24"},
+            }))).await;
+        assert_eq!(status, 200, "{body}");
+        let key = body["case"]["canonical_key"].as_str().unwrap().to_string();
+        assert_eq!(key, "ITAT:ITAT:DELHI:ITA:456:2023");
+        assert_eq!(body["case"]["aliases"]["ack_number"], "1234-5678");
+        assert!(body["identifier_schemes"].as_array().unwrap().iter()
+            .any(|s| s["code"] == "ack_number"));
+        assert!(body["adapter_note"].as_str().unwrap().contains("acknowledgement"));
+        assert!(body["official_deep_link"].as_str().unwrap().contains("case_number=456"),
+            "filled template: {body}");
+
+        // Alias search finds it; alias-first lookup returns same case
+        // even with a different (wrong) number.
+        let (status, body) = call("GET",
+            format!("{base}/api/v1/court-cases/search?court=ITAT&alias=12345678"), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/lookup"),
+            Some(serde_json::json!({
+                "court": "ITAT", "bench": "ITAT:DELHI", "case_type": "ITA",
+                "number": "999", "year": 2023,
+                "aliases": {"ack_number": "12345678"},
+            }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["case"]["canonical_key"], key, "alias hit, no duplicate shell");
+
+        // Unknown scheme refused.
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/lookup"),
+            Some(serde_json::json!({
+                "court": "ITAT", "case_type": "ITA", "number": "1", "year": 2023,
+                "aliases": {"gstin": "07ABCDE1234F1Z5"},
+            }))).await;
+        assert_eq!(status, 400);
+
+        // Import adds GSTIN/ARN aliases + appeal_of relation (GSTAT).
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/lookup"),
+            Some(serde_json::json!({"court": "GSTAT", "bench": "GSTAT:DELHI",
+                "case_type": "Appeal", "number": "7", "year": 2026}))).await;
+        assert_eq!(status, 200, "{body}");
+        let gkey = body["case"]["canonical_key"].as_str().unwrap().to_string();
+        let enc = gkey.replace(':', "%3A");
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/{enc}/import"),
+            Some(serde_json::json!({
+                "source_url": "https://gst.gov.in/case/7", "status": "Pending",
+                "aliases": {"gstin": "07ABCDE1234F1Z5", "arn": "AA0703260012345"},
+                "relations": [{"relation": "appeal_of", "case_key": "GSTAT:-:APPEAL:1:2025"}],
+            }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["case"]["aliases"]["gstin"], "07ABCDE1234F1Z5");
+        assert_eq!(body["case"]["relations"][0]["relation"], "appeal_of");
+        // Bad relation kind refused.
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/{enc}/import"),
+            Some(serde_json::json!({
+                "source_url": "https://gst.gov.in/case/7",
+                "relations": [{"relation": "cousin_of", "case_key": "X"}],
+            }))).await;
+        assert_eq!(status, 400);
+
+        // IPAB legacy lookup routes to HC-DELHI, legacy number kept.
+        let (status, body) = call("POST", format!("{base}/api/v1/court-cases/lookup"),
+            Some(serde_json::json!({"court": "IPAB", "case_type": "OA",
+                "number": "12", "year": 2019}))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["case"]["court_code"], "HC-DELHI");
+        assert_eq!(body["case"]["aliases"]["legacy_case_number"], "IPAB OA 12/2019");
     }
 
     #[tokio::test]

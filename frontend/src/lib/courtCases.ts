@@ -69,6 +69,22 @@ export function summaryMethodLabel(a: {
   return `Extractive summary — no AI model used${when}${cache}`
 }
 
+/** Alias identifier lines for the detail panel (Phase F):
+ *  "Acknowledgement number: 1234-5678", scheme label when known. */
+export function aliasLines(
+  aliases: Record<string, string>,
+  schemes: { code: string; label: string }[],
+): string[] {
+  return Object.entries(aliases).map(([code, value]) =>
+    `${schemes.find((s) => s.code === code)?.label ?? code}: ${value}`)
+}
+
+/** Linked-case relation line: "Appeal of NCLT:…:CP:1:2024". */
+export function relationLabel(r: { relation: string; case_key: string }): string {
+  const what = { appeal_of: 'Appeal of', ia_of: 'IA / application in' }[r.relation] ?? r.relation
+  return `${what} ${r.case_key}`
+}
+
 /** "CP 123/2024" style label; falls back to the canonical key. */
 export function caseLabel(c: {
   canonical_key: string

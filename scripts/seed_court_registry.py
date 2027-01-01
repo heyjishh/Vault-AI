@@ -92,6 +92,112 @@ TRIBUNALS = {
               [("DFR Appeal", "Appeal (DFR)"), ("IA", "Interlocutory Application"), ("Review Petition", "Review Petition")]),
     "TDSAT": ("TDSAT", "Telecom Disputes Settlement and Appellate Tribunal", "https://tdsat.gov.in/",
               [("Petition", "Petition"), ("Appeal", "Appeal"), ("MA", "Miscellaneous Application")]),
+    # Phase F: legacy forum, no benches — lookup routes to HC IPD.
+    "IPAB": ("IPAB", "Intellectual Property Appellate Board (legacy, abolished 2021)", None,
+             [("Appeal", "Appeal"), ("OA", "Original Application (rectification)")]),
+}
+
+# Phase F tribunal adapter config: deep-link template (manual
+# official-portal check; {bench}/{case_type}/{case_number}/
+# {case_year} placeholders — never fetched by the public adapter),
+# identifier schemes (canonical case number + alias identifiers
+# stored/searchable on the case), and the adapter note shown in UI.
+# Templates point at the official portal with the case identity as
+# query parameters for the user's own check; portals that need a
+# captcha/login stay needs_manual + structured import.
+def _scheme(code, label, example=None, alias=True):
+    return {"code": code, "label": label, "example": example, "alias": alias}
+
+_CASE_NO = _scheme("case_number", "Case type + number + year (bench-wise)",
+                   "CP 123/2024", alias=False)
+TRIBUNAL_ADAPTERS = {
+    "NCLT": {
+        "template": "https://nclt.gov.in/?bench={bench}&case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_CASE_NO, _scheme("filing_number", "Filing number", "07111020201234")],
+        "note": "Bench is part of the identity — numbers repeat across benches. IA/MA children link via ia_of.",
+    },
+    "NCLAT": {
+        "template": "https://nclat.nic.in/?bench={bench}&case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_CASE_NO, _scheme("diary_number", "Diary number")],
+        "note": "Appeals link to the NCLT case below via appeal_of; each tier keeps its own number.",
+    },
+    "ITAT": {
+        "template": "https://itat.gov.in/?bench={bench}&case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_CASE_NO, _scheme("ack_number", "Acknowledgement number"),
+                    _scheme("assessment_year", "Assessment year (AY)", "2023-24")],
+        "note": "Search by appeal number, acknowledgement number, or AY + party.",
+    },
+    "GSTAT": {
+        "template": None,
+        "schemes": [_CASE_NO, _scheme("gstin", "GSTIN", "07ABCDE1234F1Z5"),
+                    _scheme("arn", "ARN (application reference number)")],
+        "note": "No single public portal URL seeded yet (bench rollout) — check the bench/GST portal, then import. GSTIN+ARN identify the underlying appeal.",
+    },
+    "CESTAT": {
+        "template": "https://cestat.gov.in/?bench={bench}&case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_CASE_NO, _scheme("oio_number", "Order-in-Original (OIO) number"),
+                    _scheme("oia_number", "Order-in-Appeal (OIA) number")],
+        "note": "OIO/OIA numbers identify the order under appeal.",
+    },
+    "DRT": {
+        "template": None,
+        "schemes": [_CASE_NO, _scheme("filing_number", "Filing / diary number")],
+        "note": "Tier + instance is part of the identity (DRT Delhi I/II/III are different benches). OA and SA on the same debt link via ia_of/appeal_of.",
+    },
+    "DRAT": {
+        "template": None,
+        "schemes": [_CASE_NO, _scheme("filing_number", "Filing / diary number")],
+        "note": "Appeals link to the DRT OA/SA below via appeal_of.",
+    },
+    "CAT": {
+        "template": "https://cat.gov.in/?bench={bench}&case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_CASE_NO, _scheme("diary_number", "Diary number")],
+        "note": "Bench is part of the identity — OA numbers repeat across benches.",
+    },
+    "AFT": {
+        "template": "https://aftdelhi.nic.in/?bench={bench}&case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_CASE_NO, _scheme("diary_number", "Diary number")],
+        "note": "Bench is in the canonical key — OA numbers repeat across regional benches.",
+    },
+    "NCDRC": {
+        "template": "https://e-jagriti.gov.in/?case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_scheme("case_number", "e-Jagriti case number", alias=False),
+                    _scheme("old_case_number", "Old (pre-e-Jagriti) case number")],
+        "note": "Consumer tiers are separate courts (district/state/national); old and new numbers are aliases of one case.",
+    },
+    "SCDRC": {
+        "template": "https://e-jagriti.gov.in/?bench={bench}&case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_scheme("case_number", "e-Jagriti case number", alias=False),
+                    _scheme("old_case_number", "Old (pre-e-Jagriti) case number")],
+        "note": "State commission is the bench in the key; old and new numbers are aliases of one case.",
+    },
+    "DCDRC": {
+        "template": "https://e-jagriti.gov.in/?bench={bench}&case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_scheme("case_number", "e-Jagriti case number", alias=False),
+                    _scheme("old_case_number", "Old (pre-e-Jagriti) case number")],
+        "note": "District commission is the bench in the key; old and new numbers are aliases of one case.",
+    },
+    "SAT": {
+        "template": "https://sat.gov.in/?case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_CASE_NO, _scheme("diary_number", "Diary number")],
+        "note": "Single bench (Mumbai); diary number is the pre-registration alias.",
+    },
+    "APTEL": {
+        "template": "https://aptel.gov.in/?case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_CASE_NO, _scheme("dfr_number", "DFR number", "DFR 123/2024")],
+        "note": "DFR number is the filing-stage identity; it becomes the appeal number on registration.",
+    },
+    "TDSAT": {
+        "template": "https://tdsat.gov.in/?case_type={case_type}&case_number={case_number}&case_year={case_year}",
+        "schemes": [_CASE_NO, _scheme("diary_number", "Diary number")],
+        "note": "Single bench (New Delhi).",
+    },
+    "IPAB": {
+        "template": None,
+        "schemes": [_scheme("legacy_case_number", "IPAB legacy case number", alias=False)],
+        "note": "IPAB was abolished in 2021; its matters transferred to the High Courts (IP Divisions, e.g. Delhi HC IPD). Lookup routes to HC-DELHI — search there by CNR or case number; the IPAB number is kept as an alias.",
+        "alias_of": "HC-DELHI",
+    },
 }
 
 # GSTAT: Principal + 31 state benches (28 states + Delhi, J&K, Puducherry).
@@ -119,10 +225,18 @@ def slug(name):
 
 
 def court(code, family, name, sort, portal=None, cnr=(), live="live",
-          identifiers=("cnr", "case_number"), search=("case_number", "party")):
+          identifiers=("cnr", "case_number"), search=("case_number", "party"),
+          adapter=None):
+    adapter = adapter or {}
+    schemes = adapter.get("schemes", [])
     return {"code": code, "family": family, "name": name, "cnr_prefixes": list(cnr),
             "portal_url": portal, "deep_link": portal,
-            "identifier_modes": list(identifiers), "search_modes": list(search),
+            "deep_link_template": adapter.get("template"),
+            "identifier_modes": [s["code"] for s in schemes] or list(identifiers),
+            "identifier_schemes": schemes,
+            "search_modes": list(search),
+            "alias_of": adapter.get("alias_of"),
+            "adapter_note": adapter.get("note"),
             "live_status": live, "sort": sort}
 
 
@@ -182,10 +296,12 @@ def build(hc_dir, tribunals_path):
     # Tribunals from structure + corrections.
     structure = json.loads(Path(tribunals_path).read_text())
     for sort, (key, (code, name, portal, types)) in enumerate(TRIBUNALS.items(), 1):
-        live = "partial" if code in ("GSTAT", "DRT") else "live"
+        live = ("partial" if code in ("GSTAT", "DRT")
+                else "not_live" if code == "IPAB" else "live")
         courts.append(court(code, "tribunal", name, sort, portal=portal, live=live,
                             identifiers=("case_number", "diary_number"),
-                            search=("case_number", "party")))
+                            search=("case_number", "party", "alias"),
+                            adapter=TRIBUNAL_ADAPTERS.get(code)))
         names = list(structure.get(key, []))
         if code == "GSTAT":
             known = {n for n in names if "Principal" not in n}

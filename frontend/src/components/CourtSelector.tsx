@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { courtCasesApi, courtRegistryApi, mattersApi } from '../api/client'
 import type { CourtCaseAnalysis, CourtCaseDetail, CourtCaseSummary } from '../api/types'
-import { caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
+import { aliasLines, caseLabel, courtAlertLabel, courtCaseSearchParams, courtLookupBody, relationLabel, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
 import { filterOptions, selectionSummary, type RegistryOption } from '../lib/courtRegistry'
 import { normaliseCnr } from '../lib/cnr'
 import { EmptyState, Spinner } from './ui'
@@ -115,14 +115,21 @@ export default function CourtSelector() {
 
   // Phase C: DB-first lookup (public delta attempt server-side;
   // needs_manual shows the official deep-link + import form).
+  // Phase F: optional alias identifier (ack/GSTIN/ARN/OIO/old no).
+  const [aliasScheme, setAliasScheme] = useState('')
+  const [aliasValue, setAliasValue] = useState('')
   const [lookingUp, setLookingUp] = useState(false)
   const onLookup = async () => {
     setLookingUp(true); setSearchMsg('')
     try {
-      setDetail(await courtCasesApi.lookup(courtLookupBody({
-        court: court || undefined, bench: bench || undefined,
-        caseType: caseType || undefined, number, year, cnr,
-      })))
+      setDetail(await courtCasesApi.lookup({
+        ...courtLookupBody({
+          court: court || undefined, bench: bench || undefined,
+          caseType: caseType || undefined, number, year, cnr,
+        }),
+        ...(aliasScheme && aliasValue.trim()
+          ? { aliases: { [aliasScheme]: aliasValue.trim() } } : {}),
+      }))
     } catch (e) {
       setSearchMsg((e as Error).message)
     } finally { setLookingUp(false) }
@@ -134,6 +141,10 @@ export default function CourtSelector() {
   const [impNext, setImpNext] = useState('')
   const [impHearing, setImpHearing] = useState('')
   const [impPurpose, setImpPurpose] = useState('')
+  const [impAliasScheme, setImpAliasScheme] = useState('')
+  const [impAliasValue, setImpAliasValue] = useState('')
+  const [impRelation, setImpRelation] = useState('')
+  const [impRelationKey, setImpRelationKey] = useState('')
   const [impMsg, setImpMsg] = useState('')
   const onImport = async () => {
     if (!detail) return
@@ -145,6 +156,10 @@ export default function CourtSelector() {
         next_hearing_date: impNext || undefined,
         hearings: impHearing ? [{ hearing_date: impHearing, purpose: impPurpose.trim() || undefined }] : [],
         orders: [],
+        ...(impAliasScheme && impAliasValue.trim()
+          ? { aliases: { [impAliasScheme]: impAliasValue.trim() } } : {}),
+        ...(impRelation && impRelationKey.trim()
+          ? { relations: [{ relation: impRelation, case_key: impRelationKey.trim() }] } : {}),
       }))
       setImpMsg('Imported.')
     } catch (e) { setImpMsg((e as Error).message) }
@@ -265,6 +280,11 @@ export default function CourtSelector() {
       <h2 className="font-display text-xl tracking-tight">Court lookup</h2>
       <p className="text-stone-500 dark:text-stone-400 mt-1 text-[14px]">
         Select the court type, court, bench and case type — or paste a CNR.
+        We check our records first, then the official public route; where the
+        portal needs a captcha or login, open the official link and import
+        what it shows. Tribunal numbers repeat across benches, so the bench
+        matters. Alias identifiers (filing/ack number, GSTIN, ARN, OIO/OIA,
+        old consumer number) can be added and searched.
       </p>
       {(alerts.data?.count ?? 0) > 0 && (
         <div className="mt-3 rounded-lex bg-stone-50 dark:bg-white/5 px-3 py-2">
@@ -337,6 +357,28 @@ export default function CourtSelector() {
           {lookingUp ? 'Looking up…' : 'Look up case'}
         </button>
       </div>
+      {(courtRow?.identifier_schemes ?? []).some((s) => s.alias) && (
+        <div className="mt-3 flex flex-wrap items-end gap-3">
+          <div className="min-w-[220px]">
+            <label className={labelCls}>Alias identifier (optional)</label>
+            <select value={aliasScheme} onChange={(e) => setAliasScheme(e.target.value)}
+              className={inputCls} aria-label="Alias identifier type">
+              <option value="">Select identifier…</option>
+              {(courtRow?.identifier_schemes ?? []).filter((s) => s.alias).map((s) => (
+                <option key={s.code} value={s.code}>{s.label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="w-52">
+            <label className={labelCls}>Identifier value</label>
+            <input value={aliasValue} onChange={(e) => setAliasValue(e.target.value)}
+              className={inputCls} aria-label="Alias identifier value" />
+          </div>
+        </div>
+      )}
+      {courtRow?.adapter_note && (
+        <p className="mt-2 text-[12.5px] text-stone-500 dark:text-stone-400">{courtRow.adapter_note}</p>
+      )}
       {searchMsg && <p className="mt-2 text-[13px] text-stone-500 dark:text-stone-400">{searchMsg}</p>}
       {results && results.length > 0 && (
         <ul className="mt-4 divide-y divide-stone-100 dark:divide-white/5">
@@ -369,6 +411,15 @@ export default function CourtSelector() {
           )}
           {detail.case.respondents.length > 0 && (
             <p className="text-[13px]">Respondents: {detail.case.respondents.join(', ')}</p>
+          )}
+          {aliasLines(detail.case.aliases ?? {}, detail.identifier_schemes ?? []).map((line) => (
+            <p key={line} className="text-[13px]">{line}</p>
+          ))}
+          {(detail.case.relations ?? []).map((r) => (
+            <p key={`${r.relation}-${r.case_key}`} className="text-[13px]">{relationLabel(r)}</p>
+          ))}
+          {detail.adapter_note && (
+            <p className="mt-1 text-[12.5px] text-stone-500 dark:text-stone-400">{detail.adapter_note}</p>
           )}
           <h4 className="mt-3 text-[13px] font-medium">Orders</h4>
           {detail.orders.length === 0
@@ -514,6 +565,38 @@ export default function CourtSelector() {
               <label className={labelCls}>Hearing purpose</label>
               <input value={impPurpose} onChange={(e) => setImpPurpose(e.target.value)}
                 placeholder="e.g. Arguments" className={inputCls} aria-label="Hearing purpose" />
+            </div>
+          </div>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            <div>
+              <label className={labelCls}>Alias identifier (optional)</label>
+              <select value={impAliasScheme} onChange={(e) => setImpAliasScheme(e.target.value)}
+                className={inputCls} aria-label="Import alias identifier type">
+                <option value="">Select identifier…</option>
+                {(detail.identifier_schemes ?? []).filter((s) => s.alias).map((s) => (
+                  <option key={s.code} value={s.code}>{s.label}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>Identifier value</label>
+              <input value={impAliasValue} onChange={(e) => setImpAliasValue(e.target.value)}
+                className={inputCls} aria-label="Import alias identifier value" />
+            </div>
+            <div>
+              <label className={labelCls}>Linked case relation (optional)</label>
+              <select value={impRelation} onChange={(e) => setImpRelation(e.target.value)}
+                className={inputCls} aria-label="Linked case relation">
+                <option value="">None</option>
+                <option value="appeal_of">Appeal of</option>
+                <option value="ia_of">IA / application in</option>
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>Linked case key</label>
+              <input value={impRelationKey} onChange={(e) => setImpRelationKey(e.target.value)}
+                placeholder="e.g. NCLT:NCLT:NEW-DELHI-BENCH:CP:123:2024"
+                className={inputCls} aria-label="Linked case key" />
             </div>
           </div>
           <div className="mt-2 flex items-center gap-2">

@@ -17,6 +17,22 @@ pub struct CourtFamily {
     pub active: bool,
 }
 
+/// One identifier scheme a forum accepts (Phase F): the canonical
+/// case number, or an alias identifier (filing/diary/ack number,
+/// GSTIN+ARN, OIO/OIA, old consumer number…) stored on the case
+/// and searchable, never replacing the canonical key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IdentifierScheme {
+    pub code: String,
+    pub label: String,
+    #[serde(default)]
+    pub example: Option<String>,
+    /// True when this is an alias identifier, not the canonical
+    /// bench+type+number+year / CNR identity.
+    #[serde(default)]
+    pub alias: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Court {
     pub code: String,
@@ -26,10 +42,23 @@ pub struct Court {
     pub cnr_prefixes: Vec<String>,
     pub portal_url: Option<String>,
     pub deep_link: Option<String>,
+    /// Per-case manual-check URL pattern with {bench} {case_type}
+    /// {case_number} {case_year} {cnr} placeholders (Phase F).
+    /// Display/manual use only — the public adapter never fetches
+    /// a templated URL.
+    #[serde(default)]
+    pub deep_link_template: Option<String>,
     #[serde(default)]
     pub identifier_modes: Vec<String>,
     #[serde(default)]
+    pub identifier_schemes: Vec<IdentifierScheme>,
+    #[serde(default)]
     pub search_modes: Vec<String>,
+    /// Legacy forum routed to its successor court (IPAB → HC IPD).
+    #[serde(default)]
+    pub alias_of: Option<String>,
+    #[serde(default)]
+    pub adapter_note: Option<String>,
     pub live_status: String,
     pub sort: i64,
     #[serde(default = "yes")]
@@ -81,6 +110,29 @@ pub struct CnrDetect {
     pub family: String,
     pub court: String,
     pub bench: Option<String>,
+}
+
+/// Fill a court's deep-link template with a case's identity for
+/// the manual official-portal check. Unknown placeholders are
+/// left as-is; values are percent-encoded minimally (space, /).
+pub fn fill_deep_link_template(
+    template: &str,
+    bench: Option<&str>,
+    case_type: Option<&str>,
+    case_number: Option<&str>,
+    case_year: Option<i64>,
+    cnr: Option<&str>,
+) -> String {
+    let enc = |v: &str| v.replace(' ', "%20").replace('/', "%2F");
+    template
+        .replace("{bench}", &enc(bench.unwrap_or("")))
+        .replace("{case_type}", &enc(case_type.unwrap_or("")))
+        .replace("{case_number}", &enc(case_number.unwrap_or("")))
+        .replace(
+            "{case_year}",
+            &case_year.map(|y| y.to_string()).unwrap_or_default(),
+        )
+        .replace("{cnr}", &enc(cnr.unwrap_or("")))
 }
 
 pub fn registry() -> &'static Registry {
@@ -233,20 +285,27 @@ pub fn seed_writes() -> crate::db::DbWrite {
         ),
         DbWrite::sql(
             "INSERT INTO courts (code, family_code, name, cnr_prefixes, portal_url, deep_link, \
-             identifier_modes, search_modes, live_status, sort, active) \
+             deep_link_template, identifier_modes, identifier_schemes, search_modes, alias_of, \
+             adapter_note, live_status, sort, active) \
              SELECT x.code, x.family, x.name, \
                ARRAY(SELECT jsonb_array_elements_text(COALESCE(x.cnr_prefixes, '[]'::jsonb))), \
-               x.portal_url, x.deep_link, \
+               x.portal_url, x.deep_link, x.deep_link_template, \
                ARRAY(SELECT jsonb_array_elements_text(COALESCE(x.identifier_modes, '[]'::jsonb))), \
+               COALESCE(x.identifier_schemes, '[]'::jsonb), \
                ARRAY(SELECT jsonb_array_elements_text(COALESCE(x.search_modes, '[]'::jsonb))), \
+               x.alias_of, x.adapter_note, \
                x.live_status, x.sort, COALESCE(x.active, true) \
              FROM jsonb_to_recordset($1::jsonb) AS x(code text, family text, name text, \
-               cnr_prefixes jsonb, portal_url text, deep_link text, identifier_modes jsonb, \
-               search_modes jsonb, live_status text, sort bigint, active boolean) \
+               cnr_prefixes jsonb, portal_url text, deep_link text, deep_link_template text, \
+               identifier_modes jsonb, identifier_schemes jsonb, search_modes jsonb, \
+               alias_of text, adapter_note text, live_status text, sort bigint, active boolean) \
              ON CONFLICT (code) DO UPDATE SET family_code=EXCLUDED.family_code, name=EXCLUDED.name, \
                cnr_prefixes=EXCLUDED.cnr_prefixes, portal_url=EXCLUDED.portal_url, \
-               deep_link=EXCLUDED.deep_link, identifier_modes=EXCLUDED.identifier_modes, \
-               search_modes=EXCLUDED.search_modes, live_status=EXCLUDED.live_status, \
+               deep_link=EXCLUDED.deep_link, deep_link_template=EXCLUDED.deep_link_template, \
+               identifier_modes=EXCLUDED.identifier_modes, \
+               identifier_schemes=EXCLUDED.identifier_schemes, \
+               search_modes=EXCLUDED.search_modes, alias_of=EXCLUDED.alias_of, \
+               adapter_note=EXCLUDED.adapter_note, live_status=EXCLUDED.live_status, \
                sort=EXCLUDED.sort, active=EXCLUDED.active",
             json(serde_json::to_value(&r.courts).unwrap()),
         ),
@@ -310,7 +369,8 @@ mod tests {
         assert_eq!(count(r.families()), 3);
         assert_eq!(count(r.courts(Some("supreme_court"), None)), 1);
         assert_eq!(count(r.courts(Some("high_court"), None)), 25);
-        assert_eq!(count(r.courts(Some("tribunal"), None)), 15);
+        // 15 tribunals + IPAB legacy alias (Phase F).
+        assert_eq!(count(r.courts(Some("tribunal"), None)), 16);
         // 45 HC benches, corrections: GSTAT PB+31, NCLT 16, DRT 39.
         let hc_benches: usize = r
             .courts(Some("high_court"), None)
@@ -403,6 +463,56 @@ mod tests {
         assert_eq!(types[0].code, "CP");
         // Search + limit.
         assert_eq!(r.case_types(None, None, Some("writ"), 5).len(), 5);
+    }
+
+    /// Phase F: every tribunal carries adapter config (schemes +
+    /// note; template where a portal exists), IPAB routes to HC.
+    #[test]
+    fn tribunal_adapter_config() {
+        let r = registry();
+        for c in r.courts(Some("tribunal"), None) {
+            assert!(!c.identifier_schemes.is_empty(), "{} schemes", c.code);
+            assert!(c.adapter_note.is_some(), "{} note", c.code);
+            assert_eq!(
+                c.identifier_modes,
+                c.identifier_schemes.iter().map(|s| s.code.clone()).collect::<Vec<_>>(),
+                "{} modes mirror schemes",
+                c.code
+            );
+            if let Some(t) = &c.deep_link_template {
+                assert!(t.starts_with("https://"), "{} template https", c.code);
+                assert!(t.contains("{case_number}"), "{} template placeholder", c.code);
+            }
+        }
+        let schemes = |code: &str| {
+            r.court(code).unwrap().identifier_schemes.iter()
+                .map(|s| s.code.as_str()).collect::<Vec<_>>()
+        };
+        assert!(schemes("NCLT").contains(&"filing_number"));
+        assert!(schemes("ITAT").contains(&"ack_number"));
+        assert!(schemes("ITAT").contains(&"assessment_year"));
+        assert!(schemes("GSTAT").contains(&"gstin") && schemes("GSTAT").contains(&"arn"));
+        assert!(schemes("CESTAT").contains(&"oio_number") && schemes("CESTAT").contains(&"oia_number"));
+        assert!(schemes("APTEL").contains(&"dfr_number"));
+        for consumer in ["NCDRC", "SCDRC", "DCDRC"] {
+            assert!(schemes(consumer).contains(&"old_case_number"), "{consumer}");
+        }
+        // No-portal tribunals: no template invented.
+        for code in ["GSTAT", "DRT", "DRAT", "IPAB"] {
+            assert!(r.court(code).unwrap().deep_link_template.is_none(), "{code}");
+        }
+        let ipab = r.court("IPAB").unwrap();
+        assert_eq!(ipab.alias_of.as_deref(), Some("HC-DELHI"));
+        assert_eq!(ipab.live_status, "not_live");
+        assert!(ipab.adapter_note.as_deref().unwrap().contains("abolished"));
+        assert_eq!(r.benches("IPAB").unwrap().len(), 0);
+        // Template fill.
+        let filled = fill_deep_link_template(
+            r.court("NCLT").unwrap().deep_link_template.as_deref().unwrap(),
+            Some("NCLT:NEW-DELHI-BENCH"), Some("CP"), Some("123"), Some(2024), None,
+        );
+        assert!(filled.contains("case_number=123") && filled.contains("case_year=2024"), "{filled}");
+        assert!(!filled.contains('{'), "{filled}");
     }
 
     #[test]

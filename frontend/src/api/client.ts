@@ -1093,8 +1093,14 @@ export const courtCasesApi = {
       return r.data
     } catch (e) { throw new Error(err(e)) }
   },
-  async linkMatter(matterId: string, canonicalKey: string): Promise<void> {
-    try { await api.post(`/matters/${matterId}/court-case-link`, { canonical_key: canonicalKey }) }
+  async linkMatter(
+    matterId: string, canonicalKey: string,
+    relations?: { relation: string; case_key: string }[],
+  ): Promise<void> {
+    try {
+      await api.post(`/matters/${matterId}/court-case-link`,
+        { canonical_key: canonicalKey, relations: relations ?? [] })
+    }
     catch (e) { throw new Error(err(e)) }
   },
   async unlinkMatter(matterId: string, canonicalKey: string): Promise<void> {
