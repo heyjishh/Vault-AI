@@ -64,6 +64,9 @@ fn ensure_grouped(state: &AppState) {
     }
     let count = state.rag.corpus_document_count();
     state.court_cases.group_if_changed(count, || corpus_docs(state));
+    // G5: classify unchecked cases (title/order titles) so the
+    // practice-area/precedent facets have stored data behind them.
+    state.court_cases.ensure_facets();
 }
 
 /// Shared-fact write gate: a case linked to matters may be
@@ -125,6 +128,10 @@ pub struct SearchParams {
     pub advocate: Option<String>,
     pub document_type: Option<String>,
     pub summary_available: Option<bool>,
+    /// G5 inferred facets: practice_area (e.g. tax), precedent
+    /// (high|medium|low).
+    pub practice_area: Option<String>,
+    pub precedent: Option<String>,
     pub q: Option<String>,
     pub limit: Option<usize>,
 }
@@ -281,6 +288,7 @@ fn summary(hit: SearchHit) -> CaseSummary {
     case.headnote = None;
     case.key_facts.clear();
     case.summary_citations.clear();
+    case.analysis = None; // preview loads it from the analysis endpoint
     CaseSummary {
         case,
         orders_count,
@@ -329,6 +337,8 @@ pub async fn search(
             advocate: cap(p.advocate),
             document_type: p.document_type,
             summary_available: p.summary_available,
+            practice_area: cap(p.practice_area),
+            precedent: cap(p.precedent),
             q: cap(p.q),
             limit: p.limit.unwrap_or(50),
         },
@@ -358,15 +368,26 @@ pub async fn search(
                 "summary_available" => {
                     if f.value == "available" { "Summary available".into() } else { "No summary".into() }
                 }
+                "precedent" => format!("{} (inferred)", match f.value.as_str() {
+                    "high" => "High", "medium" => "Medium", "low" => "Low",
+                    other => other,
+                }),
+                "practice_area" => format!("{} (inferred)", f.value.replace('_', " ")),
                 _ => f.value.clone(),
             };
         }
     }
+    // G5: a facet is unavailable only when no case carries the
+    // inferred value yet — where present it is a real facet above.
+    let (has_area, has_precedent) = state.court_cases.facet_availability();
+    let mut unavailable_facets = Vec::new();
+    if !has_area { unavailable_facets.push("practice_area"); }
+    if !has_precedent { unavailable_facets.push("precedent"); }
     Json(SearchResponse {
         results: page.hits.into_iter().map(summary).collect(),
         total: page.total,
         facets,
-        unavailable_facets: vec!["practice_area", "precedent"],
+        unavailable_facets,
     })
 }
 
@@ -774,8 +795,10 @@ pub(crate) fn build_detail(
         obj.remove("imported_by");
         obj.remove("created_by");
         obj.remove("summary_by");
+        obj.remove("analysis_by");
     }
     case.provenance = provenance.clone();
+    case.analysis = None; // served by the analysis endpoint
     let court_row = crate::court_registry::registry().court(&case.court_code);
     let (official_deep_link, kind) = match deep_link(&case) {
         Some((u, k)) => (Some(u), Some(k.to_string())),
@@ -2014,11 +2037,310 @@ pub async fn generate_summary(
             &now,
         )
         .ok_or_else(|| not_found("court case not found"))?;
+    // G5: order text is the richest classifier input we have.
+    let (area, precedent) = crate::court_summary::classify_case_facets(
+        &case, &texts.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
+    state.court_cases.set_facets(&canonical_key, area, precedent);
     if force {
         state.court_cases.note_provenance(&canonical_key, "summary_by", &user.id);
         audit_shared(&state, &user, "Court case summary regenerated", &canonical_key);
     }
     Ok(Json(analysis_of(&updated, false).unwrap()))
+}
+
+
+// ------------------------------------------- G5 whole-case + coverage ---
+
+/// Whole-case analysis response: stored sections/citations/
+/// document lists + whether served from cache.
+#[derive(Serialize)]
+pub struct WholeCaseAnalysisResponse {
+    #[serde(flatten)]
+    pub analysis: crate::court_cases::WholeCaseAnalysis,
+    pub cached: bool,
+    pub latest_order_hash: Option<String>,
+}
+
+fn whole_analysis_of(case: &CourtCase, cached: bool) -> Option<WholeCaseAnalysisResponse> {
+    Some(WholeCaseAnalysisResponse {
+        analysis: case.analysis.clone()?,
+        cached,
+        latest_order_hash: crate::court_cases::summary_orders_hash(case),
+    })
+}
+
+/// GET /court-cases/{key}/analysis — cached whole-case analysis or 404.
+pub async fn get_analysis(
+    AuthUser(_user): AuthUser,
+    State(state): State<AppState>,
+    Path(canonical_key): Path<String>,
+) -> Result<Json<WholeCaseAnalysisResponse>, ApiError> {
+    ensure_grouped(&state);
+    let case = state
+        .court_cases
+        .get(&canonical_key)
+        .ok_or_else(|| not_found("court case not found"))?;
+    whole_analysis_of(&case, true)
+        .map(Json)
+        .ok_or_else(|| not_found("no whole-case analysis generated yet"))
+}
+
+/// POST /court-cases/{key}/analysis — consolidated whole-case
+/// analysis extending the summary: procedural history, issues,
+/// arguments, orders (each citing order date + doc id), status,
+/// next steps; documents included/unavailable listed with
+/// reasons. Cached by latest-order hash + order count; a
+/// regenerate after new orders is incremental (previous analysis
+/// + only the new orders go to the LLM). LLM via the existing
+/// route, quota/usage counted like the summary; no LLM or an
+/// unusable answer = labelled extractive fallback.
+pub async fn generate_analysis(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(canonical_key): Path<String>,
+    body: Option<Json<SummaryRequest>>,
+) -> Result<Json<WholeCaseAnalysisResponse>, ApiError> {
+    ensure_grouped(&state);
+    let case = state
+        .court_cases
+        .get(&canonical_key)
+        .ok_or_else(|| not_found("court case not found"))?;
+    let force = body.map(|Json(b)| b.force).unwrap_or(false);
+    if force {
+        require_shared_write(&state, &user, &canonical_key)?;
+    }
+    let check_force_limit = |user: &legal_rag_auth::User| {
+        if force
+            && !crate::court_sync::summary_force_limiter()
+                .allow(&format!("analysis:{}:{canonical_key}", user.id))
+        {
+            return Err(legal_rag_common::Error::TooManyRequests(
+                "analysis force rate limit: one forced regeneration per minute per case".into(),
+            )
+            .into());
+        }
+        Ok::<(), ApiError>(())
+    };
+    let cache_key = crate::court_cases::analysis_cache_key(&case);
+    if !force {
+        if let Some(cached) = whole_analysis_of(&case, true) {
+            if cached.analysis.hash == cache_key {
+                return Ok(Json(cached));
+            }
+        }
+    }
+    if case.documents.is_empty() && case.hearings.is_empty() && case.status.is_none() {
+        return Err(bad_request(
+            "nothing to analyse yet — sync or import an order/status first".into(),
+        ));
+    }
+    // Included: 20 most recent orders with corpus text that
+    // actually returns text. Everything else is listed
+    // unavailable with its reason — never silently dropped.
+    let selected: std::collections::HashSet<String> =
+        crate::court_cases::analysis_orders(&case)
+            .iter().map(|d| d.content_hash.clone()).collect();
+    let mut texts: Vec<(crate::court_cases::SummaryCitation, String)> = Vec::new();
+    let mut unavailable: Vec<crate::court_cases::AnalysisDocument> = Vec::new();
+    for doc in &case.documents {
+        let listed = |reason: &str| crate::court_cases::AnalysisDocument {
+            doc_id: doc.doc_id.clone(),
+            order_date: doc.order_date.clone(),
+            title: doc.title.clone(),
+            reason: Some(reason.to_string()),
+        };
+        match &doc.doc_id {
+            None => unavailable.push(listed(
+                "no document text on record (order known, not ingested yet)")),
+            Some(doc_id) if !selected.contains(&doc.content_hash) => {
+                unavailable.push(listed(
+                    "older order beyond the 20 most recent with text"))
+            }
+            Some(doc_id) => {
+                let text = state.rag.document_text(doc_id, 8_000).await.unwrap_or_default();
+                if text.trim().is_empty() {
+                    unavailable.push(listed("document text empty in our corpus"));
+                } else {
+                    let chunk_ids = state
+                        .rag
+                        .doc_info(doc_id)
+                        .map(|d| d.chunk_ids.into_iter().take(8).collect())
+                        .unwrap_or_default();
+                    texts.push((
+                        crate::court_cases::SummaryCitation {
+                            doc_id: Some(doc_id.clone()),
+                            chunk_ids,
+                            order_date: doc.order_date.clone(),
+                            title: doc.title.clone(),
+                        },
+                        text,
+                    ));
+                }
+            }
+        }
+    }
+    texts.sort_by(|a, b| a.0.order_date.cmp(&b.0.order_date));
+    let citations: Vec<_> = texts.iter().map(|(c, _)| c.clone()).collect();
+    let included: Vec<_> = citations.iter().map(|c| {
+        crate::court_cases::AnalysisDocument {
+            doc_id: c.doc_id.clone(),
+            order_date: c.order_date.clone(),
+            title: c.title.clone(),
+            reason: None,
+        }
+    }).collect();
+    // Incremental: previous analysis + only orders not cited before.
+    let previous = case.analysis.clone();
+    let previously_cited: std::collections::HashSet<&str> = previous
+        .as_ref()
+        .map(|a| a.citations.iter().filter_map(|c| c.doc_id.as_deref()).collect())
+        .unwrap_or_default();
+    let new_texts: Vec<_> = texts.iter()
+        .filter(|(c, _)| !c.doc_id.as_deref().is_some_and(|id| previously_cited.contains(id)))
+        .cloned()
+        .collect();
+    let new_orders = new_texts.len();
+    let incremental = previous.is_some() && new_orders > 0 && new_orders < texts.len();
+
+    let (sections, model, method) = if state.dyn_llm.is_some() && !texts.is_empty() {
+        static LLM_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _llm_guard = LLM_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        crate::routes::billing::ensure_quota(&state, &user.id)?;
+        check_force_limit(&user)?;
+        let order_block = |rows: &[(crate::court_cases::SummaryCitation, String)]| {
+            rows.iter().map(|(c, t)| format!(
+                "[Order {} · doc {}]\n{}",
+                c.order_date.as_deref().unwrap_or("undated"),
+                c.doc_id.as_deref().unwrap_or("no doc id"),
+                crate::routes::order_proposal::order_excerpt(t),
+            )).collect::<Vec<_>>().join("\n\n")
+        };
+        let joined = if incremental {
+            let prev = previous.as_ref().unwrap();
+            format!(
+                "Previous whole-case analysis (update it, do not restart):\n\
+                 Procedural history: {}\nIssues: {}\nArguments: {}\nOrders: {}\n\
+                 Status: {}\nNext steps: {}\n\nNew orders since then:\n{}",
+                prev.procedural_history,
+                prev.issues.join("; "),
+                prev.arguments.join("; "),
+                prev.orders.join("; "),
+                prev.status,
+                prev.next_steps.join("; "),
+                order_block(&new_texts),
+            )
+        } else {
+            order_block(&texts)
+        };
+        let scope = legal_rag_rag::usage::new_scope();
+        let llm_result = legal_rag_rag::usage::scope_usage(scope.clone(), async {
+            let system = "You analyse a whole Indian court case for a lawyer from its orders. \
+                Reply with one JSON object only: {\"procedural_history\": string, \
+                \"issues\": [string], \"arguments\": [string], \"orders\": [string], \
+                \"status\": string, \"next_steps\": [string]}. Ground every statement in \
+                the order text given; do not invent facts, dates or outcomes. In orders, \
+                one line per order citing its order date and doc id exactly as labelled. \
+                If a section has no basis in the orders, say so in that section.";
+            let raw = state.llm_uncached.complete_json(system, &joined).await.ok()?;
+            crate::court_summary::parse_llm_analysis(&raw)
+        })
+        .await;
+        let totals = scope.lock().map(|t| *t).unwrap_or_default();
+        if let Err(e) = state.billing.add_usage(&user.id, &totals) {
+            tracing::error!(error = %e, "usage not persisted");
+        }
+        match llm_result {
+            Some(sections) => {
+                (sections, state.dyn_llm.as_ref().map(|d| d.model()), "llm")
+            }
+            None => (crate::court_summary::extractive_analysis(&case, &texts), None, "extractive"),
+        }
+    } else {
+        check_force_limit(&user)?;
+        (crate::court_summary::extractive_analysis(&case, &texts), None, "extractive")
+    };
+    // Extractive fallback never replaces an LLM analysis.
+    if method == "extractive"
+        && case.analysis.as_ref().is_some_and(|a| a.method == "llm")
+    {
+        if let Some(cached) = whole_analysis_of(&case, true) {
+            return Ok(Json(cached));
+        }
+    }
+    let analysis = crate::court_cases::WholeCaseAnalysis {
+        procedural_history: sections.procedural_history,
+        issues: sections.issues,
+        arguments: sections.arguments,
+        orders: sections.orders,
+        status: if sections.status.is_empty() {
+            format!("Status on record: {}.",
+                case.status.as_deref().unwrap_or("not on record"))
+        } else {
+            sections.status
+        },
+        next_steps: sections.next_steps,
+        citations,
+        documents_included: included,
+        documents_unavailable: unavailable,
+        generated_at: Some(chrono::Utc::now().to_rfc3339()),
+        model,
+        method: method.to_string(),
+        hash: cache_key,
+        order_count: case.documents.len(),
+        incremental: incremental && method == "llm",
+        new_orders,
+    };
+    let updated = state
+        .court_cases
+        .set_analysis(&canonical_key, analysis)
+        .ok_or_else(|| not_found("court case not found"))?;
+    let (area, precedent) = crate::court_summary::classify_case_facets(
+        &case, &texts.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
+    state.court_cases.set_facets(&canonical_key, area, precedent);
+    if force {
+        state.court_cases.note_provenance(&canonical_key, "analysis_by", &user.id);
+        audit_shared(&state, &user, "Court case analysis regenerated", &canonical_key);
+    }
+    Ok(Json(whole_analysis_of(&updated, false).unwrap()))
+}
+
+/// GET /court-cases/coverage — G5 coverage dashboard counts over
+/// our records only: cases/orders/documents by family/court/
+/// bench, last updated, summary/analysis available,
+/// needs-manual/stale, open-data/cause-list sourced. Counts
+/// only, no case data; honest scope notes ride along.
+pub async fn coverage(
+    AuthUser(_user): AuthUser,
+    State(state): State<AppState>,
+) -> Json<crate::court_cases::Coverage> {
+    ensure_grouped(&state);
+    let reg = crate::court_registry::registry();
+    let mut cov = state.court_cases.coverage(
+        &|code| reg.court(code).map(|c| c.family.clone()),
+        // Stale = synced before but past cadence; never-synced is
+        // its own count, not double-counted as stale.
+        &|c| c.last_synced_at.is_some() && sync_state_of(c) == "stale",
+    );
+    for b in cov.by_family.iter_mut() {
+        if let Some(f) = reg.families().into_iter().find(|f| f.code == b.key) {
+            b.label = f.name.clone();
+        }
+    }
+    for b in cov.by_court.iter_mut() {
+        if let Some(c) = reg.court(&b.key) {
+            b.label = c.name.clone();
+        }
+    }
+    for b in cov.by_bench.iter_mut() {
+        if let Some(bench) = reg.benches.iter().find(|x| x.code == b.key) {
+            b.label = bench.name.clone();
+        }
+    }
+    Json(cov)
 }
 
 // --------------------------------------------------------- Phase D sync ---
@@ -2816,6 +3138,169 @@ mod tests {
         let (status, _) = call("POST", path2, force_tokens.access_token,
             Some(serde_json::json!({"force": true}))).await;
         assert_eq!(status, 429, "summary force rate limit");
+    }
+
+
+    /// G5: whole-case analysis (extractive cache/citations/
+    /// unavailable, LLM quota + incremental), inferred facets in
+    /// search, coverage dashboard counts.
+    #[tokio::test]
+    async fn g5_analysis_facets_coverage() {
+        let (mut state, token) = crate::state::test_support::test_state(false);
+        let report = state.rag.process_document_complete_with_password(
+            "order.txt",
+            b"INCOME TAX APPEAL\nAlpha vs Commissioner of Income Tax\n              The issue is whether the addition under the Income Tax Act can stand.\n              Learned counsel submitted that it cannot. Question of law framed.",
+            None, None, None,
+            Some("s3://b/NCLT/Delhi/2024/CP-123-2024__ABC_vs_XYZ__2024-05-01__a.pdf".into()),
+        ).await.unwrap();
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let client = reqwest::Client::new();
+        let call = |method: &str, path: String, token: String, body: Option<serde_json::Value>| {
+            let client = client.clone();
+            let method = method.to_string();
+            async move {
+                let mut req = match method.as_str() {
+                    "POST" => client.post(path),
+                    _ => client.get(path),
+                }.bearer_auth(token);
+                if let Some(b) = body { req = req.json(&b); }
+                let resp = req.send().await.unwrap();
+                let status = resp.status().as_u16();
+                (status, resp.json::<serde_json::Value>().await.unwrap_or_default())
+            }
+        };
+        let (status, body) = call("GET",
+            format!("{base}/api/v1/court-cases/search?court=NCLT"), token.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        let key = body["results"][0]["canonical_key"].as_str().unwrap().to_string();
+        let enc = key.replace(':', "%3A");
+        let analysis_path = format!("{base}/api/v1/court-cases/{enc}/analysis");
+
+        // No analysis yet 404; POST extractive with cited orders.
+        let (status, _) = call("GET", analysis_path.clone(), token.clone(), None).await;
+        assert_eq!(status, 404);
+        let (status, body) = call("POST", analysis_path.clone(), token.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["method"], "extractive");
+        assert_eq!(body["cached"], false);
+        assert_eq!(body["order_count"], 1);
+        assert!(body["hash"].as_str().unwrap().ends_with(":1"), "{body}");
+        assert!(body["procedural_history"].as_str().unwrap()
+            .contains("Extractive analysis (no AI model)"), "{body}");
+        assert!(body["issues"].to_string().contains("addition"), "{body}");
+        assert!(body["arguments"].to_string().contains("submitted"), "{body}");
+        assert!(body["orders"].to_string().contains("2024-05-01")
+            && body["orders"].to_string().contains(&report.doc_id), "{body}");
+        assert_eq!(body["citations"][0]["doc_id"], report.doc_id);
+        assert_eq!(body["documents_included"].as_array().unwrap().len(), 1);
+        assert_eq!(body["documents_unavailable"].as_array().unwrap().len(), 0);
+        let generated_at = body["generated_at"].as_str().unwrap().to_string();
+
+        // Cache hit (hash + order count unchanged), GET serves it.
+        let (status, body) = call("POST", analysis_path.clone(), token.clone(),
+            Some(serde_json::json!({}))).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["cached"], true);
+        assert_eq!(body["generated_at"], generated_at);
+
+        // Inferred facet stored from order text, searchable, and
+        // no longer named unavailable.
+        let (status, body) = call("GET",
+            format!("{base}/api/v1/court-cases/search?practice_area=tax"),
+            token.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["total"], 1, "{body}");
+        assert_eq!(body["results"][0]["practice_area"]["value"], "tax");
+        assert!(body["results"][0]["practice_area"]["confidence"].as_f64().unwrap() > 0.5);
+        assert!(body["results"][0]["practice_area"]["provenance"].as_str().unwrap()
+            .contains("inferred"));
+        assert!(body["facets"]["practice_area"].as_array().unwrap().iter()
+            .any(|f| f["value"] == "tax" && f["count"] == 1), "{body}");
+        assert!(!body["unavailable_facets"].as_array().unwrap().iter()
+            .any(|f| f == "practice_area"), "{body}");
+        assert!(body["results"][0]["analysis"].is_null(),
+            "search strips analysis text: {body}");
+
+        // Imported order without text: regenerates, listed
+        // unavailable with reason, order count in cache key moves.
+        let (status, _) = call("POST", format!("{base}/api/v1/court-cases/{enc}/import"),
+            token.clone(), Some(serde_json::json!({
+                "source_url": "https://nclt.gov.in/case/123", "status": "Pending",
+                "next_hearing_date": "2027-02-15",
+                "orders": [{"order_date": "2024-06-01", "title": "Order 2"}],
+            }))).await;
+        assert_eq!(status, 200);
+        let (status, body) = call("POST", analysis_path.clone(), token.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["cached"], false);
+        assert_eq!(body["order_count"], 2);
+        assert_eq!(body["documents_unavailable"].as_array().unwrap().len(), 1);
+        assert!(body["documents_unavailable"][0]["reason"].as_str().unwrap()
+            .contains("no document text"), "{body}");
+        assert!(body["next_steps"].to_string().contains("2027-02-15"), "{body}");
+
+        // Coverage dashboard: counts + honest notes + labels.
+        let (status, body) = call("GET",
+            format!("{base}/api/v1/court-cases/coverage"), token.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["cases"], 1);
+        assert_eq!(body["orders"], 2);
+        assert_eq!(body["documents"], 1);
+        assert_eq!(body["documents_unavailable"], 1);
+        assert_eq!(body["analysis_available"], 1);
+        assert_eq!(body["practice_area_inferred"], 1);
+        assert!(body["notes"].to_string().contains("our records only"), "{body}");
+        assert!(body["by_court"].as_array().unwrap().iter()
+            .any(|b| b["key"] == "NCLT" && b["label"] != "NCLT"), "{body}");
+        assert!(body["by_family"].as_array().unwrap().iter()
+            .any(|b| b["key"] == "tribunal" && b["cases"] == 1), "{body}");
+
+        // LLM path: quota-counted; then a new corpus order makes
+        // the next regeneration incremental.
+        let (llm_user, llm_tokens) =
+            state.auth.register("llm5@court.test", "court-test-password").unwrap();
+        let mock: std::sync::Arc<dyn legal_rag_rag::LlmClient> = std::sync::Arc::new(
+            legal_rag_rag::MockLlm::new(
+                "{\"procedural_history\": \"Filed 2024, part-heard.\", \
+                  \"issues\": [\"Whether addition stands\"], \
+                  \"arguments\": [\"Petitioner: no\"], \
+                  \"orders\": [\"2024-05-01 doc: issue framed\"], \
+                  \"status\": \"Pending\", \"next_steps\": [\"List 2027-02-15\"]}",
+            ),
+        );
+        state.llm_uncached = mock.clone();
+        state.dyn_llm = Some(std::sync::Arc::new(legal_rag_rag::DynamicLlm::new(
+            mock, None, None, "mock-model-1",
+        )));
+        let base2 = crate::routes::spawn_test_server(state.clone()).await;
+        let path2 = format!("{base2}/api/v1/court-cases/{enc}/analysis");
+        let before = state.billing.usage_of(&llm_user.id).total();
+        let (status, body) = call("POST", path2.clone(), llm_tokens.access_token.clone(),
+            Some(serde_json::json!({"force": true}))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["method"], "llm");
+        assert_eq!(body["incremental"], false);
+        assert!(state.billing.usage_of(&llm_user.id).total() > before, "usage charged");
+
+        state.rag.process_document_complete_with_password(
+            "order2.txt",
+            b"INCOME TAX APPEAL\nHeld that the addition cannot stand. Appeal allowed.",
+            None, None, None,
+            Some("s3://b/NCLT/Delhi/2024/CP-123-2024__ABC_vs_XYZ__2024-07-01__b.pdf".into()),
+        ).await.unwrap();
+        // Regroup (corpus count changed) then regenerate: only the
+        // new order is new since the previous analysis.
+        let (status, _) = call("GET",
+            format!("{base2}/api/v1/court-cases/search?court=NCLT"),
+            llm_tokens.access_token.clone(), None).await;
+        assert_eq!(status, 200);
+        let (status, body) = call("POST", path2, llm_tokens.access_token, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["method"], "llm");
+        assert_eq!(body["incremental"], true, "{body}");
+        assert_eq!(body["new_orders"], 1);
+        assert_eq!(body["order_count"], 3);
+        assert_eq!(body["documents_included"].as_array().unwrap().len(), 2);
     }
 
     /// Phase F: alias identifiers stored/searchable, relations on

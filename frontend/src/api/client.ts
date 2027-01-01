@@ -1178,6 +1178,33 @@ export const courtCasesApi = {
       return r.data
     } catch (e) { throw new Error(err(e)) }
   },
+  /** G5: cached whole-case analysis; null when none generated. */
+  async getAnalysis(canonicalKey: string) {
+    try {
+      const r = await api.get<import('./types').CourtWholeCaseAnalysis>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/analysis`)
+      return r.data
+    } catch (e) {
+      if (axios.isAxiosError(e) && e.response?.status === 404) return null
+      throw new Error(err(e))
+    }
+  },
+  /** Generate whole-case analysis (cached by latest-order hash +
+   *  order count server-side; force regenerates). */
+  async generateAnalysis(canonicalKey: string, force = false) {
+    try {
+      const r = await api.post<import('./types').CourtWholeCaseAnalysis>(
+        `/court-cases/${encodeURIComponent(canonicalKey)}/analysis`, { force })
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
+  /** G5 coverage dashboard counts (our records only). */
+  async coverage() {
+    try {
+      const r = await api.get<import('./types').CourtCoverage>('/court-cases/coverage')
+      return r.data
+    } catch (e) { throw new Error(err(e)) }
+  },
 }
 
 /** Space audit (client/membership): members only. */

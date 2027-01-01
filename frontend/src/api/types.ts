@@ -929,6 +929,9 @@ export interface CourtCase {
   relations: { relation: string; case_key: string }[] // appeal_of | ia_of
   summary?: string | null
   headnote?: string | null
+  /** G5 inferred facets: value + confidence + provenance. */
+  practice_area?: import('../lib/courtResearch').InferredFacet | null
+  precedent_value?: import('../lib/courtResearch').InferredFacet | null
 }
 
 export interface CourtCaseSummary extends CourtCase {
@@ -960,7 +963,7 @@ export interface CourtCaseSearchResponse {
   results: CourtCaseSummary[]
   total: number
   facets: Record<string, CourtFacetCount[]>
-  /** Facets with no data behind them (practice_area, precedent). */
+  /** Inferred facets no case carries yet (named, never faked). */
   unavailable_facets: string[]
 }
 
@@ -1068,6 +1071,58 @@ export interface CourtCaseAnalysis {
   model: string | null
   method: string // llm | extractive
   cached: boolean
+}
+
+/** G5 whole-case analysis: sections + order citations +
+ *  included/unavailable documents. method extractive = labelled
+ *  no-AI fallback. */
+export interface CourtWholeCaseAnalysis {
+  procedural_history: string
+  issues: string[]
+  arguments: string[]
+  orders: string[]
+  status: string
+  next_steps: string[]
+  citations: CourtCaseAnalysis['citations']
+  documents_included: {
+    doc_id: string | null; order_date: string | null
+    title: string | null; reason: string | null
+  }[]
+  documents_unavailable: {
+    doc_id: string | null; order_date: string | null
+    title: string | null; reason: string | null
+  }[]
+  generated_at: string | null
+  model: string | null
+  method: string // llm | extractive
+  hash: string
+  order_count: number
+  incremental: boolean
+  new_orders: number
+  cached: boolean
+  latest_order_hash: string | null
+}
+
+export interface CourtCoverageBucket {
+  key: string; label: string; cases: number; orders: number
+  documents: number; documents_unavailable: number
+  summary_available: number; analysis_available: number
+  needs_manual: number; stale: number; not_synced: number
+  practice_area_inferred: number; precedent_inferred: number
+  last_synced_at: string | null; latest_order_date: string | null
+}
+
+/** G5 coverage dashboard: counts over our records only. */
+export type CourtCoverage = import('../lib/courtResearch').CoverageTotals & {
+  practice_area_inferred: number
+  precedent_inferred: number
+  corpus_sourced: number
+  manual_sourced: number
+  other_sourced: number
+  by_family: CourtCoverageBucket[]
+  by_court: CourtCoverageBucket[]
+  by_bench: CourtCoverageBucket[]
+  notes: string[]
 }
 
 export interface CnrDetect {

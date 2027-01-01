@@ -7,6 +7,8 @@ import type { CourtCaseHearing, CourtCaseOrder } from '../api/types'
 export const FACET_KEYS = [
   'court_type', 'court', 'bench', 'case_type', 'status', 'year',
   'judge', 'advocate', 'document_type', 'summary_available',
+  // G5 inferred facets (stored with confidence + provenance).
+  'practice_area', 'precedent',
 ] as const
 export type FacetKey = (typeof FACET_KEYS)[number]
 export type FacetSelection = Partial<Record<FacetKey, string>>
@@ -22,15 +24,65 @@ const FACET_LABELS: Record<FacetKey, string> = {
   advocate: 'Advocate',
   document_type: 'Document type',
   summary_available: 'Summary',
+  practice_area: 'Practice area (inferred)',
+  precedent: 'Precedent value (inferred)',
 }
 export const facetLabel = (key: FacetKey): string => FACET_LABELS[key]
 
-/** Facets with no field in our records — shown labelled
- *  unavailable, never with invented counts. */
-export const UNAVAILABLE_FACETS = [
-  { key: 'practice_area', label: 'Practice area', note: 'Unavailable — practice area is not in our records yet.' },
-  { key: 'precedent', label: 'Precedent / treatment', note: 'Unavailable — precedent treatment is not in our records yet.' },
-] as const
+/** G5: practice area / precedent are inferred facets now; the
+ *  server names one unavailable only when no case carries it.
+ *  Honest note for that case, never invented counts. */
+export function unavailableFacetNote(key: string): string {
+  return key === 'practice_area'
+    ? 'Unavailable — practice area not inferred for any case yet.'
+    : 'Unavailable — precedent value not inferred for any case yet.'
+}
+
+export interface InferredFacet {
+  value: string
+  confidence: number
+  provenance: string
+  evidence: string[]
+}
+
+/** "Practice area: tax (inferred, 82% confidence)" or null. */
+export function inferredFacetLabel(
+  label: string, facet: InferredFacet | null | undefined,
+): string | null {
+  if (!facet) return null
+  return `${label}: ${facet.value.replace(/_/g, ' ')} (inferred, ${Math.round(facet.confidence * 100)}% confidence)`
+}
+
+/** Citation line for an order used by an analysis. */
+export function citationLabel(c: {
+  doc_id: string | null; order_date: string | null; title: string | null
+}): string {
+  const parts = [
+    c.order_date,
+    c.doc_id ? `doc ${c.doc_id}` : null,
+    c.title,
+  ].filter(Boolean)
+  return parts.length ? parts.join(' · ') : 'Undated order'
+}
+
+export interface CoverageTotals {
+  cases: number; orders: number; documents: number
+  documents_unavailable: number; summary_available: number
+  analysis_available: number; needs_manual: number; stale: number
+  not_synced: number; open_data_sourced: number; cause_list_sourced: number
+  last_synced_at: string | null; latest_order_date: string | null
+}
+
+/** Coverage dashboard headline lines (honest labels). */
+export function coverageHeadline(c: CoverageTotals): string[] {
+  return [
+    `${c.cases} cases · ${c.orders} orders · ${c.documents} documents with text · ${c.documents_unavailable} orders without text`,
+    `Summary available: ${c.summary_available} · whole-case analysis: ${c.analysis_available}`,
+    `Needs manual check: ${c.needs_manual} · stale: ${c.stale} · not synced: ${c.not_synced}`,
+    `Open-data sourced: ${c.open_data_sourced} · cause-list sourced: ${c.cause_list_sourced}`,
+    `Last synced: ${c.last_synced_at ? c.last_synced_at.slice(0, 10) : 'never'} · latest order: ${c.latest_order_date ?? 'none on record'}`,
+  ]
+}
 
 export type IdentifierKind = 'cnr' | 'diary' | 'case_number' | 'text'
 

@@ -2,12 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ExternalLink, FileText, Search, X } from 'lucide-react'
 import { courtCasesApi, openOriginalDocument, ragApi } from '../api/client'
-import type { CourtCaseAnalysis, CourtCaseDetail, CourtCaseOrder, CourtCaseSummary } from '../api/types'
+import type { CourtCaseAnalysis, CourtCaseDetail, CourtCaseOrder, CourtCaseSummary, CourtCoverage, CourtWholeCaseAnalysis } from '../api/types'
 import { caseLabel, deepLinkLabel, summaryMethodLabel, syncStateBanner } from '../lib/courtCases'
 import {
-  FACET_KEYS, UNAVAILABLE_FACETS, facetLabel, freshnessLabel, matchReasonLabel,
-  nextSelectionIndex, parseIdentifierQuery, parseResearchState, researchSearchParams,
-  serializeResearchState, sortExactFirst, timelineLanes, toggleFacet,
+  FACET_KEYS, citationLabel, coverageHeadline, facetLabel, freshnessLabel,
+  inferredFacetLabel, matchReasonLabel, nextSelectionIndex, parseIdentifierQuery,
+  parseResearchState, researchSearchParams, serializeResearchState, sortExactFirst,
+  timelineLanes, toggleFacet, unavailableFacetNote,
   type FacetKey, type FacetSelection,
 } from '../lib/courtResearch'
 import { AddToWorkspace, FallbackPanel } from './AddToWorkspace'
@@ -77,8 +78,29 @@ export default function CourtResearchWorkspace() {
     queryFn: () => courtCasesApi.getSummary(selected!.canonical_key),
     enabled: !!selected,
   })
+  const analysis = useQuery({
+    queryKey: ['court-research-analysis', selected?.canonical_key],
+    queryFn: () => courtCasesApi.getAnalysis(selected!.canonical_key),
+    enabled: !!selected,
+  })
+  const [coverageOpen, setCoverageOpen] = useState(false)
+  const coverage = useQuery({
+    queryKey: ['court-coverage'],
+    queryFn: () => courtCasesApi.coverage(),
+    enabled: coverageOpen, // counts scan every case; fetch on open
+  })
   const [generating, setGenerating] = useState(false)
   const [summaryMsg, setSummaryMsg] = useState('')
+  const [generatingAnalysis, setGeneratingAnalysis] = useState(false)
+  const [analysisMsg, setAnalysisMsg] = useState('')
+  const generateAnalysis = async () => {
+    if (!selected) return
+    setGeneratingAnalysis(true); setAnalysisMsg('')
+    try {
+      await courtCasesApi.generateAnalysis(selected.canonical_key, !!analysis.data)
+      await analysis.refetch()
+    } catch (e) { setAnalysisMsg((e as Error).message) } finally { setGeneratingAnalysis(false) }
+  }
   const generateSummary = async () => {
     if (!selected) return
     setGenerating(true); setSummaryMsg('')
@@ -140,6 +162,12 @@ export default function CourtResearchWorkspace() {
         </div>
       )}
 
+      <CoveragePanel
+        coverage={coverage.data ?? null}
+        loading={coverage.isFetching}
+        onToggle={setCoverageOpen}
+      />
+
       <div className="mt-4 grid gap-4 lg:grid-cols-[230px_minmax(0,1fr)_minmax(0,1.15fr)]">
         {/* Facets */}
         <aside className={`${paneCls} h-fit p-4`} aria-label="Filters">
@@ -152,10 +180,10 @@ export default function CourtResearchWorkspace() {
               onToggle={(v) => setFacets((f) => toggleFacet(f, key, v))}
             />
           ))}
-          {UNAVAILABLE_FACETS.map((f) => (
-            <div key={f.key} className="mt-4">
-              <h3 className={labelCls}>{f.label}</h3>
-              <p className="mt-1 text-[12px] text-stone-400">{f.note}</p>
+          {(search.data?.unavailable_facets ?? []).map((key) => (
+            <div key={key} className="mt-4">
+              <h3 className={labelCls}>{facetLabel(key as FacetKey)}</h3>
+              <p className="mt-1 text-[12px] text-stone-400">{unavailableFacetNote(key)}</p>
             </div>
           ))}
         </aside>
@@ -208,6 +236,10 @@ export default function CourtResearchWorkspace() {
               generating={generating}
               summaryMsg={summaryMsg}
               onGenerateSummary={() => void generateSummary()}
+              analysis={analysis.data ?? null}
+              generatingAnalysis={generatingAnalysis}
+              analysisMsg={analysisMsg}
+              onGenerateAnalysis={() => void generateAnalysis()}
               openOrder={openOrder}
               onOpenOrder={setOpenOrder}
             />
@@ -301,18 +333,28 @@ function ResultCard({ r, active, onOpen }: {
         <span className={chipCls}>{freshnessLabel(r)}</span>
         {!r.exact && <span className={chipCls}>{matchReasonLabel(r.match_reason)}</span>}
         {r.summary_available && <span className={chipCls}>Summary available</span>}
+        {inferredFacetLabel('Practice area', r.practice_area) && (
+          <span className={chipCls}>{inferredFacetLabel('Practice area', r.practice_area)}</span>
+        )}
+        {inferredFacetLabel('Precedent', r.precedent_value) && (
+          <span className={chipCls}>{inferredFacetLabel('Precedent', r.precedent_value)}</span>
+        )}
       </span>
     </button>
   )
 }
 
-function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary, openOrder, onOpenOrder }: {
+function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary, analysis, generatingAnalysis, analysisMsg, onGenerateAnalysis, openOrder, onOpenOrder }: {
   r: CourtCaseSummary
   detail: CourtCaseDetail
   summary: CourtCaseAnalysis | null
   generating: boolean
   summaryMsg: string
   onGenerateSummary: () => void
+  analysis: CourtWholeCaseAnalysis | null
+  generatingAnalysis: boolean
+  analysisMsg: string
+  onGenerateAnalysis: () => void
   openOrder: CourtCaseOrder | null
   onOpenOrder: (o: CourtCaseOrder | null) => void
 }) {
@@ -375,6 +417,85 @@ function Preview({ r, detail, summary, generating, summaryMsg, onGenerateSummary
           {generating ? 'Generating…' : summary ? 'Regenerate summary' : 'Generate summary'}
         </button>
         {summaryMsg && <span className="text-[12.5px] text-stone-500">{summaryMsg}</span>}
+      </div>
+
+      <h3 className="mt-5 text-[13.5px] font-semibold">Whole-case analysis</h3>
+      {inferredFacetLabel('Practice area', c.practice_area) && (
+        <p className="mt-1 text-[12.5px] text-stone-500" title={c.practice_area?.evidence.join(', ')}>
+          {inferredFacetLabel('Practice area', c.practice_area)}
+          {c.practice_area ? ` — ${c.practice_area.provenance}` : ''}
+        </p>
+      )}
+      {inferredFacetLabel('Precedent value', c.precedent_value) && (
+        <p className="mt-0.5 text-[12.5px] text-stone-500" title={c.precedent_value?.evidence.join(', ')}>
+          {inferredFacetLabel('Precedent value', c.precedent_value)}
+          {c.precedent_value ? ` — ${c.precedent_value.provenance}` : ''}
+        </p>
+      )}
+      {analysis ? (
+        <div className="mt-1 space-y-2 text-[13.5px]">
+          <p className="text-[12px] text-stone-400">
+            {analysis.method === 'llm'
+              ? `AI analysis${analysis.model ? ` (${analysis.model})` : ''}`
+              : 'Extractive analysis (no AI model)'}
+            {analysis.cached ? ' · cached' : ''}
+            {analysis.incremental ? ` · updated incrementally (${analysis.new_orders} new order${analysis.new_orders === 1 ? '' : 's'})` : ''}
+            {` · ${analysis.order_count} order${analysis.order_count === 1 ? '' : 's'} on record`}
+          </p>
+          <div>
+            <h4 className={labelCls}>Procedural history</h4>
+            <p className="whitespace-pre-wrap">{analysis.procedural_history}</p>
+          </div>
+          {([
+            ['Issues', analysis.issues],
+            ['Arguments', analysis.arguments],
+            ['Orders', analysis.orders],
+            ['Next steps', analysis.next_steps],
+          ] as [string, string[]][]).map(([label, rows]) => rows.length > 0 && (
+            <div key={label}>
+              <h4 className={labelCls}>{label}</h4>
+              <ul className="list-disc space-y-0.5 pl-5">
+                {rows.map((row, i) => <li key={i}>{row}</li>)}
+              </ul>
+            </div>
+          ))}
+          <div>
+            <h4 className={labelCls}>Status</h4>
+            <p>{analysis.status}</p>
+          </div>
+          <div>
+            <h4 className={labelCls}>Orders used (cited)</h4>
+            {analysis.citations.length === 0
+              ? <p className="text-stone-400">No order text used — metadata only.</p>
+              : (
+                <ul className="list-disc space-y-0.5 pl-5 text-[13px]">
+                  {analysis.citations.map((cit, i) => <li key={i}>{citationLabel(cit)}</li>)}
+                </ul>
+              )}
+          </div>
+          {analysis.documents_unavailable.length > 0 && (
+            <div>
+              <h4 className={labelCls}>Documents not included</h4>
+              <ul className="list-disc space-y-0.5 pl-5 text-[13px] text-stone-500">
+                {analysis.documents_unavailable.map((d, i) => (
+                  <li key={i}>{citationLabel(d)}{d.reason ? ` — ${d.reason}` : ''}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      ) : (
+        <p className="mt-1 text-[13px] text-stone-400">
+          No whole-case analysis generated yet — it covers procedural history,
+          issues, arguments, orders, status and next steps, citing the orders used.
+        </p>
+      )}
+      <div className="mt-2 flex items-center gap-2">
+        <button type="button" onClick={onGenerateAnalysis} disabled={generatingAnalysis}
+          className="rounded-lex border border-stone-300 px-3 py-1.5 text-[13px] font-medium disabled:opacity-50 dark:border-white/15">
+          {generatingAnalysis ? 'Analysing…' : analysis ? 'Regenerate analysis' : 'Generate whole-case analysis'}
+        </button>
+        {analysisMsg && <span className="text-[12.5px] text-stone-500">{analysisMsg}</span>}
       </div>
 
       <h3 className="mt-5 text-[13.5px] font-semibold">Timeline</h3>
@@ -534,5 +655,81 @@ function OrderViewer({ order, onClose }: { order: CourtCaseOrder; onClose: () =>
         </p>
       )}
     </div>
+  )
+}
+
+/** G5 coverage dashboard: counts over our records only, by
+ *  family/court/bench, with honest scope notes. */
+function CoveragePanel({ coverage, loading, onToggle }: {
+  coverage: CourtCoverage | null
+  loading: boolean
+  onToggle: (open: boolean) => void
+}) {
+  const table = (title: string, rows: CourtCoverage['by_court']) => (
+    <div className="min-w-0">
+      <h4 className={labelCls}>{title}</h4>
+      <table className="mt-1 w-full text-[12.5px]">
+        <thead>
+          <tr className="text-left text-stone-400">
+            <th className="py-0.5 pr-2 font-medium">Name</th>
+            <th className="py-0.5 pr-2 font-medium">Cases</th>
+            <th className="py-0.5 pr-2 font-medium">Orders</th>
+            <th className="py-0.5 pr-2 font-medium">Docs</th>
+            <th className="py-0.5 pr-2 font-medium">Summary</th>
+            <th className="py-0.5 pr-2 font-medium">Manual</th>
+            <th className="py-0.5 font-medium">Latest order</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.slice(0, 12).map((b) => (
+            <tr key={b.key} className="border-t border-stone-100 dark:border-white/5">
+              <td className="max-w-[180px] truncate py-0.5 pr-2" title={b.label}>{b.label}</td>
+              <td className="py-0.5 pr-2">{b.cases}</td>
+              <td className="py-0.5 pr-2">{b.orders}</td>
+              <td className="py-0.5 pr-2">{b.documents}</td>
+              <td className="py-0.5 pr-2">{b.summary_available}</td>
+              <td className="py-0.5 pr-2">{b.needs_manual}</td>
+              <td className="py-0.5">{b.latest_order_date ?? '—'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {rows.length > 12 && (
+        <p className="mt-0.5 text-[11.5px] text-stone-400">+{rows.length - 12} more</p>
+      )}
+    </div>
+  )
+  return (
+    <details
+      className={`${paneCls} mt-4 p-4`}
+      aria-label="Coverage dashboard"
+      onToggle={(e) => onToggle((e.target as HTMLDetailsElement).open)}
+    >
+      <summary className="cursor-pointer text-[13.5px] font-semibold">
+        Coverage dashboard{coverage ? ` — ${coverageHeadline(coverage)[0]}` : ''}
+      </summary>
+      {!coverage ? (
+        <p className="mt-2 text-[13px] text-stone-400">
+          {loading ? 'Counting cases in our records…' : 'Open to load coverage counts.'}
+        </p>
+      ) : (<>
+      <ul className="mt-2 space-y-0.5 text-[13px] text-stone-600 dark:text-stone-300">
+        {coverageHeadline(coverage).slice(1).map((line) => <li key={line}>{line}</li>)}
+        <li>
+          Practice area inferred: {coverage.practice_area_inferred} · precedent inferred:{' '}
+          {coverage.precedent_inferred} · corpus sourced: {coverage.corpus_sourced} ·
+          manual import: {coverage.manual_sourced}
+        </li>
+      </ul>
+      <div className="mt-3 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        {table('By court type', coverage.by_family)}
+        {table('By court', coverage.by_court)}
+        {table('By bench', coverage.by_bench)}
+      </div>
+      <ul className="mt-3 space-y-0.5 text-[12px] text-stone-400">
+        {coverage.notes.map((n) => <li key={n}>{n}</li>)}
+      </ul>
+      </>)}
+    </details>
   )
 }

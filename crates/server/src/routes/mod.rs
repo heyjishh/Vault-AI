@@ -236,6 +236,8 @@ pub fn router(state: AppState) -> Router {
         // Court cases (Phase B): corpus-grouped search/detail +
         // backfill dry-run counts. Auth; linked matters Space-gated.
         .route("/api/v1/court-cases/search", get(court_cases::search))
+        // G5: coverage dashboard counts (our records only).
+        .route("/api/v1/court-cases/coverage", get(court_cases::coverage))
         .route("/api/v1/court-cases/backfill/dry-run", get(court_cases::backfill_dry_run))
         // G1: operator open-data (HC+SC, CC-BY-4.0) ingest, admin only.
         .route("/api/v1/court-cases/open-data/ingest", post(court_cases::open_data_ingest))
@@ -263,6 +265,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/court-cases/{canonical_key}/summary",
             get(court_cases::get_summary).post(court_cases::generate_summary),
+        )
+        // G5: consolidated whole-case analysis, cited, cached by
+        // latest-order hash + order count.
+        .route(
+            "/api/v1/court-cases/{canonical_key}/analysis",
+            get(court_cases::get_analysis).post(court_cases::generate_analysis),
         )
         .route(
             "/api/v1/matters/{id}/court-case-link",
