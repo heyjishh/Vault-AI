@@ -70,3 +70,19 @@ Each phase: implement → ponytail review → fix → PR. Merge/deploy on his wo
 - Daily sync alerts on status/next-date/new-order change; manual refresh works.
 - Hearing changes only via confirmed proposal. Costs ledgered per Space.
 - No scraping/CAPTCHA automation anywhere; official deep-link always present.
+
+## Plan v2 order (JISHAN 2027-01-01: implement first, dropdowns, DB-first)
+
+Phase A — Registry + dropdowns: migration 010 (court_families, courts,
+court_benches, court_case_types), seed from hc-upstream CSV +
+tribunals_structure + corrections (GSTAT/NCLT/DRT), registry API,
+UI cascade court type → court → bench → case type (searchable).
+Phase B — court_cases grouping: parse S3 keys + HC CNR keys → case
+entity + documents[]; backfill job idempotent by canonical key;
+search/detail API competitor-shaped, deduped parties/judges.
+Phase C — Lookup flow: DB-first, stale/missing delta fetch via public
+cause-list/order routes + user-assisted official check, merge no-dup
+rules, fetched orders into corpus pipeline.
+Phase D — Daily sync + alerts + hearing proposals (as Phase 3 above).
+Phase E — Summary/headnote on demand + analysis citations.
+Phase F — Tribunals P1/P2/P3 adapters, hardening, review+audit, PR.

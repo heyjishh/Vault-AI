@@ -118,3 +118,57 @@ e-Committee/NIC + P1 tribunal registrars.
 Scraping/CAPTCHA automation, NJDG key borrowing, e-filing, certified copies,
 auto-creating hearings without confirmation, training on provider data
 beyond licence.
+
+## Corpus audit (2027-01-01) — what we have
+
+We have documents, not cases. No case entity table exists.
+- S3: tribunal/HC/SC buckets; tribunal keys parseable
+  `<Tribunal>/<Bench>/<Year>/<CaseNo>__<App>_vs_<Resp>__<OrderDate>__<id>`;
+  HC keys CNR-based; CESTAT ID-based; SC 43,658 PDFs.
+- Prod: documents + chunk_manifest + SereneDB legal_chunks (~10.4M),
+  36,687 docs verified 2026-12-30. Citator 48,462 edges.
+- Have: court, bench, CNR (HC), case no/type/year + parties (key, renamed
+  families), order dates, s3 keys, order count (derivable by grouping).
+- Gaps: judges/advocates structured, filing/registration, status,
+  disposal, next hearing, hearing history, summary/headnote.
+- OCR/embed tail incomplete (72 embed shards, ~385k OCR docs) — text
+  extraction inherits that gap; key-parsing does not.
+
+## Competitor schema (sample 2027-01-01) — mapping
+
+Case doc + relatedDocuments[] (orders) + timeline[] + hearingHistory[] +
+analysis{summary,headnote,keyFacts,citations}. Their data is dirty:
+duplicate judges/parties variants, advocates in wrong side, "Final
+Judgment" label on adjournment. We match shape, beat on dedupe:
+canonical party/judge normalisation, one row per order date+hash,
+status derived from latest hearing/order, provenance per field.
+Our response: same fields + last_synced_at, source, official deep-link,
+hearing proposal state. Summary/headnote generated on demand from chunks,
+cached by latest-order hash, citations to chunk ids.
+
+## Lookup flow (DB first, online delta, no dup / no missing)
+
+1. User selects dropdowns: court type → court → bench → case type,
+   enters case number/year (or CNR/diary/party).
+2. Lookup in our DB (court_cases grouped from corpus). Hit → return
+   instantly with orders timeline.
+3. Delta check: if last_synced_at stale or next hearing unknown/past,
+   fetch missing from online routes (cause lists/orders public ingest,
+   user-assisted official check). Merge by canonical key:
+   CNR (SC/HC) or forum+bench+type+number+year (tribunal).
+   Orders dedupe by (case_key, order_date, content_hash).
+   Hearing history dedupe by (case_key, business_date, hearing_date, purpose).
+4. Fetched orders enter corpus pipeline (S3 naming rule, chunk/embed
+   queue) — fetched data becomes corpus, never a side silo.
+5. No DB hit → online routes → create court_cases row + corpus ingest.
+   No online hit → honest not-found with official deep-link.
+
+## Registry seed assets already in codebase
+
+- HC: 25 courts, 45 benches, 5,969 per-bench case-type rows
+  (~/workspace/hc-upstream/ court-codes, bench-codes, dropdown CSV).
+- Tribunals: tribunals_structure.json 34 families; fetcher portal values
+  NCLT/ITAT(30)/CESTAT(9)/CAT(19)/AFT(11).
+- Corrections before seed: GSTAT PB+31 state benches (structure stale),
+  NCLT 16 benches, DRT 39 instances/25 cities.
+- Totals ~40 courts, ~249 benches, ~6,100 case-type rows.
