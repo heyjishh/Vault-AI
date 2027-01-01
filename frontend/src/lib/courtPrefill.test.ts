@@ -35,10 +35,19 @@ test('mergePrefill fills only empty fields, reports applied/skipped', () => {
 })
 
 test('parseCaseNumberInput + lookupReady (cascade + number/CNR)', () => {
-  assert.deepEqual(parseCaseNumberInput('CP 123/2024'), { number: '123', year: 2024 })
-  assert.deepEqual(parseCaseNumberInput('123/2024'), { number: '123', year: 2024 })
-  assert.deepEqual(parseCaseNumberInput('123'), { number: '123', year: undefined })
-  assert.deepEqual(parseCaseNumberInput(''), { number: '', year: undefined })
+  assert.deepEqual(parseCaseNumberInput('CP 123/2024'), { number: '123', year: 2024, caseType: 'CP' })
+  assert.deepEqual(parseCaseNumberInput('123/2024'), { number: '123', year: 2024, caseType: undefined })
+  assert.deepEqual(parseCaseNumberInput('123'), { number: '123', year: undefined, caseType: undefined })
+  assert.deepEqual(parseCaseNumberInput(''), { number: '', year: undefined, caseType: undefined })
+  // User-reported SC format + variants all mean CA 1926/2010.
+  for (const raw of [
+    'C.A. No.-001926-001926 - 2010', '  C.A.   No. - 001926 - 001926  -  2010 ',
+    'CA 1926/2010', 'C.A. No. 1926 of 2010', 'CA No.1926/2010', 'ca-1926 - 2010',
+  ]) assert.deepEqual(parseCaseNumberInput(raw),
+    { number: '1926', year: 2010, caseType: 'CA' }, raw)
+  // Differing range is not one case number.
+  assert.deepEqual(parseCaseNumberInput('CA 1926-1927/2010'),
+    { number: '', year: undefined, caseType: undefined })
   const cascade = { family: 'tribunal', court: 'NCLT', bench: '', caseType: 'CP' }
   assert.equal(lookupReady(cascade, '123/2024', ''), true)
   assert.equal(lookupReady(cascade, '123', ''), false)
@@ -46,6 +55,8 @@ test('parseCaseNumberInput + lookupReady (cascade + number/CNR)', () => {
   assert.equal(lookupReady({ family: '', court: '', bench: '', caseType: '' },
     '', 'DLHC010012342024'), true)
   assert.equal(lookupReady(cascade, '', 'short'), false)
+  assert.equal(lookupReady({ family: 'supreme_court', court: 'SC', bench: 'SC:PB', caseType: '' },
+    'C.A. No.-001926-001926 - 2010', ''), true)
 })
 
 test('fallback + receipt labels are plain', () => {

@@ -97,12 +97,32 @@ export function mergePrefill(
   return { fields, applied, skipped }
 }
 
-/** "CP 123/2024" / "123/2024" / "123" → number + optional year
- *  for the auto-lookup (cascade supplies court/bench/type). */
-export function parseCaseNumberInput(raw: string): { number: string; year?: number } {
-  const m = raw.trim().match(/(\d+)\s*(?:\/\s*(\d{4}))?\s*$/)
-  if (!m) return { number: '', year: undefined }
-  return { number: m[1].replace(/^0+(?=\d)/, ''), year: m[2] ? Number(m[2]) : undefined }
+/** Case-number input normalisation, mirrored server-side
+ *  (court_cases::parse_case_number_input): trim, collapse
+ *  whitespace, spaces around - / . ignored, "No." dropped,
+ *  leading zeros stripped, an identical duplicated number
+ *  segment collapsed. "C.A. No.-001926-001926 - 2010",
+ *  "CA 1926/2010" and "C.A. No. 1926 of 2010" all parse to
+ *  { number: '1926', year: 2010, caseType: 'CA' }.
+ *  A differing range (1926-1927/2010) is not one case: empty. */
+export function parseCaseNumberInput(raw: string):
+  { number: string; year?: number; caseType?: string } {
+  const tokens = (raw.toUpperCase().match(/[A-Z]+\d*|\d+[A-Z]*/g) ?? [])
+    .flatMap((t) => {
+      const m = t.match(/^([A-Z]+)(\d.*)$/)
+      return m ? [m[1], m[2]] : [t]
+    })
+    .filter((t) => t !== 'NO' && t !== 'NUMBER' && t !== 'OF')
+  const nums = tokens.filter((t) => /^\d/.test(t))
+  const type = tokens.filter((t) => /^[A-Z]/.test(t)).join('')
+  let year: number | undefined
+  if (nums.length > 1 && /^\d{4}$/.test(nums[nums.length - 1])) {
+    const y = Number(nums[nums.length - 1])
+    if (y >= 1900 && y <= 2100) { year = y; nums.pop() }
+  }
+  const norm = [...new Set(nums.map((n) => n.replace(/^0+(?=\d)/, '')))]
+  if (norm.length !== 1) return { number: '', year: undefined, caseType: undefined }
+  return { number: norm[0], year, caseType: type || undefined }
 }
 
 /** Auto-lookup fires on a valid CNR, or cascade court+case type
@@ -112,8 +132,8 @@ export function lookupReady(
   caseNumber: string, cnr: string,
 ): boolean {
   if (/^[A-Za-z]{4}\d{12}$/.test(cnr.replace(/[\s-]/g, ''))) return true
-  const { number, year } = parseCaseNumberInput(caseNumber)
-  return !!(cascade.court && cascade.caseType && number && year)
+  const { number, year, caseType } = parseCaseNumberInput(caseNumber)
+  return !!(cascade.court && (cascade.caseType || caseType) && number && year)
 }
 
 export function fallbackStatusLabel(status: string): string {

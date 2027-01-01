@@ -3,6 +3,7 @@
  *  provenance/freshness labels, two-lane timeline, preserved
  *  state. No fetching here — the component owns that. */
 import type { CourtCaseHearing, CourtCaseOrder } from '../api/types'
+import { parseCaseNumberInput } from './courtPrefill.ts'
 
 export const FACET_KEYS = [
   'court_type', 'court', 'bench', 'case_type', 'status', 'year',
@@ -94,8 +95,13 @@ export function parseIdentifierQuery(raw: string): { kind: IdentifierKind; value
   if (/^[A-Z]{4}\d{12}$/.test(alnum)) return { kind: 'cnr', value: alnum }
   const diary = q.match(/^(?:diary|filing)(?:\s*no\.?)?\s+(.+)$/i)
   if (diary) return { kind: 'diary', value: diary[1].trim() }
-  if (/(?:^|\s)\d+\s*\/\s*(?:19|20)\d{2}$/.test(q)) {
-    return { kind: 'case_number', value: q.replace(/\s*\/\s*/, '/') }
+  const parsed = parseCaseNumberInput(q)
+  if (parsed.number && parsed.year &&
+      (parsed.caseType || /[\/-]|\bof\b/i.test(q))) {
+    return {
+      kind: 'case_number',
+      value: `${parsed.caseType ? `${parsed.caseType} ` : ''}${parsed.number}/${parsed.year}`,
+    }
   }
   return { kind: 'text', value: q }
 }
