@@ -1288,6 +1288,70 @@ impl CourtCaseStore {
         CourtCaseStore::new().group_documents(docs)
     }
 
+    /// Merge one verified final order found by chunk-content
+    /// citation search (judgment chunked under a wrong filename
+    /// or with no documents row, so filename grouping and the
+    /// header scan never saw it). Caller verified the header
+    /// citation equals this case's canonical identity and the
+    /// order is final; this only records it, labelled
+    /// chunk-content provenance. Idempotent by doc_id.
+    /// Returns true when the case now carries the document.
+    pub fn merge_chunk_content(
+        &self,
+        case_key: &str,
+        doc_id: &str,
+        title: Option<String>,
+        source_uri: String,
+        order_date: Option<String>,
+        insc: Option<String>,
+    ) -> bool {
+        let mut data = self.data.write().unwrap();
+        let Some(case) = data.cases.get_mut(case_key) else {
+            return false;
+        };
+        let mut dirty = false;
+        if !case.documents.iter().any(|d| d.content_hash == doc_id) {
+            case.documents.push(CaseDocument {
+                doc_id: Some(doc_id.to_string()),
+                source_uri,
+                order_date: order_date.clone(),
+                content_hash: doc_id.to_string(),
+                title,
+                order_type: Some("final".to_string()),
+            });
+            case.facets_checked = false;
+            dirty = true;
+        }
+        if let Some(d) = &order_date {
+            if case.last_order_date.as_deref().is_none_or(|cur| d.as_str() > cur) {
+                case.last_order_date = Some(d.clone());
+                dirty = true;
+            }
+        }
+        if let Some(insc) = insc {
+            if case.aliases.get("insc") != Some(&insc) {
+                case.aliases.insert("insc".to_string(), insc);
+                dirty = true;
+            }
+        }
+        if !case.provenance.is_object() {
+            case.provenance = serde_json::json!({});
+        }
+        if case.provenance["grouped_from"] != "chunk-content" {
+            case.provenance["grouped_from"] = serde_json::json!("chunk-content");
+            case.provenance["chunk_content_doc_id"] = serde_json::json!(doc_id);
+            dirty = true;
+        }
+        if case.source == "user-lookup" {
+            case.source = "chunk-content".to_string();
+            dirty = true;
+        }
+        if dirty {
+            self.save(&data);
+        }
+        true
+    }
+
     pub fn search(&self, q: &SearchQuery) -> Vec<CourtCase> {
         self.search_page(q, &|_| None).hits.into_iter().map(|h| h.case).collect()
     }

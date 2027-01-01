@@ -2561,6 +2561,18 @@ impl RagAnything {
         Ok(out)
     }
 
+    /// Bounded exact-text search over header chunks (see
+    /// `VectorStore::search_text_contains`): citation variants
+    /// in, candidate chunks out. Callers verify identity from
+    /// `document_text` before trusting a hit.
+    pub async fn search_chunks_text(
+        &self,
+        needles: &[String],
+        limit: usize,
+    ) -> Result<Vec<crate::vector_store::ChunkRecord>> {
+        self.store.search_text_contains(needles, limit).await
+    }
+
     /// Resolve a chunk id to its owning document: (document id, full
     /// text). Citations carry chunk ids (record UUIDs), while the
     /// source viewer and Interact need the document behind the chunk.

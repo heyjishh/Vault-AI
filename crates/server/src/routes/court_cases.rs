@@ -123,6 +123,165 @@ fn ensure_grouped(state: &AppState) {
     state.court_cases.ensure_facets();
 }
 
+/// Citation text variants for chunk-content search: long-form
+/// type phrase, bare "N of YEAR", INSC alias and party name
+/// when known. Title + upper case (header OCR is usually one
+/// or the other); wildcards stripped by the store layer.
+fn citation_needles(case: &CourtCase) -> Vec<String> {
+    let (Some(number), Some(year)) = (&case.case_number, case.case_year) else {
+        return Vec::new();
+    };
+    let phrase = match case.case_type.as_deref() {
+        Some("CA") => Some("Civil Appeal"),
+        Some("CRLA") => Some("Criminal Appeal"),
+        Some("SLPC") => Some("Special Leave Petition (Civil)"),
+        Some("SLPCRL") => Some("Special Leave Petition (Criminal)"),
+        Some("WPC") => Some("Writ Petition (Civil)"),
+        Some("WPCRL") => Some("Writ Petition (Criminal)"),
+        Some("WP") => Some("Writ Petition"),
+        Some("RP") => Some("Review Petition"),
+        _ => None,
+    };
+    let mut base: Vec<String> = Vec::new();
+    if let Some(p) = phrase {
+        base.push(format!("{p} No. {number} of {year}"));
+    }
+    if let Some(ty) = &case.case_type {
+        base.push(format!("{ty} No. {number} of {year}"));
+    }
+    base.push(format!("{number} of {year}"));
+    if let Some(insc) = case.aliases.get("insc") {
+        base.push(insc.clone());
+        if let Some(num) = insc.split_whitespace().last() {
+            base.push(format!("INSC {num}"));
+        }
+    }
+    if let Some(party) = case.petitioners.first().filter(|p| p.len() >= 5) {
+        base.push(party.clone());
+    } else if let Some(title) = case.title.as_ref().filter(|t| t.len() >= 5) {
+        base.push(title.clone());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for n in base {
+        for v in [n.clone(), n.to_uppercase()] {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out.truncate(16);
+    out
+}
+
+/// Chunk-content merge: bounded header-chunk text search by
+/// citation variants, then per candidate doc verify from its
+/// own header text (document_text + header citation
+/// extraction) that identity == this case's canonical key —
+/// a chunk merely citing the case never merges. Final orders
+/// only (INSC neutral citation or JUDGMENT header, no interim
+/// signal). A registry-known non-corpus doc (user upload) is
+/// never merged into the global case; an orphan chunk (no
+/// documents row) is the exact gap this closes.
+async fn merge_chunk_content_on_demand(
+    state: &AppState,
+    case: &CourtCase,
+) -> Option<CourtCase> {
+    let needles = citation_needles(case);
+    if needles.is_empty() {
+        return None;
+    }
+    let hits = state.rag.search_chunks_text(&needles, 50).await.ok()?;
+    let mut doc_ids: Vec<String> = Vec::new();
+    for h in hits {
+        if !doc_ids.contains(&h.doc_id) {
+            doc_ids.push(h.doc_id);
+        }
+    }
+    for doc_id in doc_ids.into_iter().take(20) {
+        let known = state
+            .rag
+            .documents_where(|d| d.id == doc_id)
+            .into_iter()
+            .next();
+        if let Some(d) = &known {
+            if !d.is_corpus() {
+                continue; // user upload: never global case facts
+            }
+        }
+        let Ok(header) = state.rag.document_text(&doc_id, 4000).await else {
+            continue;
+        };
+        let upper = header.to_uppercase();
+        // Court guard: header type/number/year alone could be
+        // another court's same-numbered case.
+        let court_ok = if case.court_code == "SC" {
+            upper.contains("SUPREME COURT")
+        } else if case.court_code.starts_with("HC") {
+            upper.contains("HIGH COURT")
+        } else {
+            true
+        };
+        if !court_ok {
+            continue;
+        }
+        let Some(h) = crate::court_cases::extract_header_citation(&header) else {
+            continue;
+        };
+        let identity_ok = match (&case.cnr, &h.cnr) {
+            (Some(want), Some(got)) => want == got,
+            _ => crate::court_cases::canonical_key(
+                &case.court_code,
+                case.bench_code.as_deref(),
+                h.case_type.as_deref(),
+                h.number.as_deref(),
+                h.year,
+                None,
+            ) == case.canonical_key,
+        };
+        if !identity_ok {
+            continue;
+        }
+        // Final only: INSC citation or JUDGMENT header, and no
+        // interim/interlocutory signal anywhere in the header.
+        let interim = upper.contains("INTERIM") || upper.contains("INTERLOCUTORY");
+        let is_final = !interim && (h.insc.is_some() || upper.contains("JUDGMENT")
+            || upper.contains("JUDGEMENT"));
+        if !is_final {
+            continue;
+        }
+        let (title, source_uri, order_date) = match &known {
+            Some(d) => (
+                Some(d.title.clone()),
+                d.source_uri.clone(),
+                d.meta.decided_on.clone(),
+            ),
+            None => (
+                case.title.clone().or_else(|| {
+                    Some(format!(
+                        "{} No. {} of {} — final order",
+                        case.case_type.as_deref().unwrap_or("Case"),
+                        case.case_number.as_deref().unwrap_or(""),
+                        case.case_year.map(|y| y.to_string()).unwrap_or_default(),
+                    ))
+                }),
+                format!("chunk-content://{doc_id}"),
+                None,
+            ),
+        };
+        if state.court_cases.merge_chunk_content(
+            &case.canonical_key,
+            &doc_id,
+            title,
+            source_uri,
+            order_date,
+            h.insc.clone(),
+        ) {
+            return state.court_cases.get(&case.canonical_key);
+        }
+    }
+    None
+}
+
 /// Lookup/summary on a stub with no documents: scan corpus docs
 /// for this canonical identity and group matching ones in, even
 /// when the grouping watermark says unchanged (parser fixes and
@@ -185,6 +344,15 @@ async fn merge_corpus_on_demand(state: &AppState, case: CourtCase) -> CourtCase 
     if !matching.is_empty() {
         state.court_cases.group_documents(&matching);
         return state.court_cases.get(&case.canonical_key).unwrap_or(case);
+    }
+    // Chunk-content citation search: the judgment may be
+    // chunked in SereneDB under a wrong filename or with no
+    // documents row at all (CA 1926/2010 / 2025 INSC 1407
+    // shape) — invisible above, but its header chunk carries
+    // the citation. Bounded needles, header verification
+    // against the canonical key, final orders only.
+    if let Some(merged) = merge_chunk_content_on_demand(state, &case).await {
+        return merged;
     }
     // SC miss: fill from AWS Open Data (CC-BY) metadata scan —
     // corpus grouping alone left stubs at 0 orders when the
@@ -325,7 +493,9 @@ pub struct SearchResponse {
 
 /// Human provenance from the case source tag.
 fn provenance_label(source: &str) -> String {
-    if source == "corpus" {
+    if source == "chunk-content" {
+        "Corpus chunk content".into()
+    } else if source == "corpus" {
         "Corpus records".into()
     } else if source.starts_with("aws-open-data") {
         "Open data (AWS / Dattam Labs)".into()
@@ -4393,6 +4563,49 @@ mod tests {
         assert!(body.to_string().contains("1926"), "{body}");
         let orders = body["results"][0]["orders_count"].as_u64().unwrap_or(0);
         assert!(orders >= 1, "final order must merge into stub: {body}");
+    }
+
+    #[tokio::test]
+    async fn ca1926_wrong_filename_chunk_content_merges_final_only() {
+        // Judgment chunk exists but under a wrong filename with
+        // no case identity in key/title (header scan candidates
+        // exclude it: no /SC/ segment). Chunk-content citation
+        // search must find it, verify the header, merge final.
+        let (state, token) = crate::state::test_support::test_state(false);
+        for (name, text, uri) in [
+            ("scan.txt",
+             "2025 INSC 1407\nIN THE SUPREME COURT OF INDIA\nCIVIL APPELLATE JURISDICTION\nCivil Appeal No. 1926 of 2010\nSivanmalai Subramaniaswamy Devasthanam vs S. Muthusamy Gounder\nJUDGMENT\nAppeal allowed.",
+             "s3://misc-bucket/uploads/scan-0001.pdf"),
+            // False-merge guard: another case citing 1926/2010.
+            ("other.txt",
+             "IN THE SUPREME COURT OF INDIA\nCivil Appeal No. 999 of 2020\nX vs Y\nJUDGMENT\nRelied on Civil Appeal No. 1926 of 2010.",
+             "s3://misc-bucket/uploads/scan-0002.pdf"),
+            // Interim guard: same citation, interim order.
+            ("interim.txt",
+             "IN THE SUPREME COURT OF INDIA\nCivil Appeal No. 1926 of 2010\nSivanmalai vs Others\nINTERIM ORDER\nStay granted.",
+             "s3://misc-bucket/uploads/scan-0003.pdf"),
+        ] {
+            state.rag.process_document_complete_with_password(
+                name, text.as_bytes(), None, None, None,
+                Some(uri.into()),
+            ).await.unwrap();
+        }
+        let base = crate::routes::spawn_test_server(state.clone()).await;
+        let resp = reqwest::Client::new()
+            .get(format!("{base}/api/v1/court-cases/search?court=SC&bench=SC:PB&case_type=C.A.&number=1926&year=2010"))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let hit = &body["results"][0];
+        assert_eq!(hit["canonical_key"], "SC:SC:PB:CA:1926:2010", "{body}");
+        assert_eq!(hit["orders_count"], 1, "only the verified final order merges: {body}");
+        assert_eq!(hit["final_order_found"], true, "{body}");
+        assert_eq!(hit["provenance_label"], "Corpus chunk content", "{body}");
+        let case = state.court_cases.get("SC:SC:PB:CA:1926:2010").unwrap();
+        assert_eq!(case.documents.len(), 1);
+        assert_eq!(case.documents[0].order_type.as_deref(), Some("final"));
+        assert_eq!(case.aliases.get("insc").map(String::as_str), Some("2025 INSC 1407"));
+        assert_eq!(case.provenance["grouped_from"], "chunk-content");
     }
 
     #[tokio::test]
