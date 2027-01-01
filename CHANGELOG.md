@@ -14,6 +14,14 @@ live**, what is **built but unverified**, and what is **roadmap**.
 
 ## [Unreleased]
 
+### Added — 2027-01-02: SC open-data fill on lookup/search miss (`feat/sc-open-data-fill`; built, not deployed)
+- SC stub with 0 orders now scans AWS Open Data SC metadata
+  (CC-BY-4.0, Dattam Labs) per decision year, newest first,
+  cached in-process; a record whose own text carries the case
+  citation merges as a final judgment with attribution and
+  INSC alias. Interim gate unchanged. Kill switch
+  `LEGAL_RAG_SC_OPEN_DATA_FILL=0`.
+
 ### Added — 2027-01-02: Header-text citation extraction (`feat/header-citation-extraction`; built, not deployed)
 - First chunk/page text parsed for case type/number/year
   (Civil Appeal No. 1926 of 2010 and variants), diary, CNR and
