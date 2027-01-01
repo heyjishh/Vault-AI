@@ -14,6 +14,18 @@ live**, what is **built but unverified**, and what is **roadmap**.
 
 ## [Unreleased]
 
+### Added — 2027-01-02: Header-text citation extraction (`feat/header-citation-extraction`; built, not deployed)
+- First chunk/page text parsed for case type/number/year
+  (Civil Appeal No. 1926 of 2010 and variants), diary, CNR and
+  INSC; INSC identity aliases to the case-number case and any
+  earlier INSC shell merges into it (links relinked).
+- On-demand lookup/summary merges by extracted citation
+  (bounded 500-doc header scan of case-year SC/HC candidates);
+  backfill dry-run reports header_extracted / insc_aliased /
+  header_candidates / header_scanned (bounded scan, no writes).
+- Interim gate unchanged: only final orders enter corpus/global
+  search; header extraction changes identity, not visibility.
+
 ### Added — 2027-01-01: Interim orders stay private, only final orders enter corpus (`feat/interim-order-corpus-gate`; built, not deployed)
 - **Order classification** (`order_type`: final | interim | daily |
   unknown) on every court-case order, classified from an explicit

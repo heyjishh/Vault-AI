@@ -450,6 +450,9 @@ pub struct DocInput {
     pub title: String,
     pub source_uri: String,
     pub decided_on: Option<String>,
+    /// First chunk/page text when fetched (header citation
+    /// extraction); None on lean corpus rows.
+    pub header_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -464,6 +467,13 @@ pub struct GroupingCounts {
     /// Grouped cases per court code (dry-run SC/HC/tribunal split).
     #[serde(default)]
     pub cases_by_court: std::collections::BTreeMap<String, usize>,
+    /// Docs whose identity came from header text; INSC shells
+    /// merged into case-number cases; docs needing header fetch
+    /// (INSC-only / skipped SC-HC) and how many were scanned.
+    #[serde(default)] pub header_extracted: usize,
+    #[serde(default)] pub insc_aliased: usize,
+    #[serde(default)] pub header_candidates: usize,
+    #[serde(default)] pub header_scanned: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +543,8 @@ pub struct ParsedCase {
     pub petitioners: Vec<String>,
     pub respondents: Vec<String>,
     pub order_date: Option<String>,
+    pub aliases: BTreeMap<String, String>,
+    pub header_extracted: bool,
 }
 
 fn slug(s: &str) -> String {
@@ -631,6 +643,120 @@ fn bench_code_for(court: &str, bench_segment: &str) -> String {
     want
 }
 
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeaderCitation {
+    pub case_type: Option<String>,
+    pub number: Option<String>,
+    pub year: Option<i64>,
+    pub cnr: Option<String>,
+    pub diary: Option<String>,
+    pub insc: Option<String>,
+}
+
+/// Extract case identity from first chunk/page header text:
+/// "Civil Appeal No. 1926 of 2010", "C.A. No.-001926-001926 -
+/// 2010", diary, CNR, "2010 INSC 123". First 4000 chars only —
+/// citations later in the body are other cases. A range
+/// (1926-1927) yields the first number (lead case).
+pub fn extract_header_citation(text: &str) -> Option<HeaderCitation> {
+    let head: String = text.chars().take(4000).collect();
+    let upper = head.to_uppercase();
+    let mut out = HeaderCitation { cnr: find_cnr(&head), ..Default::default() };
+    // INSC: YEAR INSC NUM
+    let toks: Vec<String> = upper.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty()).map(str::to_string).collect();
+    for w in toks.windows(3) {
+        if w[1] == "INSC" {
+            if let (Ok(y), true) = (w[0].parse::<i64>(), w[2].chars().all(|c| c.is_ascii_digit())) {
+                if (1900..=2100).contains(&y) {
+                    out.insc = Some(format!("{y} INSC {}", w[2].trim_start_matches('0')));
+                }
+            }
+        }
+    }
+    // Diary No. 991 of 2009
+    if let Some(at) = upper.find("DIARY") {
+        let win = &head[at..(at + 40).min(head.len())];
+        let nums: Vec<String> = win.split(|c: char| !c.is_ascii_digit())
+            .filter(|t| !t.is_empty()).map(str::to_string).collect();
+        if nums.len() >= 2 {
+            if let Ok(y) = nums[1].parse::<i64>() {
+                if nums[1].len() == 4 && (1900..=2100).contains(&y) {
+                    out.diary = Some(format!("{}/{y}", nums[0].trim_start_matches('0')));
+                }
+            }
+        }
+    }
+    // Known type phrases, longest first.
+    const TYPES: &[(&str, &str)] = &[
+        ("SPECIAL LEAVE PETITION (CIVIL)", "SLPC"), ("SPECIAL LEAVE PETITION (CRIMINAL)", "SLPCRL"),
+        ("WRIT PETITION (CIVIL)", "WPC"), ("WRIT PETITION (CRIMINAL)", "WPCRL"),
+        ("CIVIL APPEAL", "CA"), ("CRIMINAL APPEAL", "CRLA"),
+        ("TRANSFER PETITION (CIVIL)", "TPC"), ("TRANSFER PETITION (CRIMINAL)", "TPCRL"),
+        ("REVIEW PETITION", "RP"), ("CURATIVE PETITION", "CURP"),
+        ("CONTEMPT PETITION", "CONTP"), ("ARBITRATION PETITION", "ARB"),
+        ("WRIT PETITION", "WP"), ("CIVIL SUIT", "CS"), ("FIRST APPEAL", "FA"),
+        ("SECOND APPEAL", "SA"), ("SLP(C)", "SLPC"), ("SLP (C)", "SLPC"),
+        ("W.P.(C)", "WPC"), ("W.P. (C)", "WPC"), ("C.A.", "CA"), ("CRL.A.", "CRLA"),
+        ("SLP", "SLP"), ("CA", "CA"), ("WP", "WP"),
+    ];
+    for (phrase, code) in TYPES {
+        if out.number.is_some() { break; }
+        for (at, _) in upper.match_indices(phrase) {
+            if out.number.is_some() { break; }
+            if phrase.len() <= 3 {
+                let before_ok = at == 0 || !upper.as_bytes()[at - 1].is_ascii_alphanumeric();
+                let after = upper.as_bytes().get(at + phrase.len());
+                if !before_ok || after.is_some_and(|c| c.is_ascii_alphanumeric()) { continue; }
+            }
+            let mut tail = &head[at + phrase.len()..(at + phrase.len() + 48).min(head.len())];
+            // Cut at first year-shaped number: diary/other
+            // citations after it must not pollute this one.
+            // Year is the 4-digit token after of/-// following
+            // the case number (1926 itself is year-shaped).
+            let up = tail.to_uppercase();
+            for pat in [" OF ", "/", " - "] {
+                let found = up.match_indices(pat)
+                    .find(|(at, _)| up[..*at].chars().last().is_some_and(|c| c.is_ascii_digit()))
+                    .map(|(at, _)| at);
+                if let Some(at) = found {
+                    let y = &tail[at + pat.len()..];
+                    if y.len() >= 4 && y[..4].chars().all(|c| c.is_ascii_digit()) {
+                        tail = &tail[..at + pat.len() + 4];
+                        break;
+                    }
+                }
+            }
+            // Range lead number: cut second number of 1926-1927.
+            let cleaned = tail.to_uppercase().replace("NOS.", "NO.").replace("NOS", "NO");
+            if let Some((_, num, year)) = parse_case_number_input(&format!("{code} {cleaned}")) {
+                if year.is_some() {
+                    out.case_type = Some(code.to_string());
+                    out.number = Some(num);
+                    out.year = year;
+                    break;
+                }
+            }
+            // Range refused by parser: take first num + year manually.
+            let nums: Vec<String> = cleaned.split(|c: char| !c.is_ascii_digit())
+                .filter(|t| !t.is_empty()).map(str::to_string).collect();
+            if nums.len() >= 2 {
+                if let Ok(y) = nums[nums.len() - 1].parse::<i64>() {
+                    if (1900..=2100).contains(&y) {
+                        out.case_type = Some(code.to_string());
+                        out.number = Some(nums[0].trim_start_matches('0').to_string());
+                        out.year = Some(y);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (out.number.is_some() || out.cnr.is_some() || out.insc.is_some() || out.diary.is_some())
+        .then_some(out)
+}
+
 /// Parse one corpus document's S3 key (+ title fallback) into its
 /// case identity. None = not a recognisable case document (skipped
 /// by the backfill, counted, never guessed).
@@ -666,9 +792,28 @@ pub fn parse_document(doc: &DocInput) -> Option<ParsedCase> {
         .or_else(|| parties_from(&doc.title));
     let (petitioners, respondents) = parties.clone().unwrap_or_default();
     let title = parties.map(|(p, r)| format!("{} vs {}", p.join(" & "), r.join(" & ")));
+    let header = doc.header_text.as_deref().and_then(extract_header_citation);
+    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(h) = &header {
+        if let Some(d) = &h.diary { aliases.insert("diary_number".into(), d.clone()); }
+        if let Some(i) = &h.insc { aliases.insert("insc".into(), i.clone()); }
+    }
+    // INSC in key is authoritative alias (header INSC may cite another case).
+    {
+        let toks: Vec<String> = stem.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty()).map(|t| t.to_uppercase()).collect();
+        if let Some(at) = toks.iter().position(|t| t == "INSC") {
+            if let (Some(y), Some(n)) = (toks.get(at.wrapping_sub(1)), toks.get(at + 1)) {
+                if y.parse::<i64>().is_ok_and(|y| (1900..=2100).contains(&y)) {
+                    aliases.insert("insc".into(), format!("{y} INSC {}", n.trim_start_matches('0')));
+                }
+            }
+        }
+    }
+    let header_extracted = header.as_ref().is_some_and(|h| h.number.is_some() || h.cnr.is_some());
 
     // CNR keys (High Courts): canonical key is the CNR itself.
-    if let Some(cnr) = find_cnr(key) {
+    if let Some(cnr) = find_cnr(key).or_else(|| header.as_ref().and_then(|h| h.cnr.clone())) {
         let detect = crate::court_registry::registry().detect_cnr(&cnr);
         let case_number = cnr[6..12].trim_start_matches('0').to_string();
         return Some(ParsedCase {
@@ -686,6 +831,8 @@ pub fn parse_document(doc: &DocInput) -> Option<ParsedCase> {
             petitioners,
             respondents,
             order_date,
+            aliases,
+            header_extracted,
         });
     }
 
@@ -709,7 +856,10 @@ pub fn parse_document(doc: &DocInput) -> Option<ParsedCase> {
     };
     // Filename first; SC party-named files carry the citation in
     // the title ("Civil Appeal No. 1926 of 2010 — A vs B").
-    let parsed_no = parse_case_no(parts[0], path_year).or_else(|| {
+    let parsed_no = header.as_ref().and_then(|h| match (&h.case_type, &h.number) {
+        (Some(t), Some(n)) => Some((t.clone(), n.clone(), h.year.or(path_year))),
+        _ => None,
+    }).or_else(|| parse_case_no(parts[0], path_year)).or_else(|| {
         (court_code == "SC").then(|| {
             // Citation window only — party names after it must
             // not pollute the case type.
@@ -775,6 +925,8 @@ pub fn parse_document(doc: &DocInput) -> Option<ParsedCase> {
         petitioners,
         respondents,
         order_date,
+        aliases,
+        header_extracted,
     })
 }
 
@@ -1009,11 +1161,56 @@ impl CourtCaseStore {
                 counts.documents_skipped += 1; // user upload, never corpus case
                 continue;
             }
+            if doc.header_text.is_some() { counts.header_scanned += 1; }
             let Some(p) = parse_document(doc) else {
                 counts.documents_skipped += 1;
+                if doc.header_text.is_none() { counts.header_candidates += 1; }
                 continue;
             };
             counts.documents_parsed += 1;
+            if p.header_extracted { counts.header_extracted += 1; }
+            if p.case_type.as_deref() == Some("INSC") && doc.header_text.is_none() {
+                counts.header_candidates += 1;
+            }
+            // INSC shell from earlier grouping merges into the
+            // case-number case once header extraction identifies it.
+            if let Some(insc) = p.aliases.get("insc") {
+                let parts: Vec<&str> = insc.split_whitespace().collect();
+                if parts.len() == 3 && p.case_type.as_deref() != Some("INSC") {
+                    let shell_key = format!("SC:SC:PB:INSC:{}:{}", parts[2], parts[0]);
+                    if shell_key != p.canonical_key {
+                        if let Some(shell) = data.cases.remove(&shell_key) {
+                            counts.insc_aliased += 1;
+                            dirty = true;
+                            for link in data.links.iter_mut() {
+                                if link.case_key == shell_key {
+                                    link.case_key = p.canonical_key.clone();
+                                }
+                            }
+                            let entry = data.cases.entry(p.canonical_key.clone())
+                                .or_insert_with(|| CourtCase {
+                                    canonical_key: p.canonical_key.clone(),
+                                    court_code: p.court_code.clone(),
+                                    bench_code: p.bench_code.clone(),
+                                    case_type: p.case_type.clone(),
+                                    case_number: p.case_number.clone(),
+                                    case_year: p.case_year,
+                                    title: shell.title.clone(),
+                                    source: "corpus".to_string(),
+                                    provenance: serde_json::json!({"grouped_from": "corpus_documents"}),
+                                    ..Default::default()
+                                });
+                            for d in shell.documents {
+                                if !entry.documents.iter().any(|x| x.content_hash == d.content_hash) {
+                                    entry.documents.push(d);
+                                }
+                            }
+                            merge_names(&mut entry.petitioners, shell.petitioners);
+                            merge_names(&mut entry.respondents, shell.respondents);
+                        }
+                    }
+                }
+            }
             let entry = data.cases.entry(p.canonical_key.clone()).or_insert_with(|| {
                 counts.new_cases += 1;
                 CourtCase {
@@ -1030,6 +1227,12 @@ impl CourtCaseStore {
                     ..Default::default()
                 }
             });
+            for (k, v) in &p.aliases {
+                if entry.aliases.get(k) != Some(v) {
+                    entry.aliases.insert(k.clone(), v.clone());
+                    dirty = true;
+                }
+            }
             if entry.title.is_none() && p.title.is_some() {
                 entry.title = p.title.clone();
                 dirty = true;
@@ -2510,7 +2713,7 @@ mod tests {
     use super::*;
 
     fn doc(id: &str, uri: &str, title: &str) -> DocInput {
-        DocInput { id: id.into(), title: title.into(), source_uri: uri.into(), decided_on: None }
+        DocInput { id: id.into(), title: title.into(), source_uri: uri.into(), decided_on: None, header_text: None }
     }
 
     #[test]
@@ -2984,6 +3187,40 @@ mod tests {
         let counts = CourtCaseStore::dry_run(&docs);
         assert_eq!(counts.cases_by_court.get("SC"), Some(&1));
         assert_eq!(counts.cases_by_court.get("NCLT"), Some(&1));
+    }
+
+    #[test]
+    fn header_citation_extraction_aliases_insc_to_case_number() {
+        let mut d = doc("d", "s3://supreme-court-order-lex/SC/2010/2010-05-01_ALPHA_v_BETA_2010_INSC_123.pdf", "Alpha v Beta");
+        d.header_text = Some("IN THE SUPREME COURT OF INDIA\nCIVIL APPELLATE JURISDICTION\nCivil Appeal No. 1926 of 2010\n(arising out of Diary No. 991 of 2009)\nAlpha v Beta\n2024 INSC 123".into());
+        let p = parse_document(&d).unwrap();
+        assert_eq!(p.canonical_key, "SC:SC:PB:CA:1926:2010");
+        assert_eq!(p.aliases.get("insc").map(String::as_str), Some("2010 INSC 123"));
+        assert_eq!(p.aliases.get("diary_number").map(String::as_str), Some("991/2009"));
+        assert!(p.header_extracted);
+        // Variants + HC CNR in header.
+        for h in ["C.A. No.-001926-001926 - 2010", "CA 1926/2010", "Civil Appeal Nos. 1926-1927 of 2010"] {
+            let c = extract_header_citation(h).unwrap();
+            assert_eq!((c.case_type.as_deref(), c.number.as_deref(), c.year), (Some("CA"), Some("1926"), Some(2010)), "{h}");
+        }
+        let c = extract_header_citation("W.P.(C) No. 1234 of 2024 CNR: DLHC010012342024").unwrap();
+        assert_eq!(c.cnr.as_deref(), Some("DLHC010012342024"));
+        // INSC-only case merged away when header arrives; interim stays non-final.
+        let store = CourtCaseStore::new();
+        let plain = doc("d", "s3://supreme-court-order-lex/SC/2010/2010-05-01_ALPHA_v_BETA_2010_INSC_123.pdf", "Alpha v Beta");
+        store.group_documents(&[plain]);
+        assert!(store.get("SC:SC:PB:INSC:123:2010").is_some());
+        let counts = store.group_documents(&[d]);
+        assert_eq!(counts.header_extracted, 1);
+        assert_eq!(counts.insc_aliased, 1);
+        assert!(store.get("SC:SC:PB:INSC:123:2010").is_none(), "INSC shell merged");
+        let case = store.get("SC:SC:PB:CA:1926:2010").unwrap();
+        assert_eq!(case.documents.len(), 1);
+        assert!(has_final_order(&case));
+        assert!(store.find_by_alias(Some("SC"), "insc", "2010 INSC 123").is_some());
+        // Dry-run counts.
+        let dry = CourtCaseStore::dry_run(&[doc("x", "s3://b/SC/2010/2010-05-01_A_v_B_2010_INSC_9.pdf", "A v B")]);
+        assert_eq!(dry.header_candidates, 1);
     }
 
     #[test]
