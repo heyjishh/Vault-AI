@@ -182,11 +182,24 @@ async fn merge_corpus_on_demand(state: &AppState, case: CourtCase) -> CourtCase 
             }
         }
     }
-    if matching.is_empty() {
-        return case;
+    if !matching.is_empty() {
+        state.court_cases.group_documents(&matching);
+        return state.court_cases.get(&case.canonical_key).unwrap_or(case);
     }
-    state.court_cases.group_documents(&matching);
-    state.court_cases.get(&case.canonical_key).unwrap_or(case)
+    // SC miss: fill from AWS Open Data (CC-BY) metadata scan —
+    // corpus grouping alone left stubs at 0 orders when the
+    // judgment was never ingested into prod documents.
+    if case.court_code == "SC" {
+        if let Some(ty) = case.case_type.as_deref() {
+            let insc = case.aliases.get("insc").map(String::as_str);
+            if let Some(rec) = crate::open_data::fetch_sc_fill(ty, number, year, insc).await {
+                let now = chrono::Utc::now().to_rfc3339();
+                state.court_cases.apply_open_data(&[rec], &[], false, &now);
+                return state.court_cases.get(&case.canonical_key).unwrap_or(case);
+            }
+        }
+    }
+    case
 }
 
 /// Shared-fact write gate: a case linked to matters may be

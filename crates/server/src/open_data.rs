@@ -71,6 +71,9 @@ pub struct OpenDataRecord {
     /// disposal/status/title, fail-closed unknown.
     #[serde(default)]
     pub order_type: Option<String>,
+    /// Neutral citation alias (SC INSC), searchable, never key.
+    #[serde(default)]
+    pub insc: Option<String>,
 }
 
 fn de_opt_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -326,6 +329,9 @@ pub fn merge_into(
         if case.cnr.is_none() {
             case.cnr = cnr.clone();
         }
+        if let Some(insc) = clean(&r.insc) {
+            case.aliases.entry("insc".into()).or_insert(insc);
+        }
         if let Some(cnr) = &cnr {
             by_cnr.entry(cnr.clone()).or_insert_with(|| case_key.clone());
         }
@@ -416,6 +422,164 @@ pub fn merge_into(
         }
     }
     counts
+}
+
+// ---- SC on-demand fill (lookup/search miss) ----
+// The operator ingest above only runs when someone posts an
+// index; a stub case therefore stayed at 0 orders forever.
+// On an SC miss we scan the public CC-BY metadata.tar per
+// decision year (newest first, cached in-process) for a record
+// whose own text carries this case citation, then merge it as
+// a final judgment. No CAPTCHA portal is touched; e-SCR/SCI
+// search is CAPTCHA-gated, this dataset is the public route.
+pub const SC_BUCKET: &str = "https://indian-supreme-court-judgments.s3.amazonaws.com";
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ScMetadata {
+    #[serde(default)] pub title: Option<String>,
+    #[serde(default)] pub petitioner: Option<String>,
+    #[serde(default)] pub respondent: Option<String>,
+    #[serde(default)] pub description: Option<String>,
+    #[serde(default)] pub judge: Option<String>,
+    #[serde(default)] pub citation: Option<String>,
+    #[serde(default)] pub case_id: Option<String>,
+    #[serde(default)] pub cnr: Option<String>,
+    #[serde(default)] pub decision_date: Option<String>,
+    #[serde(default)] pub disposal_nature: Option<String>,
+    #[serde(default)] pub path: Option<String>,
+    #[serde(default)] pub nc_display: Option<String>,
+    /// Any other string fields the dataset carries (case_no etc.)
+    /// are searched for the citation too — field names drift.
+    #[serde(flatten)] pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// Minimal ustar reader: JSON entries only, no tar dep.
+pub fn parse_metadata_tar(bytes: &[u8]) -> Vec<ScMetadata> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 512 <= bytes.len() {
+        let hdr = &bytes[off..off + 512];
+        if hdr.iter().all(|b| *b == 0) { break; }
+        // Tar size field is octal ASCII.
+        let size = usize::from_str_radix(
+            std::str::from_utf8(&hdr[124..136]).unwrap_or("")
+                .trim_matches(|c| c == '\0' || c == ' '), 8)
+            .unwrap_or(0);
+        let name = String::from_utf8_lossy(&hdr[..100]);
+        let start = off + 512;
+        let end = (start + size).min(bytes.len());
+        if name.trim_matches('\0').ends_with(".json") {
+            if let Ok(m) = serde_json::from_slice::<ScMetadata>(&bytes[start..end]) {
+                out.push(m);
+            }
+        }
+        off = start + size.div_ceil(512) * 512;
+    }
+    out
+}
+
+fn norm_cite(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase()
+}
+
+/// Match by the record's own citation text (description/title/
+/// citation fields) or a known INSC alias. Identity fields on
+/// the returned record come from the lookup, verified by match.
+pub fn match_sc_metadata(
+    metas: &[ScMetadata], case_type: &str, number: &str, year: i64,
+    insc_alias: Option<&str>,
+) -> Option<OpenDataRecord> {
+    let want_ty = crate::court_cases::normalize_case_type(case_type);
+    metas.iter().find_map(|m| {
+        let mut parts: Vec<&str> = [m.description.as_deref(), m.title.as_deref(),
+                    m.citation.as_deref(), m.case_id.as_deref()]
+            .into_iter().flatten().collect();
+        parts.extend(m.extra.values().filter_map(|v| v.as_str()));
+        let text = parts.join(" ");
+        let by_citation = crate::court_cases::extract_header_citation(&text)
+            .is_some_and(|h| h.case_type.as_deref() == Some(want_ty.as_str())
+                && h.number.as_deref() == Some(number.trim_start_matches('0'))
+                && h.year == Some(year));
+        let insc = clean(&m.case_id).filter(|v| v.to_uppercase().contains("INSC"))
+            .or_else(|| clean(&m.nc_display));
+        let by_insc = insc_alias.is_some_and(|a| insc.as_deref()
+            .is_some_and(|i| norm_cite(i) == norm_cite(a)));
+        if !by_citation && !by_insc { return None; }
+        let decision_year = norm_date(m.decision_date.as_deref())
+            .and_then(|d| d[..4].parse::<i64>().ok()).unwrap_or(year);
+        let pdf_url = clean(&m.path).map(|path| {
+            let stem = basename(path.trim_end_matches(".pdf"));
+            format!("{SC_BUCKET}/data/pdf/year={decision_year}/english/{stem}_EN.pdf")
+        });
+        Some(OpenDataRecord {
+            cnr: clean(&m.cnr).filter(|c| valid_cnr(&c.to_uppercase())),
+            court_code: Some("SC".into()),
+            bench_code: Some("SC:PB".into()),
+            case_type: Some(want_ty.clone()),
+            case_number: Some(number.to_string()),
+            case_year: Some(year),
+            title: clean(&m.title),
+            petitioner: clean(&m.petitioner),
+            respondent: clean(&m.respondent),
+            judge: clean(&m.judge),
+            decision_date: clean(&m.decision_date),
+            disposal_nature: clean(&m.disposal_nature),
+            pdf_url,
+            // Dataset = judgments; final only (interim gate).
+            order_type: Some("final".into()),
+            insc,
+            source: Some(SOURCE.into()),
+            ..Default::default()
+        })
+    })
+}
+
+/// Fetch+scan decision years newest-first (filing year floor,
+/// 25-year cap), caching each year's metadata in-process.
+/// Fail-soft: any fetch error just yields no fill.
+pub async fn fetch_sc_fill(
+    case_type: &str, number: &str, year: i64, insc_alias: Option<&str>,
+) -> Option<OpenDataRecord> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<std::collections::HashMap<i64, Vec<ScMetadata>>>> =
+        Mutex::new(None);
+    if std::env::var("LEGAL_RAG_SC_OPEN_DATA_FILL").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let base = std::env::var("LEGAL_RAG_SC_OPEN_DATA_BASE")
+        .ok().map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| crate::court_sync::public_https_url(s))
+        .unwrap_or_else(|| SC_BUCKET.into());
+    let current = chrono::Utc::now().format("%Y").to_string().parse::<i64>().unwrap_or(year);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build().ok()?;
+    for decision_year in (year.max(current - 25)..=current).rev() {
+        let cached = CACHE.lock().unwrap().as_ref()
+            .and_then(|c| c.get(&decision_year).cloned());
+        let metas = match cached {
+            Some(m) => m,
+            None => {
+                let url = format!("{base}/metadata/tar/year={decision_year}/metadata.tar");
+                let Ok(resp) = client.get(&url).send().await else { continue };
+                if !resp.status().is_success()
+                    || resp.content_length().is_some_and(|n| n > 128 * 1024 * 1024) {
+                    continue;
+                }
+                let Ok(bytes) = resp.bytes().await else { continue };
+                if bytes.len() > 128 * 1024 * 1024 { continue; }
+                let metas = parse_metadata_tar(&bytes);
+                CACHE.lock().unwrap().get_or_insert_with(Default::default)
+                    .insert(decision_year, metas.clone());
+                metas
+            }
+        };
+        if let Some(rec) = match_sc_metadata(&metas, case_type, number, year, insc_alias) {
+            return Some(rec);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -523,5 +687,39 @@ mod tests {
         assert_eq!((counts.new_orders, counts.corpus_skipped_orders), (1, 1));
         let doc = &cases["DLHC010012342024"].documents[0];
         assert_eq!(doc.order_type.as_deref(), Some("interim"));
+    }
+    #[test]
+    fn sc_metadata_tar_match_fills_final_order() {
+        // Fixture shaped like vanga SC metadata JSON in metadata.tar.
+        let meta = r#"{"title":"SIVANMALAI SUBRAMANIASWAMY DEVASTHANAM versus S. MUTHUSAMY GOUNDER","petitioner":"SIVANMALAI SUBRAMANIASWAMY DEVASTHANAM","respondent":"S. MUTHUSAMY GOUNDER","description":"Civil Appeal No. 1926/2010","judge":"B.V. NAGARATHNA, R. MAHADEVAN","citation":"","case_id":"2025 INSC 1407","cnr":"","decision_date":"26-11-2025","disposal_nature":"Appeal(s) allowed","path":"2025_1407","nc_display":"2025INSC1407"}"#;
+        let mut tar = Vec::new();
+        let mut hdr = [0u8; 512];
+        hdr[..14].copy_from_slice(b"2025_1407.json");
+        hdr[124..135].copy_from_slice(format!("{:011o}", meta.len()).as_bytes());
+        hdr[156] = b'0';
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(meta.as_bytes());
+        tar.resize(tar.len() + (512 - meta.len() % 512) % 512, 0);
+        tar.resize(tar.len() + 1024, 0);
+        let metas = parse_metadata_tar(&tar);
+        assert_eq!(metas.len(), 1);
+        let rec = match_sc_metadata(&metas, "CA", "1926", 2010, None).expect("match");
+        assert_eq!(rec.order_type.as_deref(), Some("final"));
+        assert_eq!(rec.decision_date.as_deref(), Some("26-11-2025"));
+        assert!(rec.pdf_url.as_deref().unwrap().ends_with("year=2025/english/2025_1407_EN.pdf"), "{:?}", rec.pdf_url);
+        let mut cases = BTreeMap::new();
+        cases.insert("SC:SC:PB:CA:1926:2010".into(), CourtCase {
+            canonical_key: "SC:SC:PB:CA:1926:2010".into(), court_code: "SC".into(),
+            bench_code: Some("SC:PB".into()), case_type: Some("CA".into()),
+            case_number: Some("1926".into()), case_year: Some(2010),
+            source: "user-lookup".into(), ..Default::default() });
+        let counts = merge_into(&mut cases, &[rec], &[], "t");
+        assert_eq!(counts.new_orders, 1);
+        let case = &cases["SC:SC:PB:CA:1926:2010"];
+        assert_eq!(case.documents[0].order_type.as_deref(), Some("final"));
+        assert_eq!(case.aliases.get("insc").map(String::as_str), Some("2025 INSC 1407"));
+        assert_eq!(case.provenance["open_data"]["license"], "CC-BY-4.0");
+        // Wrong number never matches.
+        assert!(match_sc_metadata(&metas, "CA", "1927", 2010, None).is_none());
     }
 }
